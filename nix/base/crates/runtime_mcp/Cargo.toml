@@ -1,0 +1,37 @@
+[package]
+name = "runtime_mcp"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = "1.0"
+async-trait = "0.1.95"
+clap.workspace = true
+futures = "0.3.34"
+http = "1"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
+rmcp = { version = "=3.17.0", default-features = false, features = [
+    "auth",
+    "client",
+    "reqwest",
+    "transport-child-process",
+    "transport-streamable-http-client-reqwest",
+] }
+rusqlite.workspace = true
+runtime_protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.11.3"
+thiserror.workspace = true
+tokio-util = { version = "0.7", features = ["rt"] }
+tokio.workspace = true
+url = "2.5.9"
+
+[dev-dependencies]
+axum = "0.8.9"
+base64 = "0.23"
+tempfile.workspace = true

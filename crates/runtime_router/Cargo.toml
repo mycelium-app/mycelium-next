@@ -1,0 +1,12 @@
+[package]
+name = "runtime_router"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+runtime_protocol.workspace = true
+thiserror.workspace = true

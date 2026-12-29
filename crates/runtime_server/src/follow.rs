@@ -1,0 +1,252 @@
+use std::sync::Arc;
+
+use runtime_log::{Change, ChatState, Follower, Log, Page, Result};
+use runtime_protocol::{
+    command::{FollowFrom, FromServer, Reply},
+    id::{ChatId, GroupId, Mark},
+    log::Status,
+};
+use tokio::sync::{mpsc, watch};
+
+use crate::{blocking::blocking, network::Network};
+
+const LARGEST_PAGE: usize = 500;
+
+/// Sends one client a chat's entries, and then each new one.
+///
+/// It reads them from the log and keeps nothing for later, so a slow client
+/// neither misses an entry nor holds up the chat.
+pub struct Following {
+    chat: ChatId,
+    group: Option<GroupId>,
+    log: Arc<Log>,
+    network: Network,
+    settings: watch::Receiver<()>,
+    changes: Follower,
+    from: FollowFrom,
+    status: Status,
+    /// The entry the client was told its history ends at, until it has it.
+    awaited: Option<Mark>,
+    to_client: mpsc::Sender<FromServer>,
+}
+
+impl Following {
+    /// Returns what to answer the client before running this.
+    pub async fn begin(
+        log: Arc<Log>,
+        network: Network,
+        chat: ChatId,
+        from: FollowFrom,
+        to_client: mpsc::Sender<FromServer>,
+    ) -> Result<(Reply, Self)> {
+        let reading = log.clone();
+        let (changes, state) = blocking(move || {
+            let changes = reading.follow(chat)?;
+            Result::Ok((changes, reading.state(chat)?))
+        })
+        .await?;
+        let status = state.status();
+        let reply = Reply::Following {
+            newest: Some(state.newest),
+            status,
+        };
+        let following = Self {
+            chat,
+            group: state.group,
+            log,
+            settings: network.follow_settings(),
+            network,
+            changes,
+            from,
+            status,
+            awaited: Some(state.newest),
+            to_client,
+        };
+        Ok((reply, following))
+    }
+
+    pub async fn run(mut self) {
+        let result = self.send_until_gone().await;
+        if let Err(error) = result {
+            eprintln!("Stopped following chat {}: {error}", self.chat);
+        }
+    }
+
+    async fn send_until_gone(&mut self) -> Result<()> {
+        loop {
+            let Some((page, state)) = self.read().await? else {
+                self.send(FromServer::ChatGone { chat: self.chat }).await;
+                return Ok(());
+            };
+            let end = page.end();
+            let is_up_to_date = end == Some(page.newest);
+            let status = state.status();
+            let has_awaited = page.after == self.awaited
+                || page
+                    .entries
+                    .iter()
+                    .any(|it| Some(it.mark()) == self.awaited);
+            if has_awaited {
+                self.awaited = None;
+            }
+
+            if let FollowFrom::After(mark) = self.from
+                && page.after != Some(mark)
+            {
+                let rewound = FromServer::Rewound {
+                    chat: self.chat,
+                    to: page.after.map(|after| after.position),
+                };
+                if !self.send(rewound).await {
+                    return Ok(());
+                }
+
+                self.awaited = None;
+            }
+
+            if !page.entries.is_empty() {
+                let entries = FromServer::Entries {
+                    chat: self.chat,
+                    entries: page.entries,
+                };
+                if !self.send(entries).await {
+                    return Ok(());
+                }
+            }
+
+            self.from = end.map_or(FollowFrom::Start, FollowFrom::After);
+            if !is_up_to_date {
+                continue;
+            }
+
+            if self.awaited.take().is_some() {
+                let rewound = FromServer::Rewound {
+                    chat: self.chat,
+                    to: end.map(|end| end.position),
+                };
+                if !self.send(rewound).await {
+                    return Ok(());
+                }
+            }
+
+            if self.status != status && state.newest == page.newest {
+                self.status = status;
+                let changed = FromServer::StatusChanged {
+                    chat: self.chat,
+                    status,
+                };
+                if !self.send(changed).await {
+                    return Ok(());
+                }
+            }
+
+            let change = tokio::select! {
+                change = self.changes.changed(end) => change,
+                _ = self.settings.changed() => continue,
+            };
+            match change {
+                Change::Entries => {}
+                Change::Deleted => {
+                    self.send(FromServer::ChatGone { chat: self.chat }).await;
+                    return Ok(());
+                }
+                Change::Closed => return Ok(()),
+            }
+        }
+    }
+
+    /// `None` once the chat was deleted or may not be opened here any more.
+    async fn read(&mut self) -> Result<Option<(Page, ChatState)>> {
+        self.settings.borrow_and_update();
+        if self.network.may_open_here(self.chat, self.group).is_err() {
+            return Ok(None);
+        }
+
+        let (log, chat, from) = (self.log.clone(), self.chat, self.from);
+        let read = blocking(move || {
+            let page = log.read(chat, from, LARGEST_PAGE)?;
+            Ok((page, log.state(chat)?))
+        })
+        .await;
+        match read {
+            Ok(read) => Ok(Some(read)),
+            Err(runtime_log::Error::ChatNotFound(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn send(&self, message: FromServer) -> bool {
+        self.to_client.send(message).await.is_ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use std::collections::BTreeSet;
+
+    use runtime_protocol::{
+        id::{Position, Tag, Term, Timestamp},
+        log::{ChatCreated, ChatFolder, Event, TagsChanged},
+    };
+
+    use super::*;
+
+    const AT: Timestamp = Timestamp(0);
+
+    fn tagged(tag: &str) -> Event {
+        let tags = BTreeSet::from([Tag::new(tag)]);
+        TagsChanged { tags }.into()
+    }
+
+    #[tokio::test]
+    async fn a_client_does_not_wait_for_an_entry_that_was_rewound() {
+        let folder = tempfile::tempdir().unwrap();
+        let atlas = Arc::new(Log::open(folder.path().join("atlas")).unwrap());
+        let orion = Log::open(folder.path().join("orion")).unwrap();
+        let chat = ChatId::generate();
+        let created = ChatCreated {
+            group: None,
+            folder: ChatFolder::Throwaway,
+            tags: BTreeSet::new(),
+            route: None,
+            limits: Default::default(),
+            agent: None,
+        };
+        atlas.create_chat(chat, Term::FIRST, AT, &created).unwrap();
+        let held = orion.held(chat).unwrap();
+        let batch = atlas.missing(chat, Term::FIRST, &held).unwrap();
+        orion.receive(chat, Term::FIRST, &batch.unwrap()).unwrap();
+        let shared = orion.state(chat).unwrap().newest;
+        let lost = [tagged("one"), tagged("two"), tagged("three")];
+        atlas.append(chat, Term::FIRST, AT, &lost, None).unwrap();
+
+        let (to_client, mut messages) = mpsc::channel(16);
+        let from = FollowFrom::Start;
+        let (network, _arriving) = Network::open(folder.path(), "".into(), false)
+            .await
+            .unwrap();
+        let following = Following::begin(atlas.clone(), network, chat, from, to_client);
+        let (reply, following) = following.await.unwrap();
+        let Reply::Following { newest, .. } = reply else {
+            panic!("expected to follow, got {reply:?}");
+        };
+        assert_eq!(newest.unwrap().position, Position(4));
+        let second = Term(2);
+        let event = tagged("four");
+        orion.take_over(chat, second, AT, shared, &event).unwrap();
+        let held = atlas.held(chat).unwrap();
+        let batch = orion.missing(chat, second, &held).unwrap();
+        atlas.receive(chat, second, &batch.unwrap()).unwrap();
+        let task = tokio::spawn(following.run());
+
+        let entries = messages.recv().await.unwrap();
+        let rewound = messages.recv().await.unwrap();
+
+        assert!(matches!(entries, FromServer::Entries { entries, .. } if entries.len() == 2));
+        let to = Some(Position(2));
+        assert_eq!(rewound, FromServer::Rewound { chat, to });
+        task.abort();
+    }
+}

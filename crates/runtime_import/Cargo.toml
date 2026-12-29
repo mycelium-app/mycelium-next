@@ -1,0 +1,22 @@
+[package]
+name = "runtime_import"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+base64 = "0.23.1"
+jiff = { workspace = true, features = ["serde"] }
+runtime_harness.workspace = true
+runtime_protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+runtime_log.workspace = true
+tempfile.workspace = true

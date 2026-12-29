@@ -1,0 +1,542 @@
+#![allow(clippy::unwrap_used)]
+
+mod screen;
+
+use gpui_kit::{TestAppContext, point, px};
+use runtime_app::{
+    machines::connections,
+    map::{Layer, arrange},
+    network::{Changes, relays_id, set},
+    relays::reorder,
+    window::Page,
+};
+use runtime_client::Update;
+use runtime_protocol::{
+    account::{AccountStatus, LoginState, LoginStatus},
+    command::{
+        Command, FromServer, MachineChat, MachineLink, MachineSummary, Picture, RelayStatus, Reply,
+    },
+    id::{ChatId, HarnessId, MachineId, Timestamp},
+    log::Status,
+    settings::{Group, Machine, Relays, Role, SettingId},
+};
+use screen::{Screen, atlas, atlas_summary, new_network, no_group, read, refused, subscription};
+
+const RELAY: &str = "https://relay.example.com";
+const OTHER_RELAY: &str = "https://second.example.com";
+const DAY: u64 = 24 * 60 * 60 * 1000;
+
+fn id(name: &str) -> MachineId {
+    MachineId::new(format!("{name}-id"))
+}
+
+fn summary(name: &str) -> MachineSummary {
+    MachineSummary {
+        machine: id(name),
+        name: name.to_owned(),
+        is_this_machine: false,
+        chats: Some(Vec::new()),
+        ..atlas_summary()
+    }
+}
+
+fn link(to: &str, relay: Option<&str>, took_ms: Option<u64>) -> MachineLink {
+    MachineLink {
+        to: id(to),
+        relay: relay.map(str::to_owned),
+        took_ms,
+    }
+}
+
+fn joined(name: &str, role: Role) -> Changes {
+    let machine = Machine {
+        name: name.to_owned(),
+        role,
+        can_change_settings: role != Role::Arbiter,
+    };
+    vec![set(SettingId::Machine(id(name)), &machine)]
+}
+
+fn relays(addresses: &[&str]) -> Relays {
+    Relays {
+        addresses: addresses
+            .iter()
+            .map(|address| (*address).to_owned())
+            .collect(),
+        use_public: true,
+    }
+}
+
+/// atlas is a control plane node, orion an arbiter, and willow a worker that
+/// reaches atlas through a relay.
+fn three_machines(cx: &mut TestAppContext) -> Screen {
+    let settings = [
+        new_network(),
+        joined("orion", Role::Arbiter),
+        joined("willow", Role::Worker),
+        vec![set(relays_id(), &relays(&[RELAY]))],
+    ]
+    .concat();
+    let mut screen = Screen::open(Page::Network, settings, cx);
+    screen.runtime.machines = vec![
+        MachineSummary {
+            chats: Some(Vec::new()),
+            links: vec![link("orion", None, Some(9))],
+            ..atlas_summary()
+        },
+        MachineSummary {
+            chats: None,
+            ..summary("orion")
+        },
+        MachineSummary {
+            version: Some("0.1.4".to_owned()),
+            links: vec![link("atlas", Some(RELAY), Some(31))],
+            ..summary("willow")
+        },
+    ];
+    screen.runtime.relays = vec![RelayStatus {
+        address: RELAY.to_owned(),
+        is_online: true,
+    }];
+    screen.read_again(cx);
+    screen
+}
+
+fn invite(screen: &mut Screen, code: &str, cx: &mut TestAppContext) {
+    let (command, answer) = screen.asked_one(cx);
+    assert_eq!(command, Command::Invite);
+    let reply = Reply::Invitation {
+        code: code.to_owned(),
+        expires_at: Timestamp(u64::MAX / 2_000_000),
+    };
+    answer.send(Ok(reply)).unwrap();
+    cx.run_until_parked();
+}
+
+fn machine_joins(screen: &Screen, name: Option<&str>) {
+    screen.tell(Update::Message(FromServer::MachineJoining {
+        machine: id("cedar"),
+        name: name.map(str::to_owned),
+        pictures: vec![Picture {
+            number: 0,
+            name: "Dog".to_owned(),
+        }],
+    }));
+}
+
+#[gpui_kit::test]
+fn the_map_says_how_each_machine_and_relay_is_doing(cx: &mut TestAppContext) {
+    let mut screen = three_machines(cx);
+    for label in [
+        "atlas, Control plane, Online, No chats",
+        "orion, Arbiter, Online, Votes only",
+        "willow, Worker, Online, No chats",
+        "relay.example.com, Relay, Online",
+    ] {
+        assert!(screen.sees(label, cx), "{label}");
+    }
+
+    screen.runtime.relays[0].is_online = false;
+    screen.runtime.machines[2].is_online = false;
+    screen.runtime.machines[2].chats = None;
+    screen.read_again(cx);
+    assert!(screen.sees("relay.example.com, Relay, Can't be reached", cx));
+    assert!(screen.sees("willow, Worker, Offline, Chats unknown", cx));
+}
+
+#[gpui_kit::test]
+fn a_node_page_shows_what_the_node_runs(cx: &mut TestAppContext) {
+    let mut screen = three_machines(cx);
+    screen.runtime.machines[2].chats = Some(vec![MachineChat {
+        chat: ChatId::generate(),
+        group: None,
+        harness: HarnessId::new("claude"),
+        account: None,
+        status: Status::Working,
+    }]);
+    screen.read_again(cx);
+
+    screen.click("willow, Worker, Online, 1 chat", cx);
+    for label in [
+        "Online",
+        "Role: Worker",
+        "Version: 0.1.4",
+        "Connected through: atlas, through relay.example.com",
+        "No Group, claude, The harness's own login, Working",
+    ] {
+        assert!(screen.sees(label, cx), "{label}");
+    }
+
+    screen.click("Back to Network", cx);
+    assert!(screen.sees("Add node", cx));
+}
+
+#[gpui_kit::test]
+fn a_node_page_offers_the_sign_ins_that_are_missing(cx: &mut TestAppContext) {
+    let (account_id, account) = subscription("Personal");
+    let mut screen = three_machines(cx);
+    let account = account.into_iter();
+    let account = account.map(|(id, value)| (id, value.unwrap()));
+    screen.runtime.settings.extend(account);
+    screen.read_again(cx);
+
+    screen.click("willow, Worker, Online, No chats", cx);
+    assert!(screen.sees("claude, Personal, Signed out", cx));
+    let logins = [true, false].map(|sandboxed| LoginStatus {
+        machine: id("willow"),
+        sandboxed,
+        state: LoginState::HarnessLogin,
+    });
+    screen.runtime.accounts = vec![AccountStatus {
+        account: account_id,
+        logins: logins.to_vec(),
+        key_works: None,
+        usage: Vec::new(),
+        usage_read_at: None,
+        spending: None,
+        credits_left: None,
+    }];
+    screen.read_again(cx);
+    assert!(screen.sees("claude, Personal, Uses willow's claude login", cx));
+    screen.runtime.accounts[0].logins[1].state = LoginState::Expired;
+    screen.read_again(cx);
+    assert!(screen.sees("claude, Personal, Expired", cx));
+
+    let states = [LoginState::SignedIn, LoginState::SignedOut].into_iter();
+    let logins = &mut screen.runtime.accounts[0].logins;
+    for (login, state) in logins.iter_mut().zip(states) {
+        login.state = state;
+    }
+
+    screen.read_again(cx);
+    let only = "claude, Personal, Signed in: sandbox only";
+    assert!(screen.sees(only, cx));
+    screen.click("Sign in: claude, Personal", cx);
+    screen.click("Sign in: Chats without a sandbox", cx);
+    let (command, _answer) = screen.asked_one(cx);
+    assert!(matches!(command, Command::StartSignIn(login) if login.machine == Some(id("willow"))));
+}
+
+#[gpui_kit::test]
+fn an_arbiter_page_shows_its_connections_and_no_chats(cx: &mut TestAppContext) {
+    let screen = three_machines(cx);
+    screen.click("orion, Arbiter, Online, Votes only", cx);
+
+    assert!(screen.sees("Role: Arbiter", cx));
+    assert!(screen.sees("atlas, Direct, 9 ms", cx));
+    assert!(!screen.sees("Can change settings", cx));
+    assert!(!screen.sees("Running", cx));
+}
+
+#[gpui_kit::test]
+fn a_node_can_be_kept_from_changing_settings(cx: &mut TestAppContext) {
+    let mut screen = three_machines(cx);
+    screen.click("willow, Worker, Online, No chats", cx);
+    screen.click("Can change settings", cx);
+
+    let changes = screen.saved(cx);
+    let willow: Machine = read(&changes, &SettingId::Machine(id("willow")));
+    assert!(!willow.can_change_settings);
+}
+
+#[gpui_kit::test]
+fn a_removed_node_leaves_its_groups_too(cx: &mut TestAppContext) {
+    let mut screen = three_machines(cx);
+    let mut group = no_group();
+    group.machines.insert(id("willow"));
+    let (setting, value) = set(SettingId::Group(None), &group);
+    screen.runtime.settings.insert(setting, value.unwrap());
+    screen.read_again(cx);
+
+    screen.click("willow, Worker, Online, No chats", cx);
+    screen.click("Remove node", cx);
+    screen.click("Remove willow", cx);
+    let changes = screen.saved(cx);
+    assert!(changes.contains(&(SettingId::Machine(id("willow")), None)));
+    let group: Group = read(&changes, &SettingId::Group(None));
+    assert!(!group.machines.contains(&id("willow")));
+    assert!(screen.sees("Add node", cx));
+    assert!(!screen.sees("willow, Worker, Online, No chats", cx));
+}
+
+#[gpui_kit::test]
+fn this_machine_cannot_remove_itself(cx: &mut TestAppContext) {
+    let screen = three_machines(cx);
+    screen.click("atlas, Control plane, Online, No chats", cx);
+
+    assert!(screen.sees("Connected to: orion, willow", cx));
+    assert!(!screen.sees("Remove node", cx));
+}
+
+#[gpui_kit::test]
+fn a_refused_removal_brings_the_node_back(cx: &mut TestAppContext) {
+    let mut screen = three_machines(cx);
+    screen.click("willow, Worker, Online, No chats", cx);
+    screen.click("Remove node", cx);
+    screen.click("Remove willow", cx);
+    let (_, answer) = screen.asked_one(cx);
+    assert!(!screen.sees("willow, Worker, Online, No chats", cx));
+
+    answer.send(refused("Another change came first")).unwrap();
+    assert!(screen.sees("willow, Worker, Online, No chats", cx));
+    assert!(screen.sees("Try again", cx));
+}
+
+#[gpui_kit::test]
+fn every_page_says_when_voting_has_stopped(cx: &mut TestAppContext) {
+    let mut screen = three_machines(cx);
+    let banner = "Chats are paused and changes can't be saved. Bring orion back online.";
+    assert!(!screen.sees(banner, cx));
+
+    screen.runtime.machines[1].is_online = false;
+    screen.runtime.machines[1].offline_since = Some(Timestamp(0));
+    screen.read_again(cx);
+    assert!(screen.sees(banner, cx));
+    assert!(screen.sees("willow, Worker, Waiting for votes, No chats", cx));
+
+    screen.click("Accounts", cx);
+    assert!(screen.sees(banner, cx));
+}
+
+#[gpui_kit::test]
+fn a_machine_is_let_in_once_its_pictures_match(cx: &mut TestAppContext) {
+    let mut screen = three_machines(cx);
+    screen.click("Add node", cx);
+    invite(&mut screen, "7F3K-Q9TD", cx);
+    assert!(screen.sees("runtime_server join", cx));
+    assert!(screen.sees("7F3K-Q9TD", cx));
+
+    screen.click("Control plane", cx);
+    machine_joins(&screen, Some("cedar"));
+    assert!(screen.sees("Dog", cx));
+    screen.click("They match", cx);
+    let (command, answer) = screen.asked_one(cx);
+    assert_eq!(
+        command,
+        Command::ConfirmMachine {
+            machine: id("cedar"),
+            name: "cedar".to_owned(),
+            role: Role::ControlPlane,
+        }
+    );
+    answer.send(Ok(Reply::Done)).unwrap();
+    assert!(screen.asked(cx).is_empty());
+    assert!(!screen.sees("Dog", cx));
+}
+
+#[gpui_kit::test]
+fn a_machine_without_a_name_is_given_one(cx: &mut TestAppContext) {
+    let mut screen = three_machines(cx);
+    screen.click("Add node", cx);
+    invite(&mut screen, "7F3K-Q9TD", cx);
+    machine_joins(&screen, None);
+
+    screen.click("They match", cx);
+    assert!(screen.asked(cx).is_empty());
+    assert!(screen.sees("Enter a name for the machine", cx));
+    screen.click("Name of the machine", cx);
+    screen.write("cedar", cx);
+    screen.click("They match", cx);
+    let (command, answer) = screen.asked_one(cx);
+    assert!(matches!(command, Command::ConfirmMachine { name, .. } if name == "cedar"));
+
+    answer.send(refused("cedar did not confirm")).unwrap();
+    assert!(screen.sees("cedar did not confirm", cx));
+}
+
+#[gpui_kit::test]
+fn a_machine_whose_pictures_differ_is_kept_out(cx: &mut TestAppContext) {
+    let mut screen = three_machines(cx);
+    screen.click("Add node", cx);
+    invite(&mut screen, "7F3K-Q9TD", cx);
+    machine_joins(&screen, Some("cedar"));
+
+    screen.click("They don't match", cx);
+    invite(&mut screen, "2MXP-44RA", cx);
+    assert!(!screen.sees("Dog", cx));
+    assert!(screen.sees("Someone may be in between. Try again with the new code", cx));
+}
+
+#[gpui_kit::test]
+fn a_code_that_could_not_be_made_can_be_asked_for_again(cx: &mut TestAppContext) {
+    let mut screen = three_machines(cx);
+    screen.click("Add node", cx);
+    let (_, answer) = screen.asked_one(cx);
+    answer.send(refused("Voting has stopped")).unwrap();
+    assert!(screen.sees("Voting has stopped", cx));
+
+    screen.click("Get a new code", cx);
+    invite(&mut screen, "7F3K-Q9TD", cx);
+    assert!(screen.sees("Copy command", cx));
+}
+
+#[gpui_kit::test]
+fn a_relay_is_added_by_its_address(cx: &mut TestAppContext) {
+    let mut screen = three_machines(cx);
+    screen.click("Add node", cx);
+    invite(&mut screen, "7F3K-Q9TD", cx);
+    screen.click("Relay", cx);
+    screen.click("Add relay", cx);
+    assert!(screen.sees(
+        "Enter the address of the relay, such as relay.example.com",
+        cx
+    ));
+
+    screen.click("Address your nodes will use", cx);
+    screen.write("relay.example.com", cx);
+    screen.press("enter", cx);
+    assert!(screen.sees("This relay is already in the network", cx));
+
+    screen.press("ctrl-a", cx);
+    screen.write("second.example.com", cx);
+    screen.press("enter", cx);
+    let changes = screen.saved(cx);
+    let saved: Relays = read(&changes, &relays_id());
+    assert_eq!(saved, relays(&[RELAY, OTHER_RELAY]));
+    assert!(screen.sees("second.example.com, Relay", cx));
+}
+
+#[gpui_kit::test]
+fn a_relay_page_tells_its_place_and_removes_it(cx: &mut TestAppContext) {
+    let mut screen = three_machines(cx);
+    screen.click("relay.example.com, Relay, Online", cx);
+    assert!(screen.sees("Position: 2, after direct", cx));
+
+    screen.click("Remove relay", cx);
+    screen.click("Remove relay.example.com", cx);
+    let changes = screen.saved(cx);
+    let saved: Relays = read(&changes, &relays_id());
+    assert_eq!(saved, relays(&[]));
+    assert!(screen.sees("Add node", cx));
+}
+
+#[gpui_kit::test]
+fn the_connection_order_is_changed_and_saved_as_a_whole(cx: &mut TestAppContext) {
+    let mut screen = three_machines(cx);
+    let (setting, value) = set(relays_id(), &relays(&[RELAY, OTHER_RELAY]));
+    screen.runtime.settings.insert(setting, value.unwrap());
+    screen.read_again(cx);
+
+    screen.click("Connection order", cx);
+    assert!(screen.sees("1, Direct", cx));
+    screen.choose("More for second.example.com", "Move up", cx);
+    assert!(screen.sees("2, second.example.com", cx));
+    screen.click("Use public relays", cx);
+    assert!(screen.asked(cx).is_empty());
+
+    screen.click("Save", cx);
+    let changes = screen.saved(cx);
+    let saved: Relays = read(&changes, &relays_id());
+    let expected = Relays {
+        use_public: false,
+        ..relays(&[OTHER_RELAY, RELAY])
+    };
+    assert_eq!(saved, expected);
+}
+
+#[gpui_kit::test]
+fn a_new_connection_order_keeps_what_another_machine_changed_meanwhile(cx: &mut TestAppContext) {
+    const THIRD_RELAY: &str = "https://third.example.com";
+    let mut screen = three_machines(cx);
+    let (setting, value) = set(relays_id(), &relays(&[RELAY, OTHER_RELAY]));
+    screen
+        .runtime
+        .settings
+        .insert(setting.clone(), value.unwrap());
+    screen.read_again(cx);
+    screen.click("Connection order", cx);
+    screen.click("Use public relays", cx);
+
+    let (_, value) = set(setting.clone(), &relays(&[OTHER_RELAY, THIRD_RELAY]));
+    screen.runtime.settings.insert(setting, value.unwrap());
+    screen.read_again(cx);
+    screen.click("Save", cx);
+
+    let saved: Relays = read(&screen.saved(cx), &relays_id());
+    let expected = Relays {
+        use_public: false,
+        ..relays(&[OTHER_RELAY, THIRD_RELAY])
+    };
+    assert_eq!(saved, expected);
+}
+
+#[gpui_kit::test]
+fn a_node_offline_for_a_day_says_so(cx: &mut TestAppContext) {
+    let mut screen = three_machines(cx);
+    let now = std::time::SystemTime::now();
+    let now = now.duration_since(std::time::UNIX_EPOCH).unwrap();
+    let since = u64::try_from(now.as_millis()).unwrap() - DAY - DAY / 4;
+    screen.runtime.machines[2].is_online = false;
+    screen.runtime.machines[2].offline_since = Some(Timestamp(since));
+    screen.read_again(cx);
+
+    assert!(screen.sees("willow, Worker, Offline for 1 day, No chats", cx));
+}
+
+#[test]
+fn of_what_both_ends_tell_the_better_connection_counts() {
+    let mut one = atlas_summary();
+    let mut other = summary("willow");
+    one.links = vec![
+        link("willow", Some(RELAY), Some(5)),
+        link("gone", None, None),
+    ];
+    other.links = vec![link("atlas", None, Some(20))];
+    let found = connections(&[one.clone(), other.clone()]);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].ends, [atlas(), id("willow")]);
+    assert_eq!(
+        (found[0].relay.as_deref(), found[0].took_ms),
+        (None, Some(20))
+    );
+
+    other.is_online = false;
+    assert!(connections(&[one, other]).is_empty());
+}
+
+#[test]
+fn the_time_of_a_connection_fits_between_two_boxes() {
+    for width in [588., 948., 1108.] {
+        let map = arrange(&[Layer::Bottom; 3], px(width), px(108.));
+        let [middle, right, left] = map.places[..] else {
+            panic!("not three boxes");
+        };
+        for (one, next) in [(left, middle), (middle, right)] {
+            let room = next.x - one.x - map.box_width;
+            assert!(room > px(39.), "{width}: {room}");
+        }
+    }
+}
+
+#[test]
+fn boxes_of_the_map_never_overlap() {
+    let layers = [Layer::Top, Layer::Middle, Layer::BottomBetween];
+    for width in [520., 900., 1600.] {
+        for count in 1..=8_usize {
+            let layers = layers.map(|layer| vec![layer; count]).concat();
+            let height = px(108.);
+            let map = arrange(&layers, px(width), height);
+            for (number, one) in map.places.iter().enumerate() {
+                let end = *one + point(map.box_width, height);
+                assert!(one.x >= px(0.) && end.x <= px(width), "{width} {count}");
+                assert!(one.y >= px(0.) && end.y <= map.height, "{width} {count}");
+                for other in &map.places[number + 1..] {
+                    let apart_x = (one.x - other.x).abs() >= map.box_width;
+                    let apart_y = (one.y - other.y).abs() >= height;
+                    assert!(apart_x || apart_y, "{width} {count}: {one:?} {other:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_relay_is_dropped_in_the_place_of_another() {
+    let mut order = vec!["a", "b", "c"];
+    reorder(&mut order, 0, 2);
+    assert_eq!(order, ["b", "c", "a"]);
+    reorder(&mut order, 2, 0);
+    assert_eq!(order, ["a", "b", "c"]);
+    reorder(&mut order, 5, 0);
+    assert_eq!(order, ["a", "b", "c"]);
+}

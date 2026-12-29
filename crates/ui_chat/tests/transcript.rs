@@ -1,0 +1,564 @@
+#![allow(clippy::unwrap_used)]
+
+use runtime_protocol::{
+    id::{AppId, HarnessId, MachineId, Mark, Position, PromptId, Term, Timestamp},
+    log::{
+        AcpMessage, AcpSide, AgentExited, AgentStarting, AppNoted, ChatMoved, ChatNotShortened,
+        Entry, Event, ExitCause, ImagesLeftOut, MoveReason, PromptAccepted, PromptQueued,
+        PromptWithdrawn, SummaryWritten, TurnEnded, TurnOutcome, WithdrawnBy,
+    },
+    raw::RawJson,
+};
+use serde_json::{Value, json};
+use ui_chat::transcript::{Answer, Delivery, Detail, Item, Notice, ToolState, Transcript};
+
+#[derive(Default)]
+struct Log {
+    transcript: Transcript,
+    last: Option<Entry>,
+}
+
+impl Log {
+    fn add(&mut self, event: impl Into<Event>) {
+        let event = event.into();
+        let last = self.transcript.newest().map_or(0, |mark| mark.position.0);
+        let entry = Entry {
+            position: Position(last + 1),
+            term: Term::FIRST,
+            at: Timestamp(0),
+            kind: event.kind().to_owned(),
+            data: event.data().unwrap(),
+        };
+        self.last = Some(entry.clone());
+        self.transcript.apply(entry);
+    }
+
+    fn message(&mut self, from: AcpSide, message: Value) {
+        let message = RawJson::of(&message).unwrap();
+        self.add(AcpMessage { from, message });
+    }
+
+    fn update(&mut self, update: Value) {
+        self.message(
+            AcpSide::Agent,
+            json!({ "jsonrpc": "2.0", "method": "session/update", "params": { "sessionId": "s", "update": update } }),
+        );
+    }
+
+    fn say(&mut self, id: &str, text: &str) {
+        self.update(json!({ "sessionUpdate": "agent_message_chunk", "messageId": id, "content": { "type": "text", "text": text } }));
+    }
+
+    fn ask(&mut self) {
+        self.message(
+            AcpSide::Runtime,
+            json!({ "jsonrpc": "2.0", "id": 7, "method": "session/request_permission", "params": {
+                "sessionId": "s", "title": "Run the tests",
+                "options": [{ "optionId": "yes", "name": "Allow", "kind": "allow_once" }]
+            } }),
+        );
+    }
+
+    fn start(&mut self, harness: &str) {
+        self.add(AgentStarting {
+            machine: None,
+            account: None,
+            moved: None,
+            harness: HarnessId::new(harness),
+            model: None,
+            folder: "/work".to_owned(),
+            sandboxed: false,
+        });
+    }
+
+    fn accept(&mut self, prompt: PromptId) {
+        self.add(PromptAccepted {
+            prompt,
+            message_id: "u1".to_owned(),
+        });
+    }
+
+    fn queue(&mut self, prompt: PromptId, text: &str) {
+        let content = RawJson::of(&json!([{ "type": "text", "text": text }])).unwrap();
+        self.add(PromptQueued { prompt, content });
+    }
+
+    fn answer_yes(&mut self) {
+        self.message(
+            AcpSide::Client,
+            json!({ "jsonrpc": "2.0", "id": 7, "result": yes() }),
+        );
+    }
+
+    fn question(&self) -> (Mark, Answer) {
+        let mut items = self.transcript.items().iter();
+        let question = items.find_map(|item| match item {
+            Item::Question(question) => Some((question.request, question.answer.clone())),
+            _ => None,
+        });
+        question.unwrap()
+    }
+}
+
+fn yes() -> Value {
+    json!({ "outcome": { "outcome": "selected", "optionId": "yes" } })
+}
+
+#[test]
+fn streamed_text_grows_one_answer_and_reports_only_that_item() {
+    let mut log = Log::default();
+    log.say("m1", "Hello");
+    log.transcript.take_changed();
+
+    log.say("m1", ", world");
+
+    assert_eq!(
+        log.transcript.items(),
+        [Item::Answer("Hello, world".into())]
+    );
+    assert_eq!(log.transcript.take_changed(), [0].into());
+}
+
+#[test]
+fn a_sent_prompt_shows_at_once_and_moves_into_the_chat_when_the_agent_has_it() {
+    let mut log = Log::default();
+    let prompt = PromptId::generate();
+
+    log.transcript.send(prompt, "Hello".into());
+    assert_eq!(log.transcript.waiting()[0].delivery, Delivery::Sending);
+    log.queue(prompt, "Hello");
+    assert_eq!(log.transcript.waiting()[0].delivery, Delivery::Queued);
+    log.accept(prompt);
+    log.accept(prompt);
+
+    assert!(log.transcript.waiting().is_empty());
+    assert_eq!(log.transcript.items(), [Item::Prompt("Hello".into())]);
+}
+
+#[test]
+fn a_refused_prompt_keeps_its_text_and_can_be_sent_again() {
+    let mut transcript = Transcript::default();
+    let prompt = PromptId::generate();
+    transcript.send(prompt, "Hello".into());
+
+    transcript.refuse(prompt, "Runtime is not running".into());
+    let refused = transcript.waiting()[0].clone();
+    assert_eq!(
+        refused.delivery,
+        Delivery::Refused("Runtime is not running".into())
+    );
+    transcript.send(prompt, refused.message);
+
+    assert_eq!(transcript.waiting().len(), 1);
+    assert_eq!(transcript.waiting()[0].delivery, Delivery::Sending);
+}
+
+#[test]
+fn a_withdrawn_prompt_disappears() {
+    let mut log = Log::default();
+    let prompt = PromptId::generate();
+    log.queue(prompt, "Hello");
+
+    log.add(PromptWithdrawn {
+        prompt,
+        by: WithdrawnBy::Person,
+    });
+
+    assert!(log.transcript.waiting().is_empty());
+    assert!(log.transcript.items().is_empty());
+}
+
+#[test]
+fn a_prompt_the_agent_turned_away_stays_in_the_chat() {
+    let mut log = Log::default();
+    let prompt = PromptId::generate();
+    log.queue(prompt, "Hello");
+    let message = "The request was too large";
+    let outcome = TurnOutcome::Failed {
+        message: message.into(),
+    };
+
+    log.add(PromptWithdrawn {
+        prompt,
+        by: WithdrawnBy::Agent,
+    });
+    log.add(TurnEnded {
+        outcome,
+        tokens: None,
+    });
+
+    let failed = Item::Notice(Notice::Failed {
+        message: message.into(),
+    });
+    let turned_away = Item::TurnedAway("Hello".into());
+    assert_eq!(log.transcript.items(), [turned_away, failed.clone()]);
+
+    log.queue(PromptId::generate(), "Hello again");
+    let settled = Item::Prompt("Hello".into());
+    assert_eq!(log.transcript.items(), [settled, failed]);
+}
+
+#[test]
+fn a_cancelled_question_is_closed() {
+    let mut log = Log::default();
+    log.ask();
+
+    log.message(
+        AcpSide::Runtime,
+        json!({ "jsonrpc": "2.0", "method": "$/cancel_request", "params": { "requestId": 7 } }),
+    );
+
+    let Item::Question(question) = &log.transcript.items()[0] else {
+        panic!("not a question");
+    };
+    assert_eq!(question.answer, Answer::Closed);
+}
+
+#[test]
+fn a_moved_chat_leaves_the_sign_in_of_its_old_machine_behind() {
+    let mut log = Log::default();
+    log.start("claude");
+    log.add(AgentExited {
+        cause: ExitCause::SignedOut,
+        detail: "Authentication required".into(),
+    });
+    assert!(log.transcript.agent_unusable());
+
+    log.add(ChatMoved {
+        machine: MachineId::new("a-public-key"),
+        folder: "/work".into(),
+        missing_files: Vec::new(),
+    });
+
+    assert!(!log.transcript.agent_unusable());
+}
+
+#[test]
+fn a_chat_says_which_images_the_next_agent_does_not_get() {
+    let mut log = Log::default();
+    log.add(ImagesLeftOut { count: 2 });
+    let notice = Item::Notice(Notice::ImagesLeftOut(2));
+    assert_eq!(log.transcript.items(), [notice]);
+}
+
+#[test]
+fn only_a_question_from_runtime_is_for_a_person() {
+    let request = json!({ "jsonrpc": "2.0", "id": "1", "method": "session/request_permission", "params": {
+        "sessionId": "s", "title": "Run the tests",
+        "options": [{ "optionId": "yes", "name": "Allow", "kind": "allow_once" }]
+    } });
+    let mut log = Log::default();
+
+    log.message(AcpSide::Agent, request.clone());
+    assert!(log.transcript.items().is_empty());
+
+    log.message(AcpSide::Runtime, request);
+    assert!(matches!(log.transcript.items(), [Item::Question(_)]));
+}
+
+#[test]
+fn an_entry_that_arrives_twice_shows_once() {
+    let mut log = Log::default();
+    log.say("m1", "Hello");
+    let again = log.last.clone().unwrap();
+
+    log.transcript.apply(again);
+
+    assert_eq!(log.transcript.items(), [Item::Answer("Hello".into())]);
+}
+
+#[test]
+fn an_answered_question_names_the_choice() {
+    let mut log = Log::default();
+    log.ask();
+
+    log.answer_yes();
+
+    let (request, answer) = log.question();
+    assert_eq!(request.position, Position(1));
+    assert_eq!(answer, Answer::Given("Allow".into()));
+}
+
+#[test]
+fn an_answer_the_log_has_is_not_opened_again() {
+    let mut log = Log::default();
+    log.ask();
+    let (request, _) = log.question();
+    log.answer_yes();
+
+    let open = log.transcript.set_answer(request, None);
+
+    assert!(!open);
+    assert_eq!(log.question().1, Answer::Given("Allow".into()));
+}
+
+#[test]
+fn an_answer_that_came_too_late_for_the_agent_is_not_shown_as_given() {
+    let mut log = Log::default();
+    log.ask();
+    let (request, _) = log.question();
+    let result = RawJson::of(&yes()).unwrap();
+    assert!(log.transcript.set_answer(request, Some(&result)));
+
+    log.add(AgentExited {
+        cause: ExitCause::Crashed,
+        detail: "exit code 1".into(),
+    });
+
+    assert_eq!(log.question().1, Answer::Closed);
+}
+
+#[test]
+fn a_question_shows_the_command_it_is_about() {
+    let mut log = Log::default();
+    log.message(
+        AcpSide::Runtime,
+        json!({ "jsonrpc": "2.0", "id": 7, "method": "session/request_permission", "params": {
+            "sessionId": "s", "title": "Run a command",
+            "subject": { "type": "command", "command": "rm -r build", "cwd": "/work" },
+            "options": [{ "optionId": "yes", "name": "Allow", "kind": "allow_once" }]
+        } }),
+    );
+
+    let Item::Question(question) = &log.transcript.items()[0] else {
+        panic!("not a question");
+    };
+    assert_eq!(
+        question.subject,
+        [
+            Detail::Text("rm -r build".into()),
+            Detail::Text("In /work".into())
+        ]
+    );
+}
+
+#[test]
+fn a_filled_in_form_shows_what_was_given() {
+    let mut log = Log::default();
+    log.message(
+        AcpSide::Agent,
+        json!({ "jsonrpc": "2.0", "id": 8, "method": "elicitation/create", "params": {
+            "mode": "form", "sessionId": "s", "message": "Where should it run?",
+            "requestedSchema": { "type": "object", "properties": { "region": { "type": "string" } } }
+        } }),
+    );
+
+    log.message(
+        AcpSide::Client,
+        json!({ "jsonrpc": "2.0", "id": 8, "result": { "action": "accept", "content": { "region": "London" } } }),
+    );
+
+    let Item::Question(question) = &log.transcript.items()[0] else {
+        panic!("not a question");
+    };
+    assert_eq!(question.title, "Where should it run?");
+    assert_eq!(question.answer, Answer::Given("London".into()));
+}
+
+#[test]
+fn a_question_can_still_be_answered_after_its_turn() {
+    let mut log = Log::default();
+    log.ask();
+
+    log.add(TurnEnded {
+        outcome: TurnOutcome::Stopped,
+        tokens: None,
+    });
+
+    let (request, answer) = log.question();
+    assert_eq!(answer, Answer::Open);
+    assert_eq!(log.transcript.items()[1], Item::Notice(Notice::Stopped));
+    let result = RawJson::of(&yes()).unwrap();
+    assert!(log.transcript.set_answer(request, Some(&result)));
+    log.answer_yes();
+    assert_eq!(log.question().1, Answer::Given("Allow".into()));
+}
+
+#[test]
+fn a_tool_call_without_a_result_is_unknown_once_the_agent_is_gone() {
+    let mut log = Log::default();
+    log.start("claude");
+    log.update(json!({ "sessionUpdate": "tool_call_update", "toolCallId": "t1", "title": "Delete a file", "status": "in_progress" }));
+    log.update(json!({ "sessionUpdate": "tool_call_update", "toolCallId": "t2", "title": "Read a file", "status": "completed" }));
+
+    log.add(AgentExited {
+        cause: ExitCause::Crashed,
+        detail: "exit code 1".into(),
+    });
+
+    let states: Vec<_> = log
+        .transcript
+        .items()
+        .iter()
+        .filter_map(|item| match item {
+            Item::Tool(tool) => Some(tool.state),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(states, [ToolState::Unknown, ToolState::Done]);
+}
+
+#[test]
+fn a_crash_that_ends_the_turn_is_told_once() {
+    let mut log = Log::default();
+    log.start("claude");
+    let detail = "Exited with code 3".to_owned();
+
+    log.add(TurnEnded {
+        outcome: TurnOutcome::Failed {
+            message: detail.clone(),
+        },
+        tokens: None,
+    });
+    log.add(AgentExited {
+        cause: ExitCause::Crashed,
+        detail: detail.clone(),
+    });
+
+    let gone = Notice::AgentGone {
+        cause: ExitCause::Crashed,
+        detail,
+    };
+    assert_eq!(log.transcript.items(), [Item::Notice(gone)]);
+}
+
+#[test]
+fn another_agent_reusing_a_message_id_starts_a_new_answer() {
+    let mut log = Log::default();
+    log.start("claude");
+    log.say("m1", "First");
+
+    log.start("codex");
+    log.say("m1", "Second");
+
+    assert_eq!(
+        log.transcript.items(),
+        [
+            Item::Answer("First".into()),
+            Item::Notice(Notice::AgentChanged(HarnessId::new("codex"))),
+            Item::Answer("Second".into()),
+        ]
+    );
+}
+
+#[test]
+fn an_entry_from_a_newer_version_shows_nothing() {
+    let mut transcript = Transcript::default();
+
+    transcript.apply(Entry {
+        position: Position(1),
+        term: Term::FIRST,
+        at: Timestamp(0),
+        kind: "invented_later".into(),
+        data: RawJson::of(&json!({})).unwrap(),
+    });
+
+    assert!(transcript.items().is_empty());
+}
+
+#[test]
+fn a_rewind_drops_later_entries_and_keeps_every_prompt_they_held() {
+    let mut log = Log::default();
+    let accepted = PromptId::generate();
+    let queued = PromptId::generate();
+    let taken_back = PromptId::generate();
+    let refused = PromptId::generate();
+    let unconfirmed = PromptId::generate();
+    log.say("m1", "Kept");
+    log.say("m1", " and dropped");
+    log.queue(accepted, "Accepted by an old owner");
+    log.accept(accepted);
+    log.queue(queued, "Queued by an old owner");
+    log.queue(taken_back, "Not this one");
+    log.transcript.set_withdrawn(taken_back, true);
+    log.queue(refused, "Refused by the agent");
+    log.add(PromptWithdrawn {
+        prompt: refused,
+        by: WithdrawnBy::Agent,
+    });
+    log.transcript.send(unconfirmed, "Still sending".into());
+
+    log.transcript.rewind(Some(Position(1)));
+    log.say("m1", ", then replaced");
+
+    assert_eq!(
+        log.transcript.items(),
+        [Item::Answer("Kept, then replaced".into())]
+    );
+    let waiting = log.transcript.waiting().iter();
+    let waiting: Vec<_> = waiting
+        .map(|prompt| (prompt.id, prompt.delivery == Delivery::Sending))
+        .collect();
+    assert_eq!(
+        waiting,
+        [
+            (accepted, false),
+            (queued, false),
+            (refused, false),
+            (unconfirmed, true)
+        ]
+    );
+}
+
+#[test]
+fn a_shortened_chat_says_so_and_one_that_could_not_be_says_why() {
+    let mut log = Log::default();
+    for reason in [
+        Some(MoveReason::UsageLimit),
+        None,
+        Some(MoveReason::Compaction),
+    ] {
+        let text = "We counted herons".to_owned();
+        log.add(SummaryWritten { text, reason });
+    }
+
+    let reason = "the agent answered without a summary".to_owned();
+    log.add(ChatNotShortened {
+        detail: reason.clone(),
+    });
+
+    assert_eq!(
+        log.transcript.items(),
+        [
+            Item::Shortened("We counted herons".to_owned()),
+            Item::NotShortened { reason },
+        ]
+    );
+}
+
+#[test]
+fn a_note_of_an_app_shows_as_the_plain_text_it_is() {
+    let mut log = Log::default();
+
+    log.add(AppNoted {
+        app: AppId::new("memory"),
+        text: "Remembered **the release day**".to_owned(),
+    });
+
+    let note = Notice::FromApp("Remembered **the release day**".to_owned());
+    assert_eq!(log.transcript.items(), [Item::Notice(note)]);
+}
+
+#[test]
+fn a_turn_has_all_that_followed_its_prompts_until_the_next_one() {
+    let mut log = Log::default();
+    let [first, during, second, unknown] = [(); 4].map(|()| PromptId::generate());
+    log.queue(first, "Count the herons");
+    log.accept(first);
+    log.say("m1", "Counting");
+    log.queue(during, "And the geese");
+    log.accept(during);
+    log.say("m2", "Both");
+    log.add(TurnEnded {
+        outcome: TurnOutcome::Finished,
+        tokens: None,
+    });
+    log.queue(second, "Thanks");
+    log.accept(second);
+    log.say("m3", "You are welcome");
+
+    assert_eq!(log.transcript.turn(first), Some(0..4));
+    assert_eq!(log.transcript.turn(during), Some(0..4));
+    assert_eq!(log.transcript.turn(second), Some(4..6));
+    assert_eq!(log.transcript.turn(unknown), None);
+}

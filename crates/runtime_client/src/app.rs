@@ -1,0 +1,263 @@
+//! What the server of an app built on Runtime uses: the connection, the app's
+//! store and its tools for agents. `docs-agent/apps.md` has the rules.
+
+#[cfg(feature = "testing")]
+pub mod testing;
+mod tools;
+
+use std::{
+    collections::HashMap,
+    io,
+    os::fd::AsFd,
+    pin::Pin,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+};
+
+pub use runtime_protocol::client::{ConnectError, RequestError};
+use runtime_protocol::{
+    app::{self, Address, Change, ChannelId, Event, OpenedBy, Record, Scope, Started},
+    client::Client,
+    command::{Command, CommandError, ErrorReason, FromServer, Reply},
+    id::{GroupId, MachineId},
+    raw::RawJson,
+    settings::{Group, SettingId},
+};
+use tokio::{
+    net::unix::pipe,
+    sync::{Notify, mpsc},
+};
+
+use tools::AcceptedCalls;
+pub use tools::{Caller, Tool, ToolError, ToolOutput, Tools};
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+const RECORDS_AT_ONCE: u32 = 500;
+
+/// Connects over standard input and output, which have to be pipes. Call it once.
+///
+/// The receiver gets every message that is not an answer, except those of
+/// channels opened by [`OpenedBy::Mcp`]. It ends when Runtime stops, and the
+/// server then has to stop too.
+pub async fn connect() -> Result<(Runtime, mpsc::UnboundedReceiver<FromServer>), ConnectError> {
+    let input = io::stdin().as_fd().try_clone_to_owned()?;
+    let output = io::stdout().as_fd().try_clone_to_owned()?;
+    let input = pipe::Receiver::from_owned_fd(input)?;
+    let output = pipe::Sender::from_owned_fd(output)?;
+    let shared = Arc::<Shared>::default();
+    let (messages, received) = mpsc::unbounded_channel();
+    let delivery = Delivery {
+        shared: shared.clone(),
+        messages,
+    };
+    let on_message = move |message| delivery.deliver(message);
+    let client = Client::over(input, output, on_message).await?;
+
+    shared.started_or_lost.notified().await;
+    if lock(&shared.started).is_none() {
+        return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+    }
+
+    let link = Link::Client(client);
+    Ok((Runtime { link, shared }, received))
+}
+
+/// The connection to Runtime. Clones share it.
+#[derive(Clone)]
+pub struct Runtime {
+    link: Link,
+    shared: Arc<Shared>,
+}
+
+#[derive(Clone)]
+enum Link {
+    Client(Client),
+    #[cfg(feature = "testing")]
+    Pretend(testing::Link),
+}
+
+/// What arrived on the connection and is needed later.
+#[derive(Default)]
+struct Shared {
+    started: Mutex<Option<Started>>,
+    started_or_lost: Notify,
+    tool_channels: Mutex<HashMap<ChannelId, ToolChannel>>,
+    accepted_calls: AcceptedCalls,
+}
+
+/// Where the messages of the connection go. Dropping it ends all of them.
+struct Delivery {
+    shared: Arc<Shared>,
+    messages: mpsc::UnboundedSender<FromServer>,
+}
+
+struct ToolChannel {
+    messages: mpsc::UnboundedSender<RawJson>,
+    /// `None` once somebody serves it.
+    received: Option<mpsc::UnboundedReceiver<RawJson>>,
+}
+
+impl Runtime {
+    /// Any command, ordinary ones too. They arrive in the order of these calls,
+    /// whether or not the answer is awaited.
+    pub fn request(
+        &self,
+        command: Command,
+    ) -> impl Future<Output = Result<Reply, RequestError>> + Send + use<> {
+        if let Command::App(app::Command::CloseChannel { channel }) = &command {
+            lock(&self.shared.tool_channels).remove(channel);
+        }
+
+        let answer: BoxFuture<'static, _> = match &self.link {
+            Link::Client(client) => Box::pin(client.request(command)),
+            #[cfg(feature = "testing")]
+            Link::Pretend(link) => Box::pin(std::future::ready(link.request(command))),
+        };
+        answer
+    }
+
+    pub async fn read(&self, address: Address) -> Result<Option<Record>, RequestError> {
+        match self.ask(app::Command::Read { address }).await? {
+            app::Reply::Record(record) => Ok(record),
+            _ => Err(unexpected_answer()),
+        }
+    }
+
+    /// Every record whose key starts with `prefix`, ordered by address. Without a
+    /// scope, those of every scope this machine may read.
+    pub async fn list(
+        &self,
+        scope: Option<Scope>,
+        prefix: &str,
+    ) -> Result<Vec<Record>, RequestError> {
+        let mut all: Vec<Record> = Vec::new();
+        loop {
+            let command = app::Command::List {
+                scope,
+                prefix: prefix.to_owned(),
+                after: all.last().map(|record| record.address.clone()),
+                limit: RECORDS_AT_ONCE,
+            };
+            let app::Reply::Records { records, has_more } = self.ask(command).await? else {
+                return Err(unexpected_answer());
+            };
+            let ends_here = !has_more || records.is_empty();
+            all.extend(records);
+            if ends_here {
+                return Ok(all);
+            }
+        }
+    }
+
+    /// Makes all of the changes or none, and returns the version they got.
+    pub async fn write(&self, changes: Vec<Change>) -> Result<u64, RequestError> {
+        match self.ask(app::Command::Write { changes }).await? {
+            app::Reply::Written { version } => Ok(version),
+            _ => Err(unexpected_answer()),
+        }
+    }
+
+    /// Whether windows and servers on that machine may see the group's data.
+    /// `machine` is the one in [`OpenedBy`], and `group` is `None` for No Group. A
+    /// group that does not exist or cannot be read is closed to every machine.
+    pub async fn may_open(
+        &self,
+        machine: Option<&MachineId>,
+        group: Option<GroupId>,
+    ) -> Result<bool, RequestError> {
+        let Some(started) = lock(&self.shared.started).clone() else {
+            return Ok(false);
+        };
+        let Some(network) = started.network else {
+            return Ok(machine.is_none());
+        };
+        let Reply::Settings(settings) = self.request(Command::ReadSettings).await? else {
+            return Err(unexpected_answer());
+        };
+        let machine = machine.unwrap_or(&network.machine);
+        let setting = settings
+            .iter()
+            .find(|(setting, _)| *setting == SettingId::Group(group));
+        let group = setting.and_then(|(_, group)| group.read::<Group>().ok());
+
+        Ok(group.is_some_and(|group| group.machines.contains(machine)))
+    }
+
+    /// Speaks MCP on a channel opened by [`OpenedBy::Mcp`], until it closes. Give
+    /// each channel a task of its own. A call reaches `tools` only if Runtime signed
+    /// it for this app, this tool and these arguments, and only once. A call that has
+    /// started runs to its end, also when the channel closes.
+    ///
+    /// When the tools change, send `notifications/tools/list_changed` on the channel
+    /// with [`app::Command::Send`].
+    pub async fn serve_tools(&self, channel: ChannelId, tools: Arc<dyn Tools>) {
+        let received = lock(&self.shared.tool_channels)
+            .get_mut(&channel)
+            .and_then(|channel| channel.received.take());
+        if let Some(received) = received {
+            tools::serve(self, channel, received, &tools).await;
+        }
+    }
+
+    async fn ask(&self, command: app::Command) -> Result<app::Reply, RequestError> {
+        match self.request(Command::App(command)).await? {
+            Reply::App(reply) => Ok(reply),
+            _ => Err(unexpected_answer()),
+        }
+    }
+}
+
+impl Delivery {
+    fn deliver(&self, message: FromServer) {
+        let shared = &self.shared;
+        if let FromServer::App(event) = &message {
+            match event {
+                Event::Started(started) => {
+                    *lock(&shared.started) = Some(started.clone());
+                    shared.started_or_lost.notify_one();
+                }
+                Event::ChannelOpened {
+                    channel,
+                    by: OpenedBy::Mcp,
+                } => {
+                    let (messages, received) = mpsc::unbounded_channel();
+                    let opened = ToolChannel {
+                        messages,
+                        received: Some(received),
+                    };
+                    lock(&shared.tool_channels).insert(*channel, opened);
+                }
+                Event::ChannelClosed { channel, .. } => {
+                    lock(&shared.tool_channels).remove(channel);
+                }
+                Event::Message { channel, message } => {
+                    if let Some(channel) = lock(&shared.tool_channels).get(channel) {
+                        let _ = channel.messages.send(message.clone());
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let _ = self.messages.send(message);
+    }
+}
+
+impl Drop for Delivery {
+    fn drop(&mut self) {
+        lock(&self.shared.tool_channels).clear();
+        self.shared.started_or_lost.notify_one();
+    }
+}
+
+fn unexpected_answer() -> RequestError {
+    RequestError::Refused(CommandError {
+        reason: ErrorReason::Internal,
+        message: "Runtime answered something else than it was asked".to_owned(),
+    })
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}

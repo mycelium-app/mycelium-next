@@ -1,0 +1,28 @@
+[package]
+name = "runtime_harness"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+agent-client-protocol.workspace = true
+base64 = "0.23.1"
+jiff = { workspace = true, features = ["serde"] }
+pty-process.workspace = true
+runtime_keeper.workspace = true
+runtime_protocol.workspace = true
+rusqlite.workspace = true
+rustix = { version = "1.1.7", features = ["fs", "process"] }
+serde.workspace = true
+serde_json.workspace = true
+similar = "3.3.0"
+tempfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+acp_mock.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

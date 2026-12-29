@@ -1,0 +1,35 @@
+//! The settings window of Mycelium Runtime.
+
+pub mod accounts;
+pub mod add_model;
+pub mod add_node;
+mod add_rules;
+pub mod backup;
+mod command_form;
+mod command_rules;
+mod entries_form;
+pub mod first_run;
+pub mod groups;
+pub mod harnesses;
+pub mod icons;
+pub mod instance;
+mod logins;
+pub mod machines;
+pub mod main_settings;
+pub mod map;
+pub mod mcp;
+pub mod mcp_calls;
+pub mod mcp_sign_in;
+pub mod network;
+pub mod pictures;
+mod policies;
+pub mod relays;
+pub mod restore;
+pub mod routes;
+pub mod sign_in;
+pub mod storage_form;
+pub mod theme;
+pub mod tool_rules;
+mod usage_words;
+pub mod widgets;
+pub mod window;

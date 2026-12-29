@@ -1,0 +1,19 @@
+[package]
+name = "ui_artefacts"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+artefacts_client = { path = "../artefacts_client" }
+gpui-kit = { version = "=1.1.0", default-features = false, features = ["gpui-pre", "component", "assets", "syntect"] }
+jiff = { version = "1.1.1", features = ["serde"] }
+ui_appearance = { path = "../ui_appearance" }
+ui_chat = { path = "../ui_chat" }
+uuid.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

@@ -1,0 +1,25 @@
+[package]
+name = "swarm_server"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+agent-client-protocol.workspace = true
+anyhow.workspace = true
+jiff.workspace = true
+memory_protocol = { path = "../memory_protocol" }
+runtime_client = { path = "../runtime_client" }
+runtime_protocol.workspace = true
+rustix = { version = "1.1.7", features = ["fs"] }
+serde.workspace = true
+serde_json.workspace = true
+swarm_protocol = { path = "../swarm_protocol" }
+tokio.workspace = true
+
+[dev-dependencies]
+runtime_client = { path = "../runtime_client", features = ["testing"] }
+tempfile.workspace = true

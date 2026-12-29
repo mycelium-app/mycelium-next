@@ -1,0 +1,940 @@
+use std::collections::BTreeSet;
+
+use memory_protocol::memory::MemoryId;
+use runtime_protocol::{
+    app::{Change, Scope},
+    id::{ChatId, GroupId, Timestamp},
+};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    agent::{Agent, Duty, Report, Used, Wake, WakeUp},
+    book::Book,
+    draft::Draft,
+    history::{Event, Gone, What},
+    id::{AgentId, EventId, MessageId, TalkId, WakeUpId},
+    key::Key,
+    settings::{GroupChoices, Limits},
+    talk::{Ended, LONGEST_MESSAGE, Message, Talk},
+};
+
+const LONGEST_NAME: usize = 80;
+const LONGEST_TITLE: usize = 120;
+const LONGEST_NOTE: usize = 1000;
+const LONGEST_DUTY: usize = 8000;
+const LONGEST_INSTRUCTIONS: usize = 16_000;
+const MOST_WAKE_UPS: usize = 20;
+
+/// Who does something.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Actor {
+    Person,
+    Agent(AgentId),
+}
+
+impl Actor {
+    fn agent(self) -> Option<AgentId> {
+        match self {
+            Self::Person => None,
+            Self::Agent(agent) => Some(agent),
+        }
+    }
+}
+
+/// What a person or an agent can do. Each is safe to repeat.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    Start(Box<Start>),
+    /// `chat` is used if the agent has to go on in a new chat, because its folder
+    /// or group is another one.
+    ChangeDuty {
+        agent: AgentId,
+        duty: Box<Duty>,
+        group: Option<GroupId>,
+        chat: ChatId,
+    },
+    ChangeInstructions {
+        agent: AgentId,
+        instructions: String,
+    },
+    /// Lets the round it is in come to its end.
+    Pause {
+        agent: AgentId,
+    },
+    Resume {
+        agent: AgentId,
+    },
+    PauseEveryAgent,
+    /// Starts a round also if the agent is paused. `id` is chosen by whoever asks.
+    RunNow {
+        agent: AgentId,
+        id: WakeUpId,
+    },
+    /// Pauses the agent and every agent it started, and stops their turns.
+    Stop {
+        agent: AgentId,
+    },
+    /// Its chats go with it, and the agents it started stay.
+    Delete {
+        agent: AgentId,
+    },
+    Say(Box<Say>),
+    BringIn {
+        talk: TalkId,
+        agent: AgentId,
+    },
+    EndTalk {
+        talk: TalkId,
+        agreement: Option<String>,
+        /// The memory it was saved as. Only counts with an agreement.
+        memory: Option<MemoryId>,
+    },
+    DeleteTalk {
+        talk: TalkId,
+    },
+    /// What the agent did in the round it is in.
+    Report(Report),
+    WakeMe(WakeUp),
+    CancelWakeUp {
+        wake_up: WakeUpId,
+    },
+    Watch {
+        agent: AgentId,
+    },
+    Unwatch {
+        agent: AgentId,
+    },
+    ChangeLimits(Limits),
+    ChangeGroup {
+        group: Option<GroupId>,
+        choices: GroupChoices,
+    },
+}
+
+impl Action {
+    /// The agents it names.
+    pub fn agents(&self) -> Vec<AgentId> {
+        match self {
+            Self::ChangeDuty { agent, .. }
+            | Self::ChangeInstructions { agent, .. }
+            | Self::Pause { agent }
+            | Self::Resume { agent }
+            | Self::RunNow { agent, .. }
+            | Self::Stop { agent }
+            | Self::Delete { agent }
+            | Self::BringIn { agent, .. }
+            | Self::Watch { agent }
+            | Self::Unwatch { agent } => vec![*agent],
+            Self::Say(say) => {
+                let start = say.start.iter();
+                start.flat_map(|new| new.members.iter().copied()).collect()
+            }
+            Self::Start(_)
+            | Self::PauseEveryAgent
+            | Self::EndTalk { .. }
+            | Self::DeleteTalk { .. }
+            | Self::Report(_)
+            | Self::WakeMe(_)
+            | Self::CancelWakeUp { .. }
+            | Self::ChangeLimits(_)
+            | Self::ChangeGroup { .. } => Vec::new(),
+        }
+    }
+
+    /// The talk it is about.
+    pub fn talk(&self) -> Option<TalkId> {
+        match self {
+            Self::Say(say) => Some(say.talk),
+            Self::BringIn { talk, .. } | Self::EndTalk { talk, .. } | Self::DeleteTalk { talk } => {
+                Some(*talk)
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Start {
+    pub agent: AgentId,
+    pub chat: ChatId,
+    pub name: String,
+    /// An agent that starts another does so in its own group.
+    pub group: Option<GroupId>,
+    pub duty: Duty,
+    #[serde(default)]
+    pub instructions: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Say {
+    pub message: MessageId,
+    pub text: String,
+    #[serde(default)]
+    pub link: Option<ChatId>,
+    pub talk: TalkId,
+    /// Starts the talk, if it is not there yet.
+    #[serde(default)]
+    pub start: Option<NewTalk>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewTalk {
+    pub title: String,
+    pub members: BTreeSet<AgentId>,
+}
+
+/// Why something is not done and what to do about it, for a person or an agent
+/// to read.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct Refusal(pub String);
+
+fn refuse<T>(message: impl Into<String>) -> Result<T, Refusal> {
+    Err(Refusal(message.into()))
+}
+
+/// The changes that an action makes, to be written all together or not at all.
+/// None if it is already done.
+pub fn act(
+    book: &Book,
+    by: Actor,
+    action: &Action,
+    now: Timestamp,
+) -> Result<Vec<Change>, Refusal> {
+    let mut acting = Acting {
+        draft: Draft::new(book),
+        book,
+        by,
+        now,
+    };
+    acting.carry_out(action)?;
+    Ok(acting.draft.finish())
+}
+
+struct Acting<'a> {
+    draft: Draft<'a>,
+    book: &'a Book,
+    by: Actor,
+    now: Timestamp,
+}
+
+impl Acting<'_> {
+    fn carry_out(&mut self, action: &Action) -> Result<(), Refusal> {
+        match action {
+            Action::Start(start) => self.start(start),
+            Action::ChangeDuty {
+                agent,
+                duty,
+                group,
+                chat,
+            } => self.change_duty(*agent, duty, *group, *chat),
+            Action::ChangeInstructions {
+                agent,
+                instructions,
+            } => self.change_instructions(*agent, instructions),
+            Action::Pause { agent } => {
+                self.only_a_person()?;
+                self.pause(*agent)
+            }
+            Action::Resume { agent } => self.resume(*agent),
+            Action::PauseEveryAgent => {
+                self.only_a_person()?;
+                let agents: Vec<AgentId> = self.book.agents.keys().copied().collect();
+                agents.into_iter().try_for_each(|agent| self.pause(agent))
+            }
+            Action::RunNow { agent, id } => self.run_now(*agent, *id),
+            Action::Stop { agent } => self.stop(*agent),
+            Action::Delete { agent } => self.delete(*agent),
+            Action::Say(say) => self.say(say),
+            Action::BringIn { talk, agent } => self.bring_in(*talk, *agent),
+            Action::EndTalk {
+                talk,
+                agreement,
+                memory,
+            } => self.end_talk(*talk, agreement.as_deref(), *memory),
+            Action::DeleteTalk { talk } => self.delete_talk(*talk),
+            Action::Report(report) => {
+                let summary = text("a summary", &report.summary, LONGEST_NOTE)?;
+                self.myself()?.report = Some(Report {
+                    summary,
+                    nothing_to_do: report.nothing_to_do,
+                });
+                Ok(())
+            }
+            Action::WakeMe(wake_up) => self.wake_me(wake_up),
+            Action::CancelWakeUp { wake_up } => {
+                self.myself()?
+                    .wake_ups
+                    .retain(|waiting| waiting.id != *wake_up);
+                Ok(())
+            }
+            Action::Watch { agent } => {
+                self.reach(*agent)?;
+                if self.by == Actor::Agent(*agent) {
+                    return refuse("An agent cannot watch itself. Set a wake-up instead.");
+                }
+
+                self.myself()?.watching.insert(*agent);
+                Ok(())
+            }
+            Action::Unwatch { agent } => {
+                self.myself()?.watching.remove(agent);
+                Ok(())
+            }
+            Action::ChangeLimits(limits) => {
+                self.only_a_person()?;
+                if limits.tokens_a_day == 0 {
+                    return refuse("Enter a limit of at least 1 token a day.");
+                }
+
+                self.draft.put(Scope::Network, Key::Limits, limits);
+                Ok(())
+            }
+            Action::ChangeGroup { group, choices } => self.change_group(*group, choices),
+        }
+    }
+
+    fn start(&mut self, start: &Start) -> Result<(), Refusal> {
+        if self.book.name(start.agent).is_some() {
+            return Ok(());
+        }
+
+        let name = line("a name", &start.name, LONGEST_NAME)?;
+        let duty = checked(&start.duty)?;
+        let instructions = instructions(&start.instructions)?;
+        let mut group = start.group;
+        if let Actor::Agent(starter) = self.by {
+            group = self.group_of(starter)?;
+            self.has_room_for_another(starter)?;
+            self.within_own_limits(&duty)?;
+            self.myself()?.watching.insert(start.agent);
+        }
+
+        if !self.book.choices(group).on {
+            return refuse("Agents are off for this group. A person can switch them on in Groups.");
+        }
+
+        let agent = Agent {
+            name,
+            chat: start.chat,
+            chat_on: None,
+            old_chats: Vec::new(),
+            chat_route: duty.route,
+            next_at: duty.timer.map(|timer| timer.next_after(self.now)),
+            duty,
+            started_by: self.by.agent(),
+            started_at: self.now,
+            paused: false,
+            held: false,
+            stopping: false,
+            waiting: vec![Wake::Started],
+            asked: None,
+            wake_ups: Vec::new(),
+            watching: BTreeSet::new(),
+            claim: None,
+            report: None,
+            used: Used::default(),
+            accounted: None,
+            heads: None,
+        };
+        let scope = Scope::Group(group);
+        self.draft.put_agent(scope, start.agent, agent);
+        self.draft
+            .put(scope, Key::Instructions(start.agent), &instructions);
+        Ok(())
+    }
+
+    fn has_room_for_another(&self, starter: AgentId) -> Result<(), Refusal> {
+        let Some(agent) = self.book.agent(starter) else {
+            return refuse("This chat is not an agent of Swarm.");
+        };
+
+        let most = agent.duty.may_start;
+        let has = self.book.started_by(starter).len();
+        if most == 0 {
+            return refuse("Your duty does not let you start other agents.");
+        }
+
+        if has >= most as usize {
+            return refuse(format!(
+                "You may have started {most} at one time, and have {has}. Ask a person to delete \
+                 one that is done."
+            ));
+        }
+
+        if !self.book.may_use_more(self.now) {
+            return refuse(
+                "All agents together have used their tokens for today. Try again after 00:00 UTC.",
+            );
+        }
+
+        Ok(())
+    }
+
+    /// An agent gives no more than it has itself, so it cannot get around its
+    /// limits through another.
+    fn within_own_limits(&self, duty: &Duty) -> Result<(), Refusal> {
+        let own = self.by.agent().and_then(|agent| self.book.agent(agent));
+        let Some(own) = own.map(|agent| &agent.duty) else {
+            return Ok(());
+        };
+
+        if duty.tokens_a_day > own.tokens_a_day {
+            return refuse(format!(
+                "Give it at most your own {} tokens a day.",
+                own.tokens_a_day
+            ));
+        }
+
+        if duty.may_start > own.may_start {
+            return refuse(format!(
+                "Let it start at most {} agents, as you may yourself.",
+                own.may_start
+            ));
+        }
+
+        let is_elsewhere = |place| !own.works_on.contains(place);
+        if duty.works_on.iter().any(is_elsewhere) {
+            return refuse(
+                "It works on something that your own duty is not about. Only a person can give it \
+                 this duty.",
+            );
+        }
+
+        Ok(())
+    }
+
+    fn change_duty(
+        &mut self,
+        id: AgentId,
+        duty: &Duty,
+        group: Option<GroupId>,
+        chat: ChatId,
+    ) -> Result<(), Refusal> {
+        let duty = checked(duty)?;
+        self.reach(id)?;
+        self.within_own_limits(&duty)?;
+        let now = self.now;
+        let before = self.group_of(id)?;
+        if self.by != Actor::Person && group != before {
+            return refuse("Only a person can move an agent to another group.");
+        }
+
+        let needs_new_chat = self.book.needs_new_chat(id, &duty, group);
+        let agent = self.agent(id)?;
+        let old = std::mem::replace(&mut agent.duty, duty);
+        let duty = &agent.duty;
+        if old.timer != duty.timer {
+            agent.next_at = duty.timer.map(|timer| timer.next_after(now));
+        }
+
+        let route = (old.route, duty.route);
+        let looks_elsewhere = old.pushed != duty.pushed || old.folder() != duty.folder();
+        let changed_more = Duty {
+            route: duty.route,
+            ..old
+        } != *duty;
+        if looks_elsewhere {
+            agent.heads = None;
+        }
+
+        if needs_new_chat {
+            if agent.claim.is_some() {
+                return refuse(format!(
+                    "{} is in a round. Change its folder or group when the round has ended.",
+                    agent.name
+                ));
+            }
+
+            let old_chat = std::mem::replace(&mut agent.chat, chat);
+            agent.old_chats.push(old_chat);
+            agent.chat_on = None;
+            agent.accounted = None;
+            agent.chat_route = route.1;
+        }
+
+        if group != before {
+            let moved = agent.clone();
+            self.draft.put_agent(Scope::Group(group), id, moved);
+            let instructions = self.book.instructions(id).to_owned();
+            let key = Key::Instructions(id);
+            self.draft.remove(Scope::Group(before), key);
+            self.draft.put(Scope::Group(group), key, &instructions);
+        }
+
+        if route.0 != route.1 {
+            let what = What::RouteChanged {
+                from: route.0,
+                to: route.1,
+            };
+            self.note(id, group, what);
+        }
+
+        if changed_more || group != before {
+            self.note(id, group, What::DutyChanged);
+        }
+
+        Ok(())
+    }
+
+    fn change_instructions(&mut self, agent: AgentId, text: &str) -> Result<(), Refusal> {
+        self.only_a_person()?;
+        let scope = Scope::Group(self.group_of(agent)?);
+        let instructions = instructions(text)?;
+        self.draft
+            .put(scope, Key::Instructions(agent), &instructions);
+        Ok(())
+    }
+
+    fn pause(&mut self, id: AgentId) -> Result<(), Refusal> {
+        let agent = self.agent(id)?;
+        agent.held = true;
+        if !agent.paused {
+            agent.paused = true;
+            let group = self.group_of(id)?;
+            self.note(id, group, What::Paused);
+        }
+
+        Ok(())
+    }
+
+    fn resume(&mut self, id: AgentId) -> Result<(), Refusal> {
+        self.reach(id)?;
+        if let Actor::Agent(by) = self.by
+            && !self.book.all_started_by(by).contains(&id)
+        {
+            return refuse("You can only resume an agent that you started.");
+        }
+
+        let now = self.now;
+        let by_agent = self.by != Actor::Person;
+        let agent = self.agent(id)?;
+        if agent.held && by_agent {
+            return refuse("A person paused it. Only a person can let it go on.");
+        }
+
+        if agent.paused {
+            agent.paused = false;
+            agent.held = false;
+            agent.next_at = agent.duty.timer.map(|timer| timer.next_after(now));
+            agent.wake(Wake::Resumed);
+            let group = self.group_of(id)?;
+            self.note(id, group, What::Resumed);
+        }
+
+        Ok(())
+    }
+
+    fn run_now(&mut self, id: AgentId, asked: WakeUpId) -> Result<(), Refusal> {
+        self.only_a_person()?;
+        let now = self.now;
+        let group = self.group_of(id)?;
+        if self.agent(id)?.asked == Some(asked) {
+            return Ok(());
+        }
+
+        if !self.book.choices(group).on {
+            return refuse("Agents are off for this group. Switch them on in Groups.");
+        }
+
+        if !self.book.may_use_more(now) {
+            return refuse(
+                "All agents together have used their tokens for today. Raise the limit in Usage \
+                 and limits, or wait until 00:00 UTC.",
+            );
+        }
+
+        let agent = self.agent(id)?;
+        if !agent.may_use_more(now) {
+            return refuse(format!(
+                "{} has used its tokens for today. Raise its limit, or wait until 00:00 UTC.",
+                agent.name
+            ));
+        }
+
+        agent.asked = Some(asked);
+        agent.wake(Wake::RunNow);
+        Ok(())
+    }
+
+    fn stop(&mut self, id: AgentId) -> Result<(), Refusal> {
+        self.reach(id)?;
+        let by_person = self.by == Actor::Person;
+        let group = self.group_of(id)?;
+        let mut agents = self.book.all_started_by(id);
+        agents.retain(|started| by_person || self.book.group_of(*started) == Some(group));
+        agents.insert(id);
+        for id in agents {
+            let agent = self.agent(id)?;
+            let was_paused = std::mem::replace(&mut agent.paused, true);
+            agent.held |= by_person;
+            agent.stopping = agent.has_begun();
+            agent.waiting.clear();
+            if !was_paused {
+                let group = self.group_of(id)?;
+                self.note(id, group, What::Stopped);
+            }
+        }
+
+        Ok(())
+    }
+
+    fn delete(&mut self, id: AgentId) -> Result<(), Refusal> {
+        if self.book.gone.contains_key(&id) {
+            return Ok(());
+        }
+
+        self.reach(id)?;
+        let Some(kept) = self.book.agents.get(&id) else {
+            return refuse("There is no such agent. It may have been deleted.");
+        };
+
+        let agent = &kept.value;
+        let mut chats = agent.old_chats.clone();
+        chats.push(agent.chat);
+        let gone = Gone {
+            name: agent.name.clone(),
+            chats,
+            started_by: agent.started_by,
+            started_at: agent.started_at,
+            at: self.now,
+            used: agent.used,
+        };
+        self.draft.remove(kept.scope, Key::Agent(id));
+        self.draft.remove(kept.scope, Key::Instructions(id));
+        self.draft.put(kept.scope, Key::Gone(id), &gone);
+        Ok(())
+    }
+
+    fn say(&mut self, say: &Say) -> Result<(), Refusal> {
+        let said = self.book.messages.get(&say.talk);
+        if said.is_some_and(|messages| messages.contains_key(&say.message)) {
+            return Ok(());
+        }
+
+        let words = text("a message", &say.text, LONGEST_MESSAGE)?;
+        let (scope, mut talk) = match (self.book.talks.get(&say.talk), &say.start) {
+            (Some(kept), _) => (kept.scope, kept.value.clone()),
+            (None, Some(new)) => self.new_talk(new)?,
+            (None, None) => return refuse("There is no such talk. It may have been deleted."),
+        };
+
+        if let Actor::Agent(by) = self.by {
+            if !talk.members.contains(&by) {
+                return refuse("You do not take part in this talk. Start one of your own.");
+            }
+
+            if talk.ended.is_some() {
+                return refuse("This talk has ended. Start a new one.");
+            }
+
+            self.may_all_talk(by, &talk.members)?;
+        }
+
+        talk.ended = None;
+        talk.messages += 1;
+        talk.last_at = self.now;
+        let message = Message {
+            from: self.by.agent(),
+            at: self.now,
+            text: words,
+            link: say.link,
+        };
+        self.draft.put(scope, Key::Talk(say.talk), &talk);
+        self.draft
+            .put(scope, Key::Message(say.talk, say.message), &message);
+        for member in &talk.members {
+            if self.by.agent() == Some(*member) {
+                continue;
+            }
+
+            if let Some(agent) = self.draft.agent(*member) {
+                agent.wake(Wake::Talk {
+                    talk: say.talk,
+                    since: Some(say.message),
+                });
+            }
+        }
+
+        Ok(())
+    }
+
+    fn new_talk(&self, new: &NewTalk) -> Result<(Scope, Talk), Refusal> {
+        let title = line("a title", &new.title, LONGEST_TITLE)?;
+        let mut members = new.members.clone();
+        members.extend(self.by.agent());
+        for member in &members {
+            self.group_of(*member)?;
+        }
+
+        let others = members
+            .iter()
+            .filter(|member| self.by != Actor::Agent(**member));
+        let Some(first) = self.by.agent().or(others.clone().next().copied()) else {
+            return refuse("Choose an agent to talk with.");
+        };
+
+        if others.count() == 0 {
+            return refuse("Name another agent to talk with.");
+        }
+
+        for member in &members {
+            self.may_all_talk(*member, &members)?;
+        }
+
+        let talk = Talk {
+            title,
+            members,
+            started_by: self.by.agent(),
+            started_at: self.now,
+            last_at: self.now,
+            messages: 0,
+            ended: None,
+        };
+        Ok((Scope::Group(self.group_of(first)?), talk))
+    }
+
+    fn may_all_talk(&self, one: AgentId, members: &BTreeSet<AgentId>) -> Result<(), Refusal> {
+        let group = self.group_of(one)?;
+        for member in members {
+            let Some(other) = self.book.group_of(*member) else {
+                continue;
+            };
+
+            if !self.book.may_talk(group, other) {
+                let name = self.book.name(*member).unwrap_or("That agent");
+                return refuse(format!(
+                    "{name} is in a group that this one may not talk with. A person can change \
+                     this in Groups."
+                ));
+            }
+        }
+
+        Ok(())
+    }
+
+    fn bring_in(&mut self, id: TalkId, agent: AgentId) -> Result<(), Refusal> {
+        let (scope, mut talk) = self.talk_to_change(id)?;
+        if !talk.members.insert(agent) {
+            return Ok(());
+        }
+
+        self.may_all_talk(agent, &talk.members)?;
+        self.agent(agent)?.wake(Wake::Talk {
+            talk: id,
+            since: None,
+        });
+        self.draft.put(scope, Key::Talk(id), &talk);
+        Ok(())
+    }
+
+    fn end_talk(
+        &mut self,
+        id: TalkId,
+        agreement: Option<&str>,
+        memory: Option<MemoryId>,
+    ) -> Result<(), Refusal> {
+        let (scope, mut talk) = self.talk_to_change(id)?;
+        if talk.ended.is_some() {
+            return Ok(());
+        }
+
+        let agreement = agreement
+            .map(|agreement| text("what was agreed", agreement, LONGEST_NOTE))
+            .transpose()?;
+        talk.ended = Some(Ended {
+            at: self.now,
+            by: self.by.agent(),
+            memory: memory.filter(|_| agreement.is_some()),
+            agreement,
+        });
+        self.draft.put(scope, Key::Talk(id), &talk);
+        Ok(())
+    }
+
+    /// Its messages are cleared away by the server.
+    fn delete_talk(&mut self, id: TalkId) -> Result<(), Refusal> {
+        self.only_a_person()?;
+        if let Some(kept) = self.book.talks.get(&id) {
+            self.draft.remove(kept.scope, Key::Talk(id));
+        }
+
+        Ok(())
+    }
+
+    fn talk_to_change(&self, id: TalkId) -> Result<(Scope, Talk), Refusal> {
+        let Some(kept) = self.book.talks.get(&id) else {
+            return refuse("There is no such talk. It may have been deleted.");
+        };
+
+        let talk = &kept.value;
+        let is_outsider = self
+            .by
+            .agent()
+            .is_some_and(|agent| !talk.members.contains(&agent));
+        if is_outsider {
+            return refuse("You do not take part in this talk.");
+        }
+
+        Ok((kept.scope, talk.clone()))
+    }
+
+    fn wake_me(&mut self, wake_up: &WakeUp) -> Result<(), Refusal> {
+        let note = text("a note", &wake_up.note, LONGEST_NOTE)?;
+        let is_past = wake_up.at <= self.now;
+        let wake_ups = &mut self.myself()?.wake_ups;
+        if wake_ups.iter().any(|waiting| waiting.id == wake_up.id) {
+            return Ok(());
+        }
+
+        if is_past {
+            return refuse("Choose a time in the future.");
+        }
+
+        if wake_ups.len() >= MOST_WAKE_UPS {
+            return refuse(format!(
+                "You have {MOST_WAKE_UPS} wake-ups. Cancel one first."
+            ));
+        }
+
+        wake_ups.push(WakeUp {
+            id: wake_up.id,
+            at: wake_up.at,
+            note,
+        });
+        Ok(())
+    }
+
+    fn change_group(
+        &mut self,
+        group: Option<GroupId>,
+        choices: &GroupChoices,
+    ) -> Result<(), Refusal> {
+        self.only_a_person()?;
+        let mut choices = choices.clone();
+        choices.talks_with.remove(&group);
+        let before = self.book.choices(group);
+        for other in before
+            .talks_with
+            .symmetric_difference(&choices.talks_with)
+            .copied()
+        {
+            let mut theirs = self.book.choices(other);
+            if choices.talks_with.contains(&other) {
+                theirs.talks_with.insert(group);
+            } else {
+                theirs.talks_with.remove(&group);
+            }
+
+            self.draft.put(Scope::Group(other), Key::Group, &theirs);
+        }
+
+        self.draft.put(Scope::Group(group), Key::Group, &choices);
+        Ok(())
+    }
+
+    fn only_a_person(&self) -> Result<(), Refusal> {
+        match self.by {
+            Actor::Person => Ok(()),
+            Actor::Agent(_) => refuse("Only a person can do this, in the Swarm window."),
+        }
+    }
+
+    /// An agent acts only on agents of its own group.
+    fn reach(&self, agent: AgentId) -> Result<(), Refusal> {
+        let group = self.group_of(agent)?;
+        let Actor::Agent(by) = self.by else {
+            return Ok(());
+        };
+
+        if self.group_of(by)? != group {
+            return refuse("That agent is in another group.");
+        }
+
+        Ok(())
+    }
+
+    fn group_of(&self, agent: AgentId) -> Result<Option<GroupId>, Refusal> {
+        self.book
+            .group_of(agent)
+            .ok_or_else(|| Refusal("There is no such agent. It may have been deleted.".into()))
+    }
+
+    fn agent(&mut self, agent: AgentId) -> Result<&mut Agent, Refusal> {
+        self.draft
+            .agent(agent)
+            .ok_or_else(|| Refusal("There is no such agent. It may have been deleted.".into()))
+    }
+
+    fn myself(&mut self) -> Result<&mut Agent, Refusal> {
+        let agent = self.by.agent().and_then(|agent| self.draft.agent(agent));
+        agent.ok_or_else(|| Refusal("Only an agent of Swarm can do this.".into()))
+    }
+
+    fn note(&mut self, agent: AgentId, group: Option<GroupId>, what: What) {
+        let event = Event {
+            agent,
+            at: self.now,
+            by: self.by.agent(),
+            what,
+        };
+        self.draft
+            .put(Scope::Group(group), Key::Event(EventId::generate()), &event);
+    }
+}
+
+fn checked(duty: &Duty) -> Result<Duty, Refusal> {
+    let mut duty = duty.clone();
+    duty.text = text("a duty", &duty.text, LONGEST_DUTY)?;
+    duty.pushed = duty
+        .pushed
+        .map(|prefix| prefix.trim().to_owned())
+        .filter(|prefix| !prefix.is_empty());
+    if duty.timer.is_some_and(|timer| !timer.is_valid()) {
+        return refuse("Choose a time between 5 minutes and a day.");
+    }
+
+    if duty.pushed.is_some() && duty.folder().is_none() {
+        return refuse("Choose a folder with a repository, so that a push can be noticed.");
+    }
+
+    if duty.tokens_a_day == 0 {
+        return refuse("Enter a limit of at least 1 token a day.");
+    }
+
+    Ok(duty)
+}
+
+fn instructions(text: &str) -> Result<String, Refusal> {
+    let text = text.trim();
+    if text.chars().count() > LONGEST_INSTRUCTIONS {
+        return refuse(format!(
+            "Shorten the instructions to {LONGEST_INSTRUCTIONS} characters."
+        ));
+    }
+
+    Ok(text.to_owned())
+}
+
+/// For a name or a title. Line breaks in it could pass for the text around it.
+fn line(what: &str, words: &str, longest: usize) -> Result<String, Refusal> {
+    let words: Vec<&str> = words.split_whitespace().collect();
+    text(what, &words.join(" "), longest)
+}
+
+fn text(what: &str, text: &str, longest: usize) -> Result<String, Refusal> {
+    let text = text.trim();
+    if text.is_empty() {
+        return refuse(format!("Enter {what}."));
+    }
+
+    let length = text.chars().count();
+    if length > longest {
+        return refuse(format!(
+            "Shorten {what} to {longest} characters. It has {length}."
+        ));
+    }
+
+    Ok(text.to_owned())
+}

@@ -1,0 +1,660 @@
+#![allow(clippy::unwrap_used)]
+
+mod support;
+#[path = "support/world.rs"]
+mod world;
+
+use std::{os::unix::fs::symlink, time::Duration};
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+use runtime_client::app::testing::group;
+use runtime_protocol::{
+    id::{ChatId, PromptId, Tag, Timestamp},
+    log::{ChatFolder, Status, TurnOutcome},
+    raw::RawJson,
+    settings::Role,
+};
+use serde_json::json;
+use support::Folder;
+use tokio::time::advance;
+use workspaces_protocol::{
+    ASSISTANT_TAG,
+    files::{self, Preview},
+    git::{self, State},
+    message::{
+        AssistantLook, MOST_OUTPUT_WAITING, Reply, Request, SecretValue, Size, ToWindow, What,
+    },
+    record::{
+        AssistantId, GoalLimits, GoalState, Item, Key, Repeats, Schedule, ScheduleId, Secret,
+        StepState, WorkflowId, WorkflowState,
+    },
+};
+use world::{START, World};
+
+const MINUTE: Duration = Duration::from_secs(60);
+
+fn look(name: &str) -> AssistantLook {
+    AssistantLook {
+        name: name.to_owned(),
+        icon: "rocket".to_owned(),
+        colour: "violet".to_owned(),
+        route: None,
+        machine: None,
+    }
+}
+
+fn hello() -> RawJson {
+    RawJson::of(&json!([{ "type": "text", "text": "Hello" }])).unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn windows_get_every_record_and_each_change() {
+    let world = World::new();
+    let chat = world.add_chat(Folder::empty().path());
+    let mut first = world.window().await;
+    first.ask(Request::Follow).await.unwrap();
+    let rename = What::Rename {
+        chat,
+        name: Some("Webhooks".to_owned()),
+    };
+    first.change(rename).await.unwrap();
+    first
+        .item(
+            &Key::Workspace(chat),
+            |item| matches!(item, Item::Workspace(workspace) if workspace.name.is_some()),
+        )
+        .await;
+
+    let mut second = world.window().await;
+    second.ask(Request::Follow).await.unwrap();
+
+    second.item(&Key::Workspace(chat), |_| true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_machine_outside_the_group_sees_and_changes_nothing() {
+    let world = World::new();
+    let folder = Folder::repository();
+    let chat = world.add_chat(folder.path());
+    let willow = world.runtime.add_machine("willow", Role::Viewer);
+    let mut inside = world.window().await;
+    let seen = What::Seen {
+        chat,
+        at: Timestamp(START),
+    };
+    inside.change(seen.clone()).await.unwrap();
+
+    let mut outside = world.window_on(&willow, &world.atlas).await;
+    outside.ask(Request::Follow).await.unwrap();
+    let requests = [
+        Request::Git {
+            chat,
+            request: git::Request::Read,
+        },
+        Request::OpenTerminal {
+            chat,
+            size: Size {
+                rows: 24,
+                columns: 80,
+            },
+        },
+    ];
+    for request in requests {
+        outside.ask(request).await.unwrap_err();
+    }
+
+    outside.change(seen).await.unwrap_err();
+    let everything = outside.everything().await;
+    let is_item = |message: &ToWindow| matches!(message, ToWindow::Item { .. });
+    assert!(!everything.iter().any(is_item));
+
+    let both = group("Work", [&world.atlas, &willow]);
+    world.runtime.set_group(world.group, both);
+    outside.item(&Key::Workspace(chat), |_| true).await;
+}
+
+#[tokio::test]
+async fn git_and_files_work_in_the_folder_of_the_chat() {
+    let world = World::new();
+    let folder = Folder::repository();
+    folder.write("src/hook.rs", "fn hook() {}\n");
+    let chat = world.add_chat(folder.path());
+    let mut window = world.window().await;
+
+    let request = git::Request::StageAll;
+    let reply = window.ask(Request::Git { chat, request }).await.unwrap();
+    let Reply::Git(git::Reply::State(State::Repository(repository))) = reply else {
+        panic!("not a repository: {reply:?}");
+    };
+    assert_eq!(repository.staged[0].path, "src/hook.rs");
+
+    let request = files::Request::List {
+        path: String::new(),
+    };
+    let reply = window.ask(Request::Files { chat, request }).await.unwrap();
+    let Reply::Files(files::Reply::Entries(entries)) = reply else {
+        panic!("not entries: {reply:?}");
+    };
+    let names: Vec<_> = entries.iter().map(|entry| entry.name.as_str()).collect();
+    assert_eq!(names, ["src", "list.txt"]);
+
+    let branches = Request::Branches { chats: vec![chat] };
+    let branches = window.ask(branches).await.unwrap();
+    assert_eq!(branches, Reply::Branches(vec![(chat, "main".to_owned())]));
+}
+
+#[tokio::test]
+async fn a_file_outside_the_folder_cannot_be_read_through_a_link() {
+    let world = World::new();
+    let outside = Folder::empty();
+    outside.write("secret.txt", "hidden");
+    let folder = Folder::empty();
+    folder.write("inside.txt", "shown");
+    symlink(outside.path(), folder.path().join("link")).unwrap();
+    symlink("inside.txt", folder.path().join("also.txt")).unwrap();
+    let chat = world.add_chat(folder.path());
+    let mut window = world.window().await;
+
+    let name = outside.path().file_name().unwrap().to_str().unwrap();
+    let paths = [
+        "link/secret.txt".to_owned(),
+        format!("../{name}/secret.txt"),
+        outside.path().join("secret.txt").display().to_string(),
+    ];
+    for path in paths {
+        let requests = [
+            files::Request::Preview { path: path.clone() },
+            files::Request::Read { path, from: 0 },
+        ];
+        for request in requests {
+            window
+                .ask(Request::Files { chat, request })
+                .await
+                .unwrap_err();
+        }
+    }
+
+    let request = files::Request::Preview {
+        path: "also.txt".to_owned(),
+    };
+    let reply = window.ask(Request::Files { chat, request }).await.unwrap();
+    let shown = Preview::Text {
+        text: "shown".to_owned(),
+        is_cut: false,
+    };
+    assert_eq!(reply, Reply::Files(files::Reply::Preview(shown)));
+}
+
+#[tokio::test]
+async fn a_large_file_arrives_in_parts() {
+    let world = World::new();
+    let folder = Folder::empty();
+    let text = "0123456789".repeat(100_000);
+    folder.write("large.txt", &text);
+    let chat = world.add_chat(folder.path());
+    let mut window = world.window().await;
+
+    let mut whole = Vec::new();
+    loop {
+        let request = files::Request::Read {
+            path: "large.txt".to_owned(),
+            from: whole.len() as u64,
+        };
+        let reply = window.ask(Request::Files { chat, request }).await.unwrap();
+        let Reply::Files(files::Reply::Part { bytes, size }) = reply else {
+            panic!("not a part: {reply:?}");
+        };
+        assert_eq!(size, 1_000_000);
+        if bytes.is_empty() {
+            break;
+        }
+
+        whole.extend(STANDARD.decode(bytes).unwrap());
+    }
+
+    assert_eq!(whole, text.as_bytes());
+}
+
+#[tokio::test]
+async fn a_terminal_runs_a_shell_in_the_folder_and_ends_with_it() {
+    let world = World::new();
+    let folder = Folder::empty();
+    folder.write("here.txt", "found it");
+    let chat = world.add_chat(folder.path());
+    let mut window = world.window().await;
+    let size = Size {
+        rows: 30,
+        columns: 100,
+    };
+    let Reply::Terminal(terminal) = window
+        .ask(Request::OpenTerminal { chat, size })
+        .await
+        .unwrap()
+    else {
+        panic!("no terminal");
+    };
+
+    let bytes = STANDARD.encode("cat here.txt; stty size; exit\n");
+    window.ask(Request::Type { terminal, bytes }).await.unwrap();
+
+    let mut output = Vec::new();
+    loop {
+        match window.next().await {
+            ToWindow::Output { bytes, .. } => output.extend(STANDARD.decode(bytes).unwrap()),
+            ToWindow::TerminalEnded { terminal: ended } => {
+                assert_eq!(ended, terminal);
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    let output = String::from_utf8_lossy(&output);
+    assert!(output.contains("found it"), "{output}");
+    assert!(output.contains("30 100"), "{output}");
+}
+
+#[tokio::test]
+async fn a_terminal_waits_until_the_window_has_shown_its_output() {
+    let world = World::new();
+    let folder = Folder::empty();
+    let chat = world.add_chat(folder.path());
+    let mut window = world.window().await;
+    let size = Size {
+        rows: 24,
+        columns: 80,
+    };
+    let open = Request::OpenTerminal { chat, size };
+    let Reply::Terminal(terminal) = window.ask(open).await.unwrap() else {
+        panic!("no terminal");
+    };
+    let bytes = STANDARD.encode("yes\n");
+    window.ask(Request::Type { terminal, bytes }).await.unwrap();
+
+    let mut waiting = 0;
+    for message in window.everything().await {
+        if let ToWindow::Output { bytes, .. } = message {
+            waiting += STANDARD.decode(bytes).unwrap().len() as u64;
+        }
+    }
+
+    assert!(waiting <= MOST_OUTPUT_WAITING);
+    let shown = Request::Shown {
+        terminal,
+        bytes: waiting,
+    };
+    window.ask(shown).await.unwrap();
+    let next = window.next().await;
+    assert!(matches!(next, ToWindow::Output { .. }));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_assistant_gets_one_chat_with_its_instructions_and_secrets() {
+    let world = World::new();
+    let mut window = world.window().await;
+    window.ask(Request::Follow).await.unwrap();
+    let assistant = AssistantId::generate();
+    let save = What::SaveAssistant {
+        assistant,
+        look: look("Release captain"),
+    };
+    window.change(save).await.unwrap();
+
+    let start = Request::StartAssistant {
+        group: world.group,
+        assistant,
+    };
+    let reply = window.ask(start).await.unwrap();
+    let chat = assistant.chat();
+    assert_eq!(reply, Reply::Started { chat });
+    assert!(world.prompts().is_empty());
+    for _ in 0..2 {
+        let write = Request::WriteToAssistant {
+            group: world.group,
+            assistant,
+            prompt: PromptId::generate(),
+            content: hello(),
+        };
+        let reply = window.ask(write).await.unwrap();
+        assert_eq!(reply, Reply::Started { chat });
+    }
+
+    let started = world.started();
+    assert_eq!(started.len(), 1);
+    assert_eq!(started[0].folder, ChatFolder::Throwaway);
+    assert!(started[0].tags.contains(&Tag::new(ASSISTANT_TAG)));
+    let instructions = Key::Instructions(assistant).address(world.group);
+    assert_eq!(started[0].inputs.instructions, Some(instructions));
+    assert_eq!(world.prompts().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_secret_reaches_the_agent_and_never_a_window() {
+    let world = World::new();
+    let mut window = world.window().await;
+    window.ask(Request::Follow).await.unwrap();
+    let (assistant, chat) = assistant_with_chat(&world, &mut window).await;
+    let ask = json!({ "name": "SITE_TOKEN", "reason": "To publish the notes" });
+    world.call(chat, "request_secret", ask).await.unwrap();
+    let key = Key::Secret(assistant, "SITE_TOKEN".to_owned());
+    window
+        .item(&key, |item| {
+            matches!(item, Item::Secret(Secret::Wanted { .. }))
+        })
+        .await;
+
+    let save = What::SaveSecret {
+        assistant,
+        name: "SITE_TOKEN".to_owned(),
+        value: SecretValue("hidden-value".to_owned()),
+    };
+    window.change(save).await.unwrap();
+
+    let prompts = world.prompts_after(2).await;
+    assert!(prompts[1].1.contains("saved SITE_TOKEN"));
+    assert!(!prompts[1].1.contains("hidden-value"));
+    let everything = format!("{:?}", window.everything().await);
+    assert!(!everything.contains("hidden-value"));
+    assert!(everything.contains("Saved"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_secret_cannot_replace_what_programs_depend_on() {
+    let world = World::new();
+    let mut window = world.window().await;
+    for name in ["PATH", "LD_PRELOAD", "GIT_SSH_COMMAND", "a-b", "1A", ""] {
+        let save = What::SaveSecret {
+            assistant: AssistantId::generate(),
+            name: name.to_owned(),
+            value: SecretValue("x".to_owned()),
+        };
+        window.change(save).await.unwrap_err();
+    }
+}
+
+async fn assistant_with_chat(world: &World, window: &mut world::Window) -> (AssistantId, ChatId) {
+    let assistant = AssistantId::generate();
+    let save = What::SaveAssistant {
+        assistant,
+        look: look("Release captain"),
+    };
+    window.change(save).await.unwrap();
+    let write = Request::WriteToAssistant {
+        group: world.group,
+        assistant,
+        prompt: PromptId::generate(),
+        content: hello(),
+    };
+    let Reply::Started { chat } = window.ask(write).await.unwrap() else {
+        panic!("no chat");
+    };
+    (assistant, chat)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_schedule_runs_once_although_two_machines_could() {
+    let world = World::new();
+    let orion = world.runtime.add_machine("orion", Role::ControlPlane);
+    let both = group("Work", [&world.atlas, &orion]);
+    world.runtime.set_group(world.group, both);
+    world.start_server(&orion);
+    let mut window = world.window().await;
+    window.ask(Request::Follow).await.unwrap();
+    let (assistant, chat) = assistant_with_chat(&world, &mut window).await;
+    world.finish_turn(chat, "Hello", None);
+    let schedule = What::SaveSchedule {
+        assistant,
+        schedule: ScheduleId::generate(),
+        to: Schedule {
+            name: "Morning check".to_owned(),
+            message: "Check the release".to_owned(),
+            repeats: Repeats::Daily,
+            minute: 8 * 60 + 30,
+            since: Timestamp(START),
+        },
+    };
+    window.change(schedule).await.unwrap();
+
+    advance(29 * MINUTE).await;
+    assert_eq!(world.prompts().len(), 1);
+    let prompts = world.prompts_after(2).await;
+    assert_eq!(prompts[1].0, chat);
+    assert!(prompts[1].1.ends_with("Check the release"));
+
+    tokio::time::sleep(5 * MINUTE).await;
+    assert_eq!(world.prompts().len(), 2);
+}
+
+async fn set_goal(window: &mut world::Window, chat: ChatId, limits: GoalLimits) {
+    window.ask(Request::Follow).await.unwrap();
+    let goal = What::SetGoal {
+        chat,
+        text: "Every webhook test passes".to_owned(),
+        limits,
+    };
+    window.change(goal).await.unwrap();
+}
+
+fn has_state(wanted: GoalState) -> impl Fn(&Item) -> bool {
+    move |item| matches!(item, Item::Goal(goal) if goal.state == wanted && goal.working_since.is_none())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_goal_goes_on_until_the_agent_reports_it() {
+    let world = World::new();
+    let chat = world.add_chat(Folder::empty().path());
+    let mut window = world.window().await;
+    set_goal(&mut window, chat, GoalLimits::default()).await;
+
+    let prompts = world.prompts_after(1).await;
+    assert!(prompts[0].1.contains("Every webhook test passes"));
+    advance(MINUTE).await;
+    world.finish_turn(chat, "Two of three pass", Some(1_000));
+
+    world.prompts_after(2).await;
+    advance(MINUTE).await;
+    let report = json!({ "outcome": "done", "message": "All three pass" });
+    world.call(chat, "report_goal", report).await.unwrap();
+    world.finish_turn(chat, "Done", Some(500));
+
+    let done = has_state(GoalState::Done("All three pass".to_owned()));
+    let Item::Goal(goal) = window.item(&Key::Goal(chat), done).await else {
+        panic!("not a goal");
+    };
+    assert_eq!(goal.tokens, Some(1_500));
+    assert_eq!(goal.turns, 2);
+    assert!(goal.worked_ms >= 120_000);
+    tokio::time::sleep(5 * MINUTE).await;
+    assert_eq!(world.prompts().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_goal_stops_at_its_limit() {
+    let world = World::new();
+    let chat = world.add_chat(Folder::empty().path());
+    let mut window = world.window().await;
+    let limits = GoalLimits {
+        tokens: Some(1_000),
+        ..GoalLimits::default()
+    };
+    set_goal(&mut window, chat, limits).await;
+    world.prompts_after(1).await;
+
+    world.finish_turn(chat, "Not yet", Some(1_200));
+
+    let limit = |item: &Item| matches!(item, Item::Goal(goal) if matches!(goal.state, GoalState::LimitReached(_)));
+    window.item(&Key::Goal(chat), limit).await;
+    assert_eq!(world.prompts().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stopping_the_agent_pauses_its_goal() {
+    let world = World::new();
+    let chat = world.add_chat(Folder::empty().path());
+    let mut window = world.window().await;
+    set_goal(&mut window, chat, GoalLimits::default()).await;
+    world.prompts_after(1).await;
+
+    world.end_turn(chat, "", None, TurnOutcome::Stopped);
+
+    window
+        .item(&Key::Goal(chat), has_state(GoalState::Paused))
+        .await;
+    tokio::time::sleep(5 * MINUTE).await;
+    assert_eq!(world.prompts().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_goal_does_not_disturb_a_chat_that_waits_for_a_person() {
+    let world = World::new();
+    let chat = world.add_chat(Folder::empty().path());
+    world.set_status(chat, Status::Waiting);
+    let mut window = world.window().await;
+
+    set_goal(&mut window, chat, GoalLimits::default()).await;
+
+    tokio::time::sleep(5 * MINUTE).await;
+    assert!(world.prompts().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_workflow_runs_its_steps_in_order_and_asks_in_between() {
+    let world = World::new();
+    let folder = Folder::empty();
+    let chat = world.add_chat(folder.path());
+    let mut window = world.window().await;
+    window.ask(Request::Follow).await.unwrap();
+    let steps = json!({ "title": "Release harbour 2.4", "steps": [
+        { "key": "notes", "title": "Write the notes", "prompt": "Write the notes" },
+        { "key": "ok", "title": "Approve the notes", "after": ["notes"] },
+        { "key": "tag", "title": "Tag it", "prompt": "Tag with {{notes}}", "after": ["ok", "notes"] },
+    ] });
+    let proposed = world.call(chat, "propose_workflow", steps).await.unwrap();
+    let id: WorkflowId = proposed
+        .split_whitespace()
+        .find_map(|word| word.trim_end_matches('.').parse().ok())
+        .unwrap();
+    let key = Key::Workflow(id);
+    window.item(&key, |_| true).await;
+    assert!(world.prompts().is_empty());
+
+    window
+        .change(What::StartWorkflow { workflow: id })
+        .await
+        .unwrap();
+    let prompts = world.prompts_after(1).await;
+    let first = prompts[0].0;
+    world.finish_turn(first, "Three webhooks fixed", None);
+    let is_asking = |item: &Item| {
+        matches!(item, Item::Workflow(workflow)
+            if matches!(workflow.steps[1].state, StepState::Running { chat: None, .. }))
+    };
+    window.item(&key, is_asking).await;
+    assert_eq!(world.prompts().len(), 1);
+
+    let approve = What::ApproveStep {
+        workflow: id,
+        step: "ok".to_owned(),
+    };
+    window.change(approve).await.unwrap();
+    let prompts = world.prompts_after(2).await;
+    assert!(prompts[1].1.contains("Tag with Three webhooks fixed"));
+    world.finish_turn(prompts[1].0, "Tagged", None);
+
+    let is_done = |item: &Item| matches!(item, Item::Workflow(workflow) if workflow.state == WorkflowState::Done);
+    window.item(&key, is_done).await;
+    let prompts = world.prompts_after(3).await;
+    assert_eq!(prompts[2].0, chat);
+    let folders = world.started();
+    let wanted = ChatFolder::Chosen(folder.path().display().to_string());
+    assert!(folders.iter().all(|start| start.folder == wanted));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_agent_starts_workspaces_only_where_its_group_works() {
+    let world = World::new();
+    let folder = Folder::empty();
+    folder.write("inner/one.txt", "one");
+    let outside = Folder::empty();
+    symlink(outside.path(), folder.path().join("link")).unwrap();
+    let chat = world.add_chat(folder.path());
+
+    let start = |folder: String| json!({ "message": "Fix the timer", "folder": folder });
+    let own = folder.path().display();
+    let refused = [
+        outside.path().display().to_string(),
+        format!("{own}/link"),
+        format!("{own}/../.."),
+    ];
+    for path in refused {
+        let result = world.call(chat, "start_workspace", start(path)).await;
+        result.unwrap_err();
+    }
+
+    assert!(world.started().is_empty());
+    let inner = start(format!("{own}/inner"));
+    world.call(chat, "start_workspace", inner).await.unwrap();
+    let prompts = world.prompts_after(1).await;
+    assert!(prompts[0].1.starts_with("Mycelium Workspaces: the agent"));
+    assert_eq!(world.started()[0].group, world.group);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_agent_keeps_a_to_do_list_and_a_walkthrough() {
+    let world = World::new();
+    let chat = world.add_chat(Folder::empty().path());
+    let mut window = world.window().await;
+    window.ask(Request::Follow).await.unwrap();
+
+    let todos = json!({ "todos": [
+        { "text": "Add the delays", "state": "done" },
+        { "text": "Write the test", "state": "current" },
+    ] });
+    world.call(chat, "set_todos", todos).await.unwrap();
+    window
+        .item(
+            &Key::Todos(chat),
+            |item| matches!(item, Item::Todos(todos) if todos.len() == 2),
+        )
+        .await;
+
+    let step = |is_key: bool| {
+        json!({
+            "title": "Three retries", "text": "With a growing delay", "is_key": is_key,
+            "changes": [{ "path": "src/webhooks.rs", "hunks": [0] }],
+        })
+    };
+    let walkthrough = |steps| {
+        json!({
+            "scope": "uncommitted", "sections": [{ "title": "Retry", "steps": steps }],
+        })
+    };
+    let without_key = walkthrough(json!([step(false)]));
+    let refused = world.call(chat, "write_walkthrough", without_key).await;
+    assert!(refused.unwrap_err().contains("exactly one"));
+    let good = walkthrough(json!([step(true), step(false)]));
+    world.call(chat, "write_walkthrough", good).await.unwrap();
+    window.item(&Key::Walkthrough(chat), |_| true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_an_assistant_can_ask_for_secrets_and_schedules() {
+    let world = World::new();
+    let chat = world.add_chat(Folder::empty().path());
+    let calls = [
+        (
+            "request_secret",
+            json!({ "name": "SITE_TOKEN", "reason": "To publish" }),
+        ),
+        (
+            "add_schedule",
+            json!({ "name": "Check", "message": "Check", "repeats": "daily", "time": "09:00" }),
+        ),
+        ("list_schedules", json!({})),
+    ];
+
+    for (tool, arguments) in calls {
+        let result = world.call(chat, tool, arguments).await;
+        assert_eq!(result.unwrap_err(), "Only an assistant can do this");
+    }
+}

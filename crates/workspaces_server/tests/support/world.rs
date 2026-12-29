@@ -1,0 +1,424 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use runtime_client::app::{
+    Caller, Runtime, ToolError, ToolOutput,
+    testing::{PretendRuntime, group, pretend},
+};
+use runtime_protocol::{
+    app::{self, ChannelId, Event as AppEvent},
+    command::{
+        ChatSummary, Command, CommandError, ErrorReason, FromServer, Reply as Answer, StartChat,
+    },
+    id::{AppId, ChatId, GroupId, MachineId, Mark, Position, PromptId, Tag, Term, Timestamp},
+    log::{
+        AcpMessage, AcpSide, ChatFolder, Entry, Event, PromptAccepted, Status, TurnEnded,
+        TurnOutcome,
+    },
+    raw::RawJson,
+    settings::{PlaceChoice, Role},
+};
+use serde_json::{Value, json};
+use tokio::{
+    sync::mpsc,
+    time::{Instant, timeout},
+};
+use workspaces_protocol::{
+    APP, TAG,
+    message::{Change, FromWindow, Reply, Request, ToWindow, What},
+    record::{Item, Key},
+};
+
+/// Monday 5 January 2026, 08:00 UTC.
+pub const START: u64 = 1_767_600_000_000;
+const LONG: Duration = Duration::from_secs(120);
+
+#[derive(Default)]
+struct Chats {
+    summaries: BTreeMap<ChatId, ChatSummary>,
+    logs: BTreeMap<ChatId, Vec<Entry>>,
+    started: Vec<Command>,
+    prompts: Vec<(ChatId, PromptId, String)>,
+}
+
+/// A network with one group, the server on `atlas`, and a window there.
+pub struct World {
+    pub runtime: PretendRuntime,
+    pub group: Option<GroupId>,
+    pub atlas: MachineId,
+    chats: Arc<Mutex<Chats>>,
+    begun: Instant,
+}
+
+impl Chats {
+    fn log(&mut self, chat: ChatId, event: Event, at: Timestamp) -> Entry {
+        let log = self.logs.entry(chat).or_default();
+        let entry = Entry {
+            position: Position(log.len() as u64 + 1),
+            term: Term::FIRST,
+            at,
+            kind: event.kind().to_owned(),
+            data: event.data().unwrap(),
+        };
+        log.push(entry.clone());
+        entry
+    }
+}
+
+impl World {
+    pub fn new() -> Self {
+        let runtime = pretend();
+        let atlas = runtime.add_machine("atlas", Role::ControlPlane);
+        let id = GroupId::generate();
+        runtime.set_group(Some(id), group("Work", [&atlas]));
+        let world = Self {
+            runtime,
+            group: Some(id),
+            atlas,
+            chats: Arc::default(),
+            begun: Instant::now(),
+        };
+        let (chats, runtime) = (world.chats.clone(), world.runtime.clone());
+        let begun = world.begun;
+        world.runtime.answer_with(move |machine, command| {
+            let now = now_since(begun);
+            answer(&runtime, &chats, machine, command, now)
+        });
+        world.start_server(&world.atlas);
+        world
+    }
+
+    pub fn start_server(&self, machine: &MachineId) {
+        let (runtime, messages) = self.runtime.start_server(&AppId::new(APP), machine);
+        let begun = self.begun;
+        let clock = Arc::new(move || now_since(begun));
+        tokio::spawn(workspaces_server::run(runtime, messages, clock));
+    }
+
+    /// A chat of the group, in a folder of `atlas`.
+    pub fn add_chat(&self, folder: &Path) -> ChatId {
+        let chat = ChatId::generate();
+        let folder = folder.to_string_lossy().into_owned();
+        self.add(ChatSummary {
+            chat,
+            title: Some("Retry failed webhooks".to_owned()),
+            group: self.group,
+            machine: Some(self.atlas.clone()),
+            place: PlaceChoice::default(),
+            folder: ChatFolder::Chosen(folder.clone()),
+            path: Some(folder.clone()),
+            agent: None,
+            tags: BTreeSet::from([Tag::new(TAG)]),
+            status: Status::Idle,
+            last_active: Timestamp(START),
+            archived: false,
+        });
+        self.runtime
+            .set_folder(chat, &self.atlas, Path::new(&folder));
+        chat
+    }
+
+    fn add(&self, chat: ChatSummary) {
+        let mut chats = self.chats.lock().unwrap();
+        chats.summaries.insert(chat.chat, chat.clone());
+        drop(chats);
+        self.tell(FromServer::ChatChanged(chat));
+    }
+
+    fn tell(&self, message: FromServer) {
+        self.runtime.send(&AppId::new(APP), &self.atlas, message);
+    }
+
+    pub fn set_status(&self, chat: ChatId, status: Status) {
+        let summary = self.chats.lock().unwrap().summaries[&chat].clone();
+        self.add(ChatSummary { status, ..summary });
+    }
+
+    /// The agent of the chat works on its message, answers it and stops.
+    pub fn finish_turn(&self, chat: ChatId, says: &str, tokens: Option<u64>) {
+        self.end_turn(chat, says, tokens, TurnOutcome::Finished);
+    }
+
+    pub fn end_turn(&self, chat: ChatId, says: &str, tokens: Option<u64>, outcome: TurnOutcome) {
+        let update = json!({ "jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "s",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": ChatId::generate().to_string(),
+                "content": { "type": "text", "text": says },
+            },
+        } });
+        self.log(
+            chat,
+            AcpMessage {
+                from: AcpSide::Agent,
+                message: RawJson::of(&update).unwrap(),
+            },
+        );
+        self.log(chat, TurnEnded { outcome, tokens });
+        self.set_status(chat, Status::Idle);
+    }
+
+    fn log(&self, chat: ChatId, event: impl Into<Event>) {
+        let at = now_since(self.begun);
+        let entry = self.chats.lock().unwrap().log(chat, event.into(), at);
+        self.tell(FromServer::Entries {
+            chat,
+            entries: vec![entry],
+        });
+    }
+
+    /// The text of each message that chats were sent, without repeats.
+    pub fn prompts(&self) -> Vec<(ChatId, String)> {
+        let chats = self.chats.lock().unwrap();
+        let prompts = chats.prompts.iter();
+        prompts
+            .map(|(chat, _, text)| (*chat, text.clone()))
+            .collect()
+    }
+
+    /// Waits until chats were sent this many messages.
+    pub async fn prompts_after(&self, count: usize) -> Vec<(ChatId, String)> {
+        let waiting = async {
+            while self.prompts().len() < count {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        timeout(LONG, waiting).await.expect("another message");
+        self.prompts()
+    }
+
+    pub fn started(&self) -> Vec<StartChat> {
+        let chats = self.chats.lock().unwrap();
+        let started = chats.started.iter().filter_map(|command| match command {
+            Command::StartChat(start) => Some(start.clone()),
+            _ => None,
+        });
+        started.collect()
+    }
+
+    pub async fn window(&self) -> Window {
+        self.window_on(&self.atlas, &self.atlas).await
+    }
+
+    pub async fn window_on(&self, here: &MachineId, server: &MachineId) -> Window {
+        let (runtime, messages) = self.runtime.open_window(here);
+        let open = Command::App(app::Command::OpenChannel {
+            app: AppId::new(APP),
+            machine: Some(server.clone()),
+        });
+        let Answer::App(app::Reply::ChannelOpened { channel }) =
+            runtime.request(open).await.unwrap()
+        else {
+            panic!("no channel");
+        };
+        Window {
+            runtime,
+            messages,
+            channel,
+            group: self.group,
+            last: 0,
+            seen: Vec::new(),
+        }
+    }
+
+    pub async fn call(&self, chat: ChatId, tool: &str, arguments: Value) -> Result<String, String> {
+        let caller = Caller {
+            chat,
+            group: self.group,
+            agent: "Release captain".to_owned(),
+            approved: false,
+        };
+        let app = AppId::new(APP);
+        let output = self
+            .runtime
+            .call_tool(&app, &self.atlas, caller, tool, arguments);
+        match output.await {
+            Ok(ToolOutput { text, .. }) => Ok(text),
+            Err(ToolError::Failed(text)) => Err(text),
+            Err(ToolError::AskFirst) => Err("ask first".to_owned()),
+        }
+    }
+}
+
+fn now_since(begun: Instant) -> Timestamp {
+    let passed = begun.elapsed().as_millis();
+    Timestamp(START + u64::try_from(passed).unwrap())
+}
+
+fn answer(
+    runtime: &PretendRuntime,
+    chats: &Mutex<Chats>,
+    machine: &MachineId,
+    command: &Command,
+    now: Timestamp,
+) -> Result<Answer, CommandError> {
+    let mut chats = chats.lock().unwrap();
+    match command {
+        Command::FollowChats { .. } => {
+            Ok(Answer::Chats(chats.summaries.values().cloned().collect()))
+        }
+        Command::StartChat(start) => {
+            if chats.summaries.contains_key(&start.chat) {
+                return Ok(Answer::Done);
+            }
+
+            chats.started.push(command.clone());
+            let path = match &start.folder {
+                ChatFolder::Chosen(folder) => Some(folder.clone()),
+                ChatFolder::Throwaway => None,
+            };
+            let summary = ChatSummary {
+                chat: start.chat,
+                title: None,
+                group: start.group,
+                machine: Some(machine.clone()),
+                place: start.place.clone(),
+                folder: start.folder.clone(),
+                path,
+                agent: start.agent.as_ref().map(|agent| agent.harness.clone()),
+                tags: start.tags.clone(),
+                status: Status::Idle,
+                last_active: now,
+                archived: false,
+            };
+            chats.summaries.insert(start.chat, summary.clone());
+            drop(chats);
+            runtime.send(&AppId::new(APP), machine, FromServer::ChatChanged(summary));
+            Ok(Answer::Done)
+        }
+        Command::SendPrompt {
+            chat,
+            prompt,
+            content,
+        } => {
+            if chats.prompts.iter().any(|(_, sent, _)| sent == prompt) {
+                return Ok(Answer::Done);
+            }
+
+            let content: Value = content.read().unwrap();
+            let text = content[0]["text"].as_str().unwrap().to_owned();
+            chats.prompts.push((*chat, *prompt, text));
+            let summary = chats.summaries.get_mut(chat).unwrap();
+            summary.status = Status::Working;
+            let summary = summary.clone();
+            let accepted = PromptAccepted {
+                prompt: *prompt,
+                message_id: prompt.to_string(),
+            };
+            let entries = vec![chats.log(*chat, accepted.into(), now)];
+            drop(chats);
+            runtime.send(&AppId::new(APP), machine, FromServer::ChatChanged(summary));
+            let entries = FromServer::Entries {
+                chat: *chat,
+                entries,
+            };
+            runtime.send(&AppId::new(APP), machine, entries);
+            Ok(Answer::Done)
+        }
+        Command::Follow { chat, .. } => {
+            let entries = chats.logs.get(chat).cloned().unwrap_or_default();
+            let status = chats.summaries[chat].status;
+            drop(chats);
+            let newest: Option<Mark> = entries.last().map(Entry::mark);
+            let message = FromServer::Entries {
+                chat: *chat,
+                entries,
+            };
+            runtime.send(&AppId::new(APP), machine, message);
+            Ok(Answer::Following { newest, status })
+        }
+        Command::DeleteChat { chat } => {
+            chats.summaries.remove(chat);
+            drop(chats);
+            let gone = FromServer::ChatGone { chat: *chat };
+            runtime.send(&AppId::new(APP), machine, gone);
+            Ok(Answer::Done)
+        }
+        other => Err(CommandError {
+            reason: ErrorReason::Internal,
+            message: format!("No test expects {other:?}"),
+        }),
+    }
+}
+
+pub struct Window {
+    runtime: Runtime,
+    messages: mpsc::UnboundedReceiver<FromServer>,
+    channel: ChannelId,
+    group: Option<GroupId>,
+    last: u64,
+    /// What arrived while something else was waited for.
+    seen: Vec<ToWindow>,
+}
+
+impl Window {
+    pub async fn ask(&mut self, request: Request) -> Result<Reply, String> {
+        self.last += 1;
+        let id = self.last;
+        let message = RawJson::of(&FromWindow { id, request }).unwrap();
+        let channel = self.channel;
+        let send = Command::App(app::Command::Send { channel, message });
+        self.runtime.request(send).await.unwrap();
+        loop {
+            match self.receive().await {
+                ToWindow::Answer { id: of, result } if of == id => return result,
+                other => self.seen.push(other),
+            }
+        }
+    }
+
+    pub async fn change(&mut self, what: What) -> Result<Reply, String> {
+        let group = self.group;
+        self.ask(Request::Change(Change { group, what })).await
+    }
+
+    /// Everything that came and was not looked at, and then what comes.
+    pub async fn next(&mut self) -> ToWindow {
+        if self.seen.is_empty() {
+            return self.receive().await;
+        }
+
+        self.seen.remove(0)
+    }
+
+    /// Waits for the record to look like this.
+    pub async fn item(&mut self, wanted: &Key, is_right: impl Fn(&Item) -> bool) -> Item {
+        loop {
+            if let ToWindow::Item { key, item, .. } = self.next().await
+                && key == *wanted
+                && is_right(&item)
+            {
+                return item;
+            }
+        }
+    }
+
+    /// What arrived up to now.
+    pub async fn everything(&mut self) -> Vec<ToWindow> {
+        while let Ok(message) = timeout(Duration::from_millis(50), self.receive()).await {
+            self.seen.push(message);
+        }
+
+        std::mem::take(&mut self.seen)
+    }
+
+    async fn receive(&mut self) -> ToWindow {
+        loop {
+            let message = timeout(LONG, self.messages.recv()).await;
+            match message.expect("a message in time").expect("a connection") {
+                FromServer::App(AppEvent::Message { message, .. }) => {
+                    return message.read().unwrap();
+                }
+                FromServer::App(AppEvent::ChannelClosed { reason, .. }) => {
+                    panic!("the channel closed: {reason:?}");
+                }
+                _ => {}
+            }
+        }
+    }
+}

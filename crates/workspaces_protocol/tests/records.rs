@@ -1,0 +1,142 @@
+#![allow(clippy::unwrap_used)]
+
+use runtime_protocol::{
+    app::Scope,
+    id::{ChatId, GroupId, MachineId, Timestamp},
+    raw::RawJson,
+};
+use workspaces_protocol::{
+    message::SecretValue,
+    record::{
+        AssistantId, Item, Key, ScheduleId, Step, StepState, Work, Workflow, WorkflowId,
+        WorkflowState,
+    },
+};
+
+#[test]
+fn every_key_is_read_back_from_its_address() {
+    let chat = ChatId::generate();
+    let assistant = AssistantId::generate();
+    let schedule = ScheduleId::generate();
+    let keys = [
+        Key::Workspace(chat),
+        Key::Todos(chat),
+        Key::Goal(chat),
+        Key::Flag(chat),
+        Key::Walkthrough(chat),
+        Key::Assistant(assistant),
+        Key::Instructions(assistant),
+        Key::Environment(assistant),
+        Key::Secret(assistant, "SITE_TOKEN".to_owned()),
+        Key::Schedule(assistant, schedule),
+        Key::Run(schedule, Timestamp(1_766_998_800_000)),
+        Key::Workflow(WorkflowId::generate()),
+        Key::Artefacts(MachineId::new("a+b/c=")),
+    ];
+    let group = Some(GroupId::generate());
+
+    for key in keys {
+        let address = key.address(group);
+
+        assert_eq!(address.scope, Scope::Group(group));
+        assert!(address.key.len() <= 200, "{}", address.key);
+        assert_eq!(Key::parse(&address.key), Some(key));
+    }
+}
+
+#[test]
+fn a_key_of_a_newer_version_is_left_alone() {
+    assert_eq!(Key::parse("skills/one"), None);
+    assert_eq!(Key::parse("todos/not-a-chat"), None);
+}
+
+#[test]
+fn a_window_gets_no_secret_values() {
+    let value = RawJson::parse(r#"{"SITE_TOKEN":"hidden"}"#.to_owned()).unwrap();
+    let keys = [
+        Key::Environment(AssistantId::generate()),
+        Key::Artefacts(MachineId::new("atlas")),
+    ];
+
+    for key in keys {
+        assert_eq!(Item::read(&key, &value).unwrap(), None);
+    }
+
+    assert!(!format!("{:?}", SecretValue("hidden".to_owned())).contains("hidden"));
+}
+
+#[test]
+fn a_workspace_without_newer_fields_can_be_read() {
+    let value = RawJson::parse("{}".to_owned()).unwrap();
+
+    let item = Item::read(&Key::Workspace(ChatId::generate()), &value).unwrap();
+
+    assert_eq!(item, Some(Item::Workspace(Default::default())));
+}
+
+fn step(key: &str, after: &[&str]) -> Step {
+    Step {
+        key: key.to_owned(),
+        title: key.to_owned(),
+        work: Work::Approval,
+        after: after.iter().map(|key| (*key).to_owned()).collect(),
+        state: StepState::Waiting,
+    }
+}
+
+fn release() -> Workflow {
+    Workflow {
+        title: "Release harbour 2.4".to_owned(),
+        proposed_by: ChatId::generate(),
+        state: WorkflowState::Running,
+        steps: vec![
+            step("notes", &[]),
+            step("facts", &["notes"]),
+            step("english", &["notes"]),
+            step("tag", &["facts", "english"]),
+        ],
+        at: Timestamp(0),
+    }
+}
+
+fn finish(workflow: &mut Workflow, step: usize) {
+    workflow.steps[step].state = StepState::Done {
+        chat: None,
+        took_ms: 1,
+    };
+}
+
+#[test]
+fn steps_start_once_everything_before_them_is_done() {
+    let mut workflow = release();
+    assert_eq!(workflow.ready(), [0]);
+
+    finish(&mut workflow, 0);
+    assert_eq!(workflow.ready(), [1, 2]);
+
+    finish(&mut workflow, 1);
+    assert_eq!(workflow.ready(), [2]);
+
+    finish(&mut workflow, 2);
+    assert_eq!(workflow.ready(), [3]);
+}
+
+#[test]
+fn steps_that_run_together_have_the_same_level() {
+    assert_eq!(release().levels(), [0, 1, 1, 2]);
+}
+
+#[test]
+fn a_workflow_that_could_never_finish_is_refused() {
+    let mut workflow = release();
+    assert_eq!(workflow.problem(), None);
+
+    workflow.steps[0].after = vec!["tag".to_owned()];
+    assert!(workflow.problem().unwrap().contains("list tag before it"));
+
+    workflow.steps = vec![step("notes", &[]), step("notes", &[])];
+    assert_eq!(workflow.problem().unwrap(), "Two steps have the key notes");
+
+    workflow.steps = Vec::new();
+    assert_eq!(workflow.problem().unwrap(), "Give at least one step");
+}

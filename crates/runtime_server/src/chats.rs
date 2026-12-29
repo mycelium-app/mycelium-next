@@ -1,0 +1,1276 @@
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    env, fs, io, mem,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
+    time::Duration,
+};
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+use futures_util::future::join_all;
+use runtime_access::ChatPolicy;
+use runtime_harness::{
+    harness::Harness,
+    inspect::inspect,
+    spec::{Spec, Start},
+};
+use runtime_import::{Conversation, ImportedChat};
+use runtime_log::{Batch, ChatState, Held, HeldSession, Log, Run};
+use runtime_protocol::{
+    account::Login,
+    app::{self, AgentInputs, Terminal},
+    command::{
+        CommandError, ErrorReason, FollowFrom, FromServer, HarnessState, HarnessSummary, Reply,
+        StartChat,
+    },
+    harness::{HarnessSettings, MainSettings},
+    id::{AccountId, AppId, ChatId, GroupId, HarnessId, MachineId, Position, Tag, Term},
+    log::{ChatCreated, ChatFolder, Entry, Event, InputsGiven, PlaceChanged},
+    raw::RawJson,
+    settings::{self, PlaceChoice},
+};
+use runtime_proxy::messages::Provider;
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
+    time::{Instant, interval, timeout},
+};
+
+use crate::{
+    backup::{Attempts, Backups},
+    blocking::blocking,
+    changes::Changes,
+    chat::{self, Change, Request, read_entries},
+    clock::now,
+    copying::{LogCopy, SessionFilesCopy},
+    copying_folders::{CopySender, FolderCopy},
+    folders::make_private,
+    follow::Following,
+    list::{FollowingList, list},
+    logins::{IfNotMoved, LoginPlace, place_login, turn},
+    moves::{Fetch, LOOK_FOR_STRANDED_CHATS_EVERY, path_text},
+    network::{Arriving, ChatChange, ChatChanged, CopyArriving, FolderStream, Network},
+    providers::Served,
+    refusal::{refusal, refused},
+    rights::Right,
+    setup::Setup,
+    spending::UsedKeys,
+};
+
+const REQUESTS_WAITING_FOR_CHAT: usize = 16;
+const INSPECT_EVERY: Duration = Duration::from_secs(10 * 60);
+const LOOK_AT_KEYS_EVERY: Duration = Duration::from_secs(5);
+
+type CopyLock = Arc<tokio::sync::Mutex<()>>;
+
+/// Every chat on this machine. Each has one task, which alone changes it.
+#[derive(Clone)]
+pub struct Chats(Arc<Shared>);
+
+struct Shared {
+    log: Arc<Log>,
+    setup: Arc<Setup>,
+    network: Network,
+    changes: Changes,
+    tasks: Mutex<HashMap<ChatId, mpsc::Sender<Request>>>,
+    /// Held while a chat's copy grows or goes.
+    copies: Mutex<HashMap<(ChatId, CopyOf), CopyLock>>,
+    inspecting: tokio::sync::Mutex<()>,
+    served: Served,
+    backups: Backups,
+    used_keys: UsedKeys,
+}
+
+/// The two grow independently, because a folder can take minutes.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CopyOf {
+    Log,
+    Folder,
+}
+
+/// A change that a chat's task was given and may not have made yet.
+pub struct RequestedChange {
+    chat: ChatId,
+    is_deletion: bool,
+    answered: oneshot::Receiver<Result<(), CommandError>>,
+}
+
+impl Chats {
+    /// Opens the chats, and carries on with those that have work left.
+    pub async fn open(
+        setup: Setup,
+        network: Network,
+        arriving: mpsc::Receiver<CopyArriving>,
+    ) -> runtime_log::Result<Self> {
+        let path = setup.log_file();
+        let (log, unfinished) = blocking(move || {
+            let log = Log::open(path)?;
+            let chats = log.chats(&BTreeSet::new())?;
+            let unfinished: Vec<(ChatId, bool)> = chats
+                .into_iter()
+                .filter(|(_, state)| {
+                    state.has_agent()
+                        || state.interrupted.is_some()
+                        || !state.queue.is_empty()
+                        || !state.open_requests.is_empty()
+                })
+                .map(|(chat, state)| (chat, state.has_agent()))
+                .collect();
+            runtime_log::Result::Ok((log, unfinished))
+        })
+        .await?;
+        let chats = Self(Arc::new(Shared {
+            log: Arc::new(log),
+            setup: Arc::new(setup),
+            network,
+            changes: Changes::new(),
+            tasks: Mutex::default(),
+            copies: Mutex::default(),
+            inspecting: tokio::sync::Mutex::default(),
+            served: Served::default(),
+            backups: Backups::default(),
+            used_keys: UsedKeys::default(),
+        }));
+        let out_of_reach = unfinished.iter().filter(|(_, has_agent)| *has_agent);
+        let out_of_reach = out_of_reach.map(|(chat, _)| *chat).collect();
+        chats.0.network.out_of_reach().begin(out_of_reach);
+        for (chat, _) in unfinished {
+            chats.task(chat);
+        }
+
+        tokio::spawn(follow_network(
+            Arc::downgrade(&chats.0),
+            chats.0.network.clone(),
+        ));
+        tokio::spawn(follow_owned_chats(
+            Arc::downgrade(&chats.0),
+            chats.0.network.clone(),
+        ));
+        tokio::spawn(keep_inspecting(
+            Arc::downgrade(&chats.0),
+            chats.0.network.clone(),
+        ));
+        tokio::spawn(keep_reading_keys(
+            Arc::downgrade(&chats.0),
+            chats.0.network.clone(),
+        ));
+        tokio::spawn(move_stranded_chats(Arc::downgrade(&chats.0)));
+        tokio::spawn(keep_backing_up(Arc::downgrade(&chats.0)));
+        tokio::spawn(receive_copies(Arc::downgrade(&chats.0), arriving));
+        Ok(chats)
+    }
+
+    pub fn log(&self) -> Arc<Log> {
+        self.0.log.clone()
+    }
+
+    pub fn setup(&self) -> &Arc<Setup> {
+        &self.0.setup
+    }
+
+    pub fn network(&self) -> &Network {
+        &self.0.network
+    }
+
+    pub fn served(&self) -> &Served {
+        &self.0.served
+    }
+
+    pub fn backups(&self) -> &Backups {
+        &self.0.backups
+    }
+
+    pub fn changes(&self) -> &Changes {
+        &self.0.changes
+    }
+
+    pub fn used_keys(&self) -> &UsedKeys {
+        &self.0.used_keys
+    }
+
+    /// Has every chat that the network does not know yet recorded there.
+    async fn join(&self) -> anyhow::Result<()> {
+        let log = self.0.log.clone();
+        let chats = blocking(move || log.chats(&BTreeSet::new())).await?;
+        for (chat, _) in &chats {
+            if matches!(self.0.network.right(*chat), Right::NotOwned { .. }) {
+                self.task(*chat);
+            }
+        }
+
+        self.0.network.record_folder_kinds(&chats).await
+    }
+
+    /// Stops every agent, and only then leaves the network.
+    pub async fn leave_network(&self) -> Result<Reply, CommandError> {
+        let chats = self.clone();
+        let left = tokio::spawn(async move {
+            let leaving = chats.network().begin_to_leave().await?;
+            let log = chats.log();
+            let known = blocking(move || log.chats(&BTreeSet::new())).await;
+            let known = known.map_err(refused)?;
+            let may_have_agent = known
+                .iter()
+                .filter(|(chat, state)| state.has_agent() || chats.lock().contains_key(chat));
+            let ended = may_have_agent.map(|(chat, _)| async {
+                let ended = chats.request(*chat, Change::EndAgent).await;
+                chats.finish(ended).await
+            });
+            for ended in join_all(ended).await {
+                ended?;
+            }
+
+            let known = known.into_iter().map(|(chat, _)| chat).collect();
+            leaving.leave(known).await.map_err(|error| {
+                refusal(
+                    ErrorReason::Internal,
+                    format!("This machine has not left its network completely: {error:#}"),
+                )
+            })
+        });
+        left.await
+            .unwrap_or_else(|error| Err(refusal(ErrorReason::Internal, error.to_string())))?;
+        Ok(Reply::Done)
+    }
+
+    /// Adds what the owner of a chat sent to this machine's copy.
+    async fn receive(&self, from: &MachineId, copy: LogCopy) -> Result<Held, CommandError> {
+        let LogCopy { chat, term, batch } = copy;
+        let lock = self.copy_lock(chat, CopyOf::Log);
+        let _growing = lock.lock().await;
+        let _gaining = self.network().gain_chat().await;
+        let term = self.0.network.may_receive(chat, from, term)?;
+        self.take_back(chat).await?;
+        let log = self.0.log.clone();
+        let held = blocking(move || match batch {
+            Some(batch) => log.receive(chat, term, &batch),
+            None => log.held(chat),
+        });
+        let held = held.await.map_err(refused)?;
+        self.0.changes.publish(chat);
+        Ok(held)
+    }
+
+    /// Lets a chat of a network that this machine left be used again.
+    pub async fn take_back(&self, chat: ChatId) -> Result<(), CommandError> {
+        let taken_back = self.network().take_back(chat).await;
+        taken_back.map_err(|error| refusal(ErrorReason::Internal, format!("{error:#}")))
+    }
+
+    async fn receive_session(
+        &self,
+        from: &MachineId,
+        copy: SessionFilesCopy,
+    ) -> Result<HeldSession, CommandError> {
+        let SessionFilesCopy { chat, term, batch } = copy;
+        let lock = self.copy_lock(chat, CopyOf::Log);
+        let _growing = lock.lock().await;
+        let term = self.0.network.may_receive(chat, from, term)?;
+        let log = self.0.log.clone();
+        let held = blocking(move || match batch {
+            Some(batch) => log.receive_session(chat, term, &batch),
+            None => log.held_session(chat),
+        });
+        held.await.map_err(refused)
+    }
+
+    /// Replaces this machine's copy of a chat's folder with a newer one, and
+    /// returns which one it has then.
+    async fn receive_folder(
+        &self,
+        from: &MachineId,
+        folder: FolderCopy,
+        stream: &mut FolderStream,
+    ) -> Result<Option<String>, CommandError> {
+        let FolderCopy { chat, term, copy } = folder;
+        let lock = self.copy_lock(chat, CopyOf::Folder);
+        let _growing = lock.lock().await;
+        self.0.network.may_receive(chat, from, term)?;
+        let copies = self.0.setup.copies(chat);
+        if let Some(copy) = copy {
+            stream.receive(copies.clone(), copy).await?;
+        }
+
+        let newest = blocking(move || copies.newest_whole()).await;
+        newest.map_err(|error| refusal(ErrorReason::Internal, error.to_string()))
+    }
+
+    async fn send_folder(
+        &self,
+        chat: ChatId,
+        held: Option<String>,
+        to: FolderStream,
+    ) -> Result<(), String> {
+        let log = self.log();
+        let state = blocking(move || log.state(chat)).await;
+        let state = state.map_err(|error| error.to_string())?;
+        let sender = CopySender::new(self.network(), self.setup(), chat, &state).await?;
+        let sent = to.send(&sender, held).await;
+        sent.map_err(|error| format!("{error:#}"))
+    }
+
+    pub fn copy_lock(&self, chat: ChatId, of: CopyOf) -> CopyLock {
+        let mut locks = self.0.copies.lock().unwrap_or_else(PoisonError::into_inner);
+        locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        locks.entry((chat, of)).or_default().clone()
+    }
+
+    async fn forget(&self, chat: ChatId) {
+        let locks = [CopyOf::Log, CopyOf::Folder].map(|of| self.copy_lock(chat, of));
+        let _going = (locks[0].lock().await, locks[1].lock().await);
+        let forgetting = async {
+            let forgotten = self.request(chat, Change::Forget).await;
+            self.finish(forgotten).await?;
+            let copies = self.setup().copies(chat);
+            let deleted = blocking(move || copies.delete()).await;
+            deleted.map_err(|error| refusal(ErrorReason::Internal, error.to_string()))?;
+            let confirmed = ChatChange::ConfirmDeleted;
+            self.network().change_chat(chat, confirmed).await
+        };
+        if let Err(error) = forgetting.await {
+            eprintln!(
+                "The copy of chat {chat} is not deleted yet: {}",
+                error.message
+            );
+        }
+    }
+
+    pub async fn follow(
+        &self,
+        chat: ChatId,
+        from: FollowFrom,
+        to_client: mpsc::Sender<FromServer>,
+    ) -> Result<(Reply, Following), CommandError> {
+        let log = self.log();
+        let state = blocking(move || log.state(chat)).await.map_err(refused)?;
+        self.network().may_open_here(chat, state.group)?;
+        let network = self.network().clone();
+        Following::begin(self.0.log.clone(), network, chat, from, to_client)
+            .await
+            .map_err(refused)
+    }
+
+    pub async fn follow_list(
+        &self,
+        tags: BTreeSet<Tag>,
+        to_client: mpsc::Sender<FromServer>,
+    ) -> Result<(Reply, FollowingList), CommandError> {
+        let (log, network) = (self.0.log.clone(), self.network().clone());
+        FollowingList::begin(log, network, tags, &self.0.changes, to_client)
+            .await
+            .map_err(refused)
+    }
+
+    pub async fn harnesses(&self) -> Reply {
+        Reply::Harnesses(self.inspect(&Harness::ALL).await)
+    }
+
+    /// Starts each agent program for a moment, so it can take a while. Only one
+    /// call at a time does so.
+    pub async fn inspect(&self, harnesses: &[Harness]) -> Vec<HarnessSummary> {
+        let _turn = self.0.inspecting.lock().await;
+        let subscriptions = self.network().subscriptions();
+        let inspections = harnesses.iter().map(|harness| {
+            let accounts = subscriptions.get(&HarnessId::new(harness.id()));
+            self.inspect_logins(*harness, accounts.map_or(&[], Vec::as_slice))
+        });
+        let found = join_all(inspections).await.concat();
+        let obstacle = self.0.setup.sandbox.obstacle().await;
+        self.network().routing().found(&found, obstacle).await;
+        found
+    }
+
+    /// Asks one agent about its own login and about the login folders of each
+    /// account, which are made if they are missing so that a person can sign in
+    /// there. An installed one also gets an entry for chats with a policy but no
+    /// account, which says what is missing if there can be no such chat.
+    async fn inspect_logins(
+        &self,
+        harness: Harness,
+        accounts: &[AccountId],
+    ) -> Vec<HarnessSummary> {
+        let setup = &self.0.setup;
+        let folder = setup.data_folder.to_string_lossy().into_owned();
+        let own_login = inspect(&login_spec(harness, None, folder)).await;
+        let unusable = |state: HarnessState| HarnessSummary {
+            state,
+            models: Vec::new(),
+            ..own_login.clone()
+        };
+        if matches!(own_login.state, HarnessState::NotInstalled { .. }) {
+            return vec![own_login];
+        }
+
+        let id = HarnessId::new(harness.id());
+        let without_policy = accounts.iter().map(|account| (Some(*account), false));
+        let owners = [None].into_iter().chain(accounts.iter().copied().map(Some));
+        let with_policy = owners.map(|account| (account, true));
+        let obstacle = setup.sandbox.obstacle().await;
+        let logins = without_policy.chain(with_policy).map(async |login| {
+            let (account, sandboxed) = login;
+            let login = Login {
+                machine: None,
+                harness: id.clone(),
+                account,
+                sandboxed,
+            };
+            let found = match obstacle {
+                Some(obstacle) if sandboxed => Err(obstacle.to_owned()),
+                _ => {
+                    let found = self.inspect_login(harness, &login).await;
+                    found.map_err(|error| format!("The login folder could not be used: {error:#}"))
+                }
+            };
+            let found = found.unwrap_or_else(|help| unusable(HarnessState::NotInstalled { help }));
+            HarnessSummary {
+                account,
+                sandboxed,
+                ..found
+            }
+        });
+        let mut found = join_all(logins).await;
+        found.insert(0, own_login);
+        found
+    }
+
+    async fn inspect_login(
+        &self,
+        harness: Harness,
+        login: &Login,
+    ) -> anyhow::Result<HarnessSummary> {
+        let prepared = self.prepared_login_spec(harness, login, IfNotMoved::TryAgain);
+        let (spec, _place) = prepared.await?;
+        let _turn = match &spec.login {
+            Some(folder) => Some(turn(folder).await?),
+            None => None,
+        };
+        let mut found = inspect(&spec).await;
+        if let HarnessState::SignedOut { command } = &mut found.state
+            && login.sandboxed
+            && let Some(folder) = &spec.login
+        {
+            let long = mem::take(command);
+            *command = self.setup().sandbox.sign_in_command(folder, long).await?;
+        }
+
+        Ok(found)
+    }
+
+    /// What looks after this login, whose folder is made if it is missing. It stays there
+    /// as long as its place exists.
+    pub async fn prepared_login_spec(
+        &self,
+        harness: Harness,
+        login: &Login,
+        if_not_moved: IfNotMoved,
+    ) -> anyhow::Result<(Spec, Option<LoginPlace>)> {
+        let setup = &self.0.setup;
+        let place = if login.sandboxed {
+            let (log, me) = (self.log(), self.network().machine());
+            let placed = place_login(setup, log, me, harness, login.account, if_not_moved);
+            Some(placed.await?)
+        } else {
+            None
+        };
+        let login_folder = match &place {
+            Some(place) => Some(place.folder.clone()),
+            None => login.account.map(|account| setup.login_folder(account)),
+        };
+        if let Some(folder) = login_folder.clone() {
+            blocking(move || make_private(&folder)).await?;
+        }
+
+        let folder = setup.data_folder.to_string_lossy().into_owned();
+        let mut spec = login_spec(harness, login_folder.clone(), folder);
+        spec.only_free_models = login.account.is_some_and(|it| self.network().is_free(it));
+        if let Some(folder) = login_folder.filter(|_| login.sandboxed) {
+            setup.sandbox.prepare_login(&folder, &mut spec).await?;
+        }
+
+        Ok((spec, place))
+    }
+
+    /// `app` is set if an app's server starts the chat.
+    pub async fn start(&self, start: StartChat, app: Option<AppId>) -> Result<Reply, CommandError> {
+        if let Some(agent) = &start.agent
+            && Harness::from_id(&agent.harness).is_none()
+        {
+            return Err(refusal(
+                ErrorReason::InvalidRequest,
+                format!("Mycelium Runtime has no agent called {}", agent.harness),
+            ));
+        }
+
+        let inputs = match (app, start.inputs.clone()) {
+            (_, inputs) if inputs == AgentInputs::default() => None,
+            (Some(app), inputs) => Some(InputsGiven { app, inputs }),
+            (None, _) => {
+                return Err(refusal(
+                    ErrorReason::NotAllowed,
+                    "Only the server of an app can give a chat instructions and an environment",
+                ));
+            }
+        };
+        let _gaining = self.network().gain_chat().await;
+        let is_known = self.may_start(&start).await?;
+        let folder = match start.folder {
+            ChatFolder::Chosen(folder) => {
+                let named = folder.clone();
+                match blocking(move || fs::canonicalize(named)).await {
+                    Ok(found) => ChatFolder::Chosen(path_text(&found)?),
+                    Err(_) if is_known => ChatFolder::Chosen(folder),
+                    Err(error) => {
+                        let detail = format!("The chat's folder could not be opened: {error}");
+                        return Err(refusal(ErrorReason::Unavailable, detail));
+                    }
+                }
+            }
+            ChatFolder::Throwaway => ChatFolder::Throwaway,
+        };
+        if !is_known {
+            self.record_new(start.chat, start.group, &folder, start.place.clone())
+                .await?;
+        }
+
+        let created = ChatCreated {
+            group: start.group,
+            folder,
+            tags: start.tags,
+            route: start.route,
+            agent: start.agent,
+            limits: start.limits,
+        };
+        let mut chosen: Vec<Event> = Vec::new();
+        if start.place != PlaceChoice::default() {
+            let place = start.place;
+            chosen.push(PlaceChanged { place }.into());
+        }
+
+        chosen.extend(inputs.map(Event::from));
+        let (log, chat) = (self.0.log.clone(), start.chat);
+        let made = blocking(move || {
+            log.create_chat(chat, Term::FIRST, now(), &created)?;
+            if log.state(chat)?.newest.position == Position::FIRST && !chosen.is_empty() {
+                log.append(chat, Term::FIRST, now(), &chosen, None)?;
+            }
+
+            Ok(())
+        });
+        made.await.map_err(refused)?;
+        self.0.changes.publish(chat);
+        Ok(Reply::Done)
+    }
+
+    /// Saves a chat of Mycelium under the ID and in the group it had there.
+    pub async fn import(
+        &self,
+        conversation: RawJson,
+        events: Vec<RawJson>,
+        images: BTreeMap<String, String>,
+    ) -> Result<Reply, CommandError> {
+        let read = blocking(move || read_import(&conversation, &events, images));
+        let ImportedChat {
+            chat,
+            group,
+            entries,
+            left_out,
+        } = read.await?;
+        let lock = self.copy_lock(chat, CopyOf::Log);
+        let _growing = lock.lock().await;
+        let _gaining = self.network().gain_chat().await;
+        self.network().may_host_here(group)?;
+        let log = self.log();
+        let existing = blocking(move || match log.state(chat) {
+            Err(runtime_log::Error::ChatNotFound(_)) => Ok(None),
+            Err(error) => Err(error),
+            Ok(_) => read_entries(&log, chat, FollowFrom::Start).map(Some),
+        });
+        if let Some(existing) = existing.await.map_err(refused)? {
+            return if existing.starts_with(&entries) {
+                Ok(Reply::Imported { chat, left_out })
+            } else {
+                Err(refusal(
+                    ErrorReason::Conflict,
+                    "This chat is here already, and is not the same as the one to import. Nothing was changed",
+                ))
+            };
+        }
+
+        let first = entries.first().map(Entry::read);
+        let folder = match first {
+            Some(Ok(Some(Event::ChatCreated(created)))) => created.folder,
+            _ => ChatFolder::Throwaway,
+        };
+        self.record_new(chat, group, &folder, PlaceChoice::default())
+            .await?;
+        let run = Run {
+            term: Term::FIRST,
+            after: None,
+            entries,
+        };
+        let batch = Batch {
+            term: Term::FIRST,
+            runs: vec![run],
+        };
+        let log = self.log();
+        let saved = blocking(move || log.receive(chat, Term::FIRST, &batch));
+        saved.await.map_err(refused)?;
+        self.0.changes.publish(chat);
+        self.task(chat);
+        Ok(Reply::Imported { chat, left_out })
+    }
+
+    /// Has the control plane name this machine as the owner of a chat that its log does
+    /// not have yet.
+    async fn record_new(
+        &self,
+        chat: ChatId,
+        group: Option<GroupId>,
+        folder: &ChatFolder,
+        place: PlaceChoice,
+    ) -> Result<(), CommandError> {
+        let network = self.network();
+        if network.machine().is_none() {
+            return Ok(());
+        }
+
+        let change = ChatChange::create(group, folder, place);
+        if network.change_chat(chat, change).await? == ChatChanged::IsDeleted {
+            return Err(refusal(
+                ErrorReason::Conflict,
+                "A deleted chat had this ID. Start the chat with a new one",
+            ));
+        }
+
+        match network.right(chat) {
+            Right::Owned {
+                term: Term::FIRST, ..
+            } => Ok(()),
+            _ => Err(refusal(
+                ErrorReason::Conflict,
+                "Another machine has a chat with this ID. Start the chat with a new one",
+            )),
+        }
+    }
+
+    /// Whether the chat exists already. A new one is refused if it could not run
+    /// here.
+    async fn may_start(&self, start: &StartChat) -> Result<bool, CommandError> {
+        let (log, chat) = (self.0.log.clone(), start.chat);
+        let folder = start.folder.clone();
+        let (is_known, has_folder) = blocking(move || {
+            let has_folder = match &folder {
+                ChatFolder::Chosen(folder) => {
+                    let folder = Path::new(folder);
+                    folder.is_absolute() && folder.is_dir()
+                }
+                ChatFolder::Throwaway => true,
+            };
+            (log.state(chat).is_ok(), has_folder)
+        })
+        .await;
+        if is_known {
+            return Ok(true);
+        }
+
+        if let ChatFolder::Chosen(folder) = &start.folder
+            && !has_folder
+        {
+            return Err(refusal(
+                ErrorReason::InvalidRequest,
+                format!("{folder} is not a folder on this machine. Choose one that exists"),
+            ));
+        }
+
+        self.0
+            .network
+            .may_run(start.group, start.route, start.agent.as_ref())?;
+        self.0.network.may_place(start.group, &start.place)?;
+        let policy = start.place.policy;
+        self.0
+            .network
+            .may_choose(start.group, &start.folder, policy, &start.limits)?;
+        Ok(false)
+    }
+
+    pub async fn list(&self, tags: BTreeSet<Tag>) -> Result<Reply, CommandError> {
+        let (log, network) = (self.0.log.clone(), self.network());
+        let chats = list(log, network, tags).await.map_err(refused)?;
+        Ok(Reply::Chats(chats))
+    }
+
+    /// In a network the control plane decides, for the person at this machine. The chat's
+    /// machine hears of it from there.
+    pub async fn set_place(&self, chat: ChatId, place: PlaceChoice) -> Result<Reply, CommandError> {
+        let network = self.network();
+        if network.machine().is_none() || network.right(chat) == Right::Left {
+            let requested = self.request(chat, Change::SetPlace(place)).await;
+            return self.finish(requested).await;
+        }
+
+        let changed = network.change_chat(chat, ChatChange::SetPlace { place });
+        if changed.await? == ChatChanged::IsDeleted {
+            return Err(refused(runtime_log::Error::ChatNotFound(chat)));
+        }
+
+        self.0.changes.publish(chat);
+        Ok(Reply::Done)
+    }
+
+    /// What an app runs for a program in the chat's folder, under the chat's policy as it
+    /// is now. Without a command it is the person's shell.
+    pub async fn prepare_terminal(
+        &self,
+        chat: ChatId,
+        command: Option<Vec<String>>,
+    ) -> Result<Reply, CommandError> {
+        if command.as_ref().is_some_and(Vec::is_empty) {
+            return Err(refusal(
+                ErrorReason::InvalidRequest,
+                "The command needs a program",
+            ));
+        }
+
+        let (mut state, mut policy) = self.may_run_for_app(chat).await?;
+        if policy.is_some() {
+            let hearing = self.request(chat, Change::HearCommands).await;
+            self.finish(hearing).await?;
+            (state, policy) = self.may_run_for_app(chat).await?;
+        }
+
+        let setup = self.setup();
+        if let Some(policy) = &policy
+            && let Some(problem) = setup.unusable_policy(chat, &state.folder, policy).await
+        {
+            return Err(refusal(ErrorReason::Unavailable, problem));
+        }
+
+        let folder = setup.folder(chat, &state.folder);
+        let (looked_at, is_own) = (folder.clone(), state.folder == ChatFolder::Throwaway);
+        let is_there = blocking(move || {
+            if is_own {
+                fs::create_dir_all(&looked_at)?;
+            }
+
+            Ok::<_, io::Error>(looked_at.is_dir())
+        });
+        let is_there = is_there.await.map_err(|error| {
+            let problem = format!("The chat's folder could not be made: {error}");
+            refusal(ErrorReason::Internal, problem)
+        })?;
+        if !is_there {
+            return Err(refusal(
+                ErrorReason::Unavailable,
+                format!("The folder {} no longer exists", folder.display()),
+            ));
+        }
+
+        let variables = env::vars_os().filter_map(|(name, value)| {
+            Some((name.into_string().ok()?, value.into_string().ok()?))
+        });
+        let mut environment: BTreeMap<_, _> = variables.collect();
+        environment.insert("TERM".to_owned(), "xterm-256color".to_owned());
+        let shell = environment.get("SHELL").filter(|it| it.starts_with('/'));
+        let shell = shell.map_or("/bin/sh", String::as_str).to_owned();
+        let mut whole = Vec::new();
+        if let Some(policy) = &policy {
+            let sandbox = &setup.sandbox;
+            let wrapper =
+                sandbox.prepare_for_app(chat, folder.clone(), policy, PathBuf::from(&shell));
+            let wrapper = wrapper.await.map_err(|error| {
+                let problem = format!("The sandbox could not be prepared: {error:#}");
+                refusal(ErrorReason::Internal, problem)
+            })?;
+            for part in wrapper {
+                let part = PathBuf::from(part);
+                whole.push(path_text(&part)?);
+            }
+        }
+
+        whole.extend(command.unwrap_or_else(|| vec![shell]));
+        Ok(Reply::App(app::Reply::Terminal(Terminal {
+            program: whole.remove(0),
+            arguments: whole,
+            environment,
+            folder: path_text(&folder)?,
+        })))
+    }
+
+    /// The chat and its policy, if this machine may run something for it now.
+    async fn may_run_for_app(
+        &self,
+        chat: ChatId,
+    ) -> Result<(ChatState, Option<ChatPolicy>), CommandError> {
+        let log = self.log();
+        let state = blocking(move || log.state(chat)).await.map_err(refused)?;
+        self.network().may_open_here(chat, state.group)?;
+        match self.network().right(chat) {
+            Right::Free
+            | Right::Owned {
+                may_start: true, ..
+            } => {}
+            Right::Owned { .. } => {
+                return Err(refusal(
+                    ErrorReason::Unavailable,
+                    "This machine has to reach the control plane before it starts anything for this chat",
+                ));
+            }
+            Right::Left | Right::NotOwned { .. } => {
+                return Err(refusal(
+                    ErrorReason::ChatNotFound,
+                    "This chat is not on this machine",
+                ));
+            }
+        }
+
+        let only = self.network().chosen_place(chat, &state)?.machine;
+        if only.is_some() && only != self.network().machine() {
+            return Err(refusal(
+                ErrorReason::Unavailable,
+                "Another machine was chosen for this chat",
+            ));
+        }
+
+        let policy = self.network().policy(chat, &state)?;
+        Ok((state, policy))
+    }
+
+    /// Whether a sandboxed command on `machine` would find this login.
+    pub async fn check_login(
+        &self,
+        machine: MachineId,
+        login: settings::Login,
+    ) -> Result<(), CommandError> {
+        let network = self.network();
+        if network.machine().is_some_and(|me| me != machine) {
+            return network.check_login_there(&machine, &login).await;
+        }
+
+        self.check_login_here(&login).await
+    }
+
+    async fn check_login_here(&self, login: &settings::Login) -> Result<(), CommandError> {
+        match self.setup().sandbox.help_with_login(login).await {
+            Ok(None) => Ok(()),
+            Ok(Some(help)) => Err(refusal(ErrorReason::Unavailable, help)),
+            Err(error) => Err(refusal(ErrorReason::Internal, error.to_string())),
+        }
+    }
+
+    /// Gives the chat's task a change to make, after those it was given before.
+    pub async fn request(&self, chat: ChatId, change: Change) -> RequestedChange {
+        self.request_for(chat, change, None).await
+    }
+
+    async fn request_for(
+        &self,
+        chat: ChatId,
+        change: Change,
+        from: Option<MachineId>,
+    ) -> RequestedChange {
+        let is_deletion = change.is_deletion();
+        let (answer, answered) = oneshot::channel();
+        let request = Request {
+            change,
+            from,
+            answer,
+        };
+        let _ = self.task(chat).send(request).await;
+        RequestedChange {
+            chat,
+            is_deletion,
+            answered,
+        }
+    }
+
+    /// Makes a change to a chat of this machine that `from` passed on.
+    async fn change_for(
+        &self,
+        from: MachineId,
+        chat: ChatId,
+        change: Change,
+    ) -> Result<(), CommandError> {
+        let log = self.log();
+        let state = blocking(move || log.state(chat)).await.map_err(refused)?;
+        self.network().may_open(state.group, &from)?;
+        if !change.needs_right() {
+            return Err(refusal(
+                ErrorReason::NotAllowed,
+                "Another machine cannot ask for this",
+            ));
+        }
+
+        let requested = self.request_for(chat, change, Some(from)).await;
+        self.finish(requested).await.map(drop)
+    }
+
+    /// Waits until a change is on disk.
+    pub async fn finish(&self, requested: RequestedChange) -> Result<Reply, CommandError> {
+        let RequestedChange {
+            chat,
+            is_deletion,
+            answered,
+        } = requested;
+        let result = self.result(chat, answered).await;
+        if !is_deletion {
+            return result;
+        }
+
+        if matches!(&result, Err(error) if error.reason == ErrorReason::ChatNotFound)
+            && self.0.network.machine().is_some()
+        {
+            let deleted = self.0.network.change_chat(chat, ChatChange::Delete).await;
+            if let Err(error) = deleted
+                && error.reason != ErrorReason::ChatNotFound
+            {
+                return Err(error);
+            }
+        }
+
+        match result {
+            Err(error) if error.reason != ErrorReason::ChatNotFound => Err(error),
+            _ => {
+                let mut tasks = self.lock();
+                if tasks.get(&chat).is_some_and(mpsc::Sender::is_closed) {
+                    tasks.remove(&chat);
+                }
+
+                Ok(Reply::Done)
+            }
+        }
+    }
+
+    async fn result(
+        &self,
+        chat: ChatId,
+        answered: oneshot::Receiver<Result<(), CommandError>>,
+    ) -> Result<Reply, CommandError> {
+        if let Ok(result) = answered.await {
+            return result.map(|()| Reply::Done);
+        }
+
+        let log = self.0.log.clone();
+        match blocking(move || log.state(chat)).await {
+            Err(error) => Err(refused(error)),
+            Ok(_) => Err(refusal(
+                ErrorReason::Internal,
+                "The chat stopped unexpectedly. Try again",
+            )),
+        }
+    }
+
+    fn task(&self, chat: ChatId) -> mpsc::Sender<Request> {
+        let mut tasks = self.lock();
+        if let Some(task) = tasks.get(&chat)
+            && !task.is_closed()
+        {
+            return task.clone();
+        }
+
+        let (requests, received) = mpsc::channel(REQUESTS_WAITING_FOR_CHAT);
+        tokio::spawn(chat::run(
+            chat,
+            self.0.log.clone(),
+            self.0.setup.clone(),
+            self.0.network.clone(),
+            self.0.changes.clone(),
+            received,
+        ));
+        tasks.insert(chat, requests.clone());
+        requests
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<ChatId, mpsc::Sender<Request>>> {
+        self.0.tasks.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+fn read_import(
+    conversation: &RawJson,
+    events: &[RawJson],
+    images: BTreeMap<String, String>,
+) -> Result<ImportedChat, CommandError> {
+    let invalid = |problem: String| {
+        let detail = format!("This chat cannot be imported: {problem}");
+        refusal(ErrorReason::InvalidRequest, detail)
+    };
+    let conversation: Conversation = conversation
+        .read()
+        .map_err(|error| invalid(error.to_string()))?;
+    let events: Vec<runtime_import::Event> = events
+        .iter()
+        .map(RawJson::read)
+        .collect::<Result<_, _>>()
+        .map_err(|error| invalid(error.to_string()))?;
+    let images: BTreeMap<String, Vec<u8>> = images
+        .into_iter()
+        .map(|(digest, image)| Ok((digest, STANDARD.decode(image)?)))
+        .collect::<Result<_, base64::DecodeError>>()
+        .map_err(|error| invalid(format!("an image is not base64: {error}")))?;
+    let read = runtime_import::read(&conversation, &events, &images, BTreeSet::new());
+    read.map_err(|error| invalid(error.to_string()))
+}
+
+/// Brings the chats into the network once this machine is in one, and deletes
+/// the copies of those that were deleted on another machine.
+async fn follow_network(chats: Weak<Shared>, network: Network) {
+    let mut rights = network.follow_rights();
+    let mut has_joined = false;
+    while let Some(chats) = chats.upgrade().map(Chats) {
+        if !has_joined && network.machine().is_some() {
+            match chats.join().await {
+                Ok(()) => has_joined = true,
+                Err(error) => eprintln!("The chats are not in the network yet: {error:#}"),
+            }
+        }
+
+        has_joined &= network.machine().is_some();
+
+        for chat in network.deleted_chats().await {
+            chats.forget(chat).await;
+        }
+
+        drop(chats);
+        if rights.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Takes over each chat that this machine was given in a later term than its
+/// log knows. One that fails is tried again when the rights are renewed.
+async fn follow_owned_chats(chats: Weak<Shared>, network: Network) {
+    let mut rights = network.follow_rights();
+    let arrived: Arc<Mutex<HashMap<ChatId, Term>>> = Arc::default();
+    let mut arriving: HashMap<ChatId, JoinHandle<()>> = HashMap::new();
+    loop {
+        rights.borrow_and_update();
+        arriving.retain(|_, arrival| !arrival.is_finished());
+        for (chat, term) in network.owned() {
+            let has_arrived = {
+                let arrived = arrived.lock().unwrap_or_else(PoisonError::into_inner);
+                arrived.get(&chat).is_some_and(|arrived| *arrived >= term)
+            };
+            if term == Term::FIRST || has_arrived || arriving.contains_key(&chat) {
+                continue;
+            }
+
+            let Some(chats) = chats.upgrade().map(Chats) else {
+                return;
+            };
+            let arrived = arrived.clone();
+            let arrival = tokio::spawn(async move {
+                let log = chats.log();
+                let state = blocking(move || log.state(chat)).await;
+                let is_here = state.is_ok_and(|state| state.newest.term >= term);
+                if !is_here && let Err(error) = chats.arrive(chat, term).await {
+                    eprintln!("Chat {chat} has not arrived yet: {}", error.message);
+                    return;
+                }
+
+                let mut arrived = arrived.lock().unwrap_or_else(PoisonError::into_inner);
+                arrived.insert(chat, term);
+            });
+            arriving.insert(chat, arrival);
+        }
+
+        if rights.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Looks again and again for the agents that routes name, because a person may
+/// install one, or sign in or out, at any time.
+async fn keep_inspecting(chats: Weak<Shared>, network: Network) {
+    let mut settings = network.follow_settings();
+    loop {
+        let in_use = network.harnesses_in_use();
+        if !in_use.is_empty() {
+            let Some(chats) = chats.upgrade().map(Chats) else {
+                return;
+            };
+            chats.inspect(&in_use).await;
+        }
+
+        let has_new_agent = async {
+            while !network.has_new_agents() {
+                if settings.changed().await.is_err() {
+                    return;
+                }
+            }
+        };
+        let _ = timeout(INSPECT_EVERY, has_new_agent).await;
+    }
+}
+
+async fn keep_reading_keys(chats: Weak<Shared>, network: Network) {
+    let mut due = interval(LOOK_AT_KEYS_EVERY);
+    let mut read: HashMap<AccountId, (Provider, Instant)> = HashMap::new();
+    loop {
+        due.tick().await;
+        let Some(chats) = chats.upgrade().map(Chats) else {
+            return;
+        };
+        for (account, provider) in network.saved_providers() {
+            let last = read.get(&account).filter(|(key, _)| *key == provider);
+            if last.is_some_and(|(_, at)| !chats.used_keys().is_reading_due(account, *at)) {
+                continue;
+            }
+
+            let asked_at = Instant::now();
+            chats.read_key(account, provider.clone()).await;
+            read.insert(account, (provider, asked_at));
+        }
+    }
+}
+
+async fn move_stranded_chats(chats: Weak<Shared>) {
+    let mut due = interval(LOOK_FOR_STRANDED_CHATS_EVERY);
+    let mut waiting = BTreeSet::new();
+    loop {
+        due.tick().await;
+        let Some(chats) = chats.upgrade().map(Chats) else {
+            return;
+        };
+        chats.move_stranded_chats(&mut waiting).await;
+    }
+}
+
+/// Backs up whenever it is time, or a person asks.
+async fn keep_backing_up(chats: Weak<Shared>) {
+    let mut attempts = Attempts::default();
+    loop {
+        let Some(chats) = chats.upgrade().map(Chats) else {
+            return;
+        };
+        let wait = chats.back_up_if_due(&mut attempts).await;
+        let woken = chats.backups().woken.clone();
+        drop(chats);
+        if timeout(wait, woken.notified()).await.is_ok() {
+            attempts = Attempts::default();
+        }
+    }
+}
+
+/// Copies of different chats do not wait for each other.
+async fn receive_copies(chats: Weak<Shared>, mut arriving: mpsc::Receiver<CopyArriving>) {
+    while let Some(arrived) = arriving.recv().await {
+        let Some(chats) = chats.upgrade().map(Chats) else {
+            return;
+        };
+        tokio::spawn(async move {
+            let CopyArriving { from, copy } = arrived;
+            match copy {
+                Arriving::Log(copy, reply) => {
+                    reply.answer(chats.receive(&from, copy).await).await;
+                }
+                Arriving::Session(copy, reply) => {
+                    reply.answer(chats.receive_session(&from, copy).await).await;
+                }
+                Arriving::Folder(copy, mut stream) => {
+                    let held = chats.receive_folder(&from, copy, &mut stream).await;
+                    stream.answer(held).await;
+                }
+                Arriving::Change(chat, change, reply) => {
+                    reply
+                        .answer(chats.change_for(from, chat, change).await)
+                        .await;
+                }
+                Arriving::ModelRequest(request, stream) => {
+                    let served = chats.serve_model_request(from, request, stream).await;
+                    if let Err(error) = served {
+                        eprintln!("A model request was cut off: {error:#}");
+                    }
+                }
+                Arriving::Backup(question, reply) => {
+                    chats.answer_about_backup(from, question, reply).await;
+                }
+                Arriving::SignIn(login, stream) => {
+                    if let Err(error) = chats.serve_sign_in(&from, login, stream).await {
+                        eprintln!("A sign-in for another machine was cut off: {error:#}");
+                    }
+                }
+                Arriving::CheckLogin(login, reply) => {
+                    let checked = match chats.network().may_sign_in_here(&from) {
+                        Ok(()) => chats.check_login_here(&login).await,
+                        Err(error) => Err(error),
+                    };
+                    reply.answer(checked).await;
+                }
+                Arriving::SignOut(login, reply) => {
+                    reply.answer(chats.sign_out_for(&from, login).await).await;
+                }
+                Arriving::ReadModels(account, reply) => {
+                    reply
+                        .answer(chats.read_models_for(&from, account).await)
+                        .await;
+                }
+                Arriving::Holding(chat, reply) => {
+                    let holding = match chats.network().may_ask_for_holding(chat, &from) {
+                        Ok(()) => chats.holding(chat).await,
+                        Err(error) => Err(error),
+                    };
+                    reply.answer(holding).await;
+                }
+                Arriving::FetchLog(Fetch { chat, term, held }, reply) => {
+                    let missing = match chats.network().may_fetch(chat, &from, term) {
+                        Ok(()) => {
+                            let log = chats.log();
+                            let missing = blocking(move || log.missing(chat, term, &held));
+                            missing.await.map_err(refused)
+                        }
+                        Err(error) => Err(error),
+                    };
+                    reply.answer(missing).await;
+                }
+                Arriving::FetchSession(Fetch { chat, term, held }, reply) => {
+                    let missing = match chats.network().may_fetch(chat, &from, term) {
+                        Ok(()) => {
+                            let log = chats.log();
+                            let missing = blocking(move || log.missing_session(chat, term, &held));
+                            missing.await.map_err(refused)
+                        }
+                        Err(error) => Err(error),
+                    };
+                    reply.answer(missing).await;
+                }
+                Arriving::FetchFolder(Fetch { chat, term, held }, stream) => {
+                    if let Err(error) = chats.network().may_fetch(chat, &from, term) {
+                        return stream.answer(Err(error)).await;
+                    }
+
+                    if let Err(problem) = chats.send_folder(chat, held, stream).await {
+                        eprintln!("The folder of chat {chat} was not sent: {problem}");
+                    }
+                }
+            }
+        });
+    }
+}
+
+/// For a program that only looks after a login or its sessions.
+pub(crate) fn login_spec(harness: Harness, login: Option<PathBuf>, folder: String) -> Spec {
+    Spec {
+        harness,
+        program: None,
+        wrapper: Vec::new(),
+        port: None,
+        login,
+        hidden_login: None,
+        only_free_models: false,
+        provider: None,
+        web_search: true,
+        model: None,
+        effort: None,
+        options: Vec::new(),
+        shared_settings: MainSettings::default(),
+        settings: HarnessSettings::default(),
+        instructions: None,
+        environment: BTreeMap::new(),
+        folder,
+        start: Start::New,
+        moved: None,
+        mcp_servers: Vec::new(),
+    }
+}

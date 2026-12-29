@@ -1,0 +1,3102 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    error::Error,
+    fs,
+    future::{pending, ready},
+    io,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex as StdMutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use anyhow::{Context, Result, anyhow, ensure};
+use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
+use runtime_access::{ChatPolicy, Move, OwnedChat, Rules, StoredSettings};
+use runtime_ledger::{
+    Facts, Ledger, LedgerError, LedgerKey, NewChat, Outgoing, Refusal,
+    renewal::{self, Asked, RENEW_EVERY, Renewal, RenewalRequest},
+    voter,
+};
+use runtime_log::{Batch, ChatState, Held, HeldSession, SessionBatch};
+use runtime_mesh::{
+    Incoming, Invitation, JoinCode, JoinError, Joining, MAX_MESSAGE, Mesh, Priority, RelayAddress,
+    SecretKey, Stream, public_relays,
+};
+use runtime_protocol::{
+    account::{Login, ModelList, OfferedModel},
+    command::{CommandError, ErrorReason, MachineSummary, RelayStatus, SecretChange},
+    id::{AccountId, AppId, ChatId, GroupId, MachineId, RouteId, Term, Timestamp},
+    log::{AgentChoice, ChatFolder},
+    mcp::McpSecrets,
+    raw::RawJson,
+    settings::{
+        self, Account, AccountKind, ApiFormat, Group, GroupPolicy, LimitChoices, Machine,
+        PlaceChoice, Relays, Role, Rule, SettingId,
+    },
+};
+use runtime_proxy::messages::{Provider, Question};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    sync::{
+        Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, Semaphore, mpsc, oneshot,
+        watch,
+    },
+    task::JoinSet,
+    time::{interval, sleep, timeout},
+};
+use tokio_util::io::SyncIoBridge;
+
+use crate::{
+    blocking::blocking,
+    chat::Change,
+    clock::now,
+    copies::Copies,
+    copying::{LogCopy, SessionFilesCopy},
+    copying_folders::{CopySender, FolderCopy},
+    files::write_private,
+    harness_settings::check_harness_settings,
+    left_chats::LeftChats,
+    models::nobody_can_read_them,
+    moves::{Fetch, Holding},
+    providers::ModelRequest,
+    refusal::refusal,
+    rights::{OutOfReach, Right, Rights},
+    routing::{Report, Routing, Told as ToldReport},
+};
+
+mod apps;
+mod backup;
+mod channels;
+mod instructions;
+mod stores;
+mod tools;
+
+pub use apps::AppInputs;
+use apps::{READ_IDENTITY, READ_INPUTS};
+pub use backup::{BackupQuestion, LedgerCopy, Plan, StartOver};
+use channels::{AppServers, CHANNEL};
+pub use channels::{ChannelArriving, ChannelEnd, FromOther, ToOther};
+use stores::{Followed, STORE, STORE_NEWS};
+pub use stores::{FollowingStore, Query};
+pub use tools::{FromChat, FromTools, OpenTools, ToChat, ToTools, ToolsStream};
+use tools::{LIST_MCP_SERVERS, LOCK_LOGIN, MCP, TOOLS, Tools};
+
+const WELCOME: &str = "welcome";
+const SETTINGS: &str = "settings";
+const CHANGE_SETTINGS: &str = "change_settings";
+const RENEW: &str = "renew";
+const CHANGE_CHAT: &str = "change_chat";
+const DELETED_CHATS: &str = "deleted_chats";
+const COPY_LOG: &str = "copy_log";
+const COPY_SESSION: &str = "copy_session";
+const COPY_FOLDER: &str = "copy_folder";
+const PASS_ON: &str = "pass_on";
+const OWNER: &str = "owner";
+const HOLDING: &str = "holding";
+const FETCH_LOG: &str = "fetch_log";
+const FETCH_SESSION: &str = "fetch_session";
+const FETCH_FOLDER: &str = "fetch_folder";
+const LOOK_FOR_CHATS: &str = "look_for_chats";
+const MODEL_REQUEST: &str = "model_request";
+/// The setting that holds the network's own relays.
+const RELAYS: &str = "relays";
+const SIGN_IN: &str = "sign_in";
+const SIGN_OUT: &str = "sign_out";
+const CHECK_LOGIN: &str = "check_login";
+const READ_MODELS: &str = "read_models";
+const KEEP_MODELS: &str = "keep_models";
+const SET_SECRET: &str = "set_secret";
+const REPORT: &str = "report";
+const BACKUP: &str = "backup";
+const LOOK_FOR_MEMBERS_EVERY: Duration = Duration::from_secs(1);
+const REPORT_EVERY: Duration = Duration::from_secs(10);
+const TAKE_REQUEST_WITHIN: Duration = Duration::from_secs(10);
+const REPORTS_APART: Duration = Duration::from_secs(1);
+/// An agent can take a minute and a half to say its first word.
+const READ_MODELS_WITHIN: Duration = Duration::from_secs(120);
+const SIGN_IN_BEGINS_WITHIN: Duration = Duration::from_secs(60);
+const ANSWER_REPORT_WITHIN: Duration = Duration::from_secs(5);
+const COPIES_WAITING: usize = 16;
+const ASK_AGAIN: Duration = Duration::from_secs(1);
+const ANSWER_SETTINGS_WITHIN: Duration = Duration::from_secs(60);
+const PASSED_ON_WITHIN: Duration = Duration::from_secs(60);
+const WELCOME_WITHIN: Duration = Duration::from_secs(60);
+
+pub type SettingChanges = Vec<(SettingId, Option<RawJson>)>;
+type Answer<T> = Result<T, CommandError>;
+
+/// This machine's part in a network of machines. It is in none until it creates
+/// or joins one, and until then it cannot be reached.
+#[derive(Clone)]
+pub struct Network(Arc<Shared>);
+
+struct Shared {
+    folder: PathBuf,
+    uses_public_relays: bool,
+    /// The `runtime_mcp` program.
+    mcp: PathBuf,
+    running: watch::Sender<Option<Running>>,
+    changing: Mutex<()>,
+    /// Told of each change to what this machine may run.
+    rights: watch::Sender<()>,
+    /// Told of each change to the settings, and when the network changes.
+    settings: watch::Sender<()>,
+    gone: watch::Sender<Gone>,
+    out_of_reach: OutOfReach,
+    /// Held while a chat is added to the ledger, so that many do not compete.
+    recording: Mutex<()>,
+    left: LeftChats,
+    is_leaving: AtomicBool,
+    /// Held to read while this machine gets a chat, so that none is missed when
+    /// it leaves.
+    gaining_chat: RwLock<()>,
+    copies: mpsc::Sender<CopyArriving>,
+    routing: Routing,
+    servers: AppServers,
+}
+
+/// When the connection to each machine that is not connected any more was lost.
+pub type Gone = BTreeMap<MachineId, Timestamp>;
+
+struct Running {
+    place: Arc<Place>,
+    _tasks: JoinSet<()>,
+}
+
+/// One machine's place in its network.
+struct Place {
+    mesh: Mesh,
+    saved: Saved,
+    file: PathBuf,
+    public_relays: Vec<RelayAddress>,
+    /// Only on a control plane node.
+    ledger: Option<Ledger>,
+    tools: Tools,
+    told: watch::Sender<Told>,
+    /// What this machine can still read of the stores of apps when it is cut off.
+    followed: StdMutex<BTreeMap<AppId, Arc<StdMutex<Followed>>>>,
+    settings: watch::Sender<()>,
+    gone: watch::Sender<Gone>,
+    /// Closed once this machine leaves, so that nothing saves the place again.
+    taking_in: Semaphore,
+    rights: Rights,
+    copies: mpsc::Sender<CopyArriving>,
+    routing: Routing,
+    servers: AppServers,
+}
+
+/// What a machine needs to be in its network again after a restart.
+#[derive(Clone, Serialize, Deserialize)]
+struct Saved {
+    secret: [u8; 32],
+    /// Only on a control plane node.
+    ledger_key: Option<[u8; 32]>,
+    /// The machine that let this one in.
+    contact: Option<MachineId>,
+    #[serde(default)]
+    joined_at: Option<Timestamp>,
+    told: Told,
+}
+
+/// The settings as a control plane node last told them. No secret is among them.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Told {
+    at: u64,
+    settings: Vec<(SettingId, RawJson)>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Welcome {
+    ledger_key: Option<[u8; 32]>,
+    told: Told,
+}
+
+/// What a machine asks the control plane to record about a chat.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatChange {
+    /// The asking machine owns it from now on, unless it exists already.
+    Create {
+        group: Option<GroupId>,
+        /// `None` from a machine with an older version.
+        #[serde(default)]
+        has_folder: Option<bool>,
+        #[serde(default)]
+        place: PlaceChoice,
+    },
+    /// A person on the asking machine chose where and under which policy it runs.
+    SetPlace {
+        place: PlaceChoice,
+    },
+    /// The asking machine has given it up in `term`.
+    Move {
+        term: Term,
+        to: MachineId,
+    },
+    /// The asking machine owns it and is about to send a copy.
+    Share {
+        with: MachineId,
+    },
+    Delete,
+    /// The asking machine has no copy any more.
+    ConfirmDeleted,
+}
+
+impl ChatChange {
+    pub fn create(group: Option<GroupId>, folder: &ChatFolder, place: PlaceChoice) -> Self {
+        Self::Create {
+            group,
+            has_folder: Some(has_folder(folder)),
+            place,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatChanged {
+    Done,
+    /// Somebody deleted the chat, so every copy has to go.
+    IsDeleted,
+    /// Another machine owns it, or did after this one.
+    IsElsewhere,
+}
+
+/// A question from the machine that owns a chat to one that has a copy.
+pub struct CopyArriving {
+    pub from: MachineId,
+    pub copy: Arriving,
+}
+
+pub enum Arriving {
+    Log(LogCopy, CopyReply),
+    Session(SessionFilesCopy, CopyReply),
+    Folder(FolderCopy, FolderStream),
+    /// What a client of the other machine asks of a chat that runs here.
+    Change(ChatId, Change, CopyReply),
+    Holding(ChatId, CopyReply),
+    ModelRequest(ModelRequest, ModelStream),
+    Backup(BackupQuestion, CopyReply),
+    SignIn(Login, Stream),
+    SignOut(Login, CopyReply),
+    CheckLogin(settings::Login, CopyReply),
+    ReadModels(AccountId, CopyReply),
+    FetchLog(Fetch<Held>, CopyReply),
+    FetchSession(Fetch<HeldSession>, CopyReply),
+    FetchFolder(Fetch<Option<String>>, FolderStream),
+}
+
+pub struct CopyReply(Stream);
+
+impl CopyReply {
+    pub async fn answer(self, held: Answer<impl Serialize>) {
+        if let Some(answer) = encode(&held) {
+            let _ = self.0.answer(&answer).await;
+        }
+    }
+}
+
+/// Brings the copy of a folder, and takes the answer afterwards.
+pub struct FolderStream {
+    stream: Option<Stream>,
+}
+
+impl FolderStream {
+    pub async fn receive(&mut self, copies: Copies, copy: String) -> Answer<()> {
+        let Some(Stream { send, recv }) = self.stream.take() else {
+            return Err(internal("The folder was read already"));
+        };
+        let (recv, received) = blocking(move || {
+            let mut from = SyncIoBridge::new(recv);
+            let received = copies.receive(&copy, &mut from);
+            (from.into_inner(), received)
+        })
+        .await;
+        self.stream = Some(Stream { send, recv });
+        received.map_err(|error| internal(error.to_string()))
+    }
+
+    /// Sends the newest copy to a machine that has the copy `held`.
+    pub async fn send(mut self, copy: &CopySender, held: Option<String>) -> Result<()> {
+        let reading = copy.copies();
+        let newest = blocking(move || reading.newest()).await?;
+        let Some(stream) = &mut self.stream else {
+            return Ok(());
+        };
+        let answer = serde_json::to_vec(&Answer::Ok(&newest))?;
+        write_message(&mut stream.send, &answer).await?;
+        if let (Some(newest), Some(stream)) = (newest, self.stream) {
+            let mut sent = copy.send(newest, held, stream.send).await?;
+            sent.shutdown().await?;
+        }
+
+        Ok(())
+    }
+
+    pub async fn answer(self, held: Answer<Option<String>>) {
+        if let (Some(stream), Some(answer)) = (self.stream, encode(&held)) {
+            let _ = stream.answer(&answer).await;
+        }
+    }
+}
+
+/// Carries a chat's model request to a control plane node, and the reply back.
+pub struct ModelStream(pub Stream);
+
+impl ModelStream {
+    /// Tells the other machine whether its request may follow.
+    pub async fn accept(&mut self, allowed: &Answer<()>) -> Result<()> {
+        write_message(&mut self.0.send, &serde_json::to_vec(allowed)?).await
+    }
+}
+
+/// A network that was found, and waits for the person to compare the pictures.
+pub struct FoundNetwork {
+    pub joining: Joining,
+    mesh: Mesh,
+    secret: SecretKey,
+    relays: Vec<RelayAddress>,
+}
+
+impl Network {
+    /// Goes back to the network this machine is in, if there is one. The second
+    /// value gives the copies that other machines send.
+    pub async fn open(
+        data_folder: &Path,
+        mcp: PathBuf,
+        uses_public_relays: bool,
+    ) -> Result<(Self, mpsc::Receiver<CopyArriving>)> {
+        let (copies, arriving) = mpsc::channel(COPIES_WAITING);
+        let folder = data_folder.join("network");
+        let left = data_folder.join("left_chats.json");
+        let left = blocking(move || LeftChats::open(left)).await?;
+        let routing = Routing::open(folder.join("usage.json")).await;
+        let network = Self(Arc::new(Shared {
+            folder,
+            uses_public_relays,
+            mcp,
+            running: watch::Sender::default(),
+            changing: Mutex::default(),
+            rights: watch::Sender::default(),
+            settings: watch::Sender::default(),
+            gone: watch::Sender::default(),
+            out_of_reach: OutOfReach::default(),
+            recording: Mutex::default(),
+            left,
+            is_leaving: AtomicBool::new(false),
+            gaining_chat: RwLock::default(),
+            copies,
+            routing,
+            servers: AppServers::default(),
+        }));
+        if network.0.left.is_leaving() {
+            network.delete_place().await?;
+        }
+
+        let file = network.file();
+        let saved: Option<Saved> = blocking(move || match fs::read(&file) {
+            Ok(saved) => serde_json::from_slice(&saved)
+                .map(Some)
+                .with_context(|| format!("{} cannot be read", file.display())),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        })
+        .await?;
+        if let Some(saved) = saved {
+            let secret = SecretKey::from_bytes(&saved.secret);
+            let mesh = network.reach(secret).await?;
+            network.run(mesh, saved, None).await?;
+        }
+
+        Ok((network, arriving))
+    }
+
+    /// Makes this machine the first control plane node of a new network.
+    pub async fn create(&self, name: String) -> Answer<()> {
+        let _changing = self.0.changing.lock().await;
+        self.refuse_second_network()?;
+        let secret = SecretKey::generate();
+        let me = secret.machine();
+        let machine = Machine {
+            name,
+            role: Role::ControlPlane,
+            can_change_settings: true,
+        };
+        let settings = BTreeMap::from([
+            (SettingId::Machine(me.clone()), json(&machine)?),
+            (
+                SettingId::Group(None),
+                json(&no_group(BTreeSet::from([me])))?,
+            ),
+        ]);
+        let saved = Saved {
+            secret: secret.to_bytes(),
+            ledger_key: Some(*LedgerKey::generate().as_bytes()),
+            contact: None,
+            joined_at: Some(now()),
+            told: Told::default(),
+        };
+        let started = async {
+            let mesh = self.reach(secret).await?;
+            self.run(mesh, saved, Some(settings)).await
+        };
+        started.await.map_err(|error| failed(&error))
+    }
+
+    /// Lets machines ask to join, until the invitation is dropped.
+    pub fn invite(&self) -> Answer<Invitation> {
+        let place = self.place()?;
+        place
+            .rules()
+            .may_change_settings(place.mesh.machine())
+            .map_err(not_allowed)?;
+        if place.ledger.is_none() {
+            return Err(refusal(
+                ErrorReason::Unavailable,
+                "Only a control plane node can invite machines. Use one of those",
+            ));
+        }
+
+        Ok(place.mesh.invite(place.own_relays()))
+    }
+
+    /// Lets a machine in, once the person has confirmed the pictures here.
+    /// Returns after the other side has confirmed too.
+    pub async fn admit(&self, joining: Joining, name: String, role: Role) -> Answer<()> {
+        let place = self.place()?;
+        let machine = joining.confirm().await.map_err(not_joined)?;
+        let network = self.clone();
+        let let_in = tokio::spawn(async move {
+            let _changing = network.0.changing.lock().await;
+            place.let_in(machine, name, role).await
+        });
+        let_in.await.map_err(|error| internal(error.to_string()))?
+    }
+
+    /// Finds the network that a code belongs to.
+    pub async fn find(&self, code: &str, name: Option<&str>) -> Answer<FoundNetwork> {
+        self.refuse_second_network()?;
+        let code: JoinCode = code.parse().map_err(not_joined)?;
+        let secret = SecretKey::generate();
+        let mesh = self.reach(secret.clone()).await;
+        let mesh = mesh.map_err(|error| failed(&error))?;
+        mesh.set_network(runtime_mesh::Network {
+            machines: BTreeSet::new(),
+            relays: code.relays().to_vec(),
+            public_relays: self.public_relays(),
+        });
+        let joining = mesh.join(&code, name).await.map_err(not_joined)?;
+        Ok(FoundNetwork {
+            joining,
+            mesh,
+            secret,
+            relays: code.relays().to_vec(),
+        })
+    }
+
+    /// Joins a network once the person has confirmed the pictures here. Returns
+    /// after the other side has let this machine in. Dropping it before the
+    /// other side has confirmed cancels, and tells the other machine.
+    pub async fn join(&self, found: FoundNetwork) -> Answer<()> {
+        let FoundNetwork {
+            joining,
+            mesh,
+            secret,
+            relays,
+        } = found;
+        let network = self.clone();
+        let (still_wanted, cancelled) = oneshot::channel::<()>();
+        let joined = tokio::spawn(async move {
+            let confirmed = tokio::select! {
+                confirmed = joining.confirm() => confirmed,
+                _ = cancelled => Err(JoinError::NotConfirmed),
+            };
+            match confirmed {
+                Ok(contact) => network.enter(mesh, secret, relays, contact).await,
+                Err(error) => {
+                    mesh.close().await;
+                    Err(not_joined(error))
+                }
+            }
+        });
+        let joined = joined.await;
+        drop(still_wanted);
+        joined.map_err(|error| internal(error.to_string()))?
+    }
+
+    /// Takes the place that `contact` gives this machine.
+    async fn enter(
+        &self,
+        mesh: Mesh,
+        secret: SecretKey,
+        relays: Vec<RelayAddress>,
+        contact: MachineId,
+    ) -> Answer<()> {
+        let _changing = self.0.changing.lock().await;
+        self.refuse_second_network()?;
+        mesh.set_network(runtime_mesh::Network {
+            machines: BTreeSet::from([contact.clone()]),
+            relays,
+            public_relays: self.public_relays(),
+        });
+        let welcome = timeout(WELCOME_WITHIN, async {
+            loop {
+                let answer: Option<Option<Welcome>> = ask(&mesh, &contact, WELCOME, &()).await;
+                match answer.flatten() {
+                    Some(welcome) => return welcome,
+                    None => sleep(ASK_AGAIN).await,
+                }
+            }
+        });
+        let welcome = welcome.await.map_err(|_| {
+            refusal(
+                ErrorReason::Unavailable,
+                "The other machine did not let this one in. Ask for a new code and try again",
+            )
+        })?;
+        let saved = Saved {
+            secret: secret.to_bytes(),
+            ledger_key: welcome.ledger_key,
+            contact: Some(contact),
+            joined_at: Some(now()),
+            told: welcome.told,
+        };
+        let joined = self.run(mesh, saved, None).await;
+        joined.map_err(|error| failed(&error))
+    }
+
+    /// Every machine of the network, by name.
+    pub fn machines(&self) -> Vec<MachineSummary> {
+        let Ok(place) = self.place() else {
+            return Vec::new();
+        };
+        let links = place.mesh.links().borrow().clone();
+        let gone = place.gone.borrow().clone();
+        let told = place.told.borrow().clone();
+        let machines = told.settings.iter().filter_map(|(id, value)| {
+            let SettingId::Machine(id) = id else {
+                return None;
+            };
+            let is_this_machine = id == place.mesh.machine();
+            let is_online = is_this_machine || links.contains_key(id);
+            let about = match is_this_machine {
+                true => place.routing.about_this_machine(place.mesh.machine_links()),
+                false => place.routing.about(id).unwrap_or_default(),
+            };
+            Some(MachineSummary {
+                machine: id.clone(),
+                name: value
+                    .read::<Machine>()
+                    .map_or_else(|_| id.to_string(), |machine| machine.name),
+                is_this_machine,
+                is_online,
+                version: about.version,
+                joined_at: about.joined_at,
+                offline_since: gone.get(id).copied().filter(|_| !is_online),
+                links: about.links,
+                chats: is_online.then_some(about.chats),
+                sandbox_gaps: about.sandbox_gaps,
+            })
+        });
+        let mut machines: Vec<_> = machines.collect();
+        machines.sort_by(|one, other| one.name.cmp(&other.name));
+        machines
+    }
+
+    /// The network's own relays as the settings name them, and whether each lets
+    /// this machine in now.
+    pub async fn relays(&self) -> Answer<Vec<RelayStatus>> {
+        let place = self.place()?;
+        let named = relays_in(&place.told.borrow().settings).addresses;
+        let found = place.mesh.relays().await;
+        let statuses = named.into_iter().map(|address| {
+            let relay = address.parse::<RelayAddress>().ok();
+            let relay = relay.map(|it| it.to_string());
+            let is_online = found
+                .iter()
+                .any(|it| it.is_online && relay.as_ref() == Some(&it.address));
+            RelayStatus { address, is_online }
+        });
+        Ok(statuses.collect())
+    }
+
+    pub fn settings(&self) -> Answer<Vec<(SettingId, RawJson)>> {
+        Ok(self.place()?.told.borrow().settings.clone())
+    }
+
+    pub fn rules(&self) -> Answer<Rules> {
+        Ok(self.place()?.rules())
+    }
+
+    /// Whether the group may use a tool of any MCP server, or an app is installed: some of
+    /// its tools are allowed until a person says otherwise.
+    pub fn has_tools(&self, group: Option<GroupId>) -> bool {
+        let has_apps = !self.0.servers.installed().borrow().is_empty();
+        self.group(group).is_some_and(|group| {
+            let of_tools = group.tools.values().flat_map(BTreeMap::values);
+            let mut rules = of_tools.chain(group.server_rules.values());
+            has_apps || rules.any(|rule| *rule != Rule::Deny)
+        })
+    }
+
+    pub fn default_route(&self, group: Option<GroupId>) -> Option<RouteId> {
+        self.group(group)?.default_route
+    }
+
+    fn group(&self, group: Option<GroupId>) -> Option<Group> {
+        let settings = self.settings().ok()?;
+        let mut settings = settings.iter();
+        let (_, group) = settings.find(|(id, _)| *id == SettingId::Group(group))?;
+        group.read().ok()
+    }
+
+    pub fn routing(&self) -> &Routing {
+        &self.0.routing
+    }
+
+    /// Tells a machine what this one knows of its accounts, before it gets a chat
+    /// that may use them.
+    pub async fn report_to(&self, machine: &MachineId) {
+        if let Ok(place) = self.place() {
+            let report = self.0.routing.report(place.mesh.machine_links());
+            place.report_to(machine, &report).await;
+        }
+    }
+
+    /// Changes all of these settings or none.
+    pub async fn change_settings(&self, changes: SettingChanges) -> Answer<()> {
+        let place = self.place()?;
+        if place.ledger.is_some() {
+            let me = place.mesh.machine();
+            return place.change_settings(me, changes, None).await.map(drop);
+        }
+
+        let told = place.ask_control_plane(CHANGE_SETTINGS, &changes).await?;
+        let taken_in = place.take_in(told).await;
+        taken_in.map_err(|error| failed(&error))
+    }
+
+    /// Has the control plane keep a secret, or forget it.
+    pub async fn set_secret(&self, change: SecretChange) -> Answer<()> {
+        let place = self.place()?;
+        if place.ledger.is_some() {
+            return place.set_secret(place.mesh.machine(), change).await;
+        }
+
+        place.ask_control_plane(SET_SECRET, &change).await
+    }
+
+    /// Finds a control plane node that takes the request. The request itself
+    /// follows on the stream.
+    pub async fn open_model_request(&self, request: ModelRequest) -> Answer<ModelStream> {
+        let place = self.place()?;
+        let mut result = Err(out_of_contact());
+        for node in self.other_control_plane_nodes() {
+            let opened = async {
+                let opened = place.mesh.open(&node, MODEL_REQUEST, Priority::Normal);
+                let mut stream = opened.await?;
+                write_message(&mut stream.send, &serde_json::to_vec(&request)?).await?;
+                let allowed = read_message(&mut stream.recv).await?;
+                let allowed: Answer<()> = serde_json::from_slice(&allowed)?;
+                anyhow::Ok(allowed.map(|()| ModelStream(stream)))
+            };
+            match timeout(TAKE_REQUEST_WITHIN, opened).await {
+                Ok(Ok(Err(error))) if is_worth_asking_another(&error) => result = Err(error),
+                Ok(Ok(answer)) => return answer,
+                Ok(Err(_)) | Err(_) => {}
+            }
+        }
+
+        result
+    }
+
+    /// Whether a person at that machine may sign agents in and out on this one.
+    pub fn may_sign_in_here(&self, machine: &MachineId) -> Answer<()> {
+        let rules = self.rules()?;
+        rules.may_change_settings(machine).map_err(not_allowed)
+    }
+
+    /// Starts a sign-in on another machine. What the person writes and what the
+    /// agent answers follow on the stream.
+    pub async fn open_sign_in(&self, machine: &MachineId, login: &Login) -> Answer<Stream> {
+        let place = self.place()?;
+        let opened = async {
+            let mut stream = place.mesh.open(machine, SIGN_IN, Priority::Normal).await?;
+            write_message(&mut stream.send, &serde_json::to_vec(login)?).await?;
+            let begun = read_message(&mut stream.recv).await?;
+            let begun: Answer<()> = serde_json::from_slice(&begun)?;
+            anyhow::Ok(begun.map(|()| stream))
+        };
+        match timeout(SIGN_IN_BEGINS_WITHIN, opened).await {
+            Ok(Ok(begun)) => begun,
+            Ok(Err(_)) | Err(_) => Err(no_answer_from(&place.name_of(machine))),
+        }
+    }
+
+    pub async fn sign_out_there(&self, machine: &MachineId, login: &Login) -> Answer<()> {
+        let place = self.place()?;
+        let answer = ask(&place.mesh, machine, SIGN_OUT, login).await;
+        answer.unwrap_or_else(|| Err(no_answer_from(&place.name_of(machine))))
+    }
+
+    /// Whether a sandboxed command would find a login on another machine.
+    pub async fn check_login_there(
+        &self,
+        machine: &MachineId,
+        login: &settings::Login,
+    ) -> Answer<()> {
+        let place = self.place()?;
+        let answer = ask(&place.mesh, machine, CHECK_LOGIN, login).await;
+        answer.unwrap_or_else(|| Err(no_answer_from(&place.name_of(machine))))
+    }
+
+    pub fn may_read_models(&self, machine: &MachineId) -> Answer<()> {
+        let rules = self.rules()?;
+        rules.may_change_settings(machine).map_err(not_allowed)
+    }
+
+    /// Asks the machines that can use the account, one after another.
+    pub async fn read_models_elsewhere(&self, account: AccountId) -> Answer<Vec<OfferedModel>> {
+        let place = self.place()?;
+        let kind = self.account_kind(account)?;
+        let machines = match &kind {
+            AccountKind::Subscription { .. } => self.signed_in_elsewhere(account),
+            AccountKind::Free { .. } => {
+                let links = place.mesh.links();
+                links.borrow().keys().cloned().collect()
+            }
+            AccountKind::ApiKey { .. } => self.other_control_plane_nodes(),
+        };
+        let mut result = Err(nobody_can_read_them(&kind));
+        for machine in machines {
+            let asked = ask(&place.mesh, &machine, READ_MODELS, &account);
+            match timeout(READ_MODELS_WITHIN, asked).await {
+                Ok(Some(Ok(models))) => return Ok(models),
+                Ok(Some(Err(error))) => result = Err(error),
+                Ok(None) | Err(_) => result = Err(no_answer_from(&place.name_of(&machine))),
+            }
+        }
+
+        result
+    }
+
+    /// Has the control plane keep the list, unless it has the same models.
+    pub async fn keep_models(&self, account: AccountId, list: &ModelList) -> Answer<()> {
+        let place = self.place()?;
+        if place.ledger.is_some() {
+            return place.keep_models(account, list).await;
+        }
+
+        place.ask_control_plane(KEEP_MODELS, &(account, list)).await
+    }
+
+    /// The key of an account and where it goes, on a control plane node.
+    pub fn saved_provider(&self, account: AccountId) -> Answer<Provider> {
+        saved_provider(&*self.place()?.facts()?, account)
+    }
+
+    /// Every account whose key this control plane node can use.
+    pub fn saved_providers(&self) -> Vec<(AccountId, Provider)> {
+        let Ok(place) = self.place() else {
+            return Vec::new();
+        };
+        let Ok(facts) = place.facts() else {
+            return Vec::new();
+        };
+        let accounts = facts.settings.keys().filter_map(|id| match id {
+            SettingId::Account(account) => Some(*account),
+            _ => None,
+        });
+        let providers =
+            accounts.map(|account| Some((account, saved_provider(&facts, account).ok()?)));
+        providers.flatten().collect()
+    }
+
+    /// Whether that machine runs the chat, as far as this control plane node
+    /// knows.
+    pub fn may_request_model(&self, machine: &MachineId, request: ModelRequest) -> Answer<()> {
+        let facts = self.place()?.facts()?;
+        let chat = owned_chat(&facts, request.chat, request.term)?;
+        let rules = rules(&facts.settings);
+        let access = rules.identify(machine, &chat, request.term);
+        access.map(drop).map_err(not_allowed)
+    }
+
+    /// The key for a chat's request, on a control plane node.
+    pub fn provider(
+        &self,
+        machine: &MachineId,
+        request: ModelRequest,
+        question: &Question,
+    ) -> Answer<Provider> {
+        let facts = self.place()?.facts()?;
+        let chat = owned_chat(&facts, request.chat, request.term)?;
+        let rules = rules(&facts.settings);
+        let access = rules.identify(machine, &chat, request.term);
+        let access = access.map_err(not_allowed)?;
+        for model in &question.models {
+            access
+                .may_use_model(request.account, model)
+                .map_err(not_allowed)?;
+        }
+
+        let account = api_account(&facts, request.account)?;
+        let ApiAccount { formats, .. } = account;
+        if question.models.is_empty() || !formats.contains(&question.format) {
+            return Err(refusal(
+                ErrorReason::NotAllowed,
+                "This account does not take such a request",
+            ));
+        }
+
+        saved_provider(&facts, request.account)
+    }
+
+    /// Records a change to a chat for this machine.
+    pub async fn change_chat(&self, chat: ChatId, change: ChatChange) -> Answer<ChatChanged> {
+        let place = self.place()?;
+        let changed = if place.ledger.is_some() {
+            place
+                .change_chat(place.mesh.machine(), chat, change.clone())
+                .await
+        } else {
+            let question = (chat, &change);
+            let answers = place.control_plane().into_iter().map(|node| {
+                let (place, question) = (&place, &question);
+                async move {
+                    ask::<_, Answer<ChatChanged>>(&place.mesh, &node, CHANGE_CHAT, question).await
+                }
+            });
+            let mut answers: FuturesUnordered<_> = answers.collect();
+            let mut result = Err(out_of_contact());
+            while let Some(answer) = answers.next().await {
+                match answer {
+                    Some(Err(error)) if is_worth_asking_another(&error) => {
+                        result = Err(error);
+                    }
+                    Some(answer) => {
+                        result = answer;
+                        break;
+                    }
+                    None => {}
+                }
+            }
+
+            result
+        };
+        let changes_right = matches!(
+            change,
+            ChatChange::Create { .. } | ChatChange::SetPlace { .. } | ChatChange::Move { .. }
+        );
+        if changed == Ok(ChatChanged::Done) && changes_right {
+            place.renew_right().await?;
+        }
+
+        changed
+    }
+
+    /// Adds a chat that is older than this machine's place in the network. Only
+    /// one is added at a time. A policy that was chosen for it here holds here only.
+    pub async fn record(
+        &self,
+        chat: ChatId,
+        group: Option<GroupId>,
+        folder: &ChatFolder,
+        mut place: PlaceChoice,
+    ) -> Answer<ChatChanged> {
+        let _recording = self.0.recording.lock().await;
+        place.machine = place.policy.and_then(|_| self.machine());
+        self.change_chat(chat, ChatChange::create(group, folder, place))
+            .await
+    }
+
+    /// The machine and the policy that a person chose for a chat. In a network only the
+    /// control plane says so, because any machine that had the chat wrote its log.
+    pub fn chosen_place(&self, chat: ChatId, state: &ChatState) -> Answer<PlaceChoice> {
+        let recorded = self.recorded(chat, state)?;
+        Ok(recorded.map_or_else(|| state.place.clone(), |recorded| recorded.place))
+    }
+
+    /// The policy that applies in place of the group's on the machine that a person chose
+    /// for the chat, or on any if none was chosen. If the ledger does not know whether the
+    /// chat was started in a folder, that is the stricter of the group's two, because the
+    /// chat's log could say what suits whoever wrote it.
+    pub fn chosen_policy(&self, chat: ChatId, state: &ChatState) -> Answer<Option<GroupPolicy>> {
+        let recorded = self.recorded(chat, state)?;
+        let place = recorded.as_ref().map_or(&state.place, |it| &it.place);
+        self.policy_in_place(recorded.as_ref(), state, place.policy)
+    }
+
+    fn policy_in_place(
+        &self,
+        recorded: Option<&renewal::OwnedChat>,
+        state: &ChatState,
+        chosen: Option<GroupPolicy>,
+    ) -> Answer<Option<GroupPolicy>> {
+        let is_kind_known = recorded.is_none_or(|recorded| {
+            let kind = recorded.kind;
+            kind.is_some_and(|kind| kind.has_folder.is_some())
+        });
+        if chosen.is_some() || is_kind_known {
+            return Ok(chosen);
+        }
+
+        let stricter = self.policies()?.stricter_policy(state.group);
+        stricter.map(Some).map_err(not_allowed)
+    }
+
+    /// Records which chats of earlier versions were started in a folder, as the logs of a
+    /// control plane node say when it first runs this version. After that only the ledger
+    /// counts, also on a machine that becomes a control plane node later.
+    pub async fn record_folder_kinds(&self, chats: &[(ChatId, ChatState)]) -> Result<()> {
+        let done = self.0.folder.join("folder-kinds-recorded");
+        let is_done = done.clone();
+        if blocking(move || is_done.exists()).await {
+            return Ok(());
+        }
+
+        let place = self.place().map_err(|error| anyhow!(error.message))?;
+        if let Some(ledger) = &place.ledger {
+            let kinds = chats
+                .iter()
+                .map(|(chat, state)| (*chat, has_folder(&state.folder)));
+            ledger.record_folder_kinds(&kinds.collect()).await?;
+        }
+
+        blocking(move || write_private(&done, b"")).await
+    }
+
+    /// The term from which on it counts what a person allowed for the whole chat. `None`
+    /// is from its start.
+    pub fn answers_since(&self, chat: ChatId, state: &ChatState) -> Answer<Option<Term>> {
+        let recorded = self.recorded(chat, state)?;
+        Ok(recorded.and_then(|recorded| recorded.answers_since))
+    }
+
+    /// What the control plane says about a chat, or `None` if this machine is in no
+    /// network. Refuses a chat whose log names another group or kind of folder, which
+    /// could give it a looser policy.
+    fn recorded(&self, chat: ChatId, state: &ChatState) -> Answer<Option<renewal::OwnedChat>> {
+        let Ok(place) = self.place() else {
+            return Ok(None);
+        };
+        let facts = place.facts().ok();
+        let known = facts.and_then(|facts| {
+            let known = facts.chats.get(&chat)?;
+            Some(renewal::OwnedChat::new(chat, known))
+        });
+        let told = place.rights.owned_chat(chat);
+        let newest = known.into_iter().chain(told).rev();
+        let newest = newest.max_by_key(|recorded| recorded.term);
+        let recorded = newest.ok_or_else(|| {
+            refusal(
+                ErrorReason::Unavailable,
+                "The control plane has not said yet how this chat may run",
+            )
+        })?;
+        let has_folder = has_folder(&state.folder);
+        let is_same = recorded.kind.is_none_or(|kind| {
+            kind.group == state.group && kind.has_folder.is_none_or(|had| had == has_folder)
+        });
+        if !is_same {
+            return Err(refusal(
+                ErrorReason::Conflict,
+                "This chat's messages name another group or kind of folder than the control plane has recorded. A machine that had the chat may have changed them, so it does not run",
+            ));
+        }
+
+        Ok(Some(recorded))
+    }
+
+    /// The machine that runs a chat, as far as this one knows.
+    pub fn owner_of(&self, chat: ChatId) -> Option<MachineId> {
+        let place = self.place().ok()?;
+        let facts = place.facts().ok();
+        let recorded = facts.and_then(|facts| Some(facts.chats.get(&chat)?.owner.clone()));
+        let is_here = || place.rights.owned_chat(chat).is_some();
+        recorded.or_else(|| is_here().then(|| place.mesh.machine().clone()))
+    }
+
+    pub fn out_of_reach(&self) -> &OutOfReach {
+        &self.0.out_of_reach
+    }
+
+    /// The machines that keep a copy of a group's chats that run here.
+    pub fn copy_targets(&self, group: Option<GroupId>) -> BTreeSet<MachineId> {
+        let Ok(place) = self.place() else {
+            return BTreeSet::new();
+        };
+        let rules = place.rules();
+        let nodes = place.control_plane().into_iter();
+        nodes
+            .filter(|node| node != place.mesh.machine() && rules.may_host(group, node).is_ok())
+            .collect()
+    }
+
+    /// Whether a group's chats go to another machine when theirs is lost.
+    pub fn moves_when_offline(&self, group: Option<GroupId>) -> bool {
+        let reason = Move::MachineLost {
+            keep_working_offline: false,
+        };
+        self.place()
+            .and_then(|place| {
+                place
+                    .rules()
+                    .hosts(group, None, reason)
+                    .map_err(not_allowed)
+            })
+            .is_ok_and(|hosts| hosts.len() > 1)
+    }
+
+    pub async fn wait_until_online(&self, machine: &MachineId) {
+        let Ok(place) = self.place() else {
+            return pending().await;
+        };
+        let mut links = place.mesh.links();
+        if links
+            .wait_for(|links| links.contains_key(machine))
+            .await
+            .is_err()
+        {
+            pending().await
+        }
+    }
+
+    pub fn is_online(&self, machine: &MachineId) -> bool {
+        self.place()
+            .is_ok_and(|place| place.mesh.links().borrow().contains_key(machine))
+    }
+
+    pub async fn send_copy(&self, machine: &MachineId, copy: &LogCopy) -> Answer<Held> {
+        let place = self.place()?;
+        let answer: Option<Answer<Held>> = ask(&place.mesh, machine, COPY_LOG, copy).await;
+        answer.unwrap_or_else(|| Err(no_answer()))
+    }
+
+    pub async fn send_session(
+        &self,
+        machine: &MachineId,
+        copy: &SessionFilesCopy,
+    ) -> Answer<HeldSession> {
+        let place = self.place()?;
+        let answer: Option<Answer<HeldSession>> =
+            ask(&place.mesh, machine, COPY_SESSION, copy).await;
+        answer.unwrap_or_else(|| Err(no_answer()))
+    }
+
+    /// Asks what a machine holds of a chat's folder, after sending it the copy
+    /// that `question` names. `held` is what it had before.
+    pub async fn send_folder(
+        &self,
+        machine: &MachineId,
+        question: &FolderCopy,
+        copy: &CopySender,
+        held: Option<String>,
+    ) -> Answer<Option<String>> {
+        let place = self.place()?;
+        let sent = async {
+            let opened = place.mesh.open(machine, COPY_FOLDER, Priority::Low);
+            let Stream { mut send, mut recv } = opened.await?;
+            write_message(&mut send, &serde_json::to_vec(question)?).await?;
+            if let Some(wanted) = question.copy.clone() {
+                send = copy.send(wanted, held, send).await?;
+            }
+
+            send.shutdown().await?;
+
+            let answer = read_message(&mut recv).await?;
+            anyhow::Ok(serde_json::from_slice(&answer)?)
+        };
+        sent.await.unwrap_or_else(|error: anyhow::Error| {
+            Err(refusal(
+                ErrorReason::Unavailable,
+                format!("The copy was not sent: {error:#}"),
+            ))
+        })
+    }
+
+    /// Whether a person on that machine may read and use a group's chats.
+    pub fn may_open(&self, group: Option<GroupId>, machine: &MachineId) -> Answer<()> {
+        let rules = self.place()?.rules();
+        rules.may_open(group, machine).map_err(not_allowed)
+    }
+
+    /// Wakes when a machine connects, goes or is reached in another way.
+    pub fn follow_links(&self) -> watch::Receiver<Gone> {
+        self.0.gone.subscribe()
+    }
+
+    /// Wakes each time [`Network::may_open_here`] may have changed.
+    pub fn follow_settings(&self) -> watch::Receiver<()> {
+        self.0.settings.subscribe()
+    }
+
+    /// Whether a person on this machine may read a chat of this group. In no
+    /// network there is nobody to forbid it.
+    pub fn may_open_here(&self, chat: ChatId, group: Option<GroupId>) -> Answer<()> {
+        let Some(machine) = self.machine() else {
+            return Ok(());
+        };
+        if self.0.left.contains(chat) {
+            return Ok(());
+        }
+
+        self.may_open(group, &machine)
+    }
+
+    /// Has the machine that runs the chat make a change, and returns its answer.
+    /// Nothing is kept here, so a change that was not made is refused.
+    pub async fn pass_on(&self, chat: ChatId, change: &Change) -> Answer<()> {
+        let place = self.place()?;
+        let owner = place.find_owner(chat).await?;
+        if owner == *place.mesh.machine() {
+            return Err(refusal(
+                ErrorReason::Unavailable,
+                "The chat is on its way to this machine. Try again in a moment",
+            ));
+        }
+
+        let question = (chat, change);
+        let asked = ask::<_, Answer<()>>(&place.mesh, &owner, PASS_ON, &question);
+        let answer = timeout(PASSED_ON_WITHIN, asked).await;
+        answer.ok().flatten().unwrap_or_else(|| {
+            let name = place.name_of(&owner);
+            Err(refusal(
+                ErrorReason::Unavailable,
+                format!("{name} runs this chat and cannot be reached. Try again when it is online"),
+            ))
+        })
+    }
+
+    pub async fn holding(&self, node: &MachineId, chat: ChatId) -> Answer<Holding> {
+        let place = self.place()?;
+        let answer: Option<Answer<Holding>> = ask(&place.mesh, node, HOLDING, &chat).await;
+        answer.unwrap_or_else(|| Err(no_answer()))
+    }
+
+    /// The next entries of a chat that this machine owns now and lacks.
+    pub async fn fetch_log(
+        &self,
+        node: &MachineId,
+        question: &Fetch<Held>,
+    ) -> Answer<Option<Batch>> {
+        let place = self.place()?;
+        let answer: Option<Answer<Option<Batch>>> =
+            ask(&place.mesh, node, FETCH_LOG, question).await;
+        answer.unwrap_or_else(|| Err(no_answer()))
+    }
+
+    /// The next part of the session files of a chat that this machine owns now.
+    pub async fn fetch_session(
+        &self,
+        node: &MachineId,
+        question: &Fetch<HeldSession>,
+    ) -> Answer<Option<SessionBatch>> {
+        let place = self.place()?;
+        let answer: Option<Answer<Option<SessionBatch>>> =
+            ask(&place.mesh, node, FETCH_SESSION, question).await;
+        answer.unwrap_or_else(|| Err(no_answer()))
+    }
+
+    /// Adds the newest copy of a folder that `node` has to `copies`.
+    pub async fn fetch_folder(
+        &self,
+        node: &MachineId,
+        question: &Fetch<Option<String>>,
+        copies: Copies,
+    ) -> Answer<()> {
+        let place = self.place()?;
+        let fetched = async {
+            let opened = place.mesh.open(node, FETCH_FOLDER, Priority::Normal);
+            let Stream { mut send, mut recv } = opened.await?;
+            write_message(&mut send, &serde_json::to_vec(question)?).await?;
+            let answer = read_message(&mut recv).await?;
+            let newest: Answer<Option<String>> = serde_json::from_slice(&answer)?;
+            if let Ok(Some(copy)) = &newest {
+                let copy = copy.clone();
+                let received = blocking(move || {
+                    let mut from = SyncIoBridge::new(recv);
+                    copies.receive(&copy, &mut from)
+                });
+                received.await?;
+            }
+
+            anyhow::Ok(newest.map(drop))
+        };
+        fetched.await.unwrap_or_else(|error: anyhow::Error| {
+            Err(refusal(
+                ErrorReason::Unavailable,
+                format!("The copy of the folder did not arrive: {error:#}"),
+            ))
+        })
+    }
+
+    /// Whether `asker` owns the chat in the term it claims, so that it may have
+    /// everything there is of it.
+    pub fn may_fetch(&self, chat: ChatId, asker: &MachineId, claimed: Term) -> Answer<()> {
+        let known = self.known_chat(chat)?;
+        if known.owner == *asker && known.term == claimed {
+            return Ok(());
+        }
+
+        Err(refusal(
+            ErrorReason::NotAllowed,
+            "Another machine owns the chat",
+        ))
+    }
+
+    /// Whether `asker` may know which entries of a chat are here.
+    pub fn may_ask_for_holding(&self, chat: ChatId, asker: &MachineId) -> Answer<()> {
+        let known = self.known_chat(chat)?;
+        if known.owner == *asker || self.place()?.control_plane().contains(asker) {
+            return Ok(());
+        }
+
+        Err(refusal(
+            ErrorReason::NotAllowed,
+            "Another machine owns the chat",
+        ))
+    }
+
+    fn known_chat(&self, chat: ChatId) -> Answer<runtime_ledger::Chat> {
+        let place = self.place()?;
+        let ledger = place.ledger.as_ref().ok_or_else(out_of_contact)?;
+        let facts = ledger.facts().map_err(|error| failed(&error.into()))?;
+        facts.chats.get(&chat).cloned().ok_or_else(|| {
+            refusal(
+                ErrorReason::Unavailable,
+                "The chat is not in this machine's ledger",
+            )
+        })
+    }
+
+    pub fn is_control_plane(&self) -> bool {
+        self.place().is_ok_and(|place| place.ledger.is_some())
+    }
+
+    /// Those that can be reached now.
+    pub fn other_control_plane_nodes(&self) -> Vec<MachineId> {
+        let Ok(place) = self.place() else {
+            return Vec::new();
+        };
+        let links = place.mesh.links().borrow().clone();
+        let mut nodes = place.control_plane();
+        nodes.retain(|node| links.contains_key(node));
+        nodes
+    }
+
+    /// Refuses a machine that a chat of this group cannot move to now.
+    pub fn may_move(&self, group: Option<GroupId>, to: &MachineId) -> Answer<()> {
+        let place = self.place()?;
+        place.rules().may_host(group, to).map_err(not_allowed)?;
+        if place.mesh.links().borrow().contains_key(to) {
+            return Ok(());
+        }
+
+        Err(refusal(
+            ErrorReason::Unavailable,
+            "That machine is offline. Try again when it is online, or choose another one",
+        ))
+    }
+
+    /// Returns once this machine will never run the chat in `term` again.
+    pub async fn give_up(&self, chat: ChatId, term: Term) -> Answer<()> {
+        let given_up = self.place()?.rights.give_up(chat, term).await;
+        given_up.map_err(|error| failed(&error))
+    }
+
+    /// Every chat that the control plane gave to this machine.
+    pub fn owned(&self) -> Vec<(ChatId, Term)> {
+        self.place()
+            .map_or_else(|_| Vec::new(), |place| place.rights.owned())
+    }
+
+    /// Chats of machines that must have stopped, each with its term and the
+    /// machines that could take it now, the one with the fewest chats first.
+    pub async fn stranded_chats(&self) -> Vec<(ChatId, Term, Vec<MachineId>)> {
+        let Ok(place) = self.place() else {
+            return Vec::new();
+        };
+        let Some(ledger) = &place.ledger else {
+            return Vec::new();
+        };
+        let (Ok(stranded), Ok(facts)) = (ledger.stranded_chats().await, ledger.facts()) else {
+            return Vec::new();
+        };
+        let rules = place.rules();
+        let links = place.mesh.links().borrow().clone();
+        let is_here =
+            |machine: &MachineId| machine == place.mesh.machine() || links.contains_key(machine);
+        let chats_of = |machine: &MachineId| {
+            let owned = facts.chats.values().filter(|chat| chat.owner == *machine);
+            owned.count()
+        };
+        let stranded = stranded.into_iter().filter_map(|chat| {
+            let known = facts.chats.get(&chat)?;
+            let reason = Move::MachineLost {
+                keep_working_offline: known.keeps_working_offline,
+            };
+            let only = known.place.machine.as_ref();
+            let mut hosts = rules.hosts(known.group, only, reason).ok()?;
+            hosts.retain(|host| is_here(host) && *host != known.owner);
+            hosts.sort_by_cached_key(chats_of);
+            Some((chat, known.term, hosts))
+        });
+        stranded.collect()
+    }
+
+    /// Gives a stranded chat to another machine, and tells it.
+    pub async fn take_over(&self, chat: ChatId, term: Term, to: &MachineId) -> Answer<()> {
+        let place = self.place()?;
+        let ledger = place.ledger.as_ref().ok_or_else(out_of_contact)?;
+        let host = to.clone();
+        let allowed = move |facts: &Facts| match facts.chats.get(&chat) {
+            Some(known) => may_go_to(facts, known, &host),
+            None => Ok(false),
+        };
+        let taken_over = ledger.take_over(chat, term, to, allowed).await;
+        taken_over.map_err(not_changed)?;
+        place.tell_new_owner(to).await;
+        Ok(())
+    }
+
+    /// The chat's term in the ledger, if `sender` owns the chat in the term it
+    /// claims and may have it.
+    pub fn may_receive(&self, chat: ChatId, sender: &MachineId, claimed: Term) -> Answer<Term> {
+        let place = self.place()?;
+        let known = self.known_chat(chat)?;
+        let rules = place.rules();
+        let owned = OwnedChat {
+            chat,
+            group: known.group,
+            owner: known.owner.clone(),
+            term: known.term,
+        };
+        let sender = rules.identify(sender, &owned, claimed);
+        sender.map_err(not_allowed)?;
+        let may_host = rules.may_host(known.group, place.mesh.machine());
+        may_host.map_err(not_allowed)?;
+        Ok(known.term)
+    }
+
+    /// Deleted chats that this machine may still have a copy of.
+    pub async fn deleted_chats(&self) -> Vec<ChatId> {
+        let Ok(place) = self.place() else {
+            return Vec::new();
+        };
+        if place.ledger.is_some() {
+            return place.deleted_chats(place.mesh.machine());
+        }
+
+        let asked = place.control_plane().into_iter().map(|node| {
+            let place = &place;
+            async move { ask::<_, Vec<ChatId>>(&place.mesh, &node, DELETED_CHATS, &()).await }
+        });
+        let asked: FuturesUnordered<_> = asked.collect();
+        let mut answers = asked.filter_map(ready);
+        answers.next().await.unwrap_or_default()
+    }
+
+    /// Keeps this machine from leaving while it gets a chat.
+    pub async fn gain_chat(&self) -> RwLockReadGuard<'_, ()> {
+        self.0.gaining_chat.read().await
+    }
+
+    /// Takes back a chat of a network that this machine left, because the one it
+    /// is in now has it.
+    pub async fn take_back(&self, chat: ChatId) -> Result<()> {
+        if !self.0.left.contains(chat) {
+            return Ok(());
+        }
+
+        let network = self.clone();
+        blocking(move || network.0.left.remove(chat)).await
+    }
+
+    /// Takes the right to run every chat from this machine, until what this
+    /// returns is dropped.
+    pub async fn begin_to_leave(&self) -> Answer<Leaving<'_>> {
+        let changing = self.0.changing.lock().await;
+        let place = self.place()?;
+        if place.control_plane().iter().eq([place.mesh.machine()]) {
+            return Err(refusal(
+                ErrorReason::Conflict,
+                "This is the only control plane node of its network. Add another one before it leaves",
+            ));
+        }
+
+        let gaining = self.0.gaining_chat.write().await;
+        self.0.is_leaving.store(true, Ordering::Relaxed);
+        self.0.rights.send_replace(());
+        Ok(Leaving {
+            network: self,
+            _changing: changing,
+            _gaining: gaining,
+        })
+    }
+
+    async fn delete_place(&self) -> Result<()> {
+        self.0.routing.forget().await;
+        let network = self.clone();
+        blocking(move || {
+            match fs::remove_dir_all(&network.0.folder) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
+                _ => {}
+            }
+
+            network.0.left.finish()
+        })
+        .await
+    }
+
+    /// This machine, if it is in a network.
+    pub fn machine(&self) -> Option<MachineId> {
+        let place = self.place().ok()?;
+        Some(place.mesh.machine().clone())
+    }
+
+    pub fn right(&self, chat: ChatId) -> Right {
+        if self.0.is_leaving.load(Ordering::Relaxed) {
+            return Right::Left;
+        }
+
+        let right = match self.place() {
+            Ok(place) => place.rights.right(chat),
+            Err(_) => Right::Free,
+        };
+        match right {
+            Right::Owned { .. } => right,
+            _ if self.0.left.contains(chat) => Right::Left,
+            _ => right,
+        }
+    }
+
+    /// Wakes each time [`Network::right`] may have changed, and at least each
+    /// time the control plane answered.
+    pub fn follow_rights(&self) -> watch::Receiver<()> {
+        self.0.rights.subscribe()
+    }
+
+    /// Refuses a chat that this machine may not run, or only with limits, which
+    /// this version cannot set.
+    pub fn may_run(
+        &self,
+        group: Option<GroupId>,
+        route: Option<RouteId>,
+        agent: Option<&AgentChoice>,
+    ) -> Answer<()> {
+        self.may_host_here(group)?;
+        let Ok(place) = self.place() else {
+            return match route {
+                Some(_) => Err(no_groups_yet()),
+                None => Ok(()),
+            };
+        };
+        let steps = place.rules().route_steps(group, route, agent);
+        steps.map_err(not_allowed)?;
+        Ok(())
+    }
+
+    /// Refuses a group whose chats this machine may not have.
+    pub fn may_host_here(&self, group: Option<GroupId>) -> Answer<()> {
+        match self.place() {
+            Ok(place) => {
+                let may_host = place.rules().may_host(group, place.mesh.machine());
+                may_host.map_err(not_allowed)
+            }
+            Err(_) if group.is_none() => Ok(()),
+            Err(_) => Err(no_groups_yet()),
+        }
+    }
+
+    /// A machine without a network treats its chats as the No Group of a new one.
+    fn policies(&self) -> Answer<Rules> {
+        if let Ok(place) = self.place() {
+            return Ok(place.rules());
+        }
+
+        let group = json(&no_group(BTreeSet::new()))?;
+        Ok(rules([(&SettingId::Group(None), &group)]))
+    }
+
+    /// The policy that the chat's agents run with on this machine. `None` is no sandbox. A
+    /// policy that was chosen together with another machine holds only there.
+    pub fn policy(&self, chat: ChatId, state: &ChatState) -> Answer<Option<ChatPolicy>> {
+        let recorded = self.recorded(chat, state)?;
+        let place = recorded.as_ref().map_or(&state.place, |it| &it.place);
+        let is_for_here = place.machine.is_none() || place.machine == self.machine();
+        let chosen = place.policy.filter(|_| is_for_here);
+        let chosen = self.policy_in_place(recorded.as_ref(), state, chosen)?;
+        let rules = self.policies()?;
+        let policy = rules.policy(state.group, &state.folder, chosen, &state.limits);
+        policy.map_err(not_allowed)
+    }
+
+    /// The policy that comes with Runtime, with the chat's own limits.
+    pub fn isolated_policy(&self, state: &ChatState) -> Answer<Option<ChatPolicy>> {
+        let rules = self.policies()?;
+        let isolated = Some(GroupPolicy::Isolated);
+        let policy = rules.policy(state.group, &state.folder, isolated, &state.limits);
+        policy.map_err(not_allowed)
+    }
+
+    /// Whether a person may give a chat these limits.
+    pub fn may_choose(
+        &self,
+        group: Option<GroupId>,
+        folder: &ChatFolder,
+        policy: Option<GroupPolicy>,
+        limits: &LimitChoices,
+    ) -> Answer<()> {
+        if *limits == LimitChoices::default() {
+            return Ok(());
+        }
+
+        let chosen = self.policies()?.may_choose(group, folder, policy, limits);
+        chosen.map_err(not_allowed)
+    }
+
+    /// Whether a person here may choose where and under which policy a new chat runs.
+    pub fn may_place(&self, group: Option<GroupId>, chosen: &PlaceChoice) -> Answer<()> {
+        if *chosen == PlaceChoice::default() {
+            return Ok(());
+        }
+
+        if let Ok(place) = self.place() {
+            let before = PlaceChoice::default();
+            let me = place.mesh.machine();
+            let allowed = place.rules().may_place(me, group, &before, false, chosen);
+            return allowed.map(drop).map_err(not_allowed);
+        }
+
+        match &chosen.machine {
+            Some(_) => Err(no_machines_yet()),
+            None => Ok(()),
+        }
+    }
+
+    fn place(&self) -> Answer<Arc<Place>> {
+        let running = self.0.running.borrow();
+        let place = running.as_ref().map(|running| running.place.clone());
+        place.ok_or_else(|| {
+            refusal(
+                ErrorReason::Unavailable,
+                "This machine is in no network. Create one or join one first",
+            )
+        })
+    }
+
+    fn refuse_second_network(&self) -> Answer<()> {
+        if self.place().is_ok() {
+            return Err(refusal(
+                ErrorReason::Conflict,
+                "This machine is already in a network",
+            ));
+        }
+
+        Ok(())
+    }
+
+    fn file(&self) -> PathBuf {
+        self.0.folder.join("place.json")
+    }
+
+    fn public_relays(&self) -> Vec<RelayAddress> {
+        if self.0.uses_public_relays {
+            public_relays()
+        } else {
+            Vec::new()
+        }
+    }
+
+    async fn reach(&self, secret: SecretKey) -> Result<Mesh> {
+        let settings = runtime_mesh::Settings {
+            secret,
+            local_discovery: true,
+        };
+        Ok(Mesh::start(settings).await?)
+    }
+
+    /// Takes this machine's place in the network, and saves it. `first` holds
+    /// the settings of a new network.
+    async fn run(
+        &self,
+        mesh: Mesh,
+        saved: Saved,
+        first: Option<BTreeMap<SettingId, RawJson>>,
+    ) -> Result<()> {
+        let mut tasks = JoinSet::new();
+        let ledger = match saved.ledger_key {
+            Some(key) => {
+                let folder = self.0.folder.clone();
+                blocking(move || fs::create_dir_all(folder)).await?;
+                let (me, key) = (mesh.machine().clone(), LedgerKey::from_bytes(key));
+                let path = self.0.folder.join(format!("ledger-{me}.db"));
+                Some(match first {
+                    Some(settings) => Ledger::create(me, settings, key, &path).await?,
+                    None => Ledger::open(me, key, &path).await?,
+                })
+            }
+            None => None,
+        };
+        let (ledger, delivery) = ledger.unzip();
+        if let (Some(ledger), Some(contact)) = (&ledger, &saved.contact) {
+            ledger.joined_through(contact.clone());
+        }
+
+        let rights = format!("rights-{}.json", mesh.machine());
+        let rights = Rights::open(
+            self.0.folder.join(rights),
+            self.0.rights.clone(),
+            self.0.out_of_reach.clone(),
+        )
+        .await?;
+        let place = Arc::new(Place {
+            mesh,
+            file: self.file(),
+            public_relays: self.public_relays(),
+            told: watch::Sender::new(saved.told.clone()),
+            followed: StdMutex::default(),
+            settings: self.0.settings.clone(),
+            gone: self.0.gone.clone(),
+            taking_in: Semaphore::new(1),
+            rights,
+            copies: self.0.copies.clone(),
+            routing: self.0.routing.clone(),
+            servers: self.0.servers.clone(),
+            saved,
+            ledger,
+            tools: Tools::new(self.0.mcp.clone()),
+        });
+        place.save().await?;
+        self.0.routing.keep().await;
+        self.0.routing.set_joined(place.saved.joined_at);
+        place.take_in(place.known()?).await?;
+        if let Some(delivery) = delivery {
+            tasks.spawn(deliver(place.clone(), delivery));
+        }
+
+        if place.ledger.is_some() {
+            tasks.spawn(place.clone().keep_connected());
+            tasks.spawn(place.clone().keep_tools());
+        }
+
+        tasks.spawn(place.clone().serve());
+        tasks.spawn(place.clone().keep_told());
+        tasks.spawn(place.clone().keep_watching_links());
+        tasks.spawn(place.clone().keep_renewing());
+        tasks.spawn(place.clone().keep_reporting());
+        self.0.running.send_replace(Some(Running {
+            place,
+            _tasks: tasks,
+        }));
+        self.0.settings.send_replace(());
+        self.0.rights.send_replace(());
+        Ok(())
+    }
+}
+
+/// A machine that is about to leave its network. It stays in it if this is
+/// dropped.
+pub struct Leaving<'a> {
+    network: &'a Network,
+    _changing: MutexGuard<'a, ()>,
+    _gaining: RwLockWriteGuard<'a, ()>,
+}
+
+impl Leaving<'_> {
+    /// Leaves once every agent has stopped. `chats` are all that this machine
+    /// has.
+    pub async fn leave(self, chats: Vec<ChatId>) -> Result<()> {
+        let network = self.network.clone();
+        blocking(move || network.0.left.begin(chats)).await?;
+        let place = self.network.place();
+        if let Ok(place) = &place {
+            let _last = place.taking_in.acquire().await?;
+            place.taking_in.close();
+        }
+
+        self.network.0.running.send_replace(None);
+        self.network.0.gone.send_replace(Gone::new());
+        self.network.0.settings.send_replace(());
+        self.network.delete_place().await
+    }
+}
+
+impl Drop for Leaving<'_> {
+    fn drop(&mut self) {
+        self.network.0.is_leaving.store(false, Ordering::Relaxed);
+        self.network.0.rights.send_replace(());
+    }
+}
+
+impl Place {
+    fn rules(&self) -> Rules {
+        let told = self.told.borrow();
+        rules(told.settings.iter().map(|(id, value)| (id, value)))
+    }
+
+    fn control_plane(&self) -> Vec<MachineId> {
+        let told = self.told.borrow();
+        let nodes = told.settings.iter().filter_map(|(id, value)| match id {
+            SettingId::Machine(id) => {
+                let machine: Machine = value.read().ok()?;
+                (machine.role == Role::ControlPlane).then(|| id.clone())
+            }
+            _ => None,
+        });
+        nodes.collect()
+    }
+
+    /// The newest settings this machine has.
+    fn known(&self) -> Result<Told, LedgerError> {
+        match &self.ledger {
+            Some(ledger) => {
+                let facts = ledger.facts()?;
+                Ok(Told::of(&facts))
+            }
+            None => Ok(self.told.borrow().clone()),
+        }
+    }
+
+    /// Follows these settings from now on, unless it already has newer ones.
+    async fn take_in(&self, newer: Told) -> Result<()> {
+        let _taking_in = self.taking_in.acquire().await?;
+        let is_new = self.told.send_if_modified(|told| {
+            let tells_more = self.ledger.is_none() || newer.settings != told.settings;
+            let is_new = newer.at >= told.at && !newer.settings.is_empty() && tells_more;
+            if is_new {
+                *told = newer;
+            }
+
+            is_new
+        });
+        if is_new {
+            self.settings.send_replace(());
+        }
+
+        self.connect();
+        if is_new && self.ledger.is_none() {
+            self.save().await?;
+        }
+
+        Ok(())
+    }
+
+    async fn save(&self) -> Result<()> {
+        let saved = Saved {
+            told: self.told.borrow().clone(),
+            ..self.saved.clone()
+        };
+        let file = self.file.clone();
+        blocking(move || write_private(&file, &serde_json::to_vec(&saved)?)).await
+    }
+
+    /// Adds a machine that a person confirmed on both sides.
+    async fn let_in(&self, machine: MachineId, name: String, role: Role) -> Answer<()> {
+        let settings = Machine {
+            name,
+            role,
+            can_change_settings: role == Role::ControlPlane,
+        };
+        let id = SettingId::Machine(machine.clone());
+        let mut changes = vec![(id, Some(json(&settings)?))];
+        if matches!(role, Role::ControlPlane | Role::Worker) {
+            let id = SettingId::Group(None);
+            let told = self.told.borrow().clone();
+            let group = told.settings.iter().find(|(setting, _)| *setting == id);
+            let mut group: Group = group
+                .and_then(|(_, group)| group.read().ok())
+                .ok_or_else(|| internal("No Group could not be read"))?;
+            group.machines.insert(machine.clone());
+            changes.push((id, Some(json(&group)?)));
+        }
+
+        let me = self.mesh.machine();
+        let changed = self.change_settings(me, changes, Some(&machine)).await;
+        changed.map(drop)
+    }
+
+    /// Changes settings for `caller`, the machine that asks. Only `confirmed`
+    /// may be new, or get another role.
+    async fn change_settings(
+        &self,
+        caller: &MachineId,
+        mut changes: SettingChanges,
+        confirmed: Option<&MachineId>,
+    ) -> Answer<Told> {
+        let ledger = self.ledger()?;
+        let allowed = |before: &Facts, after: &Facts| -> Result<(), Box<dyn Error + Send + Sync>> {
+            let [rules_before, rules_after] = [before, after].map(|facts| rules(&facts.settings));
+            rules_before.may_save(caller, &rules_after)?;
+            let role = |facts: &Facts, machine: &MachineId| {
+                let settings = facts.settings.get(&SettingId::Machine(machine.clone()))?;
+                settings.read::<Machine>().ok().map(|machine| machine.role)
+            };
+            let has_new_role = after.machines().any(|(machine, _)| {
+                Some(machine) != confirmed && role(before, machine) != role(after, machine)
+            });
+            if has_new_role {
+                return Err(
+                    "A machine gets its role when it joins. Invite it, and choose the role there"
+                        .into(),
+                );
+            }
+
+            Ok(())
+        };
+        if changes
+            .iter()
+            .any(|(id, _)| matches!(id, SettingId::Instructions(_)))
+        {
+            return Err(refusal(
+                ErrorReason::InvalidRequest,
+                "The instructions for agents are changed in Mycelium Artefacts",
+            ));
+        }
+
+        if changes
+            .iter()
+            .any(|(id, _)| matches!(id, SettingId::Models(_)))
+        {
+            return Err(refusal(
+                ErrorReason::InvalidRequest,
+                "Mycelium Runtime reads the list of models itself. Ask it to read the list again",
+            ));
+        }
+
+        for (id, value) in &changes {
+            match (id, value) {
+                (SettingId::Named(name), Some(value)) if name == RELAYS => check_relays(value)?,
+                (SettingId::Harness(harness), Some(value)) => {
+                    check_harness_settings(harness.as_ref(), value)?;
+                }
+                _ => {}
+            }
+        }
+
+        let gone_too = changes.iter().filter_map(|change| match change {
+            (SettingId::Account(account), None) => Some((SettingId::Models(*account), None)),
+            (SettingId::McpServer(server), None) => Some((SettingId::Instructions(*server), None)),
+            _ => None,
+        });
+        let gone_too: Vec<_> = gone_too.collect();
+        changes.extend(gone_too);
+        ledger
+            .change_settings(&changes, allowed)
+            .await
+            .map_err(not_changed)?;
+        for change in &changes {
+            let secrets = match change {
+                (SettingId::Account(account), None) => vec![key_name(*account)],
+                (SettingId::McpServer(server), None) => tools::secret_names(*server).to_vec(),
+                _ => Vec::new(),
+            };
+            for name in secrets {
+                let forgotten = ledger.set_secret(&name, None, None);
+                forgotten.await.map_err(not_changed)?;
+            }
+        }
+
+        self.catch_up().await
+    }
+
+    /// Follows what the ledger says now, and returns it.
+    async fn catch_up(&self) -> Answer<Told> {
+        let known = self.known().map_err(|error| failed(&error.into()))?;
+        let taken_in = self.take_in(known.clone()).await;
+        taken_in.map_err(|error| failed(&error))?;
+        Ok(known)
+    }
+
+    async fn keep_models(&self, account: AccountId, list: &ModelList) -> Answer<()> {
+        let ledger = self.ledger()?;
+        let id = SettingId::Models(account);
+        let facts = self.facts()?;
+        let kept = facts.settings.get(&id);
+        let kept = kept.and_then(|kept| kept.read::<ModelList>().ok());
+        if kept.is_some_and(|kept| kept.models == list.models) {
+            return Ok(());
+        }
+
+        let change = [(id, Some(json(list)?))];
+        let allowed = |before: &Facts, _: &Facts| {
+            let is_saved = before.settings.contains_key(&SettingId::Account(account));
+            match is_saved || account == AccountId::OPENCODE_FREE {
+                true => Ok(()),
+                false => Err("This account does not exist any more".into()),
+            }
+        };
+        let changed = ledger.change_settings(&change, allowed).await;
+        changed.map_err(not_changed)?;
+        self.catch_up().await.map(drop)
+    }
+
+    /// Changes a secret for `caller`, the machine that asks.
+    async fn set_secret(&self, caller: &MachineId, change: SecretChange) -> Answer<()> {
+        let ledger = self.ledger()?;
+        let facts = self.facts()?;
+        rules(&facts.settings)
+            .may_change_settings(caller)
+            .map_err(not_allowed)?;
+        let (account, key) = match change {
+            SecretChange::Account { account, key } => (account, key),
+            SecretChange::McpServer { server, secrets } => {
+                return self.set_mcp_secrets(server, secrets).await;
+            }
+            SecretChange::McpClient { server, secret } => {
+                let change = |entered: &mut McpSecrets| entered.client_secret = secret;
+                return self.change_mcp_secrets(server, change).await;
+            }
+            SecretChange::McpToken { server, token } => {
+                let change = |entered: &mut McpSecrets| entered.token = token;
+                return self.change_mcp_secrets(server, change).await;
+            }
+        };
+        let provider = match key {
+            Some(key) => Some(json(&Provider {
+                address: api_account(&facts, account)?.address,
+                key: key.expose().to_owned(),
+            })?),
+            None => None,
+        };
+        let name = key_name(account);
+        let set = ledger.set_secret(&name, None, provider.as_ref().map(RawJson::as_str));
+        set.await.map_err(not_changed)
+    }
+
+    fn ledger(&self) -> Answer<&Ledger> {
+        self.ledger.as_ref().ok_or_else(|| {
+            refusal(
+                ErrorReason::Unavailable,
+                "This machine is not a control plane node",
+            )
+        })
+    }
+
+    /// Whether this node leads the ledger, as far as it knows.
+    fn leads(&self) -> bool {
+        let leader = self.ledger.as_ref().and_then(Ledger::leader);
+        leader.as_ref() == Some(self.mesh.machine())
+    }
+
+    fn facts(&self) -> Answer<Arc<Facts>> {
+        self.ledger()?.facts().map_err(not_changed)
+    }
+
+    /// Asks one control plane node after another, until one can answer.
+    async fn ask_control_plane<A: DeserializeOwned>(
+        &self,
+        name: &str,
+        question: &impl Serialize,
+    ) -> Answer<A> {
+        let mut result = Err(out_of_contact());
+        for node in self.control_plane() {
+            match ask(&self.mesh, &node, name, question).await {
+                Some(Err(error)) if is_worth_asking_another(&error) => result = Err(error),
+                Some(answer) => return answer,
+                None => {}
+            }
+        }
+
+        result
+    }
+
+    /// Changes a chat for `caller`, the machine that asks.
+    async fn change_chat(
+        &self,
+        caller: &MachineId,
+        chat: ChatId,
+        change: ChatChange,
+    ) -> Answer<ChatChanged> {
+        let Some(ledger) = &self.ledger else {
+            return Err(refusal(
+                ErrorReason::Unavailable,
+                "This machine is not a control plane node",
+            ));
+        };
+        let owned = |facts: &Facts| facts.chats.get(&chat).cloned();
+        let changed = match change {
+            ChatChange::Create {
+                group,
+                has_folder,
+                place,
+            } => {
+                let allowed = |facts: &Facts| {
+                    may_host(facts, group, caller)?;
+                    let rules = rules(&facts.settings);
+                    let before = PlaceChoice::default();
+                    Ok(rules.may_place(caller, group, &before, false, &place)?)
+                };
+                let new = NewChat {
+                    group,
+                    has_folder,
+                    place: place.clone(),
+                };
+                ledger.create_chat(chat, &new, caller, allowed).await
+            }
+            ChatChange::SetPlace { place } => {
+                let allowed = |facts: &Facts| match owned(facts) {
+                    Some(known) => {
+                        let rules = rules(&facts.settings);
+                        rules.may_open(known.group, caller)?;
+                        let is_protected = known.is_place_protected;
+                        let before = &known.place;
+                        Ok(rules.may_place(caller, known.group, before, is_protected, &place)?)
+                    }
+                    None => Ok(false),
+                };
+                let set = ledger.set_place(chat, &place, allowed).await;
+                let owner = self
+                    .facts()?
+                    .chats
+                    .get(&chat)
+                    .map(|chat| chat.owner.clone());
+                if let Some(owner) = owner.filter(|owner| set.is_ok() && owner != caller) {
+                    self.tell_new_owner(&owner).await;
+                }
+
+                set
+            }
+            ChatChange::Move { term, to } => {
+                let allowed = |facts: &Facts| match owned(facts) {
+                    Some(known) if known.owner == *caller && to == *caller => {
+                        Ok(keeps_answers(facts, &known))
+                    }
+                    Some(known) if known.owner == *caller => may_go_to(facts, &known, &to),
+                    _ => Err("Only the machine that runs a chat can move it".into()),
+                };
+                let moved = ledger.move_chat(chat, term, &to, allowed).await;
+                if moved.is_ok() && to != *caller {
+                    self.tell_new_owner(&to).await;
+                }
+
+                moved
+            }
+            ChatChange::Share { with } => {
+                let allowed = |facts: &Facts| match owned(facts) {
+                    Some(known) if known.owner == *caller => may_host(facts, known.group, &with),
+                    _ => Err("Only the machine that runs a chat can copy it".into()),
+                };
+                ledger.add_holder(chat, &with, allowed).await
+            }
+            ChatChange::Delete => {
+                let allowed = |facts: &Facts| match owned(facts) {
+                    Some(known) => Ok(rules(&facts.settings).may_open(known.group, caller)?),
+                    None => Ok(()),
+                };
+                ledger.delete_chat(chat, allowed).await
+            }
+            ChatChange::ConfirmDeleted => ledger.confirm_deleted(chat, caller).await,
+        };
+        match changed {
+            Ok(()) => Ok(ChatChanged::Done),
+            Err(LedgerError::Refused(Refusal::ChatDeleted)) => Ok(ChatChanged::IsDeleted),
+            Err(LedgerError::Refused(Refusal::ChatOwnedBy(_))) => Ok(ChatChanged::IsElsewhere),
+            Err(LedgerError::Refused(Refusal::UnknownChat)) => Err(refusal(
+                ErrorReason::ChatNotFound,
+                "The network has no such chat",
+            )),
+            Err(error) => Err(not_changed(error)),
+        }
+    }
+
+    /// Has a machine look at once for chats that it was given. It would find
+    /// them by itself a few seconds later.
+    async fn tell_new_owner(&self, machine: &MachineId) {
+        if machine == self.mesh.machine() {
+            let _ = self.renew_right().await;
+        } else {
+            let told = ask::<_, ()>(&self.mesh, machine, LOOK_FOR_CHATS, &());
+            let _ = timeout(ASK_AGAIN, told).await;
+        }
+    }
+
+    fn name_of(&self, machine: &MachineId) -> String {
+        let settings = self.settings_of(machine);
+        settings.map_or_else(|| machine.to_string(), |machine| machine.name)
+    }
+
+    fn settings_of(&self, machine: &MachineId) -> Option<Machine> {
+        let told = self.told.borrow();
+        let id = SettingId::Machine(machine.clone());
+        let settings = told.settings.iter().find(|(setting, _)| *setting == id);
+        settings.and_then(|(_, value)| value.read::<Machine>().ok())
+    }
+
+    /// The owner of a chat that `asker` may open.
+    fn owner(&self, asker: &MachineId, chat: ChatId) -> Answer<MachineId> {
+        let ledger = self.ledger.as_ref().ok_or_else(out_of_contact)?;
+        let facts = ledger.facts().map_err(|error| failed(&error.into()))?;
+        let known = facts.chats.get(&chat).ok_or_else(|| {
+            refusal(
+                ErrorReason::ChatNotFound,
+                "This chat does not exist, or was deleted",
+            )
+        })?;
+        let allowed = rules(&facts.settings).may_open(known.group, asker);
+        allowed.map_err(not_allowed)?;
+        Ok(known.owner.clone())
+    }
+
+    async fn find_owner(&self, chat: ChatId) -> Answer<MachineId> {
+        if self.ledger.is_some() {
+            return self.owner(self.mesh.machine(), chat);
+        }
+
+        let asked = self.control_plane().into_iter().map(|node| async move {
+            ask::<_, Answer<MachineId>>(&self.mesh, &node, OWNER, &chat).await
+        });
+        let asked: FuturesUnordered<_> = asked.collect();
+        let mut answers = asked.filter_map(ready);
+        let first = answers.next().await;
+        first.unwrap_or_else(|| Err(out_of_contact()))
+    }
+
+    /// The deleted chats that `holder` may still have a copy of.
+    fn deleted_chats(&self, holder: &MachineId) -> Vec<ChatId> {
+        let facts = self.ledger.as_ref().and_then(|ledger| ledger.facts().ok());
+        let Some(facts) = facts else {
+            return Vec::new();
+        };
+        let deleted = facts.deleted_chats.iter();
+        deleted
+            .filter(|(_, holders)| holders.contains(holder))
+            .map(|(chat, _)| *chat)
+            .collect()
+    }
+
+    async fn serve(self: Arc<Self>) {
+        let mut answers = JoinSet::new();
+        loop {
+            tokio::select! {
+                incoming = self.mesh.accept() => {
+                    answers.spawn(self.clone().answer(incoming));
+                }
+                Some(_) = answers.join_next() => {}
+            }
+        }
+    }
+
+    async fn answer(self: Arc<Self>, incoming: Incoming) {
+        let Incoming {
+            from,
+            name,
+            mut stream,
+        } = incoming;
+        let Ok(question) = stream.question().await else {
+            return;
+        };
+        let answer = match name.as_str() {
+            voter::STREAM => match &self.ledger {
+                Some(ledger) => ledger.answer(&from, &question).await.ok(),
+                None => None,
+            },
+            WELCOME => encode(&self.welcome(&from)),
+            SETTINGS => match serde_json::from_slice(&question) {
+                Ok(seen) => encode(&self.newer_settings(&from, seen).await),
+                Err(_) => None,
+            },
+            CHANGE_SETTINGS => match serde_json::from_slice(&question) {
+                Ok(changes) => {
+                    let changed = self.change_settings(&from, changes, None).await;
+                    encode(&changed.map(|told| told.for_machine(&from)))
+                }
+                Err(_) => None,
+            },
+            SET_SECRET => match serde_json::from_slice(&question) {
+                Ok(change) => encode(&self.set_secret(&from, change).await),
+                Err(_) => None,
+            },
+            TOOLS => {
+                if let Ok(open) = serde_json::from_slice(&question) {
+                    let Stream { send, recv } = stream;
+                    let _ = self.serve_tools(&from, open, recv, send).await;
+                }
+
+                return;
+            }
+            LOCK_LOGIN => {
+                if let Ok(server) = serde_json::from_slice(&question) {
+                    self.lend_login(&from, server, stream).await;
+                }
+
+                return;
+            }
+            CHANNEL => {
+                if let Ok(question) = serde_json::from_slice(&question) {
+                    let _ = self.accept_channel(from, question, stream).await;
+                }
+
+                return;
+            }
+            LIST_MCP_SERVERS => encode(&self.mcp_servers()),
+            MCP => match serde_json::from_slice(&question) {
+                Ok(request) => encode(&self.mcp(&from, request).await),
+                Err(_) => None,
+            },
+            MODEL_REQUEST => {
+                if let Ok(request) = serde_json::from_slice(&question) {
+                    let copy = Arriving::ModelRequest(request, ModelStream(stream));
+                    let _ = self.copies.send(CopyArriving { from, copy }).await;
+                }
+
+                return;
+            }
+            SIGN_IN => {
+                if let Ok(login) = serde_json::from_slice(&question) {
+                    let copy = Arriving::SignIn(login, stream);
+                    let _ = self.copies.send(CopyArriving { from, copy }).await;
+                }
+
+                return;
+            }
+            KEEP_MODELS => match serde_json::from_slice::<(_, ModelList)>(&question) {
+                Ok((account, list)) => encode(&self.keep_models(account, &list).await),
+                Err(_) => None,
+            },
+            STORE => match serde_json::from_slice::<(AppId, _)>(&question) {
+                Ok((app, command)) => encode(&self.answer_store(&from, &app, command).await),
+                Err(_) => None,
+            },
+            STORE_NEWS => match serde_json::from_slice(&question) {
+                Ok(question) => encode(&self.store_news(&from, question).await),
+                Err(_) => None,
+            },
+            READ_IDENTITY => encode(&self.identity()),
+            READ_INPUTS => match serde_json::from_slice(&question) {
+                Ok(question) => encode(&self.read_inputs(&from, &question)),
+                Err(_) => None,
+            },
+            READ_MODELS => {
+                if let Ok(account) = serde_json::from_slice(&question) {
+                    let copy = Arriving::ReadModels(account, CopyReply(stream));
+                    let _ = self.copies.send(CopyArriving { from, copy }).await;
+                }
+
+                return;
+            }
+            BACKUP => {
+                if let Ok(asked) = serde_json::from_slice(&question) {
+                    let copy = Arriving::Backup(asked, CopyReply(stream));
+                    let _ = self.copies.send(CopyArriving { from, copy }).await;
+                }
+
+                return;
+            }
+            SIGN_OUT => {
+                if let Ok(login) = serde_json::from_slice(&question) {
+                    let copy = Arriving::SignOut(login, CopyReply(stream));
+                    let _ = self.copies.send(CopyArriving { from, copy }).await;
+                }
+
+                return;
+            }
+            CHECK_LOGIN => {
+                if let Ok(login) = serde_json::from_slice(&question) {
+                    let copy = Arriving::CheckLogin(login, CopyReply(stream));
+                    let _ = self.copies.send(CopyArriving { from, copy }).await;
+                }
+
+                return;
+            }
+            RENEW => match (&self.ledger, serde_json::from_slice(&question)) {
+                (Some(ledger), Ok(request)) => encode(&ledger.renew(&from, request).await.ok()),
+                _ => None,
+            },
+            COPY_LOG => {
+                if let Ok(copy) = serde_json::from_slice(&question) {
+                    let copy = Arriving::Log(copy, CopyReply(stream));
+                    let _ = self.copies.send(CopyArriving { from, copy }).await;
+                }
+
+                return;
+            }
+            REPORT => match (&self.ledger, serde_json::from_slice(&question)) {
+                (ledger, Ok(report)) => {
+                    self.routing.hear(from.clone(), report, Duration::ZERO);
+                    encode(&match ledger {
+                        Some(_) => {
+                            let rules = self.rules();
+                            let may_open = |group| rules.may_open(group, &from).is_ok();
+                            let own = self.routing.report(self.mesh.machine_links());
+                            self.routing.tell(&from, self.mesh.machine(), own, may_open)
+                        }
+                        None => Vec::new(),
+                    })
+                }
+                _ => None,
+            },
+            LOOK_FOR_CHATS => {
+                if !self.control_plane().contains(&from) {
+                    return;
+                }
+
+                let _ = self.renew_right().await;
+                encode(&())
+            }
+            PASS_ON => {
+                if let Ok((chat, change)) = serde_json::from_slice(&question) {
+                    let copy = Arriving::Change(chat, change, CopyReply(stream));
+                    let _ = self.copies.send(CopyArriving { from, copy }).await;
+                }
+
+                return;
+            }
+            OWNER => match serde_json::from_slice(&question) {
+                Ok(chat) => encode(&self.owner(&from, chat)),
+                Err(_) => None,
+            },
+            HOLDING => {
+                if let Ok(chat) = serde_json::from_slice(&question) {
+                    let copy = Arriving::Holding(chat, CopyReply(stream));
+                    let _ = self.copies.send(CopyArriving { from, copy }).await;
+                }
+
+                return;
+            }
+            FETCH_LOG => {
+                if let Ok(fetch) = serde_json::from_slice(&question) {
+                    let copy = Arriving::FetchLog(fetch, CopyReply(stream));
+                    let _ = self.copies.send(CopyArriving { from, copy }).await;
+                }
+
+                return;
+            }
+            COPY_SESSION => {
+                if let Ok(copy) = serde_json::from_slice(&question) {
+                    let copy = Arriving::Session(copy, CopyReply(stream));
+                    let _ = self.copies.send(CopyArriving { from, copy }).await;
+                }
+
+                return;
+            }
+            FETCH_SESSION => {
+                if let Ok(fetch) = serde_json::from_slice(&question) {
+                    let copy = Arriving::FetchSession(fetch, CopyReply(stream));
+                    let _ = self.copies.send(CopyArriving { from, copy }).await;
+                }
+
+                return;
+            }
+            FETCH_FOLDER => {
+                if let Ok(fetch) = serde_json::from_slice(&question) {
+                    let stream = FolderStream {
+                        stream: Some(stream),
+                    };
+                    let copy = Arriving::FetchFolder(fetch, stream);
+                    let _ = self.copies.send(CopyArriving { from, copy }).await;
+                }
+
+                return;
+            }
+            COPY_FOLDER => {
+                if let Ok(copy) = serde_json::from_slice(&question) {
+                    let stream = FolderStream {
+                        stream: Some(stream),
+                    };
+                    let copy = Arriving::Folder(copy, stream);
+                    let _ = self.copies.send(CopyArriving { from, copy }).await;
+                }
+
+                return;
+            }
+            DELETED_CHATS => encode(&self.deleted_chats(&from)),
+            CHANGE_CHAT => match serde_json::from_slice(&question) {
+                Ok((chat, change)) => encode(&self.change_chat(&from, chat, change).await),
+                Err(_) => None,
+            },
+            _ => None,
+        };
+        if let Some(answer) = answer {
+            let _ = stream.answer(&answer).await;
+        }
+    }
+
+    /// What a machine that was let in has to know. Nothing for any other.
+    fn welcome(&self, machine: &MachineId) -> Option<Welcome> {
+        let facts = self.ledger.as_ref()?.facts().ok()?;
+        let settings = facts.settings.get(&SettingId::Machine(machine.clone()))?;
+        let role = settings.read::<Machine>().ok()?.role;
+        Some(Welcome {
+            ledger_key: self.saved.ledger_key.filter(|_| role == Role::ControlPlane),
+            told: Told::of(&facts).for_machine(machine),
+        })
+    }
+
+    /// Waits a while for something newer than `seen`. Nothing for a machine that
+    /// is not in the network any more.
+    async fn newer_settings(&self, asker: &MachineId, seen: u64) -> Option<Told> {
+        self.ledger.as_ref()?;
+        let mut told = self.told.subscribe();
+        let newer = timeout(ANSWER_SETTINGS_WITHIN, told.wait_for(|told| told.at > seen));
+        let newer = newer.await.ok()?.ok()?;
+        let is_member = newer
+            .settings
+            .iter()
+            .any(|(id, _)| matches!(id, SettingId::Machine(member) if member == asker));
+        is_member.then(|| newer.clone().for_machine(asker))
+    }
+
+    /// Gives the mesh the machines that the settings name.
+    fn connect(&self) {
+        let told = self.told.borrow().clone();
+        let named = told.settings.into_iter().filter_map(|(id, _)| match id {
+            SettingId::Machine(id) => Some(id),
+            _ => None,
+        });
+        let mut machines: BTreeSet<MachineId> = named.collect();
+        if let Some(ledger) = &self.ledger {
+            machines.extend(ledger.members());
+        }
+
+        machines.remove(self.mesh.machine());
+        let uses_public = relays_in(&self.told.borrow().settings).use_public;
+        let public_relays = self.public_relays.iter().filter(|_| uses_public);
+        self.mesh.set_network(runtime_mesh::Network {
+            machines,
+            relays: self.own_relays(),
+            public_relays: public_relays.cloned().collect(),
+        });
+    }
+
+    fn own_relays(&self) -> Vec<RelayAddress> {
+        let addresses = relays_in(&self.told.borrow().settings).addresses;
+        let relays = addresses.iter().filter_map(|address| address.parse().ok());
+        relays.collect()
+    }
+
+    /// Follows which machines the ledger exchanges questions with.
+    async fn keep_connected(self: Arc<Self>) {
+        let mut due = interval(LOOK_FOR_MEMBERS_EVERY);
+        let mut connected = BTreeSet::new();
+        loop {
+            due.tick().await;
+            let members = self.ledger.as_ref().map(Ledger::members);
+            let members = members.unwrap_or_default();
+            if members != connected {
+                self.connect();
+                connected = members;
+            }
+        }
+    }
+
+    /// Follows the settings, in the ledger or as a control plane node tells them.
+    async fn keep_told(self: Arc<Self>) {
+        let mut changes = self.ledger.as_ref().map(Ledger::changes);
+        loop {
+            let newer = match &mut changes {
+                Some(changes) => {
+                    if !changes.next().await {
+                        return;
+                    }
+
+                    self.known().map_err(anyhow::Error::from)
+                }
+                None => Ok(self.ask_for_settings().await),
+            };
+            let taken_in = async { self.take_in(newer?).await };
+            if let Err(error) = taken_in.await {
+                eprintln!("The network's settings could not be read or saved: {error:#}");
+            }
+        }
+    }
+
+    /// Renews this machine's right to run its chats. A question that takes long
+    /// does not hold up the next one.
+    async fn keep_renewing(self: Arc<Self>) {
+        let mut due = interval(RENEW_EVERY);
+        let mut asking: FuturesUnordered<BoxFuture<Option<(Asked, Renewal)>>> =
+            FuturesUnordered::new();
+        loop {
+            tokio::select! {
+                _ = due.tick() => {}
+                Some(answer) = asking.next() => {
+                    let Some((asked, renewal)) = answer else {
+                        due.reset_after(ASK_AGAIN);
+                        continue;
+                    };
+                    if let Err(error) = self.rights.renewed(asked, renewal).await {
+                        eprintln!("The right to run chats could not be saved: {error:#}");
+                    }
+
+                    continue;
+                }
+            }
+
+            let (asked, request) = self.rights.ask();
+            let place = &self;
+            asking.push(Box::pin(async move {
+                Some((asked, place.renew(request).await?))
+            }));
+        }
+    }
+
+    /// Remembers since when each machine is gone.
+    async fn keep_watching_links(self: Arc<Self>) {
+        let mut links = self.mesh.links();
+        let mut before = links.borrow_and_update().clone();
+        while links.changed().await.is_ok() {
+            let connected = links.borrow_and_update().clone();
+            self.gone.send_modify(|gone| {
+                let lost = before.keys().filter(|it| !connected.contains_key(*it));
+                gone.extend(lost.map(|machine| (machine.clone(), now())));
+                gone.retain(|machine, _| !connected.contains_key(machine));
+            });
+            before = connected;
+        }
+    }
+
+    /// Tells the control plane about this machine's agents and usage, and hears
+    /// about those of the others.
+    async fn keep_reporting(self: Arc<Self>) {
+        let mut own = self.routing.follow_own();
+        let mut due = interval(REPORT_EVERY);
+        loop {
+            tokio::select! {
+                _ = due.tick() => {}
+                _ = own.changed() => due.reset(),
+            }
+            own.borrow_and_update();
+            let report = self.routing.report(self.mesh.machine_links());
+            let me = self.mesh.machine();
+            let nodes = self.control_plane().into_iter().filter(|node| node != me);
+            let asked = nodes.map(|node| {
+                let (place, report) = (&self, &report);
+                async move { place.report_to(&node, report).await }
+            });
+            let mut answers: FuturesUnordered<_> = asked.collect();
+            while answers.next().await.is_some() {}
+
+            sleep(REPORTS_APART).await;
+        }
+    }
+
+    /// Hears in return what a control plane node knows about the others. A worker
+    /// could make that up.
+    async fn report_to(&self, machine: &MachineId, report: &Report) {
+        let asked = ask(&self.mesh, machine, REPORT, report);
+        let answer = timeout(ANSWER_REPORT_WITHIN, asked).await;
+        let told: Vec<ToldReport> = answer.ok().flatten().unwrap_or_default();
+        if self.control_plane().contains(machine) {
+            self.routing.hear_all(told, self.mesh.machine());
+        }
+    }
+
+    /// Renews it now, so that it counts every change made before this call.
+    async fn renew_right(&self) -> Answer<()> {
+        let (asked, request) = self.rights.ask();
+        let renewal = self.renew(request).await.ok_or_else(out_of_contact)?;
+        let renewed = self.rights.renewed(asked, renewal).await;
+        renewed.map_err(|error| failed(&error))
+    }
+
+    /// `None` if nobody could renew it.
+    async fn renew(&self, request: RenewalRequest) -> Option<Renewal> {
+        if let Some(ledger) = &self.ledger {
+            return ledger.renew(self.mesh.machine(), request).await.ok();
+        }
+
+        let asked = self.control_plane().into_iter().map(|node| async move {
+            let answer = ask::<_, Option<Renewal>>(&self.mesh, &node, RENEW, &request).await;
+            answer.flatten()
+        });
+        let asked: FuturesUnordered<_> = asked.collect();
+        let mut renewed = asked.filter_map(ready);
+        renewed.next().await
+    }
+
+    /// Waits until a control plane node has newer settings than this machine.
+    async fn ask_for_settings(&self) -> Told {
+        let seen = self.told.borrow().at;
+        let asked = self.control_plane().into_iter().map(|node| async move {
+            loop {
+                let answer: Option<Option<Told>> = ask(&self.mesh, &node, SETTINGS, &seen).await;
+                match answer.flatten() {
+                    Some(newer) if newer.at > seen => return newer,
+                    _ => sleep(ASK_AGAIN).await,
+                }
+            }
+        });
+        let mut asked: FuturesUnordered<_> = asked.collect();
+        match asked.next().await {
+            Some(newer) => newer,
+            None => pending().await,
+        }
+    }
+}
+
+impl Told {
+    fn of(facts: &Facts) -> Self {
+        let settings = facts.settings.iter();
+        Self {
+            at: facts.at,
+            settings: settings
+                .map(|(id, value)| (id.clone(), value.clone()))
+                .collect(),
+        }
+    }
+}
+
+async fn deliver(place: Arc<Place>, mut delivery: mpsc::UnboundedReceiver<Outgoing>) {
+    let mut deliveries = JoinSet::new();
+    while let Some(outgoing) = delivery.recv().await {
+        while deliveries.try_join_next().is_some() {}
+
+        let place = place.clone();
+        deliveries.spawn(async move {
+            let Outgoing {
+                to,
+                question,
+                mut reply,
+            } = outgoing;
+            let answer = tokio::select! {
+                answer = place.mesh.ask(&to, voter::STREAM, Priority::High, &question) => answer,
+                () = reply.closed() => return,
+            };
+            if let Ok(answer) = answer {
+                let _ = reply.send(answer);
+            }
+        });
+    }
+}
+
+/// `None` if the machine did not answer.
+async fn ask<Q: Serialize, A: DeserializeOwned>(
+    mesh: &Mesh,
+    machine: &MachineId,
+    name: &str,
+    question: &Q,
+) -> Option<A> {
+    let question = serde_json::to_vec(question).ok()?;
+    let answer = mesh.ask(machine, name, Priority::Normal, &question).await;
+    serde_json::from_slice(&answer.ok()?).ok()
+}
+
+/// In the form of [`Stream::question`], so that more can follow it.
+pub async fn write_message(send: &mut (impl AsyncWrite + Unpin), message: &[u8]) -> Result<()> {
+    send.write_u32(message.len().try_into()?).await?;
+    send.write_all(message).await?;
+    Ok(())
+}
+
+pub async fn read_message(recv: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u8>> {
+    let length = recv.read_u32().await?;
+    ensure!(
+        usize::try_from(length)? <= MAX_MESSAGE,
+        "a message of {length} bytes is too long"
+    );
+    let mut message = Vec::new();
+    recv.take(length.into()).read_to_end(&mut message).await?;
+    Ok(message)
+}
+
+fn encode(answer: &impl Serialize) -> Option<Vec<u8>> {
+    serde_json::to_vec(answer).ok()
+}
+
+fn json(value: &impl Serialize) -> Answer<RawJson> {
+    RawJson::of(value).map_err(|error| internal(error.to_string()))
+}
+
+struct ApiAccount {
+    address: String,
+    formats: BTreeSet<ApiFormat>,
+}
+
+fn api_account(facts: &Facts, account: AccountId) -> Answer<ApiAccount> {
+    let settings = facts.settings.get(&SettingId::Account(account));
+    let account = settings.and_then(|settings| settings.read::<Account>().ok());
+    match account.map(|account| account.kind) {
+        Some(AccountKind::ApiKey { address, formats }) => Ok(ApiAccount { address, formats }),
+        _ => Err(refusal(
+            ErrorReason::InvalidRequest,
+            "This account does not use an API key",
+        )),
+    }
+}
+
+fn saved_provider(facts: &Facts, account: AccountId) -> Answer<Provider> {
+    let ApiAccount { address, .. } = api_account(facts, account)?;
+    let provider = facts.secrets.get(&key_name(account));
+    let provider = provider.ok_or_else(|| {
+        refusal(
+            ErrorReason::Unavailable,
+            "This account has no API key. Enter one in its settings",
+        )
+    })?;
+    let provider: Provider = serde_json::from_str(provider)
+        .map_err(|_| internal("The API key of this account cannot be read. Enter it again"))?;
+    if provider.address != address {
+        return Err(refusal(
+            ErrorReason::Unavailable,
+            "The address of this account has changed since its API key was entered. Enter the key again in its settings",
+        ));
+    }
+
+    Ok(provider)
+}
+
+/// The secret under this name is a [`Provider`], so that a key only goes to the
+/// address it was entered for.
+fn key_name(account: AccountId) -> String {
+    format!("account/{account}")
+}
+
+/// Refuses for now if the chat has moved on without this node hearing of it.
+fn owned_chat(facts: &Facts, chat: ChatId, term: Term) -> Answer<OwnedChat> {
+    let recorded = facts.chats.get(&chat).filter(|known| known.term >= term);
+    let recorded = recorded.ok_or_else(|| {
+        refusal(
+            ErrorReason::Unavailable,
+            "The control plane does not know yet that this machine runs the chat",
+        )
+    })?;
+    Ok(OwnedChat {
+        chat,
+        group: recorded.group,
+        owner: recorded.owner.clone(),
+        term: recorded.term,
+    })
+}
+
+/// Without the setting, machines meet at public relays only.
+fn relays_in(settings: &[(SettingId, RawJson)]) -> Relays {
+    let relays = settings.iter().find_map(|(id, value)| match id {
+        SettingId::Named(name) if name == RELAYS => value.read().ok(),
+        _ => None,
+    });
+    relays.unwrap_or(Relays {
+        addresses: Vec::new(),
+        use_public: true,
+    })
+}
+
+fn check_relays(value: &RawJson) -> Answer<()> {
+    let relays: Relays = value.read().map_err(|error| {
+        let reason = format!("The relays cannot be read: {error}");
+        refusal(ErrorReason::InvalidRequest, reason)
+    })?;
+    for address in relays.addresses {
+        if address.parse::<RelayAddress>().is_err() {
+            let reason = format!(
+                "{address} is not the address of a relay. Enter one such as https://relay.example.com"
+            );
+            return Err(refusal(ErrorReason::InvalidRequest, reason));
+        }
+    }
+
+    Ok(())
+}
+
+fn rules<'a>(settings: impl IntoIterator<Item = (&'a SettingId, &'a RawJson)>) -> Rules {
+    let mut stored = StoredSettings::default();
+    for (id, value) in settings {
+        let value = value.clone();
+        match id.clone() {
+            SettingId::Machine(id) => drop(stored.machines.insert(id, value)),
+            SettingId::Group(id) => drop(stored.groups.insert(id, value)),
+            SettingId::Route(id) => drop(stored.routes.insert(id, value)),
+            SettingId::Policy(id) => drop(stored.policies.insert(id, value)),
+            SettingId::CommandSet(id) => drop(stored.command_sets.insert(id, value)),
+            SettingId::Account(_)
+            | SettingId::McpServer(_)
+            | SettingId::Harness(_)
+            | SettingId::Instructions(_)
+            | SettingId::Models(_)
+            | SettingId::Named(_) => {}
+        }
+    }
+
+    Rules::read(&stored)
+}
+
+/// Chats without a group. Every machine that can run chats is added as it joins.
+fn no_group(machines: BTreeSet<MachineId>) -> Group {
+    Group {
+        name: "No Group".to_owned(),
+        icon: String::new(),
+        colour: String::new(),
+        machines,
+        move_when_offline: true,
+        folder_policy: GroupPolicy::None,
+        throwaway_policy: GroupPolicy::Isolated,
+        routes: BTreeSet::new(),
+        default_route: None,
+        tools: BTreeMap::new(),
+        server_rules: BTreeMap::new(),
+        readers: BTreeSet::new(),
+    }
+}
+
+fn may_host(
+    facts: &Facts,
+    group: Option<GroupId>,
+    machine: &MachineId,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    Ok(rules(&facts.settings).may_host(group, machine)?)
+}
+
+/// Whether the chat may get this owner. A chat without a sandbox could otherwise be
+/// handed to a machine that nobody chose for it. Answers as [`keeps_answers`] does.
+fn may_go_to(
+    facts: &Facts,
+    chat: &runtime_ledger::Chat,
+    machine: &MachineId,
+) -> Result<bool, Box<dyn Error + Send + Sync>> {
+    may_host(facts, chat.group, machine)?;
+    if chat
+        .place
+        .machine
+        .as_ref()
+        .is_some_and(|only| only != machine)
+    {
+        return Err("This chat runs only on the machine that was chosen for it".into());
+    }
+
+    Ok(keeps_answers(facts, chat))
+}
+
+/// Whether what a person allowed for the whole chat goes along when it leaves its machine.
+/// One that cannot change settings could have written that itself.
+fn keeps_answers(facts: &Facts, chat: &runtime_ledger::Chat) -> bool {
+    let rules = rules(&facts.settings);
+    rules.may_change_settings(&chat.owner).is_ok()
+}
+
+fn has_folder(folder: &ChatFolder) -> bool {
+    matches!(folder, ChatFolder::Chosen(_))
+}
+
+fn no_groups_yet() -> CommandError {
+    refusal(
+        ErrorReason::Unavailable,
+        "This machine has no groups or routes yet. Start the chat without them",
+    )
+}
+
+pub fn no_machines_yet() -> CommandError {
+    refusal(
+        ErrorReason::InvalidRequest,
+        "This machine is in no network, so there is no machine to choose",
+    )
+}
+
+pub fn not_allowed(reason: runtime_access::Refusal) -> CommandError {
+    refusal(ErrorReason::NotAllowed, reason.to_string())
+}
+
+fn not_changed(error: LedgerError) -> CommandError {
+    match error {
+        LedgerError::NotAllowed(reason) => refusal(ErrorReason::NotAllowed, reason.to_string()),
+        LedgerError::Refused(reason) => {
+            let kind = match reason {
+                runtime_ledger::Refusal::RecordChanged => ErrorReason::Changed,
+                runtime_ledger::Refusal::TooLarge(_) => ErrorReason::TooLarge,
+                _ => ErrorReason::InvalidRequest,
+            };
+            refusal(kind, reason.to_string())
+        }
+        LedgerError::Unavailable => out_of_contact(),
+        error => failed(&error.into()),
+    }
+}
+
+fn not_joined(error: JoinError) -> CommandError {
+    let (reason, message) = match error {
+        JoinError::InvalidCode => (
+            ErrorReason::InvalidRequest,
+            "Enter the whole code as the other machine shows it",
+        ),
+        JoinError::NotFound => (
+            ErrorReason::Unavailable,
+            "The other machine was not found. Check that both are online and that the code is still shown",
+        ),
+        JoinError::Ended => (
+            ErrorReason::Unavailable,
+            "The code is no longer valid, or the connection was lost. Ask for a new code",
+        ),
+        JoinError::NotConfirmed => (
+            ErrorReason::NotAllowed,
+            "The other machine did not confirm. Ask for a new code and compare the pictures again",
+        ),
+    };
+    refusal(reason, message)
+}
+
+/// Whether the fault may lie with the control plane node that answered.
+fn is_worth_asking_another(error: &CommandError) -> bool {
+    matches!(
+        error.reason,
+        ErrorReason::Unavailable | ErrorReason::Internal
+    )
+}
+
+fn no_answer() -> CommandError {
+    refusal(ErrorReason::Unavailable, "The other machine did not answer")
+}
+
+fn no_answer_from(machine: &str) -> CommandError {
+    refusal(
+        ErrorReason::Unavailable,
+        format!("{machine} did not answer. Check that it is on and connected, then try again"),
+    )
+}
+
+pub fn out_of_contact() -> CommandError {
+    refusal(
+        ErrorReason::Unavailable,
+        "Not enough control plane nodes can be reached. Try again when they are online",
+    )
+}
+
+pub fn internal(message: impl Into<String>) -> CommandError {
+    refusal(ErrorReason::Internal, message)
+}
+
+fn failed(error: &anyhow::Error) -> CommandError {
+    eprintln!("The network failed: {error:#}");
+    internal(format!("The network could not be used: {error:#}"))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    fn state_of_new_chat(folder: &Path, chat: ChatId, of_chat: ChatFolder) -> ChatState {
+        let name = format!("{}.db", ChatId::generate());
+        let log = runtime_log::Log::open(folder.join(name)).unwrap();
+        let created = runtime_protocol::log::ChatCreated {
+            group: None,
+            folder: of_chat,
+            tags: BTreeSet::new(),
+            route: None,
+            agent: None,
+            limits: LimitChoices::default(),
+        };
+        let at = runtime_protocol::id::Timestamp(0);
+        log.create_chat(chat, Term::FIRST, at, &created).unwrap();
+        log.state(chat).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_machine_cannot_interrupt_a_chat_that_another_one_runs() {
+        let folder = tempfile::tempdir().unwrap();
+        let (network, _arriving) = Network::open(folder.path(), PathBuf::new(), false)
+            .await
+            .unwrap();
+        network.create("atlas".to_owned()).await.unwrap();
+        let place = network.place().unwrap();
+        let atlas = place.mesh.machine();
+        let chat = ChatId::generate();
+        let create = ChatChange::create(None, &ChatFolder::Throwaway, PlaceChoice::default());
+        network.change_chat(chat, create).await.unwrap();
+        let another = SecretKey::generate().machine();
+
+        let to_its_owner = ChatChange::Move {
+            term: Term::FIRST,
+            to: atlas.clone(),
+        };
+        let refused = place.change_chat(&another, chat, to_its_owner).await;
+
+        assert_eq!(refused.unwrap_err().reason, ErrorReason::NotAllowed);
+        assert_eq!(network.owned(), [(chat, Term::FIRST)]);
+    }
+
+    #[tokio::test]
+    async fn a_move_that_two_nodes_were_asked_for_succeeds_twice_and_happens_once() {
+        let folder = tempfile::tempdir().unwrap();
+        let (network, _arriving) = Network::open(folder.path(), PathBuf::new(), false)
+            .await
+            .unwrap();
+        network.create("atlas".to_owned()).await.unwrap();
+        let place = network.place().unwrap();
+        let orion = SecretKey::generate().machine();
+        let let_in = place.let_in(orion.clone(), "orion".to_owned(), Role::Worker);
+        let_in.await.unwrap();
+        let chat = ChatId::generate();
+        let create = ChatChange::create(None, &ChatFolder::Throwaway, PlaceChoice::default());
+        network.change_chat(chat, create).await.unwrap();
+
+        for _ in 0..2 {
+            let to = orion.clone();
+            let term = Term::FIRST;
+            let moved = place
+                .change_chat(place.mesh.machine(), chat, ChatChange::Move { term, to })
+                .await;
+            assert_eq!(moved, Ok(ChatChanged::Done));
+        }
+
+        let facts = place.ledger.as_ref().unwrap().facts().unwrap();
+        assert_eq!(facts.chats[&chat].owner, orion);
+        assert_eq!(facts.chats[&chat].term, Term::FIRST.next());
+    }
+
+    #[tokio::test]
+    async fn a_chat_of_an_older_version_keeps_the_folder_kind_that_its_log_had_first() {
+        let (network, folder) = super::tools::tests::open().await;
+        network.create("atlas".to_owned()).await.unwrap();
+        let chat = ChatId::generate();
+        let create = ChatChange::Create {
+            group: None,
+            has_folder: None,
+            place: PlaceChoice::default(),
+        };
+        network.change_chat(chat, create).await.unwrap();
+        let honest = state_of_new_chat(folder.path(), chat, ChatFolder::Throwaway);
+        let chosen = ChatFolder::Chosen("/srv/harbour".to_owned());
+        let forged = state_of_new_chat(folder.path(), chat, chosen);
+
+        for unknown in [&honest, &forged] {
+            let policy = network.chosen_policy(chat, unknown).unwrap();
+            assert_eq!(policy, Some(GroupPolicy::Isolated));
+        }
+
+        network
+            .record_folder_kinds(&[(chat, honest.clone())])
+            .await
+            .unwrap();
+        network
+            .record_folder_kinds(&[(chat, forged.clone())])
+            .await
+            .unwrap();
+
+        assert_eq!(network.chosen_policy(chat, &honest).unwrap(), None);
+        let refused = network.policy(chat, &forged).unwrap_err();
+        assert_eq!(refused.reason, ErrorReason::Conflict);
+    }
+
+    #[tokio::test]
+    async fn a_sandbox_turned_off_for_another_machine_stays_on_here() {
+        let (network, folder) = super::tools::tests::open().await;
+        network.create("atlas".to_owned()).await.unwrap();
+        let place = network.place().unwrap();
+        let atlas = place.mesh.machine().clone();
+        let orion = SecretKey::generate().machine();
+        let let_in = place.let_in(orion.clone(), "orion".to_owned(), Role::Worker);
+        let_in.await.unwrap();
+        let chat = ChatId::generate();
+        let create = ChatChange::create(None, &ChatFolder::Throwaway, PlaceChoice::default());
+        network.change_chat(chat, create).await.unwrap();
+        let state = state_of_new_chat(folder.path(), chat, ChatFolder::Throwaway);
+
+        let mut has_sandbox = Vec::new();
+        for machine in [atlas, orion] {
+            let place = PlaceChoice {
+                machine: Some(machine),
+                policy: Some(GroupPolicy::None),
+            };
+            let chosen = network.change_chat(chat, ChatChange::SetPlace { place });
+            chosen.await.unwrap();
+            has_sandbox.push(network.policy(chat, &state).unwrap().is_some());
+        }
+
+        assert_eq!(has_sandbox, [false, true]);
+    }
+}

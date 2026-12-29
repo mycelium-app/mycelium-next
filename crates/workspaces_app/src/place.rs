@@ -1,0 +1,405 @@
+//! Where a new workspace works.
+
+use std::collections::{HashMap, HashSet};
+
+use gpui_kit::{
+    component::{
+        Disableable, StyledExt, WindowExt,
+        input::{InputEvent, InputState},
+        menu::{DropdownMenu, PopupMenuItem},
+    },
+    prelude::FluentBuilder,
+    *,
+};
+use runtime_protocol::{command::MachineSummary, id::MachineId, log::ChatFolder};
+use ui_appearance::{palette, row, text};
+use ui_chat::chats::{Chats, NewPlace};
+use workspaces_protocol::message::{Reply, Request};
+
+use crate::{
+    icons::{self, icon},
+    listing::known_folders,
+    servers::{On, Servers, default_machine, running_machines},
+    widgets::{
+        DIALOG_WIDTH, cancel, choice, dialog_footer, entry, folder_name, link, main_button,
+        one_line, open_dialog, pick, picture_button, problem, text_box,
+    },
+};
+
+pub struct Place {
+    chats: Entity<Chats>,
+    servers: Entity<Servers>,
+    /// `None` is the default machine.
+    machine: Option<MachineId>,
+    folder: Option<String>,
+    homes: HashMap<On, String>,
+    asked: HashSet<On>,
+}
+
+impl Place {
+    pub fn new(chats: Entity<Chats>, servers: Entity<Servers>, cx: &mut Context<Self>) -> Self {
+        cx.observe(&servers, |this, _, cx| this.find_home(cx))
+            .detach();
+        Self {
+            chats,
+            servers,
+            machine: None,
+            folder: None,
+            homes: HashMap::new(),
+            asked: HashSet::new(),
+        }
+    }
+
+    pub fn chosen(&self, cx: &App) -> Option<NewPlace> {
+        Some(NewPlace {
+            folder: ChatFolder::Chosen(self.folder.clone()?),
+            machine: self.on(cx),
+            tags: [].into(),
+        })
+    }
+
+    pub fn choose_folder(&mut self, folder: String, cx: &mut Context<Self>) {
+        self.folder = Some(folder);
+        cx.notify();
+    }
+
+    fn choose_machine(&mut self, machine: MachineId, cx: &mut Context<Self>) {
+        if self.on(cx).as_ref() != Some(&machine) {
+            self.folder = None;
+            self.machine = Some(machine);
+            self.find_home(cx);
+            cx.notify();
+        }
+    }
+
+    fn on(&self, cx: &App) -> On {
+        let default = default_machine(self.chats.read(cx));
+        let default = default.map(|machine| machine.machine.clone());
+        self.machine.clone().or(default)
+    }
+
+    fn find_home(&mut self, cx: &mut Context<Self>) {
+        let on = self.on(cx);
+        let is_ready = self.servers.read(cx).is_in_reach() && !self.homes.contains_key(&on);
+        if !is_ready || !self.asked.insert(on.clone()) {
+            return;
+        }
+
+        let request = Request::Folders { path: None };
+        let answer = self
+            .servers
+            .update(cx, |servers, cx| servers.ask(on.clone(), request, cx));
+        cx.spawn(async move |this, cx| {
+            let answer = answer.await;
+            let _ = this.update(cx, |this, cx| {
+                this.asked.remove(&on);
+                if let Ok(Reply::Folders { path, .. }) = answer {
+                    this.homes.insert(on, path);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// With `~` for the person's home folder there.
+    fn shown_path(&self, path: &str, cx: &App) -> String {
+        let home = self.homes.get(&self.on(cx));
+        let inside = home.and_then(|home| path.strip_prefix(home.as_str()));
+        match inside {
+            Some(inside) if inside.is_empty() || inside.starts_with('/') => format!("~{inside}"),
+            _ => path.to_owned(),
+        }
+    }
+
+    fn machine_name(&self, cx: &App) -> String {
+        let chats = self.chats.read(cx);
+        let machine = self.on(cx);
+        let name = machine.and_then(|machine| chats.machine_name(&machine).map(str::to_owned));
+        name.unwrap_or_else(|| "this machine".to_owned())
+    }
+}
+
+/// The controls for it, for the row under the message box.
+pub fn choices(place: &Entity<Place>, cx: &mut App) -> Vec<AnyElement> {
+    let this = place.read(cx);
+    let chats = this.chats.read(cx);
+    let on = this.on(cx);
+    let chosen = this.folder.clone();
+    let name = chosen
+        .as_deref()
+        .map_or("Choose a folder", folder_name)
+        .to_owned();
+    let mut folders = known_folders(chats, on.as_ref());
+    folders.truncate(8);
+    let known: Vec<_> = folders
+        .into_iter()
+        .map(|path| (this.shown_path(&path, cx), path))
+        .collect();
+    let menu_name = format!("Folder on {}", this.machine_name(cx));
+
+    let opened = place.clone();
+    let folder = choice("folder", icon(icons::FOLDER), "Folder", name, cx);
+    let folder = if known.is_empty() {
+        folder
+            .on_click(move |_, window, cx| open_folders(&opened, window, cx))
+            .into_any_element()
+    } else {
+        folder
+            .dropdown_menu(move |menu, _, _| {
+                let menu = menu
+                    .accessibility_label(menu_name.clone())
+                    .min_w(px(330.))
+                    .scrollable(true);
+                let menu = known.iter().fold(menu, |menu, (shown, path)| {
+                    let (place, chosen_path) = (opened.clone(), path.clone());
+                    menu.item(
+                        folder_item(path, shown.clone())
+                            .checked(Some(path) == chosen.as_ref())
+                            .on_click(move |_, _, cx| {
+                                let path = chosen_path.clone();
+                                place.update(cx, |this, cx| this.choose_folder(path, cx));
+                            }),
+                    )
+                });
+                let place = opened.clone();
+                menu.separator().item(entry(
+                    "Choose another folder",
+                    icons::FOLDER,
+                    move |window, cx| open_folders(&place, window, cx),
+                ))
+            })
+            .into_any_element()
+    };
+
+    let mut machines: Vec<MachineSummary> = running_machines(chats).cloned().collect();
+    machines.sort_by_key(|machine| machine.name.to_lowercase());
+    let machine = on.map(|on| {
+        let place = place.clone();
+        let name = this.machine_name(cx);
+        let options = machines
+            .into_iter()
+            .map(|machine| (machine.name.into(), machine.machine))
+            .collect();
+        let button = choice("machine", icon(icons::LAPTOP), "Machine", name, cx);
+        pick(button, options, Some(on), move |machine, _, cx| {
+            place.update(cx, |this, cx| this.choose_machine(machine, cx));
+        })
+        .into_any_element()
+    });
+    [Some(folder), machine].into_iter().flatten().collect()
+}
+
+fn folder_item(path: &str, shown: String) -> PopupMenuItem {
+    let name = folder_name(path).to_owned();
+    let label = format!("{name}, {shown}");
+    PopupMenuItem::element(move |_, cx| {
+        div()
+            .h_flex()
+            .w_full()
+            .gap_4()
+            .child(div().flex_none().child(name.clone()))
+            .child(div().flex_1())
+            .child(one_line(shown.clone()).text_color(palette(cx).muted))
+    })
+    .accessibility_label(label)
+}
+
+/// Lets the person look for a folder on the machine of the new workspace.
+pub fn open_folders(place: &Entity<Place>, window: &mut Window, cx: &mut App) {
+    let title = format!("Folder on {}", place.read(cx).machine_name(cx));
+    let place = place.clone();
+    let view = cx.new(|cx| Folders::new(place, window, cx));
+    let submit = view.clone();
+    open_dialog(
+        title,
+        DIALOG_WIDTH,
+        view,
+        move |_, cx| submit.update(cx, Folders::go_to_typed),
+        window,
+        cx,
+    );
+}
+
+/// The folders inside the one that is shown.
+struct Folders {
+    place: Entity<Place>,
+    path: Entity<InputState>,
+    shown: Option<(String, Vec<String>)>,
+    /// What was asked for last. Answers to anything before it are late.
+    asked: u64,
+    is_reading: bool,
+    problem: Option<SharedString>,
+}
+
+impl Folders {
+    fn new(place: Entity<Place>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let path = cx.new(|cx| InputState::new(window, cx));
+        cx.subscribe(&path, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.problem = None;
+                cx.notify();
+            }
+        })
+        .detach();
+        let mut this = Self {
+            place,
+            path,
+            shown: None,
+            asked: 0,
+            is_reading: false,
+            problem: None,
+        };
+        let start = this.place.read(cx).folder.clone();
+        this.read(start, window, cx);
+        this
+    }
+
+    fn go_to_typed(&mut self, cx: &mut Context<Self>) {
+        let typed = self.path.read(cx).value().trim().to_owned();
+        let shown = self.shown.as_ref().map(|(path, _)| path.as_str());
+        if Some(typed.as_str()) != shown {
+            let path = (!typed.is_empty()).then_some(typed);
+            self.ask(path, cx);
+        }
+    }
+
+    fn read(&mut self, path: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(path) = &path {
+            let path = path.clone();
+            self.path
+                .update(cx, |input, cx| input.set_value(path, window, cx));
+        }
+
+        self.ask(path, cx);
+    }
+
+    fn ask(&mut self, path: Option<String>, cx: &mut Context<Self>) {
+        self.asked += 1;
+        self.is_reading = true;
+        self.problem = None;
+        let asked = self.asked;
+        let place = self.place.read(cx);
+        let (servers, on) = (place.servers.clone(), place.on(cx));
+        let answer = servers.update(cx, |servers, cx| {
+            servers.ask(on, Request::Folders { path }, cx)
+        });
+        cx.spawn(async move |this, cx| {
+            let answer = answer.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.asked != asked {
+                    return;
+                }
+
+                this.is_reading = false;
+                match answer {
+                    Ok(Reply::Folders { path, folders }) => this.shown = Some((path, folders)),
+                    Ok(_) => {}
+                    Err(problem) => this.problem = Some(problem.into()),
+                }
+
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn choose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((path, _)) = &self.shown {
+            let path = path.clone();
+            self.place
+                .update(cx, |place, cx| place.choose_folder(path, cx));
+            window.close_dialog(cx);
+        }
+    }
+}
+
+impl Render for Folders {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colours = *palette(cx);
+        if let Some((path, _)) = &self.shown
+            && !self.is_reading
+            && self.path.read(cx).value().is_empty()
+        {
+            let path = path.clone();
+            self.path
+                .update(cx, |input, cx| input.set_value(path, window, cx));
+        }
+
+        let above = self.shown.as_ref().and_then(|(path, _)| {
+            let (above, name) = path.trim_end_matches('/').rsplit_once('/')?;
+            let above = if above.is_empty() { "/" } else { above };
+            (!name.is_empty()).then(|| above.to_owned())
+        });
+        let rows = self.shown.iter().flat_map(|(path, folders)| {
+            let path = path.trim_end_matches('/').to_owned();
+            folders
+                .iter()
+                .map(move |name| (format!("{path}/{name}"), name.clone()))
+        });
+        let rows: Vec<_> = rows
+            .map(|(path, name)| {
+                link(
+                    ElementId::Name(path.clone().into()),
+                    name.clone(),
+                    false,
+                    cx,
+                )
+                .gap(px(9.))
+                .h(row(px(32.), cx))
+                .px(px(10.))
+                .child(icon(icons::FOLDER).size_4().text_color(colours.muted))
+                .child(one_line(name))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.read(Some(path.clone()), window, cx);
+                }))
+            })
+            .collect();
+        let is_empty = rows.is_empty() && self.shown.is_some();
+        div()
+            .v_flex()
+            .gap_3()
+            .child(
+                div()
+                    .h_flex()
+                    .gap_2()
+                    .child(
+                        picture_button("folder-above", icons::UP, "Folder above")
+                            .disabled(above.is_none())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.read(above.clone(), window, cx);
+                            })),
+                    )
+                    .child(text_box("Path", &self.path, cx).flex_1()),
+            )
+            .children(self.problem.clone().map(|text| problem("folder", text, cx)))
+            .child(
+                div()
+                    .id("folders")
+                    .role(Role::List)
+                    .aria_label("Folders")
+                    .v_flex()
+                    .h(px(280.))
+                    .overflow_y_scroll()
+                    .when(self.is_reading, |this| this.opacity(0.6))
+                    .children(rows)
+                    .when(is_empty, |this| {
+                        this.child(
+                            div()
+                                .p(px(10.))
+                                .text_size(text(px(13.), cx))
+                                .text_color(colours.muted)
+                                .child("No folders in it"),
+                        )
+                    }),
+            )
+            .child(
+                dialog_footer().child(cancel(cx)).child(
+                    main_button("choose-folder", "Choose this folder")
+                        .disabled(self.shown.is_none())
+                        .on_click(cx.listener(|this, _, window, cx| this.choose(window, cx))),
+                ),
+            )
+    }
+}

@@ -1,0 +1,880 @@
+use std::{
+    collections::{BTreeSet, HashMap},
+    io,
+    sync::Arc,
+    time::Duration,
+};
+
+use runtime_mesh::Joining;
+use runtime_protocol::{
+    account::Login,
+    app::{self, Started},
+    command::{
+        Command, CommandError, ErrorReason, FollowFrom, FromClient, FromServer, Picture, Reply,
+        VERSION,
+    },
+    id::{AppId, ChatId, Tag, Timestamp},
+    log::PromptQueued,
+    mcp::Secret,
+    settings::{LimitChoices, PlaceChoice, SettingId},
+};
+use serde::Deserialize;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
+    sync::{
+        Mutex,
+        mpsc::{self, error::TrySendError},
+        oneshot,
+    },
+    task::{JoinHandle, JoinSet},
+    time::timeout,
+};
+
+use crate::{
+    channels::Channels,
+    chat::{Change, LARGEST_PROMPT},
+    chats::Chats,
+    clock,
+    follow_network::FollowingNetwork,
+    harness_settings::list_harness_settings,
+    network::{FollowingStore, FoundNetwork, Network, Query},
+    refusal::refusal,
+};
+
+const MESSAGES_WAITING_FOR_CLIENT: usize = 16;
+const LONGEST_LINE: u64 = 64 * 1024 * 1024;
+const INVITATION_LASTS: Duration = Duration::from_mins(15);
+
+/// Returns once the client is gone or breaks the protocol. `app` is set if the client is
+/// the server of an app.
+pub async fn serve(
+    read: impl AsyncRead + Unpin,
+    write: impl AsyncWrite + Unpin,
+    app: Option<AppId>,
+    chats: Chats,
+    network: Network,
+) {
+    let name = match &app {
+        Some(app) => format!("the server of the app {app}"),
+        None => "a client".to_owned(),
+    };
+    let (to_client, messages) = mpsc::channel(MESSAGES_WAITING_FOR_CLIENT);
+    let connection = Connection {
+        from_client: BufReader::new(read),
+        channels: Channels::new(to_client.clone(), network.clone(), app.clone()),
+        to_client,
+        app,
+        chats,
+        network,
+        joining: Arc::default(),
+        found: Arc::default(),
+        following: HashMap::new(),
+        following_list: None,
+        following_network: None,
+        following_store: None,
+        signing_in: None,
+        starting: HashMap::new(),
+        answers: JoinSet::new(),
+    };
+    let result = tokio::try_join!(connection.run(), write_messages(write, messages));
+    if let Err(error) = result {
+        eprintln!("Closed the connection of {name}: {error}");
+    }
+}
+
+async fn write_messages(
+    mut write: impl AsyncWrite + Unpin,
+    mut messages: mpsc::Receiver<FromServer>,
+) -> io::Result<()> {
+    while let Some(message) = messages.recv().await {
+        let mut line = serde_json::to_vec(&message)?;
+        line.push(b'\n');
+        write.write_all(&line).await?;
+    }
+
+    Ok(())
+}
+
+struct Connection<R> {
+    from_client: BufReader<R>,
+    to_client: mpsc::Sender<FromServer>,
+    /// Set if the client is this app's server.
+    app: Option<AppId>,
+    channels: Channels,
+    chats: Chats,
+    network: Network,
+    /// The machine that used this connection's invitation and waits.
+    joining: Arc<Mutex<Option<Joining>>>,
+    /// The network this machine may join.
+    found: Arc<Mutex<Option<FoundNetwork>>>,
+    following: HashMap<ChatId, JoinHandle<()>>,
+    following_list: Option<JoinHandle<()>>,
+    following_network: Option<JoinHandle<()>>,
+    /// To the task that follows an app's records.
+    following_store: Option<mpsc::Sender<StoreRequest>>,
+    signing_in: Option<SignInTask>,
+    /// Chats that this client started a moment ago.
+    starting: HashMap<ChatId, JoinHandle<()>>,
+    /// What takes a while to answer.
+    answers: JoinSet<()>,
+}
+
+struct SignInTask {
+    inputs: mpsc::Sender<Secret>,
+    /// Cancels the sign-in when it is dropped.
+    cancel: oneshot::Sender<()>,
+    task: JoinHandle<()>,
+}
+
+enum StoreRequest {
+    Follow { id: u64, query: Query },
+    Unfollow { id: u64, query: Query },
+}
+
+/// The part of a request that never changes between versions.
+#[derive(Deserialize)]
+struct AnyRequest {
+    request: AnyRequestId,
+}
+
+#[derive(Deserialize)]
+struct AnyRequestId {
+    id: u64,
+}
+
+impl<R: AsyncRead + Unpin> Connection<R> {
+    async fn run(mut self) -> io::Result<()> {
+        if !self.greet().await? {
+            return Ok(());
+        }
+
+        if let Some(app) = self.app.clone() {
+            let network = self.network.identity_for_apps().await;
+            let following = FollowingStore::new(self.network.clone(), app.clone());
+            let started = Started {
+                app: app.clone(),
+                network,
+            };
+            if !self
+                .send(FromServer::App(app::Event::Started(started.clone())))
+                .await
+            {
+                return Ok(());
+            }
+
+            let telling = tell_network(self.network.clone(), started, self.to_client.clone());
+            self.answers.spawn(telling);
+            let (requests, asked) = mpsc::channel(MESSAGES_WAITING_FOR_CLIENT);
+            let to_server = self.to_client.clone();
+            self.answers
+                .spawn(follow_store(following, asked, to_server));
+            self.following_store = Some(requests);
+            let arriving = self.network.register_server(app);
+            self.answers.spawn(self.channels.clone().accept(arriving));
+        }
+
+        while let Some(line) = self.next_line().await? {
+            while self.answers.try_join_next().is_some() {}
+            self.starting.retain(|_, starting| !starting.is_finished());
+
+            let (id, result) = match serde_json::from_str(&line) {
+                Ok(FromClient::Request { id, command }) => (id, self.carry_out(id, command).await),
+                Ok(FromClient::Hello { .. }) => return Err(protocol_error("a second hello")),
+                Err(error) => {
+                    let request: AnyRequest = serde_json::from_str(&line)?;
+                    (request.request.id, Some(Err(not_understood(&error))))
+                }
+            };
+            if let Some(result) = result
+                && !self.send(FromServer::Answer { id, result }).await
+            {
+                return Ok(());
+            }
+        }
+
+        Ok(())
+    }
+
+    /// `None` once the client is gone, also in the middle of a line.
+    async fn next_line(&mut self) -> io::Result<Option<String>> {
+        let mut line = String::new();
+        let mut limited = (&mut self.from_client).take(LONGEST_LINE);
+        let length = limited.read_line(&mut line).await?;
+        if line.ends_with('\n') {
+            return Ok(Some(line));
+        }
+
+        if length as u64 == LONGEST_LINE {
+            return Err(protocol_error("a line that is too long"));
+        }
+
+        Ok(None)
+    }
+
+    /// Whether the client speaks a version this server supports.
+    async fn greet(&mut self) -> io::Result<bool> {
+        let Some(line) = self.next_line().await? else {
+            return Ok(false);
+        };
+        let FromClient::Hello { version } = serde_json::from_str(&line)? else {
+            return Err(protocol_error("a request before hello"));
+        };
+        let sent = self.send(FromServer::Hello { version: VERSION }).await;
+        Ok(sent && version == VERSION)
+    }
+
+    /// The answer, or `None` if a task was started that sends it.
+    async fn carry_out(
+        &mut self,
+        id: u64,
+        command: Command,
+    ) -> Option<Result<Reply, CommandError>> {
+        if self.app.is_some() && !may_app_ask(&command) {
+            return Some(Err(refusal(
+                ErrorReason::NotAllowed,
+                "Only a person can do this, not the server of an app",
+            )));
+        }
+
+        let result = match command {
+            Command::StartChat(start) => {
+                let (chats, chat) = (self.chats.clone(), start.chat);
+                self.wait_until_started(chat).await;
+                let (to_client, app) = (self.to_client.clone(), self.app.clone());
+                let starting = tokio::spawn(async move {
+                    let result = chats.start(start, app).await;
+                    let _ = to_client.send(FromServer::Answer { id, result }).await;
+                });
+                self.starting.insert(chat, starting);
+                return None;
+            }
+            Command::Import {
+                conversation,
+                events,
+                images,
+            } => {
+                let chats = self.chats.clone();
+                return self.answer_later(id, async move {
+                    chats.import(conversation, events, images).await
+                });
+            }
+            Command::ListChats { tags } => self.chats.list(tags).await,
+            Command::FollowChats { tags } => return self.follow_list(id, tags).await,
+            Command::ListHarnesses => {
+                let chats = self.chats.clone();
+                return self.answer_later(id, async move { Ok(chats.harnesses().await) });
+            }
+            Command::ListMachines => Ok(Reply::Machines(self.network.machines())),
+            Command::CreateNetwork { name } => {
+                let network = self.network.clone();
+                return self.answer_later(id, async move {
+                    network.create(name).await?;
+                    Ok(Reply::Done)
+                });
+            }
+            Command::LeaveNetwork => {
+                let chats = self.chats.clone();
+                return self.answer_later(id, async move { chats.leave_network().await });
+            }
+            Command::Invite => self.invite(),
+            Command::ConfirmMachine {
+                machine,
+                name,
+                role,
+            } => {
+                let (network, joining) = (self.network.clone(), self.joining.clone());
+                return self.answer_later(id, async move {
+                    let joining = joining
+                        .lock()
+                        .await
+                        .take_if(|joining| *joining.machine() == machine);
+                    let joining = joining.ok_or_else(nobody_waits)?;
+                    network.admit(joining, name, role).await?;
+                    Ok(Reply::Done)
+                });
+            }
+            Command::JoinNetwork { code, name } => {
+                let (network, waiting) = (self.network.clone(), self.found.clone());
+                return self.answer_later(id, async move {
+                    let found = network.find(&code, name.as_deref()).await?;
+                    let reply = Reply::Joining {
+                        machine: found.joining.machine().clone(),
+                        pictures: pictures(&found.joining),
+                    };
+                    *waiting.lock().await = Some(found);
+                    Ok(reply)
+                });
+            }
+            Command::ConfirmNetwork => {
+                let (network, found) = (self.network.clone(), self.found.clone());
+                return self.answer_later(id, async move {
+                    let found = found.lock().await.take().ok_or_else(nobody_waits)?;
+                    network.join(found).await?;
+                    Ok(Reply::Done)
+                });
+            }
+            Command::ReadSettings => self.network.settings().map(|mut settings| {
+                settings.retain(|(id, _)| {
+                    !matches!(id, SettingId::Models(_) | SettingId::Instructions(_))
+                });
+                Reply::Settings(settings)
+            }),
+            Command::ChangeSettings { changes } => {
+                let network = self.network.clone();
+                return self.answer_later(id, async move {
+                    network.change_settings(changes).await?;
+                    Ok(Reply::Done)
+                });
+            }
+            Command::SetSecret(change) => {
+                let chats = self.chats.clone();
+                return self.answer_later(id, async move {
+                    chats.set_secret(change).await?;
+                    Ok(Reply::Done)
+                });
+            }
+            Command::NetworkIdentity => self.network.identity().map(Reply::NetworkIdentity),
+            Command::FollowNetwork => return self.follow_network(id).await,
+            Command::ListAccounts => self.network.accounts().map(Reply::Accounts),
+            Command::ListRoutes => self.network.routes().map(Reply::Routes),
+            Command::StartSignIn(login) => return self.start_sign_in(id, login).await,
+            Command::SendSignInInput(input) => self.send_sign_in_input(input),
+            Command::CancelSignIn => {
+                self.cancel_sign_in().await;
+                Ok(Reply::Done)
+            }
+            Command::SignOut(login) => {
+                let chats = self.chats.clone();
+                return self.answer_later(id, async move {
+                    chats.sign_out(login).await?;
+                    Ok(Reply::Done)
+                });
+            }
+            Command::CheckAccount { kind, key } => {
+                let chats = self.chats.clone();
+                return self.answer_later(id, async move {
+                    chats.check_account(kind, key).await?;
+                    Ok(Reply::Done)
+                });
+            }
+            Command::ListModels { account, refresh } => {
+                let chats = self.chats.clone();
+                return self.answer_later(id, async move {
+                    chats.models(account, refresh).await.map(Reply::Models)
+                });
+            }
+            Command::ListRelays => {
+                let network = self.network.clone();
+                return self
+                    .answer_later(id, async move { network.relays().await.map(Reply::Relays) });
+            }
+            Command::CheckCommandLogin { machine, login } => {
+                let chats = self.chats.clone();
+                return self.answer_later(id, async move {
+                    chats.check_login(machine, login).await?;
+                    Ok(Reply::Done)
+                });
+            }
+            Command::ListHarnessSettings { harness } => {
+                return self.answer_later(id, async move {
+                    let settings = list_harness_settings(harness).await?;
+                    Ok(Reply::HarnessSettings(settings))
+                });
+            }
+            Command::ListMcpServers => {
+                let network = self.network.clone();
+                return self.answer_later(id, async move {
+                    network.mcp_servers().await.map(Reply::McpServers)
+                });
+            }
+            Command::Mcp(request) => {
+                let network = self.network.clone();
+                return self.answer_later(
+                    id,
+                    async move { network.mcp(request).await.map(Reply::Mcp) },
+                );
+            }
+            Command::App(command) => return self.answer_app(id, command).await,
+            Command::Backup(request) => {
+                let chats = self.chats.clone();
+                return self.answer_later(id, async move { chats.backup(request).await });
+            }
+            Command::SetTags { chat, tags } => {
+                return self.change(id, chat, Change::SetTags(tags)).await;
+            }
+            Command::SetArchived { chat, archived } => {
+                return self.change(id, chat, Change::SetArchived(archived)).await;
+            }
+            Command::SetLimits { chat, limits } => {
+                return self.change(id, chat, Change::SetLimits(limits)).await;
+            }
+            Command::SetPlace { chat, place } => {
+                self.wait_until_started(chat).await;
+                let chats = self.chats.clone();
+                return self.answer_later(id, async move { chats.set_place(chat, place).await });
+            }
+            Command::SetRoute { chat, route, agent } => {
+                let change = Change::SetRoute { route, agent };
+                return self.change(id, chat, change).await;
+            }
+            Command::DeleteChat { chat } => return self.change(id, chat, Change::Delete).await,
+            Command::MoveChat { chat, to } => {
+                return self.change(id, chat, Change::Move { to }).await;
+            }
+            Command::SendPrompt {
+                chat,
+                prompt,
+                content,
+            } => {
+                if content.as_str().len() > LARGEST_PROMPT {
+                    return Some(Err(refusal(
+                        ErrorReason::InvalidRequest,
+                        "The message is larger than 16 MiB. Send fewer or smaller images",
+                    )));
+                }
+
+                let queued = PromptQueued { prompt, content };
+                return self.change(id, chat, Change::SendPrompt(queued)).await;
+            }
+            Command::WithdrawPrompt { chat, prompt } => {
+                return self.change(id, chat, Change::WithdrawPrompt(prompt)).await;
+            }
+            Command::StopTurn { chat, prompt } => {
+                return self.change(id, chat, Change::StopTurn(prompt)).await;
+            }
+            Command::SetOption {
+                chat,
+                option,
+                value,
+            } => {
+                let change = Change::SetOption { option, value };
+                return self.change(id, chat, change).await;
+            }
+            Command::AnswerAgent {
+                chat,
+                request,
+                result,
+            } => {
+                let change = Change::AnswerAgent { request, result };
+                return self.change(id, chat, change).await;
+            }
+            Command::Follow { chat, from } => return self.follow(id, chat, from).await,
+            Command::Unfollow { chat } => {
+                stop(self.following.remove(&chat)).await;
+                Ok(Reply::Done)
+            }
+        };
+        Some(result)
+    }
+
+    async fn answer_app(
+        &mut self,
+        id: u64,
+        command: app::Command,
+    ) -> Option<Result<Reply, CommandError>> {
+        use app::Command::{
+            CloseChannel, Follow, List, OpenChannel, PrepareTerminal, Read, Send, Unfollow, Write,
+        };
+
+        match (command, self.app.clone()) {
+            (OpenChannel { app, machine }, _) => {
+                self.answers
+                    .spawn(self.channels.clone().open(id, app, machine));
+                None
+            }
+            (Send { channel, message }, _) => Some(self.channels.send(channel, message).await),
+            (CloseChannel { channel }, _) => Some(self.channels.close(channel).await),
+            (_, None) => Some(Err(refusal(
+                ErrorReason::NotAllowed,
+                "Only the server of an app can ask for this",
+            ))),
+            (command @ (Read { .. } | List { .. } | Write { .. }), Some(app)) => {
+                let network = self.network.clone();
+                self.answer_later(id, async move {
+                    network.store(&app, command).await.map(Reply::App)
+                })
+            }
+            (Follow { scope, prefix }, Some(_)) => {
+                let query = Query { scope, prefix };
+                self.change_followed(StoreRequest::Follow { id, query })
+                    .await
+            }
+            (Unfollow { scope, prefix }, Some(_)) => {
+                let query = Query { scope, prefix };
+                self.change_followed(StoreRequest::Unfollow { id, query })
+                    .await
+            }
+            (PrepareTerminal { chat, command }, Some(_)) => {
+                let chats = self.chats.clone();
+                self.answer_later(
+                    id,
+                    async move { chats.prepare_terminal(chat, command).await },
+                )
+            }
+        }
+    }
+
+    async fn change_followed(&self, request: StoreRequest) -> Option<Result<Reply, CommandError>> {
+        if let Some(following) = &self.following_store {
+            let _ = following.send(request).await;
+        }
+
+        None
+    }
+
+    /// Changes of one chat are made in order. Other chats do not wait for them.
+    async fn change(
+        &mut self,
+        id: u64,
+        chat: ChatId,
+        change: Change,
+    ) -> Option<Result<Reply, CommandError>> {
+        self.wait_until_started(chat).await;
+        let requested = self.chats.request(chat, change).await;
+        let chats = self.chats.clone();
+        self.answer_later(id, async move { chats.finish(requested).await })
+    }
+
+    /// What a client asks of a chat waits for its earlier request to start it.
+    async fn wait_until_started(&mut self, chat: ChatId) {
+        if let Some(starting) = self.starting.remove(&chat) {
+            let _ = starting.await;
+        }
+    }
+
+    /// Other requests do not wait for this one.
+    fn answer_later(
+        &mut self,
+        id: u64,
+        work: impl Future<Output = Result<Reply, CommandError>> + Send + 'static,
+    ) -> Option<Result<Reply, CommandError>> {
+        let to_client = self.to_client.clone();
+        self.answers.spawn(async move {
+            let result = work.await;
+            let _ = to_client.send(FromServer::Answer { id, result }).await;
+        });
+        None
+    }
+
+    /// Reports each machine that uses the invitation, until the connection
+    /// closes, the invitation expires or another one takes its place.
+    fn invite(&mut self) -> Result<Reply, CommandError> {
+        let mut invitation = self.network.invite()?;
+        let code = invitation.code().to_string();
+        let (waiting, to_client) = (self.joining.clone(), self.to_client.clone());
+        let report = async move {
+            while let Some(joining) = invitation.next().await {
+                let message = FromServer::MachineJoining {
+                    machine: joining.machine().clone(),
+                    name: joining.name().map(str::to_owned),
+                    pictures: pictures(&joining),
+                };
+                *waiting.lock().await = Some(joining);
+                if to_client.send(message).await.is_err() {
+                    return;
+                }
+            }
+        };
+        self.answers.spawn(async move {
+            let _ = timeout(INVITATION_LASTS, report).await;
+        });
+        let expires_at = Timestamp(clock::now().0 + INVITATION_LASTS.as_millis() as u64);
+        Ok(Reply::Invitation { code, expires_at })
+    }
+
+    async fn follow(
+        &mut self,
+        id: u64,
+        chat: ChatId,
+        from: FollowFrom,
+    ) -> Option<Result<Reply, CommandError>> {
+        self.wait_until_started(chat).await;
+        stop(self.following.remove(&chat)).await;
+        let to_client = self.to_client.clone();
+        let (reply, following) = match self.chats.follow(chat, from, to_client).await {
+            Ok(following) => following,
+            Err(error) => return Some(Err(error)),
+        };
+        let task = tokio::spawn(answer_first(
+            self.to_client.clone(),
+            id,
+            reply,
+            following.run(),
+        ));
+        self.following.insert(chat, task);
+        None
+    }
+
+    async fn follow_list(
+        &mut self,
+        id: u64,
+        tags: BTreeSet<Tag>,
+    ) -> Option<Result<Reply, CommandError>> {
+        stop(self.following_list.take()).await;
+        let to_client = self.to_client.clone();
+        let (reply, following) = match self.chats.follow_list(tags, to_client).await {
+            Ok(following) => following,
+            Err(error) => return Some(Err(error)),
+        };
+        self.following_list = Some(tokio::spawn(answer_first(
+            self.to_client.clone(),
+            id,
+            reply,
+            following.run(),
+        )));
+        None
+    }
+
+    async fn follow_network(&mut self, id: u64) -> Option<Result<Reply, CommandError>> {
+        stop(self.following_network.take()).await;
+        let following = FollowingNetwork::begin(&self.network, self.to_client.clone());
+        self.following_network = Some(tokio::spawn(answer_first(
+            self.to_client.clone(),
+            id,
+            Reply::Done,
+            following.run(),
+        )));
+        None
+    }
+
+    async fn start_sign_in(
+        &mut self,
+        id: u64,
+        login: Login,
+    ) -> Option<Result<Reply, CommandError>> {
+        self.cancel_sign_in().await;
+        let (inputs, typed) = mpsc::channel(MESSAGES_WAITING_FOR_CLIENT);
+        let (cancel, mut cancelled) = oneshot::channel();
+        let (chats, to_client) = (self.chats.clone(), self.to_client.clone());
+        let task = tokio::spawn(async move {
+            let begun = tokio::select! {
+                begun = chats.begin_sign_in(login) => begun,
+                _ = &mut cancelled => Err(refusal(
+                    ErrorReason::Conflict,
+                    "The sign-in was cancelled",
+                )),
+            };
+            let (signing_in, result) = match begun {
+                Ok(signing_in) => (Some(signing_in), Ok(Reply::Done)),
+                Err(error) => (None, Err(error)),
+            };
+            let _ = to_client.send(FromServer::Answer { id, result }).await;
+            let Some(signing_in) = signing_in else {
+                return;
+            };
+            let (to_person, mut events) = mpsc::channel(MESSAGES_WAITING_FOR_CLIENT);
+            let telling = async {
+                while let Some(event) = events.recv().await {
+                    if to_client.send(FromServer::SignIn(event)).await.is_err() {
+                        return;
+                    }
+                }
+            };
+            tokio::select! {
+                _ = async { tokio::join!(signing_in.run(typed, to_person), telling) } => {}
+                _ = cancelled => {}
+            }
+        });
+        self.signing_in = Some(SignInTask {
+            inputs,
+            cancel,
+            task,
+        });
+        None
+    }
+
+    fn send_sign_in_input(&self, input: Secret) -> Result<Reply, CommandError> {
+        let running = self.signing_in.as_ref();
+        match running.map(|running| running.inputs.try_send(input)) {
+            Some(Ok(())) => Ok(Reply::Done),
+            Some(Err(TrySendError::Full(_))) => Err(refusal(
+                ErrorReason::Unavailable,
+                "The sign-in is still taking in what was typed before. Try again in a moment",
+            )),
+            Some(Err(TrySendError::Closed(_))) | None => Err(refusal(
+                ErrorReason::Conflict,
+                "No sign-in is running. Start it again",
+            )),
+        }
+    }
+
+    /// Returns once nothing of it is sent to the client any more.
+    async fn cancel_sign_in(&mut self) {
+        if let Some(SignInTask { cancel, task, .. }) = self.signing_in.take() {
+            drop(cancel);
+            let _ = task.await;
+        }
+    }
+
+    async fn send(&self, message: FromServer) -> bool {
+        self.to_client.send(message).await.is_ok()
+    }
+}
+
+impl<R> Drop for Connection<R> {
+    fn drop(&mut self) {
+        let chats = self.following.values();
+        let others = self.following_list.iter().chain(&self.following_network);
+        let sign_in = self.signing_in.iter().map(|sign_in| &sign_in.task);
+        for following in chats.chain(others).chain(sign_in) {
+            following.abort();
+        }
+    }
+}
+
+/// Tells an app's server each time this machine is in another network.
+async fn tell_network(network: Network, mut told: Started, to_server: mpsc::Sender<FromServer>) {
+    let mut settings = network.follow_settings();
+    loop {
+        let identity = network.identity_for_apps().await;
+        if identity != told.network {
+            told.network = identity;
+            let message = FromServer::App(app::Event::Started(told.clone()));
+            if to_server.send(message).await.is_err() {
+                return;
+            }
+        }
+
+        if settings.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Sends an app's server the records that it follows. It hears of each record before the
+/// answer that covers it.
+async fn follow_store(
+    mut following: FollowingStore,
+    mut asked: mpsc::Receiver<StoreRequest>,
+    to_server: mpsc::Sender<FromServer>,
+) {
+    loop {
+        let (events, answer) = tokio::select! {
+            biased;
+            request = asked.recv() => match request {
+                Some(StoreRequest::Follow { id, query }) => {
+                    let (records, result) = match following.follow(query).await {
+                        Ok(records) => (records, Ok(Reply::Done)),
+                        Err(error) => (Vec::new(), Err(error)),
+                    };
+                    let events = records.into_iter().map(app::Event::Record);
+                    (events.collect(), Some(FromServer::Answer { id, result }))
+                }
+                Some(StoreRequest::Unfollow { id, query }) => {
+                    following.unfollow(&query);
+                    let result = Ok(Reply::Done);
+                    (Vec::new(), Some(FromServer::Answer { id, result }))
+                }
+                None => return,
+            },
+            events = following.next() => (events, None),
+        };
+        for message in events.into_iter().map(FromServer::App).chain(answer) {
+            if to_server.send(message).await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// The rest only a person may do, so that no tool can approve its own call or change what
+/// limits the agents.
+fn may_app_ask(command: &Command) -> bool {
+    match command {
+        Command::StartChat(start) => {
+            start.place == PlaceChoice::default() && start.limits == LimitChoices::default()
+        }
+        Command::ListChats { .. }
+        | Command::FollowChats { .. }
+        | Command::ListHarnesses
+        | Command::ListMachines
+        | Command::ReadSettings
+        | Command::FollowNetwork
+        | Command::ListAccounts
+        | Command::ListRoutes
+        | Command::ListModels { .. }
+        | Command::App(_)
+        | Command::SetTags { .. }
+        | Command::SetArchived { .. }
+        | Command::SetRoute { .. }
+        | Command::DeleteChat { .. }
+        | Command::MoveChat { .. }
+        | Command::SendPrompt { .. }
+        | Command::WithdrawPrompt { .. }
+        | Command::StopTurn { .. }
+        | Command::SetOption { .. }
+        | Command::Follow { .. }
+        | Command::Unfollow { .. } => true,
+        Command::Import { .. }
+        | Command::CreateNetwork { .. }
+        | Command::LeaveNetwork
+        | Command::Invite
+        | Command::ConfirmMachine { .. }
+        | Command::JoinNetwork { .. }
+        | Command::ConfirmNetwork
+        | Command::ChangeSettings { .. }
+        | Command::SetSecret(_)
+        | Command::NetworkIdentity
+        | Command::StartSignIn(_)
+        | Command::SendSignInInput(_)
+        | Command::CancelSignIn
+        | Command::SignOut(_)
+        | Command::CheckAccount { .. }
+        | Command::ListRelays
+        | Command::CheckCommandLogin { .. }
+        | Command::ListHarnessSettings { .. }
+        | Command::ListMcpServers
+        | Command::Mcp(_)
+        | Command::Backup(_)
+        | Command::SetLimits { .. }
+        | Command::SetPlace { .. }
+        | Command::AnswerAgent { .. } => false,
+    }
+}
+
+async fn answer_first(
+    to_client: mpsc::Sender<FromServer>,
+    id: u64,
+    reply: Reply,
+    then: impl Future<Output = ()>,
+) {
+    let result = Ok(reply);
+    let sent = to_client.send(FromServer::Answer { id, result }).await;
+    if sent.is_ok() {
+        then.await;
+    }
+}
+
+/// Nothing more is sent by the task once this returns.
+async fn stop(task: Option<JoinHandle<()>>) {
+    if let Some(task) = task {
+        task.abort();
+        let _ = task.await;
+    }
+}
+
+fn pictures(joining: &Joining) -> Vec<Picture> {
+    let pictures = joining.pictures().iter().map(|picture| Picture {
+        number: picture.number,
+        name: picture.name.to_owned(),
+    });
+    pictures.collect()
+}
+
+fn nobody_waits() -> CommandError {
+    refusal(
+        ErrorReason::Conflict,
+        "The other machine is no longer waiting. Start again with a new code",
+    )
+}
+
+fn protocol_error(received: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, format!("it sent {received}"))
+}
+
+fn not_understood(error: &serde_json::Error) -> CommandError {
+    refusal(
+        ErrorReason::InvalidRequest,
+        format!("This version of Mycelium Runtime does not understand the request: {error}"),
+    )
+}

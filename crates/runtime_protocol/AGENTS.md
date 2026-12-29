@@ -1,0 +1,24 @@
+# runtime_protocol
+
+Owns: types that more than one crate uses: IDs, log and ledger entries, and
+the messages between programs. Owned by the lead.
+
+Also owns, behind the `client` feature: the connection to the server's local
+socket, which every client shares. Behind `signed_call`: the signature on each
+call of a tool, for the side that signs and the side that checks.
+
+Refuses: other behaviour, storage, and any type only one crate uses.
+
+Depends on: no other runtime crate.
+
+- `RawJson` keeps ACP messages byte for byte. It breaks inside internally
+  tagged, adjacently tagged, untagged and flattened types, so messages here are
+  externally tagged.
+- An entry of an unknown kind, or with unknown fields, is stored and forwarded
+  unchanged. Never write back an entry that went through `Entry::read`.
+- `settings` holds what a person sets, and `usage` what a provider reports. A
+  setting rejects unknown fields and a missing policy, so an older machine
+  refuses it instead of loosening it. A field added later is skipped while it
+  has its default.
+- Ledger types arrive with `runtime_ledger`.
+- Log entries and commands ignore fields they do not know.

@@ -1,0 +1,519 @@
+//! Every kind of move. The old owner leaves, or is lost, and the ledger names a
+//! new one. That machine sees a chat of its own in a term its log has not
+//! reached, and takes it from there.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs, io,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use futures_util::future::join_all;
+use runtime_harness::spec::Moved;
+use runtime_log::{ChatState, Held};
+use runtime_protocol::{
+    command::{CommandError, ErrorReason, FollowFrom},
+    id::{ChatId, MachineId, Mark, Position, Term},
+    log::{ChatFolder, ChatMoved, Entry, Event, MoveReason},
+};
+use serde::{Deserialize, Serialize};
+use tokio::sync::RwLockReadGuard;
+
+use crate::{
+    blocking::blocking,
+    chat::{Change, read_entries},
+    chats::{Chats, CopyOf},
+    copies::{Copies, CopyError, Description},
+    copying_folders::CopySender,
+    refusal::{refusal, refused},
+};
+
+pub const LOOK_FOR_STRANDED_CHATS_EVERY: Duration = Duration::from_secs(5);
+
+/// Orders the entries of a chat, also across owners.
+pub type Moment = (Term, Position);
+
+/// What a control plane node has of a chat.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Holding {
+    pub log: Held,
+    /// The entry that the copy of the folder belongs to.
+    pub folder: Option<Moment>,
+    /// Whether another machine could carry on from this alone.
+    pub is_enough: bool,
+}
+
+/// What a chat's new owner asks a control plane node.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Fetch<T> {
+    pub chat: ChatId,
+    /// The term in which the asking machine owns the chat.
+    pub term: Term,
+    pub held: T,
+}
+
+impl Chats {
+    pub async fn holding(&self, chat: ChatId) -> Result<Holding, CommandError> {
+        let (log, copies) = (self.log(), self.setup().copies(chat));
+        blocking(move || {
+            let held = log.held(chat).map_err(refused)?;
+            let state = match log.state(chat) {
+                Err(runtime_log::Error::ChatNotFound(_)) => return Ok(Holding::default()),
+                state => state.map_err(refused)?,
+            };
+            let folder = newest_folder(&copies)?.map(|(at, _)| at);
+            let needs_no_folder = state.folder == ChatFolder::Throwaway && state.agent.is_none();
+            Ok(Holding {
+                log: held,
+                folder,
+                is_enough: state.first_unreadable.is_none()
+                    && (folder.is_some() || needs_no_folder),
+            })
+        })
+        .await
+    }
+
+    /// Takes a chat over that the ledger gave to this machine in `term`. Safe to
+    /// repeat after a failure or a crash.
+    pub async fn arrive(&self, chat: ChatId, term: Term) -> Result<(), CommandError> {
+        let log = self.log();
+        let is_known = blocking(move || log.state(chat).is_ok()).await;
+        if is_known {
+            let settled = self.request(chat, Change::EndAgent).await;
+            self.finish(settled).await?;
+        }
+
+        let sources = self.fetch_log(chat, term).await?;
+        let log = self.log();
+        let read = blocking(move || {
+            let state = log.state(chat)?;
+            Ok((state, read_entries(&log, chat, FollowFrom::Start)?))
+        });
+        let (state, entries) = read.await.map_err(refused)?;
+        if state.first_unreadable.is_some() {
+            return Err(refusal(
+                ErrorReason::Unavailable,
+                "A newer version of Mycelium Runtime wrote this chat. Update this machine",
+            ));
+        }
+
+        let machine = self.network().machine().ok_or_else(no_network)?;
+        let (folder, missing_files) = self
+            .bring_folder(chat, term, &state, &entries, &machine, sources)
+            .await?;
+        let moved = ChatMoved {
+            machine,
+            folder,
+            missing_files,
+        };
+        let _gaining = self.gain(chat, term).await?;
+        self.take_back(chat).await?;
+        let after = state.newest;
+        let arrival = Change::Arrive { term, after, moved };
+        let arrived = self.request(chat, arrival).await;
+        self.finish(arrived).await?;
+        Ok(())
+    }
+
+    /// Keeps this machine from leaving its network while it gets the chat.
+    async fn gain(
+        &self,
+        chat: ChatId,
+        term: Term,
+    ) -> Result<RwLockReadGuard<'_, ()>, CommandError> {
+        let gaining = self.network().gain_chat().await;
+        if !self.network().owned().contains(&(chat, term)) {
+            return Err(refusal(
+                ErrorReason::Unavailable,
+                "The chat does not belong to this machine any more",
+            ));
+        }
+
+        Ok(gaining)
+    }
+
+    /// Brings this machine's log up to date. Returns where the newest copies of
+    /// the folder are.
+    async fn fetch_log(
+        &self,
+        chat: ChatId,
+        term: Term,
+    ) -> Result<BTreeMap<Moment, MachineId>, CommandError> {
+        let network = self.network();
+        let nodes = network.other_control_plane_nodes();
+        let asked = nodes.iter().map(|node| async move {
+            let holding = network.holding(node, chat).await;
+            (node, holding)
+        });
+        let mut folders = BTreeMap::new();
+        let mut has_source = network.is_control_plane();
+        for (node, holding) in join_all(asked).await {
+            let Ok(holding) = holding else {
+                continue;
+            };
+            has_source = true;
+            if let Some(at) = holding.folder {
+                folders.insert(at, node.clone());
+            }
+
+            let lock = self.copy_lock(chat, CopyOf::Log);
+            let _growing = lock.lock().await;
+            loop {
+                let log = self.log();
+                let held = blocking(move || log.held(chat)).await.map_err(refused)?;
+                let question = Fetch { chat, term, held };
+                let Some(batch) = network.fetch_log(node, &question).await? else {
+                    break;
+                };
+                let _gaining = self.gain(chat, term).await?;
+                let log = self.log();
+                let received = blocking(move || log.receive(chat, term, &batch));
+                received.await.map_err(refused)?;
+            }
+
+            self.fetch_session(node, chat, term).await?;
+        }
+
+        if !has_source {
+            return Err(refusal(
+                ErrorReason::Unavailable,
+                "No control plane node with a copy of the chat can be reached",
+            ));
+        }
+
+        Ok(folders)
+    }
+
+    /// The log has to be up to date, and its lock held.
+    async fn fetch_session(
+        &self,
+        node: &MachineId,
+        chat: ChatId,
+        term: Term,
+    ) -> Result<(), CommandError> {
+        let log = self.log();
+        let held = blocking(move || log.held_session(chat));
+        let mut held = held.await.map_err(refused)?;
+        loop {
+            let question = Fetch { chat, term, held };
+            let Some(batch) = self.network().fetch_session(node, &question).await? else {
+                return Ok(());
+            };
+            let log = self.log();
+            let received = blocking(move || log.receive_session(chat, term, &batch));
+            held = received.await.map_err(refused)?;
+            if held == question.held {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Returns the chat's folder on this machine, and what it lacks.
+    async fn bring_folder(
+        &self,
+        chat: ChatId,
+        term: Term,
+        state: &ChatState,
+        entries: &[Entry],
+        machine: &MachineId,
+        sources: BTreeMap<Moment, MachineId>,
+    ) -> Result<(String, Vec<String>), CommandError> {
+        let throwaway = self.setup().throwaway_folder(chat);
+        let used_last = match &state.folder {
+            ChatFolder::Chosen(folder) => PathBuf::from(folder),
+            ChatFolder::Throwaway => throwaway.clone(),
+        };
+        let was_last_here = match last_machine(entries) {
+            Some(last) => last == *machine,
+            None => self.setup().agent_folder(chat).exists(),
+        };
+        let is_its_folder = match &state.folder {
+            ChatFolder::Chosen(folder) => {
+                let given = self.setup().given(chat).await;
+                let given =
+                    given.map_err(|error| refusal(ErrorReason::Internal, error.to_string()))?;
+                given.folder.as_ref() == Some(folder)
+            }
+            ChatFolder::Throwaway => true,
+        };
+        if was_last_here && is_its_folder && used_last.is_dir() {
+            return Ok((path_text(&used_last)?, Vec::new()));
+        }
+
+        let lock = self.copy_lock(chat, CopyOf::Folder);
+        let _growing = lock.lock().await;
+        let copies = self.setup().copies(chat);
+        let reading = copies.clone();
+        let found = blocking(move || {
+            let whole = reading.newest_whole().map_err(folder_failed)?;
+            let borrows = reading.borrows().map_err(folder_failed)?;
+            Ok::<_, CommandError>((newest_folder(&reading)?, whole, borrows))
+        });
+        let (mut newest, held, borrows) = found.await?;
+        let here = newest.as_ref().map(|(at, _)| *at);
+        let source = sources.into_iter().next_back();
+        let mut fetched = source.clone().filter(|(at, _)| here < Some(*at));
+        if borrows && fetched.is_none() {
+            let made_whole = async {
+                let sender = CopySender::new(self.network(), self.setup(), chat, state).await?;
+                let made_whole = sender.make_whole().await;
+                made_whole.map_err(|error| format!("{error:#}"))
+            };
+            if let Err(problem) = made_whole.await {
+                fetched = source.filter(|(at, _)| here == Some(*at));
+                if fetched.is_none() {
+                    return Err(refusal(
+                        ErrorReason::Unavailable,
+                        format!("The copy of the chat's folder could not be read: {problem}"),
+                    ));
+                }
+            }
+        }
+
+        if let Some((_, node)) = fetched {
+            let question = Fetch { chat, term, held };
+            let network = self.network();
+            network
+                .fetch_folder(&node, &question, copies.clone())
+                .await?;
+            let reading = copies.clone();
+            newest = blocking(move || newest_folder(&reading)).await?;
+        }
+
+        let is_throwaway = state.folder == ChatFolder::Throwaway;
+        if newest.is_none() {
+            return if is_throwaway && state.agent.is_none() {
+                Ok((path_text(&throwaway)?, Vec::new()))
+            } else {
+                Err(refusal(
+                    ErrorReason::Unavailable,
+                    "No machine that can be reached has a copy of the chat's folder",
+                ))
+            };
+        }
+
+        let moved = self.setup().moved_folders(chat);
+        let target = if is_throwaway {
+            throwaway
+        } else {
+            moved.join(term.0.to_string())
+        };
+        let restored = blocking(move || {
+            if is_throwaway {
+                put_aside(&target, &moved.join(format!("before-{}", term.0)))?;
+            } else {
+                remove_if_there(&target)?;
+            }
+
+            copies.restore(&target)
+        });
+        let restored = restored.await.map_err(folder_failed)?;
+        let Description {
+            ignored,
+            too_large,
+            unreadable,
+            ..
+        } = restored.description;
+        let missing = [ignored, too_large, unreadable].concat();
+        let folder = blocking(move || fs::canonicalize(restored.folder)).await;
+        let folder = folder.map_err(|error| folder_failed(error.into()))?;
+        Ok((path_text(&folder)?, missing))
+    }
+
+    /// Gives the chats of lost machines to others. Does nothing on a machine
+    /// that does not lead the control plane.
+    pub async fn move_stranded_chats(&self, waiting: &mut BTreeSet<ChatId>) {
+        let network = self.network();
+        let stranded = network.stranded_chats().await;
+        waiting.retain(|chat| stranded.iter().any(|(stranded, _, _)| stranded == chat));
+        for (chat, term, hosts) in stranded {
+            let Some(to) = hosts.first() else {
+                continue;
+            };
+            if !self.can_be_continued(chat).await {
+                if waiting.insert(chat) {
+                    eprintln!("Chat {chat} waits for its machine: there is no copy to go on from");
+                }
+
+                continue;
+            }
+
+            if let Err(error) = network.take_over(chat, term, to).await {
+                eprintln!("Chat {chat} was not moved: {}", error.message);
+            }
+        }
+    }
+
+    async fn can_be_continued(&self, chat: ChatId) -> bool {
+        if self.holding(chat).await.is_ok_and(|it| it.is_enough) {
+            return true;
+        }
+
+        let network = self.network();
+        let nodes = network.other_control_plane_nodes();
+        let asked = nodes.iter().map(|node| network.holding(node, chat));
+        let answers = join_all(asked).await;
+        answers.into_iter().flatten().any(|it| it.is_enough)
+    }
+}
+
+/// The reason of the last move, if no agent was started since.
+pub fn reason_of_move(entries: &[Entry]) -> Option<MoveReason> {
+    let events: Vec<Event> = entries
+        .iter()
+        .filter_map(|entry| entry.read().ok()?)
+        .collect();
+    let moved = events
+        .iter()
+        .rposition(|event| matches!(event, Event::ChatMoved(_)))?;
+    let has_started = events[moved..]
+        .iter()
+        .any(|event| matches!(event, Event::AgentStarting(_)));
+    if has_started {
+        return None;
+    }
+
+    match (&events[..moved].last(), &events[moved]) {
+        (Some(Event::ChatLeaving(leaving)), Event::ChatMoved(moved))
+            if leaving.to == moved.machine =>
+        {
+            Some(leaving.reason)
+        }
+        _ => Some(MoveReason::MachineOffline),
+    }
+}
+
+/// Whether the files of the newest session are on `machine`. A chat that was
+/// started before its machine was in a network does not name the machine.
+pub fn is_session_here(entries: &[Entry], machine: Option<&MachineId>) -> bool {
+    let mut started_on = None;
+    let mut session_on = None;
+    let mut has_moved = false;
+    for event in entries.iter().filter_map(|entry| entry.read().ok()?) {
+        match event {
+            Event::AgentStarting(starting) => started_on = Some(starting.machine),
+            Event::SessionReady(_) => {
+                session_on = started_on.clone();
+                has_moved = false;
+            }
+            Event::ChatMoved(_) => has_moved = true,
+            _ => {}
+        }
+    }
+
+    match session_on {
+        Some(Some(session_on)) => Some(&session_on) == machine,
+        Some(None) => !has_moved,
+        None => false,
+    }
+}
+
+/// Whether the agent that made the newest session ran under a policy.
+pub fn is_session_sandboxed(entries: &[Entry]) -> bool {
+    let mut newest_start = false;
+    let mut session = false;
+    for event in entries.iter().filter_map(|entry| entry.read().ok()?) {
+        match event {
+            Event::AgentStarting(starting) => newest_start = starting.sandboxed,
+            Event::SessionReady(_) => session = newest_start,
+            _ => {}
+        }
+    }
+
+    session
+}
+
+/// What an agent has to know about its new folder, until it took a prompt there.
+pub fn unread_move(entries: &[Entry]) -> Option<Moved> {
+    let events = entries.iter().rev().filter_map(|entry| entry.read().ok()?);
+    let mut events = events.filter_map(|event| match event {
+        Event::PromptAccepted(_) => Some(None),
+        Event::ChatMoved(moved) => Some(Some(Moved {
+            missing_files: moved.missing_files,
+        })),
+        _ => None,
+    });
+    events.next().flatten()
+}
+
+/// Whether the newest agent was started on another machine than `machine`.
+pub fn is_agent_elsewhere(entries: &[Entry], machine: Option<&MachineId>) -> bool {
+    let events = entries.iter().rev().filter_map(|entry| entry.read().ok()?);
+    let mut machines = events.filter_map(|event| match event {
+        Event::AgentStarting(starting) => Some(starting.machine),
+        _ => None,
+    });
+    let started_on = machines.next().flatten();
+    started_on.is_some_and(|started_on| Some(&started_on) != machine)
+}
+
+/// The machine that had the chat last. `None` if it never moved and every agent
+/// was started before its machine was in a network.
+fn last_machine(entries: &[Entry]) -> Option<MachineId> {
+    let events = entries.iter().rev().filter_map(|entry| entry.read().ok()?);
+    let mut machines = events.filter_map(|event| match event {
+        Event::ChatMoved(moved) => Some(Some(moved.machine)),
+        Event::AgentStarting(starting) => Some(starting.machine),
+        _ => None,
+    });
+    machines.next().flatten()
+}
+
+/// The newest copy of a folder, and the entry it belongs to.
+pub fn newest_folder(copies: &Copies) -> Result<Option<(Moment, String)>, CommandError> {
+    let newest = copies.newest_described().map_err(folder_failed)?;
+    let Some((copy, description)) = newest else {
+        return Ok(None);
+    };
+    let at = serde_json::from_str(&description.note);
+    let at: Mark = at.map_err(|error| folder_failed(error.into()))?;
+    Ok(Some(((at.term, at.position), copy)))
+}
+
+fn put_aside(folder: &Path, aside: &Path) -> io::Result<()> {
+    if !folder.exists() {
+        return Ok(());
+    }
+
+    if aside.exists() {
+        return fs::remove_dir_all(folder);
+    }
+
+    if let Some(around) = aside.parent() {
+        fs::create_dir_all(around)?;
+    }
+
+    fs::rename(folder, aside)
+}
+
+pub fn remove_if_there(folder: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(folder) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+pub fn path_text(path: &Path) -> Result<String, CommandError> {
+    let text = path.to_str().map(ToOwned::to_owned);
+    text.ok_or_else(|| {
+        refusal(
+            ErrorReason::Internal,
+            "The path of the chat's folder is not valid text",
+        )
+    })
+}
+
+pub fn folder_failed(error: CopyError) -> CommandError {
+    refusal(
+        ErrorReason::Unavailable,
+        format!("The chat's folder could not be copied: {error}"),
+    )
+}
+
+fn no_network() -> CommandError {
+    refusal(
+        ErrorReason::Unavailable,
+        "This machine is in no network. Create one or join one first",
+    )
+}

@@ -1,0 +1,27 @@
+[package]
+name = "swarm_app"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = "1.0.104"
+env_logger = "0.11.11"
+gpui-kit = { version = "=1.1.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
+jiff.workspace = true
+memory_protocol = { path = "../memory_protocol" }
+runtime_client = { path = "../runtime_client" }
+runtime_protocol = { workspace = true, features = ["client"] }
+serde.workspace = true
+swarm_protocol = { path = "../swarm_protocol" }
+tokio.workspace = true
+ui_appearance = { path = "../ui_appearance" }
+ui_chat = { path = "../ui_chat" }
+
+[dev-dependencies]
+gpui-kit = { version = "=1.1.0", default-features = false, features = ["test-support"] }
+image = { version = "0.25.10", default-features = false, features = ["bmp", "png"] }
+tempfile.workspace = true

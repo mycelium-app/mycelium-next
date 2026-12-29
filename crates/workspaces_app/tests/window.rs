@@ -1,0 +1,348 @@
+#![allow(clippy::unwrap_used)]
+
+mod support;
+
+use std::time::Duration;
+
+use gpui_kit::{Pixels, TestAppContext, px};
+use runtime_protocol::{
+    command::{Command, FromServer},
+    id::{HarnessId, Timestamp},
+    log::Status,
+    settings::Role,
+};
+use support::{NOW, World, machine, workspace};
+use workspaces_protocol::{
+    message::{Request, What},
+    record::{Flag, Goal, GoalLimits, GoalState, Item, Key, Todo, TodoState, Workspace},
+};
+
+const WIDE: Pixels = px(1280.);
+
+fn seen(minutes: u64) -> Item {
+    Item::Workspace(Workspace {
+        seen_at: Some(Timestamp(NOW - minutes * 60_000)),
+        ..Workspace::default()
+    })
+}
+
+#[gpui_kit::test]
+fn workspaces_are_listed_by_where_they_stand(cx: &mut TestAppContext) {
+    let working = workspace("Rename the tables", "/code/ledger", Status::Working, 1);
+    let ready = workspace("Update image library", "/code/tidepool", Status::Idle, 40);
+    let settled = workspace("Tag the release", "/code/harbour", Status::Idle, 90);
+    let settled_chat = settled.chat;
+    let mut world = World::new(vec![working, ready, settled]);
+    world.records = vec![(None, Key::Workspace(settled_chat), seen(80))];
+    world.open(WIDE, cx);
+
+    for heading in ["Working", "Ready to review", "Settled (1)"] {
+        assert!(world.sees(heading, cx), "{heading}");
+    }
+
+    assert!(!world.sees("Needs input", cx), "nothing waits");
+    let row = "Tag the release, harbour, 1h";
+    assert!(!world.sees(row, cx));
+    world.click("Settled (1)", cx);
+    assert!(world.sees(row, cx));
+}
+
+#[gpui_kit::test]
+fn opening_a_workspace_marks_it_as_seen_and_leaves_it_in_its_place(cx: &mut TestAppContext) {
+    let ready = workspace("Update image library", "/code/tidepool", Status::Idle, 40);
+    let (chat, at) = (ready.chat, ready.last_active);
+    let mut world = World::new(vec![ready]);
+    world.open(WIDE, cx);
+
+    world.act(cx, |window, _| window.activate_window());
+    world.open_workspace(chat, cx);
+
+    let whats: Vec<What> = world.changes().into_iter().map(|c| c.what).collect();
+    assert_eq!(whats, [What::Seen { chat, at }]);
+    assert!(world.sees("Ready to review", cx));
+}
+
+#[gpui_kit::test]
+fn a_refused_change_is_taken_back_and_can_be_tried_again(cx: &mut TestAppContext) {
+    let working = workspace("Rename the tables", "/code/ledger", Status::Working, 1);
+    let chat = working.chat;
+    let mut world = World::new(vec![working]);
+    world.records = vec![(None, Key::Goal(chat), Item::Goal(goal("Every test passes")))];
+    world.refuses = Some("The control plane is out of reach".to_owned());
+    world.open(WIDE, cx);
+    world.open_workspace(chat, cx);
+
+    world.click("Pause", cx);
+    assert!(world.sees("Pause", cx), "it runs on");
+
+    world.refuses = None;
+    cx.executor().advance_clock(Duration::from_secs(1));
+    assert!(world.sees("Try again", cx));
+    world.click("Try again", cx);
+    assert!(world.sees("Resume", cx));
+    let paused = What::PauseGoal { chat };
+    let asked = world.changes();
+    assert_eq!(asked.iter().filter(|c| c.what == paused).count(), 2);
+}
+
+#[gpui_kit::test]
+fn a_change_shows_before_the_server_has_answered(cx: &mut TestAppContext) {
+    let working = workspace("Rename the tables", "/code/ledger", Status::Working, 1);
+    let chat = working.chat;
+    let mut world = World::new(vec![working]);
+    world.records = vec![(None, Key::Goal(chat), Item::Goal(goal("Every test passes")))];
+    world.open(WIDE, cx);
+    world.open_workspace(chat, cx);
+
+    world.is_silent = true;
+    world.click("Pause", cx);
+    assert!(world.sees("Resume", cx));
+}
+
+#[gpui_kit::test]
+fn a_goal_with_a_wrong_limit_is_not_set(cx: &mut TestAppContext) {
+    let working = workspace("Rename the tables", "/code/ledger", Status::Working, 1);
+    let chat = working.chat;
+    let mut world = World::new(vec![working]);
+    world.open(WIDE, cx);
+    world.open_workspace(chat, cx);
+
+    world.click("More for this workspace", cx);
+    world.click("Set a goal", cx);
+    world.type_text("Every test passes", cx);
+    world.press("tab", cx);
+    world.type_text("soon", cx);
+    world.press("enter", cx);
+    assert!(world.sees("Enter a time such as 2h or 90m", cx));
+    assert!(world.changes().is_empty());
+
+    for _ in 0.."soon".len() {
+        world.press("backspace", cx);
+    }
+
+    world.type_text("2h", cx);
+    world.press("enter", cx);
+    let limits = GoalLimits {
+        time_ms: Some(2 * 60 * 60_000),
+        ..GoalLimits::default()
+    };
+    let text = "Every test passes".to_owned();
+    let whats: Vec<What> = world.changes().into_iter().map(|c| c.what).collect();
+    assert_eq!(whats, [What::SetGoal { chat, text, limits }]);
+}
+
+#[gpui_kit::test]
+fn the_to_do_list_opens_to_show_every_step(cx: &mut TestAppContext) {
+    let working = workspace("Rename the tables", "/code/ledger", Status::Working, 1);
+    let chat = working.chat;
+    let todo = |text: &str, state| Todo {
+        text: text.to_owned(),
+        state,
+    };
+    let todos = vec![
+        todo("Read the tables", TodoState::Done),
+        todo("Write the test", TodoState::Current),
+    ];
+    let mut world = World::new(vec![working]);
+    world.records = vec![(None, Key::Todos(chat), Item::Todos(todos))];
+    world.open(WIDE, cx);
+    world.open_workspace(chat, cx);
+
+    assert!(!world.sees("Read the tables, done", cx));
+    world.click("To do, 1 of 2", cx);
+    assert!(world.sees("Read the tables, done", cx));
+    assert!(world.sees("Write the test, now", cx));
+}
+
+#[gpui_kit::test]
+fn a_flagged_workspace_can_be_answered_where_it_is_listed(cx: &mut TestAppContext) {
+    let idle = workspace("Water the garden", "/code/allotment", Status::Idle, 12);
+    let chat = idle.chat;
+    let flag = Flag {
+        message: "Shall I start on Monday?".to_owned(),
+        at: Timestamp(NOW - 12 * 60_000),
+    };
+    let mut world = World::new(vec![idle]);
+    world.records = vec![(None, Key::Flag(chat), Item::Flag(flag))];
+    world.open(WIDE, cx);
+
+    world.click("Needs you, 1", cx);
+    world.click("Reply", cx);
+    world.type_text("Yes", cx);
+    world.press("enter", cx);
+
+    let is_sent = |command: &Command| {
+        matches!(command, Command::SendPrompt { chat: to, content, .. }
+        if *to == chat && content.as_str().contains("Yes"))
+    };
+    assert!(world.commands.iter().any(is_sent));
+    assert!(world.sees("Needs you", cx), "nothing waits any more");
+}
+
+#[gpui_kit::test]
+fn a_machine_that_only_shows_chats_follows_another_one(cx: &mut TestAppContext) {
+    let (own, own_role) = machine("willow", true, Role::Viewer);
+    let (other, other_role) = machine("orion", false, Role::Worker);
+    let server = other.machine.clone();
+    let mut world = World::new(Vec::new());
+    world.machines = vec![own, other];
+    world.settings = vec![own_role, other_role];
+    world.open(WIDE, cx);
+
+    let follows = world.asked.iter();
+    let mut follows = follows.filter(|(_, request)| *request == Request::Follow);
+    assert_eq!(follows.next().unwrap().0, Some(server));
+    assert_eq!(follows.next(), None);
+}
+
+#[gpui_kit::test]
+fn the_records_are_followed_again_after_a_new_connection(cx: &mut TestAppContext) {
+    let working = workspace("Rename the tables", "/code/ledger", Status::Working, 1);
+    let chat = working.chat;
+    let mut world = World::new(vec![working]);
+    let named = |name: &str| {
+        Item::Workspace(Workspace {
+            name: Some(name.to_owned()),
+            ..Workspace::default()
+        })
+    };
+    world.records = vec![(None, Key::Workspace(chat), named("Billing names"))];
+    world.open(WIDE, cx);
+    world.open_workspace(chat, cx);
+    assert!(world.sees("Billing names", cx));
+
+    world.records = vec![(None, Key::Workspace(chat), named("Ledger names"))];
+    world.reconnect(cx);
+    assert!(world.sees("Ledger names", cx));
+}
+
+#[gpui_kit::test]
+fn a_new_workspace_needs_a_folder_that_exists(cx: &mut TestAppContext) {
+    let mut world = World::new(Vec::new());
+    world
+        .folders
+        .insert("/home/sam".to_owned(), vec!["code".to_owned()]);
+    world
+        .folders
+        .insert("/home/sam/code".to_owned(), vec!["harbour".to_owned()]);
+    world.open(WIDE, cx);
+
+    world.click("Folder: Choose a folder", cx);
+    world.click("code", cx);
+    assert!(world.sees("harbour", cx));
+    world.click("harbour", cx);
+    assert!(world.sees("There is no folder /home/sam/code/harbour", cx));
+
+    world.click("Choose this folder", cx);
+    assert!(world.sees("Folder: code", cx));
+}
+
+#[gpui_kit::test]
+fn a_narrow_window_shows_the_list_or_the_page(cx: &mut TestAppContext) {
+    let working = workspace("Rename the tables", "/code/ledger", Status::Working, 1);
+    let chat = working.chat;
+    let mut world = World::new(vec![working]);
+    world.open(px(360.), cx);
+    assert!(!world.sees("Groups: All groups", cx));
+
+    world.click("Show sidebar", cx);
+    assert!(world.sees("Groups: All groups", cx));
+    world.open_workspace(chat, cx);
+    assert!(!world.sees("Groups: All groups", cx));
+    assert!(world.sees("More for this workspace", cx));
+}
+
+#[gpui_kit::test]
+fn a_deleted_workspace_leaves_nothing_behind(cx: &mut TestAppContext) {
+    let working = workspace("Rename the tables", "/code/ledger", Status::Working, 1);
+    let chat = working.chat;
+    let mut world = World::new(vec![working]);
+    world.open(WIDE, cx);
+    world.open_workspace(chat, cx);
+
+    world.click("More for this workspace", cx);
+    world.click("Delete", cx);
+    world.click("Delete", cx);
+    let is_delete = |command: &Command| matches!(command, Command::DeleteChat { .. });
+    assert!(world.commands.iter().any(is_delete));
+    assert!(world.changes().is_empty(), "it is not gone yet");
+
+    world.receive(FromServer::ChatGone { chat });
+    world.settle(cx);
+    let whats: Vec<What> = world.changes().into_iter().map(|c| c.what).collect();
+    assert_eq!(whats, [What::Forget { chat }]);
+}
+
+fn goal(text: &str) -> Goal {
+    Goal {
+        text: text.to_owned(),
+        limits: GoalLimits::default(),
+        state: GoalState::Active,
+        worked_ms: 0,
+        working_since: None,
+        prompt: None,
+        tokens: None,
+        turns: 1,
+    }
+}
+
+#[gpui_kit::test]
+fn history_finds_a_workspace_by_its_title_folder_or_branch(cx: &mut TestAppContext) {
+    let hooks = workspace("Retry failed webhooks", "/code/harbour", Status::Idle, 5);
+    let timer = workspace("Fix the timer", "/code/allotment", Status::Idle, 9);
+    let mut world = World::new(vec![hooks.clone(), timer]);
+    world.branches = vec![(hooks.chat, "queue-hooks".to_owned())];
+    world.open(WIDE, cx);
+    world.click("History", cx);
+    assert!(world.sees("Fix the timer, allotment, 28 Dec", cx));
+
+    world.click("Search titles, folders and branches", cx);
+    for wanted in ["webhooks", "harbour", "queue"] {
+        world.press("ctrl-a", cx);
+        world.type_text(wanted, cx);
+        let found = "Retry failed webhooks, harbour, queue-hooks, 28 Dec";
+        assert!(world.sees(found, cx), "{wanted}");
+        assert!(
+            !world.sees("Fix the timer, allotment, 28 Dec", cx),
+            "{wanted}"
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn a_narrow_window_cuts_off_nothing_that_needs_the_person(cx: &mut TestAppContext) {
+    const NARROW: Pixels = px(360.);
+    let title = "Shorten the release notes and choose between the two headings";
+    let workspace = workspace(title, "/code/harbour", Status::Idle, 5);
+    let chat = workspace.chat;
+    let mut world = World::new(vec![workspace]);
+    let flag = Flag {
+        message: "Which of the two headings do you prefer?".to_owned(),
+        at: Timestamp(NOW),
+    };
+    let goal = goal("Every link in the release notes works in every language");
+    world.records = vec![
+        (None, Key::Flag(chat), Item::Flag(flag)),
+        (None, Key::Goal(chat), Item::Goal(goal)),
+    ];
+    world.open(NARROW, cx);
+    world.click("Show sidebar", cx);
+    world.open_workspace(chat, cx);
+    let goal = ["Pause", "More for this goal"];
+    assert_eq!(world.cut_off(&goal, NARROW, cx), [""; 0]);
+
+    world.click("Needs you, 1", cx);
+    let open = format!("Open {title}");
+    let card = [open.as_str(), "Remove the flag", "Send reply"];
+    assert_eq!(world.cut_off(&card, NARROW, cx), [""; 0]);
+}
+
+#[gpui_kit::test]
+fn a_workspace_shows_its_agent_before_it_is_opened(cx: &mut TestAppContext) {
+    let mut kept = workspace("Rename the tables", "/code/ledger", Status::Working, 1);
+    kept.agent = Some(HarnessId::new("codex"));
+    let mut world = World::new(vec![kept]);
+    world.open(WIDE, cx);
+
+    assert!(world.sees("codex", cx));
+}

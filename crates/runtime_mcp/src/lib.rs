@@ -1,0 +1,19 @@
+//! Gives a chat the MCP servers its group may use, and records every call.
+//!
+//! The MCP process speaks `runtime_protocol::mcp`.
+
+mod address;
+mod app_channel;
+mod attach;
+mod audit;
+mod chat;
+mod error_text;
+mod instructions;
+mod link;
+mod login;
+mod serve;
+mod server;
+mod tool;
+
+pub use attach::attach;
+pub use serve::serve;

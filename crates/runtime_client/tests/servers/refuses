@@ -1,0 +1,4 @@
+#!/bin/sh
+echo 'Starting' >&2
+echo 'Error: Other users can open /run/example. Run `chmod 700` on it, or choose another folder' >&2
+exit 1

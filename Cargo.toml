@@ -1,0 +1,54 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+default-members = ["crates/acp_mock", "crates/runtime_*"]
+
+[workspace.package]
+version = "0.3.0"
+edition = "2024"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.cargo]
+unused_workspace_dependencies = "allow"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+await_holding_lock = "deny"
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "warn"
+
+[workspace.dependencies]
+acp_mock = { path = "crates/acp_mock" }
+runtime_access = { path = "crates/runtime_access" }
+runtime_backup = { path = "crates/runtime_backup" }
+runtime_harness = { path = "crates/runtime_harness" }
+runtime_import = { path = "crates/runtime_import" }
+runtime_keeper = { path = "crates/runtime_keeper" }
+runtime_log = { path = "crates/runtime_log" }
+runtime_protocol = { path = "crates/runtime_protocol" }
+runtime_router = { path = "crates/runtime_router" }
+
+alacritty_terminal = "0.26.0"
+agent-client-protocol = { version = "=5.10.0", features = ["unstable_protocol_v2", "unstable_quota"] }
+anyhow = "1.0.104"
+clap = { version = "4.6.10", features = ["derive"] }
+futures-util = "0.3.32"
+jiff = "1.1.1"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["raw_value"] }
+proptest = "1.12.0"
+pty-process = { version = "0.5.4", features = ["async"] }
+rusqlite = { version = "0.44.0", features = ["backup", "bundled"] }
+tempfile = "3.27.0"
+thiserror = "2.0.26"
+tokio = { version = "1.55.1", features = ["full"] }
+tokio-websockets = { version = "0.13.4", features = ["client", "server", "ring", "fastrand", "rustls-webpki-roots"] }
+uuid = { version = "1.30.0", features = ["serde", "v4", "v7"] }
+
+[profile.dev]
+debug = "line-tables-only"

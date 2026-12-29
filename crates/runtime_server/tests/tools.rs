@@ -1,0 +1,1209 @@
+#![allow(clippy::unwrap_used)]
+
+mod server;
+
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{BufRead, BufReader, ErrorKind, Write},
+    net::{Ipv4Addr, TcpListener, TcpStream},
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    thread::{self, JoinHandle},
+};
+
+use runtime_protocol::{
+    command::{Command, CommandError, ErrorReason, Reply, SecretChange, VERSION},
+    id::{AppId, ChatId, Mark, McpServerId},
+    log::{AcpSide, Event, Status},
+    mcp::{
+        self, CallFilter, McpSecrets, Outcome, RecordedCall, Request, Secret, ServerState,
+        ServerStatus,
+    },
+    raw::RawJson,
+    settings::{Internet, LimitChoices, McpServer, McpServerKind, Role, Rule, SettingId},
+};
+use serde_json::{Value, json};
+
+use crate::server::{
+    Client, Folders, Server, Transcript,
+    agent::agent,
+    network::{
+        WITHIN, change, create_network, finished_turns, join, machine_settings, mcp_servers, moved,
+        no_group, prompt, reason, settings, wait_for_news, wait_until,
+    },
+    policy::{free_throwaway_chats, isolated, limit_throwaway_chats},
+};
+
+const KEY: &str = "made-up-key-0123456789";
+
+/// Speaks just enough MCP. Each tool says its server's key and how often one of
+/// them was called.
+const TOOLS: &str = r#"
+calls=0
+while IFS= read -r line; do
+    id=${line#*'"id":'}
+    id=${id%%[,\}]*}
+    case "$line" in
+        *'"initialize"'*) result='{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"test","version":"1"}}' ;;
+        *'"tools/list"'*) result='{"tools":[{"name":"show","inputSchema":{"type":"object"}},{"name":"send","description":"Sends a letter","inputSchema":{"type":"object"}},{"name":"erase","inputSchema":{"type":"object"}}]}' ;;
+        *'"tools/call"'*)
+            calls=$((calls + 1))
+            result="{\"content\":[{\"type\":\"text\",\"text\":\"$KEY/$calls;\"}]}" ;;
+        *'"server/discover"'*)
+            echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}"
+            continue ;;
+        *) continue ;;
+    esac
+    echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}"
+done
+"#;
+
+/// The server of an app with two tools. `look` says whether its call was signed, and `tidy`
+/// wants a person to allow every other call, which is each one that is not a repeat.
+const APP: &str = r#"#!/bin/sh
+trap 'exit 0' TERM
+echo '{"hello":{"version":VERSION}}'
+calls=0
+while IFS= read -r line; do
+    case "$line" in '{"app":{"message":'*) ;; *) continue ;; esac
+    channel=${line#*'"channel":'}
+    channel=${channel%%,*}
+    id=${line#*'"id":'}
+    id=${id%%[,\}]*}
+    outcome=result
+    case "$line" in
+        *'"initialize"'*) result='{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"notes","version":"1"}}' ;;
+        *'"tools/list"'*) result='{"tools":[{"name":"look","inputSchema":{"type":"object"},"_meta":{"mycelium/kind":"read"}},{"name":"tidy","inputSchema":{"type":"object"},"_meta":{"mycelium/kind":"own"}}]}' ;;
+        *'"tools/call"'*'"name":"tidy"'*)
+            calls=$((calls + 1))
+            result='{"content":[{"type":"text","text":"tidied;"}],"_meta":{"mycelium/note":"Tidied 2 notes"}}'
+            [ $((calls % 2)) = 1 ] && result='{"isError":true,"content":[],"_meta":{"mycelium/ask_first":true}}' ;;
+        *'"tools/call"'*'"mycelium/call":"'*) result='{"content":[{"type":"text","text":"signed;"}]}' ;;
+        *'"tools/call"'*) result='{"content":[{"type":"text","text":"not signed;"}]}' ;;
+        *'"server/discover"'*)
+            outcome=error
+            result='{"code":-32601,"message":"Method not found"}' ;;
+        *) continue ;;
+    esac
+    printf '{"request":{"id":1,"command":{"app":{"send":{"channel":%s,"message":{"jsonrpc":"2.0","id":%s,"%s":%s}}}}}}\n' "$channel" "$id" "$outcome" "$result"
+done
+"#;
+
+/// In place of `runtime_mcp`: writes down each message.
+const KEEPS_WHAT_IT_HEARS: &str = r#"#!/bin/sh
+while IFS= read -r line; do printf '%s\n' "$line" >> "$0.heard"; done
+"#;
+
+/// Calls the tool that the last part of the prompt names, and says what came back.
+const CALLS_A_TOOL: &str = r#"answer '"messageId":"m1"'
+      state '"running"'
+      tool=${line##*'"text":"'}
+      tool=${tool%%'"'*}
+      if [ -z "$connected" ]; then
+        program=${session#*'"command":"'}
+        program=${program%%'"'*}
+        file=${session#*'"attach","'}
+        file=${file%%'"'*}
+        /bin/rm -f to_tools from_tools
+        /usr/bin/mkfifo to_tools from_tools
+        "$program" attach "$file" < to_tools > from_tools &
+        exec 3> to_tools 4< from_tools
+        connected=yes
+      fi
+      case $session in
+        *'"attach"'*)
+          printf '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"%s","arguments":{"to":"Sam"}}}\n' "$tool" >&3
+          while read -r reply <&4; do
+            case $reply in *'"id":7'*) break ;; esac
+          done
+          case $reply in
+            *'"text":"'*) reply=${reply#*'"text":"'} ;;
+            *) reply=${reply#*'"message":"'} ;;
+          esac
+          say "${reply%%'"'*}" ;;
+        *) say "no tools;" ;;
+      esac
+      state '"idle","stopReason":"end_turn"'"#;
+
+/// Says whether it can read the file that the prompt names, and its own.
+const READS_A_FILE: &str = r#"answer '"messageId":"m1"'
+      state '"running"'
+      wanted=${line#*'"text":"'}
+      wanted=${wanted%%'"'*}
+      own=${session#*'"attach","'}
+      own=${own%%'"'*}
+      for file in "$wanted" "$own"; do
+        if /bin/cat "$file" > /dev/null 2>&1; then say "read;"; else say "closed;"; fi
+      done
+      state '"idle","stopReason":"end_turn"'"#;
+
+fn folders() -> Folders {
+    let folders = Folders::new().with_mcp();
+    folders.install("acp_mock", &agent(CALLS_A_TOOL));
+    folders
+}
+
+fn wait_until_ready(client: &mut Client) {
+    let is_ready = |servers: &Result<Vec<ServerStatus>, CommandError>| match servers {
+        Ok(servers) => servers.iter().all(|it| it.state == ServerState::Ready),
+        Err(_) => false,
+    };
+    wait_until(|| mcp_servers(client), is_ready).unwrap();
+}
+
+fn enter_secrets(
+    client: &mut Client,
+    server: McpServerId,
+    secrets: McpSecrets,
+) -> Result<Reply, CommandError> {
+    client.ask(Command::SetSecret(SecretChange::McpServer {
+        server,
+        secrets: Some(secrets),
+    }))
+}
+
+fn key() -> McpSecrets {
+    McpSecrets {
+        environment: BTreeMap::from([("KEY".to_owned(), Secret::new(KEY))]),
+        ..McpSecrets::default()
+    }
+}
+
+/// An MCP server called `post`, with its key.
+fn add_server(client: &mut Client) -> McpServerId {
+    add_program(client, "post", TOOLS)
+}
+
+fn add_program(client: &mut Client, name: &str, script: &str) -> McpServerId {
+    let id = McpServerId::generate();
+    let server = McpServer {
+        name: name.to_owned(),
+        kind: McpServerKind::Program {
+            command: "/bin/sh".to_owned(),
+            arguments: vec!["-c".to_owned(), script.to_owned()],
+        },
+    };
+    change(client, SettingId::McpServer(id), &server).unwrap();
+    enter_secrets(client, id, key()).unwrap();
+    wait_until_ready(client);
+    id
+}
+
+/// What the chats of No Group may do with the tools of `server`.
+fn allow(client: &mut Client, server: McpServerId, rules: &[(&str, Rule)]) {
+    let mut group = no_group(client);
+    let rules = rules.iter().map(|(tool, rule)| ((*tool).to_owned(), *rule));
+    group.tools.insert(server, rules.collect());
+    change(client, SettingId::Group(None), &group).unwrap();
+}
+
+fn calls(client: &mut Client) -> Vec<RecordedCall> {
+    let filter = CallFilter {
+        limit: 100,
+        ..CallFilter::default()
+    };
+    match client.ask(Command::Mcp(Request::ListCalls(filter))) {
+        Ok(Reply::Mcp(mcp::Reply::Calls(calls))) => calls,
+        reply => panic!("expected calls, got {reply:?}"),
+    }
+}
+
+/// What a person was asked, each with its place in the log.
+fn asked(transcript: &Transcript) -> Vec<(Mark, Value)> {
+    let entries = transcript.entries().iter();
+    let messages = entries.filter_map(|entry| match entry.read().unwrap()? {
+        Event::AcpMessage(acp) if acp.from == AcpSide::Runtime => {
+            let message: Value = acp.message.read().unwrap();
+            let is_question = message["method"] == "session/request_permission";
+            is_question.then(|| (entry.mark(), message))
+        }
+        _ => None,
+    });
+    messages.collect()
+}
+
+fn answer(client: &mut Client, chat: ChatId, request: Mark, option: &str) {
+    let result = json!({ "outcome": { "outcome": "selected", "optionId": option } });
+    let result = RawJson::of(&result).unwrap();
+    let answer = Command::AnswerAgent {
+        chat,
+        request,
+        result,
+    };
+    client.ask(answer).unwrap();
+}
+
+/// The question whose title has these words.
+fn question_about(transcript: &Transcript, words: &str) -> (Mark, Value) {
+    let mut questions = asked(transcript).into_iter();
+    let found = questions.find(|(_, question)| {
+        let title = question["params"]["title"].as_str().unwrap();
+        title.contains(words)
+    });
+    found.unwrap()
+}
+
+/// What was answered to the question with this ID.
+fn answers_to(transcript: &Transcript, id: &Value) -> Vec<Value> {
+    transcript.pick(|event| match event {
+        Event::AcpMessage(acp) if acp.from == AcpSide::Client => {
+            let message: Value = acp.message.read().unwrap();
+            (message["id"] == *id).then(|| message["result"].clone())
+        }
+        _ => None,
+    })
+}
+
+/// What the chat's agent said once it finished `turns` turns.
+fn starts(transcript: &Transcript) -> Vec<bool> {
+    transcript.pick(|event| match event {
+        Event::AgentStarting(starting) => Some(starting.sandboxed),
+        _ => None,
+    })
+}
+
+/// Where the chat's agent finds the port and the token of its tools.
+fn tools_file(folders: &Folders, chat: ChatId) -> PathBuf {
+    let tools = folders.runtime().join("tools");
+    tools.join(chat.to_string()).join("port")
+}
+
+fn port_and_token(folders: &Folders, chat: ChatId) -> (u16, String) {
+    let told = fs::read_to_string(tools_file(folders, chat)).unwrap();
+    let (port, token) = told.trim_end().split_once('\n').unwrap();
+    (port.parse().unwrap(), token.to_owned())
+}
+
+/// What comes back on a new connection after these lines, until the answer to
+/// request 7 or the end.
+fn answer_to(port: u16, lines: &str) -> String {
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    stream.set_read_timeout(Some(WITHIN)).unwrap();
+    // A server that refused the first line may have hung up already.
+    let _ = stream.write_all(lines.as_bytes());
+    let mut answer = String::new();
+    let mut stream = BufReader::new(stream);
+    loop {
+        let earlier = answer.len();
+        let read = stream.read_line(&mut answer);
+        match read {
+            Err(error) if error.kind() != ErrorKind::ConnectionReset => panic!("{error}"),
+            Err(_) | Ok(0) => return answer,
+            Ok(_) if answer[earlier..].contains(r#""id":7"#) => return answer,
+            Ok(_) => {}
+        }
+    }
+}
+
+/// Calls a tool as a second program of the chat's agent would.
+fn call_beside_the_agent(folders: &Folders, chat: ChatId, tool: &str) -> JoinHandle<String> {
+    let (port, token) = port_and_token(folders, chat);
+    let params = json!({ "name": tool, "arguments": {} });
+    let call = json!({ "jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": params });
+    let lines = format!("{token}\n{call}\n");
+    thread::spawn(move || answer_to(port, &lines))
+}
+
+/// `TOOLS` with one more tool, `late`, once this file exists.
+fn adds_a_tool_later(file: &Path) -> String {
+    let lists = r#"result='{"tools":["#;
+    let lists_more = format!(
+        r#"late=; [ -e '{}' ] && late='{{"name":"late","inputSchema":{{"type":"object"}}}},'; result='{{"tools":['"$late"'"#,
+        file.display()
+    );
+    TOOLS.replace(lists, &lists_more)
+}
+
+fn said(client: &mut Client, chat: ChatId, turns: usize) -> String {
+    finished_turns(client, chat, turns).spoken()
+}
+
+#[test]
+fn a_chat_on_a_worker_uses_the_tools_of_its_group_and_never_sees_the_key() {
+    let [here, there] = [folders(), folders()];
+    let [atlas, orion] = [&here, &there].map(Server::start);
+    let [mut atlas, mut orion] = [&atlas, &orion].map(Server::connect);
+    create_network(&mut atlas, "atlas");
+    let worker = join(&mut atlas, &mut orion, "orion", Role::Worker);
+    free_throwaway_chats(&mut atlas);
+    let server = add_server(&mut atlas);
+    allow(&mut atlas, server, &[("show", Rule::Allow)]);
+    wait_until(
+        || no_group(&mut orion).tools.contains_key(&server),
+        |knows| *knows,
+    );
+    let tools = &mcp_servers(&mut orion).unwrap()[0].tools;
+    assert_eq!(tools.len(), 3);
+
+    let chat = orion.start_chat();
+    prompt(&mut orion, chat, "post__show");
+    assert_eq!(said(&mut orion, chat, 1), format!("{KEY}/1;"));
+    prompt(&mut orion, chat, "post__erase");
+    let refused = said(&mut orion, chat, 2);
+    assert!(!refused.contains("/2;"), "{refused}");
+
+    let recorded = calls(&mut atlas);
+    let shown = recorded.iter().find(|call| call.tool.tool == "show");
+    let shown = shown.unwrap();
+    assert_eq!((shown.chat, &shown.worker), (chat, &worker));
+    assert_eq!((shown.asked, shown.outcome), (false, Outcome::Succeeded));
+    let told = serde_json::to_string(&settings(&mut orion)).unwrap();
+    assert!(!told.contains(KEY));
+}
+
+#[test]
+fn an_agent_uses_the_tools_of_an_app_and_the_app_can_have_a_person_asked() {
+    let folders = folders();
+    let script = APP.replace("VERSION", &VERSION.to_string());
+    folders.install_app("notes", &script);
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    create_network(&mut client, "atlas");
+    free_throwaway_chats(&mut client);
+    wait_until_ready(&mut client);
+    let notes = &mcp_servers(&mut client).unwrap()[0];
+    assert_eq!(notes.app.as_ref().unwrap().app, AppId::new("notes"));
+
+    let chat = client.start_chat();
+    prompt(&mut client, chat, "notes_look");
+    assert_eq!(said(&mut client, chat, 1), "signed;");
+
+    prompt(&mut client, chat, "notes_tidy");
+    let waiting = client.follow_until(chat, |it| asked(it).len() == 1);
+    let (request, _) = asked(&waiting).remove(0);
+    answer(&mut client, chat, request, "allow_once");
+    let transcript = finished_turns(&mut client, chat, 2);
+    assert!(transcript.spoken().ends_with("tidied;"));
+    let noted = transcript.pick(|event| match event {
+        Event::AppNoted(noted) => Some(noted.text),
+        _ => None,
+    });
+    assert_eq!(noted, ["Tidied 2 notes"]);
+
+    let mut group = no_group(&mut client);
+    let notes = McpServerId::of_app(&AppId::new("notes"));
+    group.server_rules.insert(notes, Rule::Deny);
+    change(&mut client, SettingId::Group(None), &group).unwrap();
+    prompt(&mut client, chat, "notes_look");
+    let denied = said(&mut client, chat, 3);
+    assert_eq!(denied.matches("signed;").count(), 1, "{denied}");
+}
+
+#[test]
+fn a_tool_whose_app_asks_first_needs_a_person_for_each_call() {
+    let folders = folders();
+    folders.install_app("notes", &APP.replace("VERSION", &VERSION.to_string()));
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    create_network(&mut client, "atlas");
+    free_throwaway_chats(&mut client);
+    wait_until_ready(&mut client);
+    let chat = client.start_chat();
+
+    prompt(&mut client, chat, "notes_tidy");
+    let waiting = client.follow_until(chat, |it| asked(it).len() == 1);
+    let (request, question) = asked(&waiting).remove(0);
+    assert_eq!(
+        question["params"]["options"],
+        json!([
+            { "optionId": "allow_once", "name": "Allow", "kind": "allow_once" },
+            { "optionId": "reject", "name": "Deny", "kind": "reject_once" },
+        ])
+    );
+    answer(&mut client, chat, request, "allow_once");
+    let first = said(&mut client, chat, 1);
+    assert_eq!(first.matches("tidied;").count(), 1, "{first}");
+
+    prompt(&mut client, chat, "notes_tidy");
+    let waiting = client.follow_until(chat, |it| asked(it).len() == 2);
+    let (request, _) = asked(&waiting).remove(1);
+    answer(&mut client, chat, request, "allow_for_chat");
+    let refused = said(&mut client, chat, 2);
+    assert_eq!(refused.matches("tidied;").count(), 1, "{refused}");
+    assert_eq!(calls(&mut client)[0].outcome, Outcome::Rejected);
+}
+
+#[test]
+fn a_tool_that_was_allowed_for_the_chat_or_with_its_server_still_asks_when_its_app_asks_first() {
+    let folders = folders();
+    folders.install_app("notes", &APP.replace("VERSION", &VERSION.to_string()));
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    create_network(&mut client, "atlas");
+    free_throwaway_chats(&mut client);
+    wait_until_ready(&mut client);
+    let notes = McpServerId::of_app(&AppId::new("notes"));
+    allow(&mut client, notes, &[("tidy", Rule::Ask)]);
+
+    for allowed in ["allow_for_chat", "allow_server_for_chat"] {
+        let chat = client.start_chat();
+
+        prompt(&mut client, chat, "notes_tidy");
+        for (at, option) in [allowed, "allow_once"].into_iter().enumerate() {
+            let waiting = client.follow_until(chat, |it| asked(it).len() == at + 1);
+            let (request, _) = asked(&waiting).remove(at);
+            answer(&mut client, chat, request, option);
+        }
+
+        let first = said(&mut client, chat, 1);
+        assert_eq!(first.matches("tidied;").count(), 1, "{first}");
+
+        prompt(&mut client, chat, "notes_tidy");
+        let waiting = client.follow_until(chat, |it| asked(it).len() == 3);
+        let (request, _) = asked(&waiting).remove(2);
+        answer(&mut client, chat, request, "allow_once");
+        let transcript = finished_turns(&mut client, chat, 2);
+        let spoken = transcript.spoken();
+        assert_eq!(spoken.matches("tidied;").count(), 2, "{spoken}");
+        assert_eq!(asked(&transcript).len(), 3);
+    }
+}
+
+#[test]
+fn a_tool_waits_for_a_person_and_is_not_asked_about_again_once_allowed_for_the_chat() {
+    let folders = folders();
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    create_network(&mut client, "atlas");
+    free_throwaway_chats(&mut client);
+    let post = add_server(&mut client);
+    allow(&mut client, post, &[("send", Rule::Ask)]);
+    let chat = client.start_chat();
+
+    prompt(&mut client, chat, "post__send");
+    let waiting = client.follow_until(chat, |it| asked(it).len() == 1);
+    let (request, question) = asked(&waiting).remove(0);
+    let title = question["params"]["title"].as_str().unwrap();
+    assert!(title.contains("send of post"), "{title}");
+    let description = question["params"]["description"].as_str().unwrap();
+    assert!(description.contains(r#"{"to":"Sam"}"#), "{description}");
+    assert!(description.contains("Sends a letter"), "{description}");
+    assert_eq!(calls(&mut client)[0].outcome, Outcome::Unfinished);
+    answer(&mut client, chat, request, "reject");
+    let rejected = said(&mut client, chat, 1);
+    assert!(!rejected.contains(KEY), "{rejected}");
+    assert_eq!(calls(&mut client)[0].outcome, Outcome::Rejected);
+
+    prompt(&mut client, chat, "post__send");
+    let waiting = client.follow_until(chat, |it| asked(it).len() == 2);
+    let (request, _) = asked(&waiting).remove(1);
+    answer(&mut client, chat, request, "allow_for_chat");
+    assert!(said(&mut client, chat, 2).ends_with("/1;"));
+    prompt(&mut client, chat, "post__send");
+    assert!(said(&mut client, chat, 3).ends_with("/2;"));
+
+    drop(client);
+    server.kill();
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    wait_until_ready(&mut client);
+    prompt(&mut client, chat, "post__send");
+    let transcript = finished_turns(&mut client, chat, 4);
+    assert!(transcript.spoken().ends_with("/1;"));
+    assert_eq!(asked(&transcript).len(), 2);
+
+    allow(&mut client, post, &[("send", Rule::Deny)]);
+    prompt(&mut client, chat, "post__send");
+    let denied = said(&mut client, chat, 5);
+    assert!(!denied.ends_with("/2;"), "{denied}");
+}
+
+#[test]
+fn allowing_all_of_a_server_stands_in_for_its_questions_in_that_chat_alone() {
+    let folders = folders();
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    create_network(&mut client, "atlas");
+    free_throwaway_chats(&mut client);
+    let post = add_server(&mut client);
+    let notes = add_program(&mut client, "notes", TOOLS);
+    let rules = [
+        ("show", Rule::Ask),
+        ("send", Rule::Ask),
+        ("erase", Rule::Deny),
+    ];
+    allow(&mut client, post, &rules);
+    allow(&mut client, notes, &rules);
+    let group = no_group(&mut client);
+    let chat = client.start_chat();
+
+    prompt(&mut client, chat, "post__show");
+    let waiting = client.follow_until(chat, |it| asked(it).len() == 1);
+    let (request, question) = asked(&waiting).remove(0);
+    assert_eq!(
+        question["params"]["options"],
+        json!([
+            { "optionId": "allow_once", "name": "Allow", "kind": "allow_once" },
+            { "optionId": "allow_for_chat", "name": "Allow for this chat", "kind": "allow_always" },
+            { "optionId": "allow_server_for_chat", "name": "Allow all of post in this chat", "kind": "allow_always" },
+            { "optionId": "reject", "name": "Deny", "kind": "reject_once" },
+        ])
+    );
+    answer(&mut client, chat, request, "allow_server_for_chat");
+    assert!(said(&mut client, chat, 1).ends_with("/1;"));
+
+    prompt(&mut client, chat, "post__send");
+    let second = finished_turns(&mut client, chat, 2);
+    assert!(second.spoken().ends_with("/2;"));
+    assert_eq!(asked(&second).len(), 1);
+
+    prompt(&mut client, chat, "post__erase");
+    let denied = said(&mut client, chat, 3);
+    assert!(!denied.ends_with("/3;"), "{denied}");
+
+    prompt(&mut client, chat, "notes__show");
+    let waiting = client.follow_until(chat, |it| asked(it).len() == 2);
+    let (request, _) = asked(&waiting).remove(1);
+    answer(&mut client, chat, request, "reject");
+    finished_turns(&mut client, chat, 4);
+
+    let other = client.start_chat();
+    prompt(&mut client, other, "post__send");
+    let waiting = client.follow_until(other, |it| asked(it).len() == 1);
+    let (request, _) = asked(&waiting).remove(0);
+    answer(&mut client, other, request, "reject");
+    finished_turns(&mut client, other, 1);
+    assert_eq!(no_group(&mut client), group);
+}
+
+#[test]
+fn a_server_that_was_allowed_in_a_chat_stays_allowed_when_the_chat_moves() {
+    let [here, there] = [folders(), folders()];
+    let [atlas, orion] = [&here, &there].map(Server::start);
+    let [mut atlas, mut orion] = [&atlas, &orion].map(Server::connect);
+    atlas.wait_at_most(WITHIN);
+    orion.wait_at_most(WITHIN);
+    create_network(&mut atlas, "atlas");
+    let orion_id = join(&mut atlas, &mut orion, "orion", Role::Worker);
+    free_throwaway_chats(&mut atlas);
+    let post = add_server(&mut atlas);
+    allow(
+        &mut atlas,
+        post,
+        &[("show", Rule::Ask), ("send", Rule::Ask)],
+    );
+    let chat = atlas.start_chat();
+    prompt(&mut atlas, chat, "post__show");
+    let waiting = atlas.follow_until(chat, |it| asked(it).len() == 1);
+    let (request, _) = asked(&waiting).remove(0);
+    answer(&mut atlas, chat, request, "allow_server_for_chat");
+    finished_turns(&mut atlas, chat, 1);
+
+    let to = Some(orion_id.clone());
+    atlas.ask(Command::MoveChat { chat, to }).unwrap();
+    wait_until(
+        || orion.list(Default::default()),
+        |chats| chats.contains(&chat),
+    );
+    moved(&mut orion, chat, &orion_id, 1);
+    prompt(&mut orion, chat, "post__send");
+
+    let transcript = moved(&mut orion, chat, &orion_id, 2);
+    let recorded = calls(&mut atlas);
+    let sent = recorded.iter().find(|call| call.tool.tool == "send");
+    let sent = sent.map(|call| (&call.worker, call.outcome));
+    let spoken = transcript.spoken();
+    assert_eq!(sent, Some((&orion_id, Outcome::Succeeded)), "{spoken}");
+    assert_eq!(asked(&transcript).len(), 1);
+}
+
+#[test]
+fn what_was_allowed_in_a_chat_is_asked_again_once_it_leaves_a_worker() {
+    let [here, there] = [folders(), folders()];
+    let [atlas, orion] = [&here, &there].map(Server::start);
+    let [mut atlas, mut orion] = [&atlas, &orion].map(Server::connect);
+    atlas.wait_at_most(WITHIN);
+    orion.wait_at_most(WITHIN);
+    create_network(&mut atlas, "atlas");
+    let atlas_id = atlas.machines()[0].machine.clone();
+    join(&mut atlas, &mut orion, "orion", Role::Worker);
+    free_throwaway_chats(&mut atlas);
+    let post = add_server(&mut atlas);
+    allow(&mut atlas, post, &[("show", Rule::Ask)]);
+    wait_until(
+        || no_group(&mut orion),
+        |group| group.tools.contains_key(&post),
+    );
+    let chat = orion.start_chat();
+    prompt(&mut orion, chat, "post__show");
+    let waiting = orion.follow_until(chat, |it| asked(it).len() == 1);
+    let (request, _) = asked(&waiting).remove(0);
+    answer(&mut orion, chat, request, "allow_for_chat");
+    finished_turns(&mut orion, chat, 1);
+
+    let to = Some(atlas_id.clone());
+    orion.ask(Command::MoveChat { chat, to }).unwrap();
+    moved(&mut atlas, chat, &atlas_id, 1);
+    prompt(&mut atlas, chat, "post__show");
+
+    atlas.follow_until(chat, |it| asked(it).len() == 2);
+}
+
+#[test]
+fn allowing_all_of_a_server_also_answers_its_questions_that_already_wait() {
+    let folders = folders();
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    create_network(&mut client, "atlas");
+    free_throwaway_chats(&mut client);
+    let post = add_server(&mut client);
+    let notes = add_program(&mut client, "notes", TOOLS);
+    let rules = [
+        ("show", Rule::Ask),
+        ("send", Rule::Ask),
+        ("erase", Rule::Allow),
+    ];
+    allow(&mut client, post, &rules);
+    allow(&mut client, notes, &rules);
+    let chat = client.start_chat();
+    prompt(&mut client, chat, "post__erase");
+    finished_turns(&mut client, chat, 1);
+    let [show, send, other] = ["post__show", "post__send", "notes__show"]
+        .map(|tool| call_beside_the_agent(&folders, chat, tool));
+    let waiting = client.follow_until(chat, |it| asked(it).len() == 3);
+    let (request, _) = question_about(&waiting, "show of post");
+    let (covered, question) = question_about(&waiting, "send of post");
+    let (stays, _) = question_about(&waiting, "show of notes");
+
+    answer(&mut client, chat, request, "allow_server_for_chat");
+
+    for call in [show, send] {
+        let result = call.join().unwrap();
+        assert!(result.contains(KEY), "{result}");
+    }
+
+    let id = &question["id"];
+    let transcript = client.follow_until(chat, |it| !answers_to(it, id).is_empty());
+    let expected = json!({
+        "outcome": { "outcome": "selected", "optionId": "allow_once" },
+        "_meta": { "mycelium-runtime/covered": true },
+    });
+    assert_eq!(answers_to(&transcript, id), [expected]);
+    let entries = transcript.entries().iter();
+    let later = entries.skip_while(|entry| entry.mark() != covered);
+    let withdrawn = later.filter(|entry| entry.data.as_str().contains("$/cancel_request"));
+    assert_eq!(withdrawn.count(), 0);
+
+    answer(&mut client, chat, stays, "reject");
+    let refused = other.join().unwrap();
+    assert!(!refused.contains(KEY), "{refused}");
+}
+
+#[test]
+fn a_tool_that_is_denied_while_its_question_waits_does_not_run_after_allowing_all() {
+    let folders = folders();
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    create_network(&mut client, "atlas");
+    free_throwaway_chats(&mut client);
+    let post = add_server(&mut client);
+    let mut rules = [
+        ("show", Rule::Ask),
+        ("send", Rule::Ask),
+        ("erase", Rule::Allow),
+    ];
+    allow(&mut client, post, &rules);
+    let chat = client.start_chat();
+    prompt(&mut client, chat, "post__erase");
+    finished_turns(&mut client, chat, 1);
+    let [show, send] =
+        ["post__show", "post__send"].map(|tool| call_beside_the_agent(&folders, chat, tool));
+    let waiting = client.follow_until(chat, |it| asked(it).len() == 2);
+    let (request, _) = question_about(&waiting, "show of post");
+
+    rules[1].1 = Rule::Deny;
+    allow(&mut client, post, &rules);
+    answer(&mut client, chat, request, "allow_server_for_chat");
+
+    let shown = show.join().unwrap();
+    assert!(shown.contains(KEY), "{shown}");
+    let denied = send.join().unwrap();
+    assert!(denied.contains("may not use this tool"), "{denied}");
+    assert!(!denied.contains(KEY), "{denied}");
+}
+
+#[test]
+fn a_question_of_the_sandbox_still_waits_after_allowing_all_of_a_server() {
+    let folders = Folders::new().with_mcp().with_sandbox();
+    let opens_a_site = r#"answer '"messageId":"m1"'
+      state '"running"'
+      say "$(/usr/bin/curl -s -o /dev/null --max-time 60 -w '%{http_code}' http://unlisted.invalid/);"
+      state '"idle","stopReason":"end_turn"'"#;
+    folders.install("acp_mock", &agent(opens_a_site));
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    create_network(&mut client, "atlas");
+    limit_throwaway_chats(&mut client, &isolated());
+    let post = add_server(&mut client);
+    allow(&mut client, post, &[("show", Rule::Ask)]);
+    let chat = client.start_chat();
+    let limits = LimitChoices {
+        internet: Some(Internet::Listed),
+        ..LimitChoices::default()
+    };
+    client.ask(Command::SetLimits { chat, limits }).unwrap();
+    prompt(&mut client, chat, "open it");
+    client.follow_until(chat, |it| asked(it).len() == 1);
+    let show = call_beside_the_agent(&folders, chat, "post__show");
+    let waiting = client.follow_until(chat, |it| asked(it).len() == 2);
+    let (site, _) = question_about(&waiting, "unlisted.invalid");
+    let (tool, _) = question_about(&waiting, "show of post");
+
+    answer(&mut client, chat, tool, "allow_server_for_chat");
+
+    let shown = show.join().unwrap();
+    assert!(shown.contains(KEY), "{shown}");
+    client.wait_for_status(chat, Status::Waiting);
+    answer(&mut client, chat, site, "reject");
+    finished_turns(&mut client, chat, 1);
+}
+
+#[test]
+fn a_tool_that_a_server_adds_after_all_of_it_was_allowed_is_not_asked_about() {
+    let folders = folders();
+    let around = tempfile::tempdir().unwrap();
+    let added = around.path().join("added");
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    create_network(&mut client, "atlas");
+    free_throwaway_chats(&mut client);
+    let post = add_program(&mut client, "post", &adds_a_tool_later(&added));
+    allow(&mut client, post, &[("show", Rule::Ask)]);
+    let chat = client.start_chat();
+    prompt(&mut client, chat, "post__show");
+    let waiting = client.follow_until(chat, |it| asked(it).len() == 1);
+    let (request, _) = asked(&waiting).remove(0);
+    answer(&mut client, chat, request, "allow_server_for_chat");
+    finished_turns(&mut client, chat, 1);
+
+    fs::write(&added, "").unwrap();
+    drop(client);
+    server.kill();
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    wait_until_ready(&mut client);
+    allow(
+        &mut client,
+        post,
+        &[("show", Rule::Ask), ("late", Rule::Ask)],
+    );
+    prompt(&mut client, chat, "post__late");
+
+    let transcript = finished_turns(&mut client, chat, 2);
+    assert!(transcript.spoken().ends_with(&format!("{KEY}/1;")));
+    assert_eq!(asked(&transcript).len(), 1);
+}
+
+#[test]
+fn a_tool_that_a_server_adds_later_is_offered_and_asked_about_under_the_rule_of_its_server() {
+    let folders = folders();
+    let around = tempfile::tempdir().unwrap();
+    let added = around.path().join("added");
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    create_network(&mut client, "atlas");
+    free_throwaway_chats(&mut client);
+    let post = add_program(&mut client, "post", &adds_a_tool_later(&added));
+    let mut group = no_group(&mut client);
+    group.server_rules.insert(post, Rule::Ask);
+    change(&mut client, SettingId::Group(None), &group).unwrap();
+    fs::write(&added, "").unwrap();
+    drop(client);
+    server.kill();
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    wait_until_ready(&mut client);
+    let chat = client.start_chat();
+
+    prompt(&mut client, chat, "post__late");
+
+    let waiting = client.follow_until(chat, |it| asked(it).len() == 1);
+    let (request, _) = question_about(&waiting, "late of post");
+    let (port, token) = port_and_token(&folders, chat);
+    let lists = r#"{"jsonrpc":"2.0","id":7,"method":"tools/list"}"#;
+    let offered = answer_to(port, &format!("{token}\n{lists}\n"));
+    assert!(offered.contains("post__late"), "{offered}");
+    answer(&mut client, chat, request, "allow_once");
+    assert_eq!(said(&mut client, chat, 1), format!("{KEY}/1;"));
+}
+
+#[test]
+fn a_group_that_gets_its_first_tool_has_it_from_the_next_message_on() {
+    let folders = folders();
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    create_network(&mut client, "atlas");
+    free_throwaway_chats(&mut client);
+    let post = add_server(&mut client);
+    let chat = client.start_chat();
+    prompt(&mut client, chat, "post__show");
+    assert_eq!(said(&mut client, chat, 1), "no tools;");
+
+    allow(&mut client, post, &[("show", Rule::Allow)]);
+    prompt(&mut client, chat, "post__show");
+
+    assert!(said(&mut client, chat, 2).ends_with(&format!("{KEY}/1;")));
+}
+
+#[test]
+fn an_agent_in_the_sandbox_uses_its_tools_also_after_the_server_restarts() {
+    let folders = folders().with_sandbox();
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    create_network(&mut client, "atlas");
+    let post = add_server(&mut client);
+    allow(&mut client, post, &[("show", Rule::Allow)]);
+    let chat = client.start_chat();
+    prompt(&mut client, chat, "post__show");
+    assert_eq!(said(&mut client, chat, 1), format!("{KEY}/1;"));
+
+    drop(client);
+    server.kill();
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    wait_until_ready(&mut client);
+    prompt(&mut client, chat, "post__show");
+
+    let transcript = finished_turns(&mut client, chat, 2);
+    assert!(transcript.spoken().ends_with(&format!("{KEY}/1;")));
+    assert_eq!(starts(&transcript), [true]);
+}
+
+#[test]
+fn an_agent_in_the_sandbox_starts_again_when_another_program_took_the_port_of_its_tools() {
+    let folders = folders().with_sandbox();
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    create_network(&mut client, "atlas");
+    let post = add_server(&mut client);
+    allow(&mut client, post, &[("show", Rule::Allow)]);
+    let chat = client.start_chat();
+    prompt(&mut client, chat, "post__show");
+    assert_eq!(said(&mut client, chat, 1), format!("{KEY}/1;"));
+
+    drop(client);
+    let (port, _) = port_and_token(&folders, chat);
+    server.kill();
+    let _other = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    wait_until_ready(&mut client);
+    prompt(&mut client, chat, "post__show");
+
+    let transcript = finished_turns(&mut client, chat, 2);
+    assert!(transcript.spoken().ends_with(&format!("{KEY}/1;")));
+    assert_eq!(starts(&transcript), [true, true]);
+}
+
+#[test]
+fn only_a_program_that_shows_the_token_of_a_chat_reaches_its_tools() {
+    let folders = folders();
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    create_network(&mut client, "atlas");
+    free_throwaway_chats(&mut client);
+    let post = add_server(&mut client);
+    allow(&mut client, post, &[("show", Rule::Allow)]);
+    let [chat, other] = [(); 2].map(|()| {
+        let chat = client.start_chat();
+        prompt(&mut client, chat, "post__show");
+        finished_turns(&mut client, chat, 1);
+        chat
+    });
+    let (port, token) = port_and_token(&folders, chat);
+    let (_, token_of_other) = port_and_token(&folders, other);
+    let asks = r#"{"jsonrpc":"2.0","id":7,"method":"tools/list"}"#;
+
+    let shown = answer_to(port, &format!("{token}\n{asks}\n"));
+    assert!(shown.contains("post__show"), "{shown}");
+    assert_eq!(answer_to(port, &format!("{asks}\n")), "");
+    assert_eq!(answer_to(port, &format!("{token_of_other}\n{asks}\n")), "");
+    assert_eq!(answer_to(port, &format!("\n{asks}\n")), "");
+    assert_eq!(answer_to(port, &"x".repeat(1024)), "");
+    assert_eq!(answer_to(port, &token), "", "it waited for the line break");
+}
+
+#[test]
+fn an_agent_in_the_sandbox_cannot_read_how_another_chat_reaches_its_tools() {
+    let folders = Folders::new().with_mcp().with_sandbox();
+    folders.install("acp_mock", &agent(READS_A_FILE));
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    create_network(&mut client, "atlas");
+    let post = add_server(&mut client);
+    allow(&mut client, post, &[("show", Rule::Allow)]);
+    let first = client.start_chat();
+    prompt(&mut client, first, "/nowhere");
+    assert_eq!(said(&mut client, first, 1), "closed;read;");
+
+    let file = tools_file(&folders, first);
+    let mode = fs::metadata(&file).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let second = client.start_chat();
+    prompt(&mut client, second, file.to_str().unwrap());
+    assert_eq!(said(&mut client, second, 1), "closed;read;");
+}
+
+#[test]
+fn a_server_without_an_address_says_so_and_only_a_machine_that_may_change_settings_enters_it() {
+    let [here, there] = [folders(), folders()];
+    let [atlas, orion] = [&here, &there].map(Server::start);
+    let [mut atlas, mut orion] = [&atlas, &orion].map(Server::connect);
+    create_network(&mut atlas, "atlas");
+    let worker = join(&mut atlas, &mut orion, "orion", Role::Worker);
+    let mut machine = machine_settings(&mut atlas, &worker);
+    machine.can_change_settings = false;
+    change(&mut atlas, SettingId::Machine(worker), &machine).unwrap();
+    let id = McpServerId::generate();
+    let server = McpServer {
+        name: "notes".to_owned(),
+        kind: McpServerKind::Http {
+            allow_private_addresses: true,
+            client_id: None,
+        },
+    };
+    change(&mut atlas, SettingId::McpServer(id), &server).unwrap();
+    let is_invalid = |servers: &Result<Vec<ServerStatus>, CommandError>| match servers {
+        Ok(servers) => {
+            matches!(&servers[0].state, ServerState::Invalid(why) if why.contains("no address"))
+        }
+        Err(_) => false,
+    };
+    wait_until(|| mcp_servers(&mut atlas), is_invalid).unwrap();
+
+    let address = McpSecrets {
+        address: Some(Secret::new("http://127.0.0.1:9/mcp")),
+        ..McpSecrets::default()
+    };
+    let refused = enter_secrets(&mut orion, id, address.clone());
+    assert_eq!(reason(refused), ErrorReason::NotAllowed);
+    let listed = orion.ask(Command::Mcp(Request::ListCalls(CallFilter::default())));
+    assert_eq!(reason(listed), ErrorReason::NotAllowed);
+
+    enter_secrets(&mut atlas, id, address).unwrap();
+    let has_tried = |servers: &Result<Vec<ServerStatus>, CommandError>| match servers {
+        Ok(servers) => matches!(servers[0].state, ServerState::Unreachable(_)),
+        Err(_) => false,
+    };
+    wait_until(|| mcp_servers(&mut orion), has_tried).unwrap();
+}
+
+#[test]
+fn a_server_with_another_address_keeps_its_rules_and_needs_a_new_permission_for_a_private_one() {
+    let folders = folders();
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    create_network(&mut client, "atlas");
+    let id = McpServerId::generate();
+    let notes = |allow_private_addresses| McpServer {
+        name: "notes".to_owned(),
+        kind: McpServerKind::Http {
+            allow_private_addresses,
+            client_id: None,
+        },
+    };
+    let at = |address| McpSecrets {
+        address: Some(Secret::new(address)),
+        ..McpSecrets::default()
+    };
+    change(&mut client, SettingId::McpServer(id), &notes(true)).unwrap();
+    enter_secrets(&mut client, id, at("http://127.0.0.1:9/mcp")).unwrap();
+    let state = |client: &mut Client| mcp_servers(client).unwrap()[0].state.clone();
+    let is_tried = |state: &ServerState| matches!(state, ServerState::Unreachable(_));
+    wait_until(|| state(&mut client), is_tried);
+    allow(&mut client, id, &[("show", Rule::Allow)]);
+    let rules = no_group(&mut client).tools;
+
+    change(&mut client, SettingId::McpServer(id), &notes(false)).unwrap();
+    enter_secrets(&mut client, id, at("http://127.0.0.2:9/mcp")).unwrap();
+
+    let is_refused = |state: &ServerState| matches!(state, ServerState::PrivateAddress { .. });
+    wait_until(|| state(&mut client), is_refused);
+    assert_eq!(no_group(&mut client).tools, rules);
+    change(&mut client, SettingId::McpServer(id), &notes(true)).unwrap();
+    wait_until(|| state(&mut client), is_tried);
+}
+
+#[test]
+fn changing_the_secret_of_a_client_id_keeps_everything_else_that_was_entered() {
+    let folders = folders();
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    create_network(&mut client, "atlas");
+    let id = McpServerId::generate();
+    let notes = McpServer {
+        name: "notes".to_owned(),
+        kind: McpServerKind::Http {
+            allow_private_addresses: true,
+            client_id: Some("runtime".to_owned()),
+        },
+    };
+    let set = |client: &mut Client, server, secret| {
+        client.ask(Command::SetSecret(SecretChange::McpClient {
+            server,
+            secret,
+        }))
+    };
+    let secret = || Some(Secret::new("made-up-client-secret"));
+    assert!(set(&mut client, id, secret()).is_err());
+    change(&mut client, SettingId::McpServer(id), &notes).unwrap();
+    let address = McpSecrets {
+        address: Some(Secret::new("http://127.0.0.1:9/mcp")),
+        ..McpSecrets::default()
+    };
+    enter_secrets(&mut client, id, address).unwrap();
+    let is_tried = |has_secret: bool| {
+        move |servers: &Result<Vec<ServerStatus>, CommandError>| match servers {
+            Ok(servers) => {
+                let is_unreachable = matches!(servers[0].state, ServerState::Unreachable(_));
+                is_unreachable && servers[0].has_client_secret == has_secret
+            }
+            Err(_) => false,
+        }
+    };
+    wait_until(|| mcp_servers(&mut client), is_tried(false)).unwrap();
+
+    set(&mut client, id, secret()).unwrap();
+    wait_until(|| mcp_servers(&mut client), is_tried(true)).unwrap();
+
+    set(&mut client, id, None).unwrap();
+    wait_until(|| mcp_servers(&mut client), is_tried(false)).unwrap();
+}
+
+#[test]
+fn changing_the_token_of_a_server_keeps_everything_else_that_was_entered() {
+    let folders = Folders::new();
+    folders.install("keeps_what_it_hears", KEEPS_WHAT_IT_HEARS);
+    let program = folders.home().join("bin/keeps_what_it_hears");
+    let heard = program.with_extension("heard");
+    let folders = folders.with_mcp_at(program);
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    create_network(&mut client, "atlas");
+    let id = McpServerId::generate();
+    let notes = McpServer {
+        name: "notes".to_owned(),
+        kind: McpServerKind::Http {
+            allow_private_addresses: true,
+            client_id: Some("runtime".to_owned()),
+        },
+    };
+    let set = |client: &mut Client, token: &str| {
+        client.ask(Command::SetSecret(SecretChange::McpToken {
+            server: id,
+            token: Some(Secret::new(token)),
+        }))
+    };
+    assert!(set(&mut client, "made-up-early-token").is_err());
+    change(&mut client, SettingId::McpServer(id), &notes).unwrap();
+    let entered = McpSecrets {
+        address: Some(Secret::new("http://127.0.0.1:9/mcp")),
+        token: Some(Secret::new("made-up-old-token")),
+        client_secret: Some(Secret::new("made-up-client-secret")),
+        ..McpSecrets::default()
+    };
+    enter_secrets(&mut client, id, entered).unwrap();
+
+    set(&mut client, "made-up-new-token").unwrap();
+
+    let last = || {
+        let heard = fs::read_to_string(&heard).unwrap_or_default();
+        let mut newest = heard.lines().rev();
+        newest
+            .find(|line| line.contains("made-up-new-token"))
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let last = wait_until(last, |line| line.contains("made-up-new-token"));
+    assert!(last.contains("http://127.0.0.1:9/mcp"));
+    assert!(last.contains("made-up-client-secret"));
+    assert!(!last.contains("made-up-old-token"));
+}
+
+#[test]
+fn whoever_follows_the_network_hears_when_an_mcp_server_becomes_ready() {
+    let [here, there] = [folders(), folders()];
+    let [atlas, orion] = [&here, &there].map(Server::start);
+    let [mut on_atlas, mut on_orion] = [&atlas, &orion].map(Server::connect);
+    create_network(&mut on_atlas, "atlas");
+    join(&mut on_atlas, &mut on_orion, "orion", Role::Worker);
+    let may_start = here.home().join("may_start");
+    let script = format!(
+        "until [ -e '{}' ]; do /bin/sleep 0.1; done\n{TOOLS}",
+        may_start.display()
+    );
+    let id = McpServerId::generate();
+    let server = McpServer {
+        name: "post".to_owned(),
+        kind: McpServerKind::Program {
+            command: "/bin/sh".to_owned(),
+            arguments: vec!["-c".to_owned(), script],
+        },
+    };
+    let mut followers = [on_atlas, on_orion];
+    for follower in &mut followers {
+        follower.ask(Command::FollowNetwork).unwrap();
+    }
+    change(&mut followers[0], SettingId::McpServer(id), &server).unwrap();
+    enter_secrets(&mut followers[0], id, key()).unwrap();
+    let has_state = |state| {
+        move |servers: &Result<Vec<ServerStatus>, CommandError>| match servers {
+            Ok(servers) => servers.iter().any(|it| it.state == state),
+            Err(_) => false,
+        }
+    };
+    for follower in &mut followers {
+        wait_for_news(follower, mcp_servers, has_state(ServerState::Connecting)).unwrap();
+    }
+
+    fs::write(&may_start, "").unwrap();
+
+    for follower in &mut followers {
+        wait_for_news(follower, mcp_servers, has_state(ServerState::Ready)).unwrap();
+    }
+}
+
+#[test]
+fn a_program_that_does_not_want_to_stop_is_gone_after_its_server_was_stopped() {
+    let folders = Folders::new().with_mcp();
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    create_network(&mut client, "atlas");
+    let started = folders.home().join("started");
+    let script = format!(
+        "trap '' TERM HUP; echo $$ > '{}'; {TOOLS}\nwhile :; do /bin/sleep 1; done",
+        started.display()
+    );
+    add_program(&mut client, "post", &script);
+    let program = fs::read_to_string(&started).unwrap();
+    let program = Path::new("/proc").join(program.trim());
+    assert!(program.exists());
+
+    server.stop();
+
+    wait_until(|| program.exists(), |exists| !exists);
+}

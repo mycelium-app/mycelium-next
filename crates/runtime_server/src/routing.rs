@@ -1,0 +1,1621 @@
+//! What the router has to know: the agents on each machine and the usage of
+//! each account. Every machine reports its own part to the control plane, which
+//! tells the others.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    mem,
+    path::PathBuf,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::Duration,
+};
+
+use anyhow::Result;
+use runtime_access::{Move, Refusal, Setting};
+use runtime_harness::harness::Harness;
+use runtime_log::ChatState;
+use runtime_protocol::{
+    account::{
+        AccountStatus, ChoiceState, ChoiceStatus, Login, LoginState, LoginStatus, ModelList,
+        RouteStatus, Spending,
+    },
+    command::{CommandError, ErrorReason, HarnessState, HarnessSummary, MachineChat, MachineLink},
+    harness::HarnessSettings,
+    id::{AccountId, ChatId, GroupId, HarnessId, MachineId, ModelId, RouteId, Timestamp},
+    log::{AgentChoice, AgentStarting, MoveReason},
+    raw::RawJson,
+    settings::{
+        Account, AccountKind, ApiFormat, Group, GroupPolicy, Handover, Machine, Role, Route,
+        RouteChoice, RouteStep, SettingId, SummaryBy,
+    },
+    usage::{UsageReading, UsageRefusal},
+};
+use runtime_router::{
+    Current, MachineState, Obstacle, Placement, Request, Router, RunningChat, Usage, Verdict, Wait,
+    When,
+};
+use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
+
+use crate::{
+    blocking::blocking,
+    clock::{now, since_boot},
+    files::write_private,
+    network::{Network, not_allowed, out_of_contact},
+    refusal::refusal,
+};
+
+/// A machine that was not heard of for this long counts as offline.
+const FRESH: Duration = Duration::from_secs(30);
+const MODEL_REFUSED_FOR_MS: u64 = 60 * 60 * 1000;
+const DELETED_ROUTE: &str = "This chat's route was deleted. Choose another route to continue.";
+const NO_ROUTES: &str = "There are no routes yet. Set one up in Runtime settings to continue.";
+const LOST_ROUTE: &str =
+    "This chat's group can no longer use its route. Choose another route to continue.";
+const MOST_USABLE_FIRST: [ChoiceState; 6] = [
+    ChoiceState::Available,
+    ChoiceState::NearLimit,
+    ChoiceState::UsedUp,
+    ChoiceState::NoLongerOffered,
+    ChoiceState::SignedOut,
+    ChoiceState::NoMachine,
+];
+
+/// What this machine found out itself, and what the others reported.
+#[derive(Clone)]
+pub struct Routing(Arc<Shared>);
+
+struct Shared {
+    file: PathBuf,
+    known: Mutex<Known>,
+    /// Whether the file may be written, which it may not outside a network. Held
+    /// while it is written, so that the newest content stays.
+    is_kept: tokio::sync::Mutex<bool>,
+    /// Told when another choice may be right.
+    changed: watch::Sender<()>,
+    /// Told when this machine has something new to report.
+    own_changed: watch::Sender<()>,
+}
+
+#[derive(Default)]
+struct Known {
+    own: Report,
+    agents: BTreeMap<ChatId, RunningAgent>,
+    joined_at: Option<Timestamp>,
+    sandbox_gaps: Vec<String>,
+    server_changes: u64,
+    others: BTreeMap<MachineId, Heard>,
+    usage: Usage,
+}
+
+struct Heard {
+    report: Report,
+    /// Since this machine started.
+    at: Duration,
+}
+
+/// One machine's part.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Report {
+    harnesses: BTreeMap<HarnessId, FoundHarness>,
+    /// Why the machine cannot enforce any policy.
+    #[serde(default)]
+    no_policies: Option<String>,
+    /// The newest of each account.
+    readings: BTreeMap<AccountId, UsageReading>,
+    /// The newest of each kind.
+    refusals: Vec<UsageRefusal>,
+    /// Those that an agent of this machine refused.
+    #[serde(default)]
+    refused_models: Vec<RefusedModel>,
+    #[serde(default)]
+    keys: BTreeMap<AccountId, KnownKey>,
+    /// Grows when an MCP server that runs there has another status.
+    #[serde(default)]
+    server_changes: u64,
+    #[serde(default)]
+    spending: BTreeMap<AccountId, KnownSpending>,
+    /// Those of the chats with a turn in progress.
+    running: Vec<RunningAs>,
+    #[serde(default)]
+    about: About,
+}
+
+impl Report {
+    /// A round trip takes a little longer or shorter each time. That is no news.
+    fn says_the_same_as(&self, other: &Self) -> bool {
+        let [one, other] = [self, other].map(|report| {
+            let mut report = report.clone();
+            for link in &mut report.about.links {
+                link.took_ms = None;
+            }
+
+            report
+        });
+        one == other
+    }
+}
+
+/// What a machine tells about itself, for people to see.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct About {
+    pub version: Option<String>,
+    pub joined_at: Option<Timestamp>,
+    pub chats: Vec<MachineChat>,
+    #[serde(default)]
+    pub links: Vec<MachineLink>,
+    #[serde(default)]
+    pub sandbox_gaps: Vec<String>,
+}
+
+/// An agent of this machine.
+#[derive(PartialEq, Eq)]
+struct RunningAgent {
+    chat: MachineChat,
+    /// `None` between turns, and without an account.
+    turn: Option<RunningAs>,
+}
+
+/// What the provider said about the API key that was set at this time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct KnownKey {
+    works: Option<bool>,
+    at: Timestamp,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct KnownSpending {
+    /// `None` if there is nothing to go by.
+    spending: Option<Spending>,
+    #[serde(default)]
+    credits_left: Option<u64>,
+    at: Timestamp,
+}
+
+/// A model that an agent did not offer when it was started with it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefusedModel {
+    pub harness: HarnessId,
+    pub account: AccountId,
+    /// Whether it used the login for chats with a policy.
+    pub sandboxed: bool,
+    pub model: ModelId,
+    pub at: Timestamp,
+}
+
+/// What an agent that uses an account was started with.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct RunningAs {
+    account: AccountId,
+    harness: HarnessId,
+    model: Option<ModelId>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct FoundHarness {
+    is_installed: bool,
+    /// The harness's own login, which people also use outside Runtime.
+    own_login: FoundLogin,
+    /// The login folders of its accounts.
+    accounts: BTreeMap<AccountId, FoundLogin>,
+    /// Those for chats with a policy.
+    sandboxed_accounts: BTreeMap<AccountId, FoundLogin>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct FoundLogin {
+    is_signed_in: bool,
+    /// Empty if the agent did not name any.
+    models: BTreeSet<ModelId>,
+}
+
+/// A report, and how long ago its machine made it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Told {
+    machine: MachineId,
+    report: Report,
+    age_ms: u64,
+}
+
+impl Routing {
+    /// Goes on with what this machine knew before a restart.
+    pub async fn open(file: PathBuf) -> Self {
+        let path = file.clone();
+        let saved = blocking(move || std::fs::read(path).ok()).await;
+        let own: Report = saved
+            .and_then(|saved| serde_json::from_slice(&saved).ok())
+            .unwrap_or_default();
+        let mut known = Known::default();
+        known.count_news(&Report::default(), &own);
+        known.own = own;
+        Self(Arc::new(Shared {
+            file,
+            known: Mutex::new(known),
+            is_kept: tokio::sync::Mutex::default(),
+            changed: watch::Sender::default(),
+            own_changed: watch::Sender::default(),
+        }))
+    }
+
+    /// Lets what is found out from now on be saved with the network.
+    pub async fn keep(&self) {
+        *self.0.is_kept.lock().await = true;
+    }
+
+    /// Forgets everything about a network that this machine leaves. Nothing is
+    /// saved again until [`Routing::keep`].
+    pub async fn forget(&self) {
+        let mut is_kept = self.0.is_kept.lock().await;
+        *is_kept = false;
+        let mut known = self.lock();
+        *known = Known {
+            sandbox_gaps: mem::take(&mut known.sandbox_gaps),
+            ..Known::default()
+        };
+        drop(known);
+        self.0.changed.send_replace(());
+    }
+
+    /// Wakes when a chat may have another place to go.
+    pub fn follow(&self) -> watch::Receiver<()> {
+        self.0.changed.subscribe()
+    }
+
+    /// Wakes when there is something new for [`Routing::report`].
+    pub fn follow_own(&self) -> watch::Receiver<()> {
+        self.0.own_changed.subscribe()
+    }
+
+    /// `links` are the connections that this machine has now.
+    pub fn report(&self, links: Vec<MachineLink>) -> Report {
+        let known = self.lock();
+        let agents = known.agents.values();
+        Report {
+            running: agents.filter_map(|agent| agent.turn.clone()).collect(),
+            about: known.about(links),
+            server_changes: known.server_changes,
+            ..known.own.clone()
+        }
+    }
+
+    pub fn about_this_machine(&self, links: Vec<MachineLink>) -> About {
+        self.lock().about(links)
+    }
+
+    /// What another machine last told. `None` if it has not told anything yet.
+    pub fn about(&self, machine: &MachineId) -> Option<About> {
+        let known = self.lock();
+        known.others.get(machine).map(|it| it.report.about.clone())
+    }
+
+    /// Everything `asker` may not know yet, on a control plane node, with `own`
+    /// as the report of this machine, which is `me`. Leaves out
+    /// the chats of groups that it may not open.
+    pub fn tell(
+        &self,
+        asker: &MachineId,
+        me: &MachineId,
+        own: Report,
+        may_open: impl Fn(Option<GroupId>) -> bool,
+    ) -> Vec<Told> {
+        let own = Told {
+            machine: me.clone(),
+            report: own,
+            age_ms: 0,
+        };
+        let known = self.lock();
+        let others = known.others.iter().filter(|(machine, _)| *machine != asker);
+        let others = others.map(|(machine, heard)| Told {
+            machine: machine.clone(),
+            report: heard.report.clone(),
+            age_ms: since_boot().saturating_sub(heard.at).as_millis() as u64,
+        });
+        let told = others.chain([own]).map(|mut told| {
+            let chats = &mut told.report.about.chats;
+            chats.retain(|chat| may_open(chat.group));
+            told
+        });
+        told.collect()
+    }
+
+    pub fn hear_all(&self, told: Vec<Told>, me: &MachineId) {
+        for told in told.into_iter().filter(|told| told.machine != *me) {
+            let age = Duration::from_millis(told.age_ms);
+            self.hear(told.machine, told.report, age);
+        }
+    }
+
+    pub fn hear(&self, machine: MachineId, report: Report, age: Duration) {
+        let at = since_boot().saturating_sub(age);
+        let mut known = self.lock();
+        let earlier = known.others.get(&machine);
+        if earlier.is_some_and(|earlier| earlier.at >= at) {
+            return;
+        }
+
+        let is_news = earlier
+            .is_none_or(|earlier| !earlier.report.says_the_same_as(&report) || !earlier.is_fresh());
+        let before = known.others.remove(&machine);
+        let before = before.map(|before| before.report).unwrap_or_default();
+        known.count_news(&before, &report);
+        known.others.insert(machine, Heard { report, at });
+        drop(known);
+        if is_news {
+            self.0.changed.send_replace(());
+        }
+    }
+
+    /// Takes in which agents this machine has. `logins` has every login of each
+    /// harness it names.
+    pub async fn found(&self, logins: &[HarnessSummary], no_policies: Option<&str>) {
+        let mut found: BTreeMap<HarnessId, FoundHarness> = BTreeMap::new();
+        for summary in logins {
+            let harness = found.entry(summary.harness.clone()).or_default();
+            let login = FoundLogin::from(summary);
+            match summary.account {
+                Some(account) if summary.sandboxed => {
+                    harness.sandboxed_accounts.insert(account, login);
+                }
+                Some(account) => {
+                    harness.accounts.insert(account, login);
+                }
+                None if summary.sandboxed => {}
+                None => {
+                    let is_missing = matches!(summary.state, HarnessState::NotInstalled { .. });
+                    harness.is_installed = !is_missing;
+                    harness.own_login = login;
+                }
+            }
+        }
+
+        self.change_own(|known| {
+            let before = &known.own.harnesses;
+            known.own.refused_models.retain(|refused| {
+                let of_login = |all: &BTreeMap<HarnessId, FoundHarness>| {
+                    let harness = all.get(&refused.harness)?;
+                    Some(harness.logins_for(refused.account, refused.sandboxed))
+                };
+                let now = of_login(&found);
+                now.is_none() || now == of_login(before)
+            });
+            known.own.harnesses.extend(found);
+            known.own.no_policies = no_policies.map(str::to_owned);
+        })
+        .await;
+    }
+
+    /// Whether somebody signed in to the account's own folder on this machine.
+    pub fn has_login_folder(&self, harness: &HarnessId, account: AccountId) -> bool {
+        let known = self.lock();
+        let found = known.own.harnesses.get(harness);
+        let login = found.and_then(|found| found.accounts.get(&account));
+        login.is_some_and(|login| login.is_signed_in)
+    }
+
+    pub async fn record_reading(&self, reading: UsageReading) {
+        self.change_own(|known| {
+            known.usage.record_reading(reading.clone());
+            known.own.readings.insert(reading.account, reading);
+        })
+        .await;
+    }
+
+    pub async fn record_refusal(&self, refusal: UsageRefusal) {
+        self.change_own(|known| {
+            known.usage.record_refusal(refusal.clone());
+            known.own.refusals.retain(|kept| {
+                (kept.account, &kept.model, kept.reason)
+                    != (refusal.account, &refusal.model, refusal.reason)
+            });
+            known.own.refusals.push(refusal);
+        })
+        .await;
+    }
+
+    /// Has the router leave the model out for chats that would use the same login, until
+    /// the login changes or an hour has passed.
+    pub async fn record_refused_model(&self, refused: RefusedModel) {
+        self.change_own(|known| {
+            known.own.refused_models.retain(|kept| {
+                let is_same = RefusedModel {
+                    at: refused.at,
+                    ..kept.clone()
+                } == refused;
+                !is_same && kept.counts_at(refused.at)
+            });
+            known.own.refused_models.push(refused);
+        })
+        .await;
+    }
+
+    /// Forgets what any machine knew about the account's API key before `at`.
+    pub async fn replace_key(&self, account: AccountId, at: Timestamp) {
+        self.change_own(|known| {
+            known.own.keys.insert(account, KnownKey { works: None, at });
+        })
+        .await;
+    }
+
+    /// Changes nothing if the account has another key by now.
+    pub async fn record_key(&self, account: AccountId, set_at: Timestamp, works: bool) {
+        self.change_own(|known| {
+            let key = known.own.keys.get_mut(&account);
+            if let Some(key) = key.filter(|key| key.at == set_at) {
+                key.works = Some(works);
+            }
+        })
+        .await;
+    }
+
+    /// Takes in what the provider of the account's key said when it was asked at
+    /// `at`. A key that was entered since keeps what is known about it.
+    pub async fn record_spending(
+        &self,
+        account: AccountId,
+        at: Timestamp,
+        works: Option<bool>,
+        spending: Option<Spending>,
+        credits_left: Option<u64>,
+    ) {
+        self.change_own(|known| {
+            if known.key(account).is_some_and(|key| key.at > at) {
+                return;
+            }
+
+            let reading = KnownSpending {
+                spending,
+                credits_left,
+                at,
+            };
+            known.own.spending.insert(account, reading);
+            if works.is_some() && works != known.key_works(account) {
+                known.own.keys.insert(account, KnownKey { works, at });
+            }
+        })
+        .await;
+    }
+
+    /// Says whether an agent of the chat runs here, and how it was started.
+    pub fn set_agent(&self, chat: ChatId, agent: Option<(&ChatState, &AgentStarting)>) {
+        let agent = agent.map(|(state, started)| RunningAgent {
+            chat: MachineChat {
+                chat,
+                group: state.group,
+                harness: started.harness.clone(),
+                account: started.account,
+                status: state.status(),
+            },
+            turn: state.turn.as_ref().and_then(|_| RunningAs::of(started)),
+        });
+        let mut known = self.lock();
+        let is_new = known.agents.get(&chat) != agent.as_ref();
+        match agent {
+            Some(agent) => known.agents.insert(chat, agent),
+            None => known.agents.remove(&chat),
+        };
+        drop(known);
+        if is_new {
+            self.0.own_changed.send_replace(());
+        }
+    }
+
+    /// Tells whoever follows the network, on any machine, that an MCP server has
+    /// another status.
+    pub fn server_changed(&self) {
+        self.lock().server_changes += 1;
+        self.0.own_changed.send_replace(());
+    }
+
+    pub fn set_joined(&self, at: Option<Timestamp>) {
+        self.lock().joined_at = at;
+        self.0.own_changed.send_replace(());
+    }
+
+    /// What the sandboxes of this machine cannot do, for people to see on every machine.
+    pub fn tell_sandbox_gaps(&self, gaps: Vec<String>) {
+        let is_new = {
+            let mut known = self.lock();
+            let is_new = known.sandbox_gaps != gaps;
+            known.sandbox_gaps = gaps;
+            is_new
+        };
+
+        if is_new {
+            self.0.own_changed.send_replace(());
+        }
+    }
+
+    async fn change_own(&self, change: impl FnOnce(&mut Known)) {
+        let is_new = {
+            let mut known = self.lock();
+            let before = known.own.clone();
+            change(&mut known);
+            known.own != before
+        };
+        if !is_new {
+            return;
+        }
+
+        self.0.changed.send_replace(());
+        self.0.own_changed.send_replace(());
+        if let Err(error) = self.save().await {
+            eprintln!("The usage of the accounts could not be saved: {error:#}");
+        }
+    }
+
+    async fn save(&self) -> Result<()> {
+        let is_kept = self.0.is_kept.lock().await;
+        if !*is_kept {
+            return Ok(());
+        }
+
+        let own = serde_json::to_vec(&self.lock().own)?;
+        let file = self.0.file.clone();
+        blocking(move || write_private(&file, &own)).await
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Known> {
+        self.0.known.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl From<&HarnessSummary> for FoundLogin {
+    fn from(found: &HarnessSummary) -> Self {
+        Self {
+            is_signed_in: matches!(found.state, HarnessState::Ready),
+            models: found.models.iter().map(|it| it.model.clone()).collect(),
+        }
+    }
+}
+
+impl RefusedModel {
+    fn counts_at(&self, now: Timestamp) -> bool {
+        now.0 < self.at.0.saturating_add(MODEL_REFUSED_FOR_MS)
+    }
+}
+
+impl RunningAs {
+    /// `None` for an agent without an account.
+    fn of(started: &AgentStarting) -> Option<Self> {
+        Some(Self {
+            account: started.account?,
+            harness: started.harness.clone(),
+            model: started.model.clone(),
+        })
+    }
+
+    fn is(&self, choice: &RouteChoice) -> bool {
+        self.account == choice.account
+            && self.harness == choice.harness
+            && self.model.as_ref() == Some(&choice.model)
+    }
+}
+
+impl Report {
+    /// How the login of `account` is on this machine. `None` if there can be no
+    /// such login.
+    fn login_state(
+        &self,
+        harness: &HarnessId,
+        account: AccountId,
+        is_only: bool,
+        sandboxed: bool,
+    ) -> Option<LoginState> {
+        let Some(found) = self.harnesses.get(harness) else {
+            return Some(LoginState::Unknown);
+        };
+        if !found.is_installed {
+            return Some(LoginState::NotInstalled);
+        }
+
+        if sandboxed && self.no_policies.is_some() {
+            return None;
+        }
+
+        Some(if found.login_of(account, false, sandboxed).is_some() {
+            LoginState::SignedIn
+        } else if !found.has_looked_for(&account, sandboxed) {
+            LoginState::Unknown
+        } else if found.login_of(account, is_only, sandboxed).is_some() {
+            LoginState::HarnessLogin
+        } else {
+            LoginState::SignedOut
+        })
+    }
+}
+
+impl Report {
+    /// The login of this machine that `account` uses.
+    fn login_for(&self, harness: &HarnessId, account: AccountId, is_only: bool) -> Option<Login> {
+        let found = self.harnesses.get(harness)?;
+        let login = |account, sandboxed| Login {
+            machine: None,
+            harness: harness.clone(),
+            account,
+            sandboxed,
+        };
+        if found.login_of(account, false, false).is_some() {
+            return Some(login(Some(account), false));
+        }
+
+        if found.login_of(account, false, true).is_some() {
+            return Some(login(Some(account), true));
+        }
+
+        let own = found.login_of(account, is_only, false);
+        own.map(|_| login(None, false))
+    }
+}
+
+impl FoundHarness {
+    fn has_looked_for(&self, account: &AccountId, has_policy: bool) -> bool {
+        let accounts = if has_policy {
+            &self.sandboxed_accounts
+        } else {
+            &self.accounts
+        };
+        !self.is_installed || accounts.contains_key(account)
+    }
+
+    /// The logins that `account` may use, the harness's own one last.
+    fn logins_for(&self, account: AccountId, has_policy: bool) -> [Option<FoundLogin>; 2] {
+        if has_policy {
+            return [self.sandboxed_accounts.get(&account).cloned(), None];
+        }
+
+        let own = Some(self.own_login.clone());
+        [self.accounts.get(&account).cloned(), own]
+    }
+
+    /// The login that `account` uses. The harness's own one counts for an account
+    /// only if it is the only one of the harness, because nobody can tell whose
+    /// it is, and never for a chat with a policy.
+    fn login_of(&self, account: AccountId, is_only: bool, has_policy: bool) -> Option<&FoundLogin> {
+        let folder = if has_policy {
+            self.sandboxed_accounts.get(&account)
+        } else {
+            self.accounts.get(&account)
+        };
+        let own = (is_only && !has_policy).then_some(&self.own_login);
+        let mut logins = folder.into_iter().chain(own);
+        logins.find(|login| self.is_installed && login.is_signed_in)
+    }
+}
+
+impl Heard {
+    fn is_fresh(&self) -> bool {
+        since_boot().saturating_sub(self.at) < FRESH
+    }
+}
+
+impl Known {
+    fn key_works(&self, account: AccountId) -> Option<bool> {
+        self.key(account)?.works
+    }
+
+    /// What is known about the key that the account has now.
+    fn key(&self, account: AccountId) -> Option<&KnownKey> {
+        let keys = self.reports().filter_map(|it| it.keys.get(&account));
+        keys.max_by_key(|key| key.at)
+    }
+
+    /// Each control plane node counts only the requests that went through itself.
+    fn spending(&self, account: AccountId) -> Option<Spending> {
+        let entered = self.key(account).map(|key| key.at);
+        let readings = self.reports().filter_map(|it| it.spending.get(&account));
+        let readings: Vec<_> = readings
+            .filter(|reading| {
+                let is_of_this_key = entered.is_none_or(|at| reading.at >= at);
+                match reading.spending {
+                    Some(Spending::OfLimit { .. }) => is_of_this_key,
+                    Some(Spending::ThroughRuntime { .. }) => true,
+                    None => false,
+                }
+            })
+            .collect();
+        let newest = readings.iter().max_by_key(|reading| reading.at)?;
+        let Some(Spending::ThroughRuntime { since: month, .. }) = newest.spending else {
+            return newest.spending.clone();
+        };
+        let used = readings.iter().filter_map(|it| match it.spending {
+            Some(Spending::ThroughRuntime { used, since }) if since == month => Some(used),
+            _ => None,
+        });
+        Some(Spending::ThroughRuntime {
+            used: used.fold(0, u64::saturating_add),
+            since: month,
+        })
+    }
+
+    /// As the newest reading of the key that the account has now says.
+    fn credits_left(&self, account: AccountId) -> Option<u64> {
+        let entered = self.key(account).map(|key| key.at);
+        let readings = self.reports().filter_map(|it| it.spending.get(&account));
+        let of_this_key = readings.filter(|it| entered.is_none_or(|at| it.at >= at));
+        of_this_key.max_by_key(|it| it.at)?.credits_left
+    }
+
+    fn reports(&self) -> impl Iterator<Item = &Report> {
+        let others = self.others.values().map(|heard| &heard.report);
+        others.chain([&self.own])
+    }
+
+    fn about(&self, links: Vec<MachineLink>) -> About {
+        About {
+            version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+            joined_at: self.joined_at,
+            chats: self.agents.values().map(|it| it.chat.clone()).collect(),
+            links,
+            sandbox_gaps: self.sandbox_gaps.clone(),
+        }
+    }
+
+    /// Counts each reading and refusal once, however often it is told.
+    fn count_news(&mut self, before: &Report, after: &Report) {
+        for reading in after.readings.values() {
+            if before.readings.get(&reading.account) != Some(reading) {
+                self.usage.record_reading(reading.clone());
+            }
+        }
+
+        for refusal in &after.refusals {
+            if !before.refusals.contains(refusal) {
+                self.usage.record_refusal(refusal.clone());
+            }
+        }
+    }
+}
+
+/// What the router has to know about a chat.
+#[derive(Clone, Debug)]
+pub struct Wanted {
+    pub chat: ChatId,
+    pub group: Option<GroupId>,
+    pub route: Option<RouteId>,
+    /// The agent that a person chose for it.
+    pub agent: Option<AgentChoice>,
+    /// The machine that a person chose for it.
+    pub only: Option<MachineId>,
+    pub has_policy: bool,
+    /// How its newest agent was started.
+    pub started: Option<AgentStarting>,
+    /// A person chose the route after that.
+    pub is_route_new: bool,
+    /// Other machines that it cannot move to at the moment.
+    pub not_to: BTreeSet<MachineId>,
+    pub last_active: Timestamp,
+}
+
+/// Where a chat's next turn runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Next {
+    /// Here, with the login that the harness has. The chat names an agent and has no route.
+    OwnLogin,
+    /// On the machine that a person chose, for a chat without a route.
+    ChosenMachine(MachineId),
+    Here {
+        choice: RouteChoice,
+        /// Why it differs from the last turn's.
+        moved: Option<MoveReason>,
+    },
+    Elsewhere {
+        to: Placement,
+        reason: MoveReason,
+    },
+    Nowhere {
+        until: Option<Timestamp>,
+        detail: String,
+    },
+    /// This machine is still finding out which agents it has.
+    NotKnown,
+}
+
+/// What the router is asked about one chat, as this machine sees the network.
+struct Question {
+    me: MachineId,
+    network: runtime_router::Network,
+    usage: Usage,
+    handover: Handover,
+    steps: Vec<RouteStep>,
+    /// The machines the chat may use when it is out of usage.
+    machines: Vec<MachineId>,
+    cannot_enforce: BTreeMap<(MachineId, HarnessId), String>,
+    /// Whether this machine has looked for every agent of the route.
+    are_agents_known: bool,
+    /// The choice that the newest agent was started with.
+    ran_as: Option<RouteChoice>,
+    /// Why the chat would leave that choice.
+    leaves_for: MoveReason,
+    current: Current,
+}
+
+impl Network {
+    pub fn next_turn(&self, wanted: &Wanted) -> Result<Next, CommandError> {
+        let Some(question) = self.question(wanted)? else {
+            let elsewhere = wanted
+                .only
+                .clone()
+                .filter(|only| Some(only) != self.machine().as_ref());
+            let Some(only) = elsewhere else {
+                return Ok(Next::OwnLogin);
+            };
+            if self.is_online(&only) && !wanted.not_to.contains(&only) {
+                return Ok(Next::ChosenMachine(only));
+            }
+
+            let mut machines = self.machines().into_iter();
+            let known = machines.find(|machine| machine.machine == only);
+            let name = known.map_or_else(|| only.to_string(), |machine| machine.name);
+            return Ok(Next::Nowhere {
+                until: None,
+                detail: format!(
+                    "This chat runs only on {name}, which cannot take it now. It goes on once {name} is online"
+                ),
+            });
+        };
+        if !question.are_agents_known {
+            return Ok(Next::NotKnown);
+        }
+
+        let request = question.request(&question.machines);
+        let chosen = question.router().choose(&request, Some(&question.current));
+        let Placement { machine, choice } = match chosen {
+            Ok(placement) => placement,
+            Err(wait) => {
+                return Ok(Next::Nowhere {
+                    until: wait.until,
+                    detail: self.describe(&wait),
+                });
+            }
+        };
+        let reason = question.leaves_for;
+        if machine != question.me {
+            let to = Placement { machine, choice };
+            return Ok(Next::Elsewhere { to, reason });
+        }
+
+        let had_account = wanted
+            .started
+            .as_ref()
+            .is_some_and(|it| it.account.is_some());
+        let is_another = had_account && question.ran_as.as_ref() != Some(&choice);
+        Ok(Next::Here {
+            choice,
+            moved: is_another.then_some(reason),
+        })
+    }
+
+    /// Where a chat with a turn in progress goes on with another account or model once
+    /// its current step is done. `None` if it carries on, as it does after its route was
+    /// changed.
+    pub fn after_this_step(&self, wanted: &Wanted) -> Option<Placement> {
+        let question = self.question(wanted).ok()??;
+        if wanted.is_route_new || question.ran_as.is_none() {
+            return None;
+        }
+
+        let request = question.request(&question.machines);
+        let verdict = question.router().review(&request, &question.current);
+        match verdict {
+            Verdict::HandOver {
+                to,
+                when: When::AfterThisStep,
+            } => Some(to),
+            _ => None,
+        }
+    }
+
+    /// Who sums a chat up for an agent that cannot resume its session.
+    pub fn summary_by(&self) -> SummaryBy {
+        handover_in(&self.settings().unwrap_or_default()).summary_by
+    }
+
+    /// The best other machine for a chat that a person wants moved.
+    pub fn another_machine(&self, wanted: &Wanted) -> Result<MachineId, CommandError> {
+        let question = self.question(wanted)?.ok_or_else(|| {
+            refusal(
+                ErrorReason::InvalidRequest,
+                "This chat has no route to choose a machine from. Name the machine",
+            )
+        })?;
+        let rules = self.rules()?;
+        let machines = rules.hosts(wanted.group, wanted.only.as_ref(), Move::ByPerson);
+        let mut machines = machines.map_err(not_allowed)?;
+        machines.retain(|machine| *machine != question.me);
+        let chosen = question.router().choose(&question.request(&machines), None);
+        match chosen {
+            Ok(placement) => Ok(placement.machine),
+            Err(_) if machines.is_empty() => Err(refusal(
+                ErrorReason::Unavailable,
+                "No other machine may run the chats of this group",
+            )),
+            Err(wait) => Err(refusal(ErrorReason::Unavailable, self.describe(&wait))),
+        }
+    }
+
+    /// The choice that an agent was started with, if its route still has it.
+    pub fn choice_of(&self, wanted: &Wanted) -> Option<RouteChoice> {
+        self.question(wanted).ok()??.ran_as
+    }
+
+    /// The accounts of the network, with what each machine reported about them.
+    pub fn accounts(&self) -> Result<Vec<AccountStatus>, CommandError> {
+        let settings = self.settings()?;
+        let accounts = accounts_in(&settings);
+        let alone: BTreeSet<_> = accounts
+            .keys()
+            .filter(|id| may_use_own_login(&accounts, **id))
+            .copied()
+            .collect();
+        let me = self.machine();
+        let known = self.routing().lock();
+        let machines = settings.iter().filter_map(|(id, value)| {
+            let SettingId::Machine(id) = id else {
+                return None;
+            };
+            let role = value.read::<Machine>().ok()?.role;
+            matches!(role, Role::ControlPlane | Role::Worker).then_some(id)
+        });
+        let reports: Vec<_> = machines
+            .map(|machine| {
+                let heard = known.others.get(machine).map(|heard| &heard.report);
+                let is_me = Some(machine) == me.as_ref();
+                (machine, if is_me { Some(&known.own) } else { heard })
+            })
+            .collect();
+        let statuses = accounts.into_iter().map(|(id, account)| {
+            let mut logins = Vec::new();
+            if let AccountKind::Subscription { harness } = &account.kind {
+                let is_only = alone.contains(&id);
+                for (machine, report) in &reports {
+                    let states = [false, true].map(|sandboxed| {
+                        let state = match report {
+                            Some(report) => report.login_state(harness, id, is_only, sandboxed)?,
+                            None => LoginState::Unknown,
+                        };
+                        Some(LoginStatus {
+                            machine: (*machine).clone(),
+                            sandboxed,
+                            state,
+                        })
+                    });
+                    logins.extend(states.into_iter().flatten());
+                }
+            }
+
+            let readings = reports
+                .iter()
+                .filter_map(|(_, report)| report.as_ref()?.readings.get(&id));
+            let newest = readings.max_by_key(|reading| reading.at);
+            AccountStatus {
+                account: id,
+                logins,
+                key_works: known.key_works(id),
+                usage: newest.map_or_else(Vec::new, |newest| newest.windows.clone()),
+                usage_read_at: newest.map(|newest| newest.at),
+                spending: known.spending(id),
+                credits_left: known.credits_left(id),
+            }
+        });
+        Ok(statuses.collect())
+    }
+
+    /// How each choice of each route is doing on any machine, for the chats that may use
+    /// the route. If chats with and without a policy may, the less usable state counts.
+    pub fn routes(&self) -> Result<Vec<RouteStatus>, CommandError> {
+        let settings = self.settings()?;
+        let me = self.machine().ok_or_else(out_of_contact)?;
+        let machines: Vec<_> = self.machines().into_iter().map(|it| it.machine).collect();
+        let known = self.routing().lock();
+        let networks = [false, true].map(|has_policy| {
+            known.network(&me, &settings, None, has_policy, |it| self.is_online(it))
+        });
+        let cannot_enforce = known.cannot_enforce(&me);
+        let state_for = |choice: &RouteChoice, has_policy: bool| {
+            let mut machines = machines.clone();
+            machines.retain(|machine| {
+                let place = (machine.clone(), choice.harness.clone());
+                !has_policy || !cannot_enforce.contains_key(&place)
+            });
+            let router = Router {
+                network: &networks[usize::from(has_policy)],
+                usage: &known.usage,
+                handover: handover_in(&settings),
+            };
+            router.state_of(choice, &machines, now())
+        };
+        let others = known.others.iter();
+        let others = others.filter(|(id, heard)| heard.is_fresh() && self.is_online(id));
+        let running = others.flat_map(|(_, heard)| &heard.report.running);
+        let own = known.agents.values().filter_map(|it| it.turn.as_ref());
+        let running: Vec<_> = running.chain(own).collect();
+        let state_of = |choice: &RouteChoice, chats: &BTreeSet<bool>| {
+            if running.iter().any(|it| it.is(choice)) {
+                return (ChoiceState::InUse, None);
+            }
+
+            if known.key_works(choice.account) == Some(false) {
+                return (ChoiceState::SignedOut, None);
+            }
+
+            let states = chats.iter().map(|it| (state_for(choice, *it), *it));
+            let states: Vec<_> = states.collect();
+            let rank = |state: ChoiceState| MOST_USABLE_FIRST.iter().position(|it| *it == state);
+            let worst = states.iter().max_by_key(|(state, _)| rank(*state));
+            let Some((state, sandboxed)) = worst.copied() else {
+                return (ChoiceState::NoMachine, None);
+            };
+            let is_for_all = states.iter().all(|(other, _)| *other == state);
+            (state, (!is_for_all).then_some(sandboxed))
+        };
+        let accounts = accounts_in(&settings);
+        let lists: BTreeMap<_, _> = model_lists(&settings).collect();
+        let is_unconfirmed = |choice: &RouteChoice| {
+            let account = accounts.get(&choice.account);
+            let listed = lists.get(&choice.account).map(|list| {
+                let mut confirmed = list.models.iter().filter(|it| !it.is_unconfirmed);
+                confirmed.any(|it| it.model == choice.model)
+            });
+            listed == Some(false)
+                && account.is_some_and(|account| may_have_more_models(&account.kind, &settings))
+        };
+        let statuses = settings.iter().filter_map(|(id, value)| {
+            let SettingId::Route(route) = id else {
+                return None;
+            };
+            let chats = chats_on(*route, &settings);
+            let steps = value.read::<Route>().ok()?.steps;
+            let choices = steps.into_iter().flat_map(|step| step.choices);
+            let choices = choices.map(|choice| {
+                let (state, sandboxed) = state_of(&choice, &chats);
+                let state = match state {
+                    ChoiceState::Available if is_unconfirmed(&choice) => ChoiceState::NotConfirmed,
+                    state => state,
+                };
+                ChoiceStatus {
+                    choice,
+                    state,
+                    sandboxed,
+                }
+            });
+            Some(RouteStatus {
+                route: *route,
+                choices: choices.collect(),
+            })
+        });
+        Ok(statuses.collect())
+    }
+
+    /// The agents that a route or an account names.
+    pub fn harnesses_in_use(&self) -> Vec<Harness> {
+        let settings = self.settings().unwrap_or_default();
+        let routes = settings.iter().filter_map(|(id, value)| match id {
+            SettingId::Route(_) => value.read::<Route>().ok(),
+            _ => None,
+        });
+        let choices = routes
+            .flat_map(|route| route.steps)
+            .flat_map(|step| step.choices);
+        let subscriptions = subscriptions(&accounts_in(&settings)).into_keys();
+        let in_routes = choices.map(|choice| choice.harness);
+        let harnesses: BTreeSet<HarnessId> = in_routes.chain(subscriptions).collect();
+        harnesses.iter().filter_map(Harness::from_id).collect()
+    }
+
+    /// OpenCode's free models are known before a person adds their account.
+    pub fn account_kind(&self, account: AccountId) -> Result<AccountKind, CommandError> {
+        let saved = accounts_in(&self.settings()?).remove(&account);
+        let is_free = account == AccountId::OPENCODE_FREE;
+        let free = is_free.then(|| AccountKind::Free {
+            harness: HarnessId::new(Harness::OpenCode.id()),
+        });
+        saved.map(|saved| saved.kind).or(free).ok_or_else(|| {
+            refusal(
+                ErrorReason::InvalidRequest,
+                "This account does not exist any more",
+            )
+        })
+    }
+
+    /// Whether the account can have models that its list lacks.
+    pub fn may_have_more_models(&self, account: AccountId) -> Result<bool, CommandError> {
+        let kind = self.account_kind(account)?;
+        Ok(may_have_more_models(&kind, &self.settings()?))
+    }
+
+    /// Whether the account may use free models only.
+    pub fn is_free(&self, account: AccountId) -> bool {
+        account == AccountId::OPENCODE_FREE
+            || matches!(self.account_kind(account), Ok(AccountKind::Free { .. }))
+    }
+
+    /// The models that the account offered when they were last read.
+    pub fn model_list(&self, account: AccountId) -> Option<ModelList> {
+        let settings = self.settings().ok()?;
+        let mut lists = model_lists(&settings);
+        lists.find_map(|(id, list)| (id == account).then_some(list))
+    }
+
+    /// A login on this machine that uses the account.
+    pub fn login_here(&self, account: AccountId) -> Option<Login> {
+        let accounts = accounts_in(&self.settings().ok()?);
+        let harness = accounts.get(&account)?.kind.harness()?;
+        let is_only = may_use_own_login(&accounts, account);
+        let known = self.routing().lock();
+        known.own.login_for(harness, account, is_only)
+    }
+
+    /// The other machines that are online and signed in to the account.
+    pub fn signed_in_elsewhere(&self, account: AccountId) -> Vec<MachineId> {
+        let accounts = accounts_in(&self.settings().unwrap_or_default());
+        let kind = accounts.get(&account).map(|account| &account.kind);
+        let Some(harness) = kind.and_then(AccountKind::harness) else {
+            return Vec::new();
+        };
+        let is_only = may_use_own_login(&accounts, account);
+        let known = self.routing().lock();
+        let others = known.others.iter().filter(|(machine, heard)| {
+            let login = heard.report.login_for(harness, account, is_only);
+            login.is_some() && self.is_online(machine)
+        });
+        others.map(|(machine, _)| machine.clone()).collect()
+    }
+
+    /// The API formats of an account that has a key. `None` for a subscription.
+    pub fn api_formats(&self, account: AccountId) -> Option<BTreeSet<ApiFormat>> {
+        let settings = self.settings().unwrap_or_default();
+        match accounts_in(&settings).remove(&account)?.kind {
+            AccountKind::ApiKey { formats, .. } => Some(formats),
+            AccountKind::Subscription { .. } | AccountKind::Free { .. } => None,
+        }
+    }
+
+    /// The accounts of each harness that have a login folder.
+    pub fn subscriptions(&self) -> BTreeMap<HarnessId, Vec<AccountId>> {
+        let settings = self.settings().unwrap_or_default();
+        subscriptions(&accounts_in(&settings))
+    }
+
+    /// Whether a route or an account names an agent, or a login of one, that this
+    /// machine has not looked for.
+    pub fn has_new_agents(&self) -> bool {
+        let subscriptions = self.subscriptions();
+        let in_use = self.harnesses_in_use();
+        let known = self.routing().lock();
+        in_use.into_iter().any(|harness| {
+            let id = HarnessId::new(harness.id());
+            let Some(found) = known.own.harnesses.get(&id) else {
+                return true;
+            };
+            let mut accounts = subscriptions.get(&id).into_iter().flatten();
+            let can_enforce = known.own.no_policies.is_none();
+            accounts.any(|account| {
+                let has_looked = |has_policy| found.has_looked_for(account, has_policy);
+                !has_looked(false) || (can_enforce && !has_looked(true))
+            })
+        })
+    }
+
+    /// Whether something new may start for the chat with the route it has.
+    pub fn may_use_route(&self, wanted: &Wanted) -> bool {
+        self.steps(wanted).is_ok()
+    }
+
+    /// `None` for a chat that names an agent and has no route, which uses the login a harness
+    /// has. A chat that ran on an account only becomes one if a person chooses that.
+    fn steps(&self, wanted: &Wanted) -> Result<Option<Vec<RouteStep>>, CommandError> {
+        let settings = self.settings().unwrap_or_default();
+        let exists = |route| {
+            settings
+                .iter()
+                .any(|(id, _)| *id == SettingId::Route(route))
+        };
+        let ran_on_account = wanted
+            .started
+            .as_ref()
+            .is_some_and(|started| started.account.is_some());
+        let steps = match self.rules() {
+            Ok(rules) => rules.route_steps(wanted.group, wanted.route, wanted.agent.as_ref()),
+            Err(_) => Ok(None),
+        };
+        let detail = match steps {
+            Ok(None) if ran_on_account && !wanted.is_route_new => LOST_ROUTE,
+            Ok(None) if wanted.agent.is_none() => NO_ROUTES,
+            Err(Refusal::RouteNotAllowed(route)) if exists(route) => LOST_ROUTE,
+            Err(Refusal::RouteNotAllowed(_) | Refusal::Missing(Setting::Route(_))) => DELETED_ROUTE,
+            steps => return steps.map_err(not_allowed),
+        };
+        Err(refusal(ErrorReason::NotAllowed, detail))
+    }
+
+    /// `None` for a chat that uses the login a harness has.
+    fn question(&self, wanted: &Wanted) -> Result<Option<Question>, CommandError> {
+        let steps = self.steps(wanted)?;
+        let (Some(steps), Some(me)) = (steps, self.machine()) else {
+            return Ok(None);
+        };
+        let rules = self.rules()?;
+        let choices = || steps.iter().flat_map(|step| &step.choices);
+        let Some(first) = choices().next().cloned() else {
+            return Err(refusal(
+                ErrorReason::Unavailable,
+                "The chat's route is empty. Add an agent to it",
+            ));
+        };
+        let ran_as = wanted
+            .started
+            .as_ref()
+            .and_then(|started| choices().find(|choice| is_started_as(started, choice)))
+            .cloned();
+        let last_active = match ran_as {
+            Some(_) if !wanted.is_route_new => wanted.last_active,
+            _ => Timestamp(0),
+        };
+        let current = Current {
+            placement: Placement {
+                machine: me.clone(),
+                choice: ran_as.clone().unwrap_or(first),
+            },
+            last_active,
+            waiting_for_answer: false,
+        };
+        let reason = Move::OutOfUsage {
+            machine: &me,
+            keep_working_offline: false,
+        };
+        let machines = rules.hosts(wanted.group, wanted.only.as_ref(), reason);
+        let mut machines = machines.map_err(not_allowed)?;
+        machines.retain(|machine| !wanted.not_to.contains(machine));
+        let settings = self.settings()?;
+        let accounts = accounts_in(&settings);
+        let known = self.routing().lock();
+        let are_agents_known = choices().all(|choice| {
+            let Some(found) = known.own.harnesses.get(&choice.harness) else {
+                return Harness::from_id(&choice.harness).is_none();
+            };
+            let kind = accounts.get(&choice.account).map(|account| &account.kind);
+            let has_login = kind.and_then(AccountKind::harness) == Some(&choice.harness);
+            let is_unusable = wanted.has_policy && known.own.no_policies.is_some();
+            !has_login || is_unusable || found.has_looked_for(&choice.account, wanted.has_policy)
+        });
+        let network = known.network(
+            &me,
+            &settings,
+            Some(wanted.chat),
+            wanted.has_policy,
+            |machine| self.is_online(machine),
+        );
+        let was_refused = ran_as.as_ref().is_some_and(|ran_as| {
+            let here = network.machines.get(&me);
+            let harness = here.and_then(|here| here.harnesses.get(&ran_as.harness));
+            let refused = (ran_as.account, ran_as.model.clone());
+            harness.is_some_and(|harness| harness.refused_models.contains(&refused))
+        });
+        let leaves_for = match ran_as {
+            Some(_) if wanted.is_route_new => MoveReason::Requested,
+            Some(_) if was_refused => MoveReason::ModelNotOffered,
+            Some(_) => MoveReason::UsageLimit,
+            None => MoveReason::Requested,
+        };
+        let cannot_enforce = if wanted.has_policy {
+            known.cannot_enforce(&me)
+        } else {
+            BTreeMap::new()
+        };
+        Ok(Some(Question {
+            cannot_enforce,
+            me,
+            machines,
+            are_agents_known,
+            network,
+            usage: known.usage.clone(),
+            handover: handover_in(&settings),
+            steps,
+            ran_as,
+            leaves_for,
+            current,
+        }))
+    }
+
+    /// Why nothing fits, for a person to read.
+    fn describe(&self, wait: &Wait) -> String {
+        let names: BTreeMap<_, _> = self
+            .machines()
+            .into_iter()
+            .map(|machine| (machine.machine, machine.name))
+            .collect();
+        let settings = self.settings().unwrap_or_default();
+        let accounts = accounts_in(&settings);
+        let mut reasons = Vec::new();
+        for (Placement { machine, choice }, obstacle) in &wait.obstacles {
+            let account = accounts.get(&choice.account);
+            let has_key = account.is_some_and(|it| matches!(it.kind, AccountKind::ApiKey { .. }));
+            let account = account.map_or("A deleted account", |account| account.name.as_str());
+            let place = names.get(machine).map(String::as_str);
+            let place = match obstacle {
+                Obstacle::RateLimited { .. }
+                | Obstacle::UsedUp { .. }
+                | Obstacle::AccountMissing
+                | Obstacle::AccountNotAccepted => None,
+                Obstacle::ModelNotOffered if has_key => None,
+                _ => place,
+            };
+            let place = place.map_or_else(String::new, |place| format!(" on {place}"));
+            let reason = format!("{account}, {}{place}: {obstacle}.", choice.model);
+            if !reasons.contains(&reason) {
+                reasons.push(reason);
+            }
+        }
+
+        format!(
+            "Nothing this chat may use is free at the moment. {}",
+            reasons.join(" ")
+        )
+    }
+}
+
+impl Question {
+    fn router(&self) -> Router<'_> {
+        Router {
+            network: &self.network,
+            usage: &self.usage,
+            handover: self.handover,
+        }
+    }
+
+    fn request<'a>(&'a self, machines: &'a [MachineId]) -> Request<'a> {
+        Request {
+            steps: &self.steps,
+            machines,
+            cannot_enforce: &self.cannot_enforce,
+            now: now(),
+        }
+    }
+}
+
+impl Known {
+    /// Why a chat with a policy cannot run in some places.
+    fn cannot_enforce(&self, me: &MachineId) -> BTreeMap<(MachineId, HarnessId), String> {
+        let others = self.others.iter().map(|(id, heard)| (id, &heard.report));
+        let reports = others.chain([(me, &self.own)]);
+        let obstacles = reports.filter_map(|(machine, report)| {
+            let reason = report.no_policies.as_ref()?;
+            let harnesses = report.harnesses.keys();
+            Some(harnesses.map(move |it| ((machine.clone(), it.clone()), reason.clone())))
+        });
+        obstacles.flatten().collect()
+    }
+
+    /// The network as the router needs it to place `chat`. A chat with a policy has other
+    /// logins than one without.
+    fn network(
+        &self,
+        me: &MachineId,
+        settings: &[(SettingId, RawJson)],
+        chat: Option<ChatId>,
+        has_policy: bool,
+        is_connected: impl Fn(&MachineId) -> bool,
+    ) -> runtime_router::Network {
+        let accounts = accounts_in(settings);
+        let others = self.others.iter().map(|(machine, heard)| {
+            let is_online = heard.is_fresh() && is_connected(machine);
+            (machine, &heard.report, is_online)
+        });
+        let reports: Vec<_> = others.chain([(me, &self.own, true)]).collect();
+        let own_chats = self
+            .agents
+            .iter()
+            .filter(|(running, _)| Some(**running) != chat)
+            .filter_map(|(_, agent)| Some((me, agent.turn.as_ref()?.account)));
+        let running = reports.iter().flat_map(|(machine, report, is_online)| {
+            let running = report.running.iter().filter(|_| *is_online);
+            running.map(|running| (*machine, running.account))
+        });
+        let running = running
+            .chain(own_chats)
+            .map(|(machine, account)| RunningChat {
+                machine: machine.clone(),
+                account,
+            });
+        let subscriptions = subscriptions(&accounts);
+        let now = now();
+        let machines = reports.iter().map(|(machine, report, online)| {
+            let harnesses = report.harnesses.iter().filter(|(_, it)| it.is_installed);
+            let harnesses = harnesses.map(|(harness, found)| {
+                let of_harness = subscriptions.get(harness).map_or(&[][..], Vec::as_slice);
+                let logins = of_harness.iter().filter_map(|account| {
+                    let is_only = may_use_own_login(&accounts, *account);
+                    let login = found.login_of(*account, is_only, has_policy)?;
+                    Some((*account, login))
+                });
+                let logins: Vec<_> = logins.collect();
+                let with_list = logins.iter().filter(|(account, it)| {
+                    let may_have_more = accounts
+                        .get(account)
+                        .is_some_and(|account| may_have_more_models(&account.kind, settings));
+                    !it.models.is_empty() && !may_have_more
+                });
+                let refused = report.refused_models.iter().filter(|refused| {
+                    let is_of_login =
+                        refused.harness == *harness && refused.sandboxed == has_policy;
+                    is_of_login && refused.counts_at(now)
+                });
+                let state = runtime_router::HarnessState {
+                    formats: api_formats(harness),
+                    signed_in: logins.iter().map(|(account, _)| *account).collect(),
+                    models: with_list
+                        .map(|(account, login)| (*account, login.models.clone()))
+                        .collect(),
+                    refused_models: refused
+                        .map(|refused| (refused.account, refused.model.clone()))
+                        .collect(),
+                };
+                (harness.clone(), state)
+            });
+            let state = MachineState {
+                online: *online,
+                harnesses: harnesses.collect(),
+            };
+            ((*machine).clone(), state)
+        });
+        let with_key = model_lists(settings).filter_map(|(account, list)| {
+            let is_used_with_key =
+                matches!(accounts.get(&account)?.kind, AccountKind::ApiKey { .. });
+            let models = list.models.into_iter().map(|offered| offered.model);
+            is_used_with_key.then(|| (account, models.collect()))
+        });
+        runtime_router::Network {
+            running: running.collect(),
+            machines: machines.collect(),
+            models: with_key.collect(),
+            accounts,
+        }
+    }
+}
+
+/// Whether the chats that may use the route have a policy. Both for a route that no
+/// group has yet.
+fn chats_on(route: RouteId, settings: &[(SettingId, RawJson)]) -> BTreeSet<bool> {
+    let groups = settings.iter().filter_map(|(id, value)| match id {
+        SettingId::Group(_) => value.read::<Group>().ok(),
+        _ => None,
+    });
+    let groups = groups.filter(|group| group.routes.contains(&route));
+    let chats: BTreeSet<bool> = groups
+        .flat_map(|group| {
+            let with_folder = group.folder_policy != GroupPolicy::None;
+            [with_folder, group.throwaway_policy != GroupPolicy::None]
+        })
+        .collect();
+    if chats.is_empty() {
+        return BTreeSet::from([false, true]);
+    }
+
+    chats
+}
+
+fn api_formats(harness: &HarnessId) -> BTreeSet<ApiFormat> {
+    let harness = Harness::from_id(harness);
+    let formats = harness.map_or(&[][..], Harness::api_formats);
+    formats.iter().copied().collect()
+}
+
+fn model_lists(settings: &[(SettingId, RawJson)]) -> impl Iterator<Item = (AccountId, ModelList)> {
+    settings.iter().filter_map(|(id, value)| match id {
+        SettingId::Models(account) => Some((*account, value.read().ok()?)),
+        _ => None,
+    })
+}
+
+fn accounts_in(settings: &[(SettingId, RawJson)]) -> BTreeMap<AccountId, Account> {
+    let accounts = settings.iter().filter_map(|(id, value)| match id {
+        SettingId::Account(id) => Some((*id, value.read::<Account>().ok()?)),
+        _ => None,
+    });
+    accounts.collect()
+}
+
+fn handover_in(settings: &[(SettingId, RawJson)]) -> Handover {
+    let handover = settings.iter().find_map(|(id, value)| match id {
+        SettingId::Named(name) if name == "handover" => value.read().ok(),
+        _ => None,
+    });
+    handover.unwrap_or_default()
+}
+
+fn subscriptions(accounts: &BTreeMap<AccountId, Account>) -> BTreeMap<HarnessId, Vec<AccountId>> {
+    let mut subscriptions: BTreeMap<HarnessId, Vec<AccountId>> = BTreeMap::new();
+    for (id, account) in accounts {
+        if let Some(harness) = account.kind.harness() {
+            subscriptions.entry(harness.clone()).or_default().push(*id);
+        }
+    }
+
+    subscriptions
+}
+
+/// Whether the harness's own login may stand in for the account: only if nobody can
+/// mean another one, and never for free models, because that login may cost something.
+fn may_use_own_login(accounts: &BTreeMap<AccountId, Account>, account: AccountId) -> bool {
+    let kind = accounts.get(&account).map(|account| &account.kind);
+    let Some(kind @ AccountKind::Subscription { .. }) = kind else {
+        return false;
+    };
+    let alike = accounts.values().filter(|it| it.kind == *kind);
+    alike.count() == 1
+}
+
+/// Whether a model can be missing from the account's list and still work: Claude Code
+/// leaves some out while it sends no usage data.
+fn may_have_more_models(kind: &AccountKind, settings: &[(SettingId, RawJson)]) -> bool {
+    let claude = HarnessId::new(Harness::ClaudeCode.id());
+    let chosen = |harness: Option<&HarnessId>| {
+        let id = SettingId::Harness(harness.cloned());
+        let (_, value) = settings.iter().find(|(it, _)| *it == id)?;
+        value.read::<HarnessSettings>().ok()?.main.send_usage_data
+    };
+    let is_claude = matches!(kind, AccountKind::Subscription { harness } if *harness == claude);
+    is_claude && chosen(Some(&claude)).or_else(|| chosen(None)) != Some(true)
+}
+
+pub fn is_started_as(started: &AgentStarting, choice: &RouteChoice) -> bool {
+    RunningAs::of(started).is_some_and(|started| started.is(choice))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn reading(account: AccountId) -> UsageReading {
+        UsageReading {
+            account,
+            at: Timestamp(1),
+            windows: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn nothing_of_a_network_is_kept_after_leaving_it() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("network/usage.json");
+        let routing = Routing::open(file.clone()).await;
+        routing.keep().await;
+        routing.record_reading(reading(AccountId::generate())).await;
+        assert!(file.exists());
+
+        routing.forget().await;
+        std::fs::remove_dir_all(folder.path().join("network")).unwrap();
+
+        let about = About {
+            version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+            ..About::default()
+        };
+        let knows_nothing = Report {
+            about,
+            ..Report::default()
+        };
+        assert_eq!(routing.report(Vec::new()), knows_nothing);
+        routing.record_reading(reading(AccountId::generate())).await;
+        assert!(!folder.path().join("network").exists());
+    }
+
+    #[tokio::test]
+    async fn credits_are_those_of_the_newest_reading_of_the_key_in_use() {
+        let folder = tempfile::tempdir().unwrap();
+        let routing = Routing::open(folder.path().join("usage.json")).await;
+        let account = AccountId::generate();
+        let credits = || routing.lock().credits_left(account);
+        for (at, left) in [(1, Some(500)), (2, None), (3, Some(400))] {
+            let at = Timestamp(at);
+            let works = Some(true);
+            routing
+                .record_spending(account, at, works, None, left)
+                .await;
+            assert_eq!(credits(), left);
+        }
+
+        routing.replace_key(account, Timestamp(4)).await;
+        assert_eq!(credits(), None);
+    }
+}

@@ -1,0 +1,6 @@
+/target
+CLAUDE.md
+.mcp.json
+.claude/
+.env
+AGENTS.local.md

@@ -1,0 +1,100 @@
+# runtime_harness
+
+Owns: speaking ACP version 2 to one agent process, and everything that is
+specific to one agent program.
+
+Refuses: choosing a harness, account or machine, access rules, storing a chat,
+and sandbox rules.
+
+Depends on: `runtime_keeper` (client half) and `runtime_protocol`.
+
+- `Conversation` is a fold over the keeper's journal: what we sent and what the
+  agent said, in one order. It does no input or output. Whatever it needs to
+  know after a restart must come from a journal record, never from memory.
+- A message counts as sent when it comes back from the journal.
+- Our request IDs are text that says what was asked, such as `prompt:<id>`, so
+  an answer explains itself.
+- The official library's connection layer is not used. It drops the original
+  bytes and cannot pick up a request that an earlier process sent. Only its
+  message types are used.
+- Not logged: `initialize`, sign-in and provider messages, usage readings, and
+  our `session/new` and `session/resume`. They carry tokens or account details.
+- `setup` holds each agent's own names for a provider, a model and web search.
+  `tests/providers.rs` checks them against a stand-in for a provider.
+- A login folder holds one account. Only `login` reads the login in
+  it, and nothing copies or logs it. Vibe is kept off the system keyring there, which all its folders share, and
+  OpenCode 2 gets its own state, or its sign-in would reach another folder's service.
+- `Spec::needs` says what a sandbox has to open. An agent replaces its login file when
+  it renews the login, so the whole login folder is open, with the sessions of other
+  chats and the agent's own settings in it.
+- With `Spec::hidden_login` a chat has a folder of its own and never sees the login. `login`
+  reads the current token for whoever fills it into the requests, writes placeholders that
+  never end, and lets the agent renew its login outside the chat. It knows the files of
+  Codex 0.180.0, Vibe 3.2.7 and OpenCode 2.3.0 from their source. After an update of one,
+  compare them. It never reads through a link, because agents of chats could once change
+  what is in a login folder. No error in `login` may say what a file holds. Claude Code is left out until
+  the operator has decided. An OpenCode sign-in other than a key or ChatGPT is refused.
+  A sandbox reads tokens where nothing can be changed, so OpenCode's database has to be
+  readable there too. A Codex account whose workspace has another address than `chatgpt.com`
+  gets no login there, and probably does not work. OpenCode skips an import with an ID that it has, and keeps its older login chosen, so its
+  placeholders are signed out before others come. Vibe takes a stored sign-in only with its
+  own client ID, issuer and audience, so a placeholder keeps those of the real one. `move_login` takes only the login to a new
+  folder: `wellknown` entries and what else a login of OpenCode holds can change settings.
+- OpenCode 2 takes no port for its server, and a sandbox opens one port. `choose_port.js`
+  sets it, through a variable of Bun's that Bun does not document. If a new OpenCode
+  does not start in a sandbox, run `sandboxed_opencode` with it first.
+- A chat's agent can leave programs in its login folder. So `inspect`, the sign-in
+  command and `SessionFiles` take the `wrapper` and `port` of a `Spec` too. Ask
+  `needs` and `variables` of a `Spec` with the same login, folder and port.
+- An app's variables reach a wrapper only with `GIVEN_PREFIX` before their names, because a
+  sandbox program starts outside the sandbox and `LD_PRELOAD` or `PATH` would count there.
+  `runtime_sandbox` gives them their names inside. A name that could move a login, send it
+  elsewhere or change a setting is refused: `is_reserved` lists them for each agent.
+- `sign_in` runs an agent's own sign-in in a pseudo-terminal of 120 by 40. It finds the
+  page of Claude Code, Codex and Vibe. `vibe --setup` shows three screens first and has
+  no option to skip them, so `sign_in` presses Enter once at each that it knows by its
+  text. At any other screen it fails after a minute without a page. For OpenCode there
+  is only output. OpenCode 2
+  is run with `--standalone`, or it leaves a service behind that outlives the sign-in.
+  Version 1 cannot be signed out without questions. After an update of an agent, run
+  `the_page_to_sign_in_is_found` in `tests/real.rs`, with and without a sandbox.
+- Nothing in `sign_in` is logged, and no error repeats what an agent wrote there.
+- `settings` holds what a person can set, and `setup` turns it into each agent's own
+  names. `src/settings/*.json` were read and sorted by hand, from the version that each
+  names. `set_by_runtime` marks what Runtime decides, and all that would open the
+  sandbox, move a login or a session, or change where model requests go. When an agent
+  gets a new setting, add it only after deciding that.
+- A main setting that an agent cannot do is not in `main_fields`. After an update of an
+  agent, run the `obeys_its_settings` tests in `tests/providers.rs`: they compare the
+  tools and instructions that reach the model.
+- Claude Code reads the instruction files of a folder only together with the settings in
+  it. For instructions without settings the folder is also an added one, which it reads
+  itself inside the sandbox. That leaves out `CLAUDE.local.md`, the files of the folders
+  above, and `AGENTS.md`, which `setup` reads if there is no `CLAUDE.md`. Claude Code's
+  old chats are deleted only in a login folder that Runtime was given, never in the
+  person's own.
+- `Agent::summarise` runs a turn of its own in the agent's session. `Conversation` keeps
+  that turn out of the chat's events, refuses every permission in it and cancels every
+  question. An agent that never asks for permission is only told to use no tools.
+  It is asked only between turns, because an agent may add a prompt to a running one.
+- Runtime shortens long chats, not the agent. `Agent::is_shortening_due` goes by the
+  `usage_update` that an agent sends. `setup` turns the own compaction of Claude Code and
+  OpenCode off. Codex and Vibe have no such setting: Codex is only given its highest
+  thresholds, and Vibe keeps its own. If shortening made no difference, a tenth of the
+  context has to be added before the next try, or a long summary would repeat for ever.
+- What a summary is for goes into the journal, in `_meta` of our `session/cancel` and
+  `session/prompt`. So a turn that was cut short goes on after a restart, too.
+- No agent has a code for a context that is full. `NoSummary::ContextFull` goes by words in
+  the error. An agent that says it in others counts as failed, and its chat stays full.
+- An agent that did not announce images gets a short text for each one. All four real
+  agents announce them whatever the model is, so a model without images shows only when
+  the agent or its provider refuses. A refused first prompt can then be given again, and
+  goes without the earlier images. The server does that from its log, because only the log
+  says whether a person stopped the prompt.
+- `inspect` asks an agent about its login and models over plain pipes, without
+  a keeper and without a chat. An agent that cannot list options is given an
+  empty session for it.
+- `SessionFiles` copies an agent's own files of one session. An agent can write
+  in those folders, so no link in them is followed. OpenCode is run for its part
+  without the settings and plugins of the home and the chat's folder. Version 2
+  can still load some from its own data, so do not use it for a chat with a policy.

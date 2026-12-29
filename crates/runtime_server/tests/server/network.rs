@@ -1,0 +1,320 @@
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command as Program,
+    thread,
+    time::{Duration, Instant},
+};
+
+use runtime_protocol::{
+    command::{Command, CommandError, ErrorReason, FromServer, MachineSummary, Reply, StartChat},
+    id::{ChatId, MachineId, PromptId},
+    log::{ChatFolder, Event, MoveReason},
+    mcp::ServerStatus,
+    raw::RawJson,
+    settings::{Group, Machine, Role, SettingId},
+};
+use serde::Serialize;
+
+use crate::server::{Client, Folders, Server, Transcript, mock_agent};
+
+pub const WITHIN: Duration = Duration::from_secs(60);
+
+pub fn create_network(client: &mut Client, name: &str) {
+    let name = name.to_owned();
+    client.ask(Command::CreateNetwork { name }).unwrap();
+}
+
+pub fn invite(client: &mut Client) -> String {
+    match client.ask(Command::Invite).unwrap() {
+        Reply::Invitation { code, .. } => code,
+        reply => panic!("expected an invitation, got {reply:?}"),
+    }
+}
+
+/// Joins `newcomer` to the network of `inviter`, with a person who compares the
+/// pictures and confirms on both.
+pub fn join(inviter: &mut Client, newcomer: &mut Client, name: &str, role: Role) -> MachineId {
+    inviter.wait_at_most(WITHIN);
+    newcomer.wait_at_most(WITHIN);
+    let code = invite(inviter);
+    let reply = newcomer
+        .ask(Command::JoinNetwork { code, name: None })
+        .unwrap();
+    let Reply::Joining { pictures, .. } = reply else {
+        panic!("expected pictures, got {reply:?}");
+    };
+    let (machine, pictures_there) = inviter.next_machine_joining();
+    assert_eq!(pictures, pictures_there);
+    assert_eq!(pictures.len(), 7);
+
+    let confirm = Command::ConfirmMachine {
+        machine: machine.clone(),
+        name: name.to_owned(),
+        role,
+    };
+    let (let_in, joined) = thread::scope(|scope| {
+        let let_in = scope.spawn(|| inviter.ask(confirm));
+        let joined = newcomer.ask(Command::ConfirmNetwork);
+        (let_in.join().unwrap(), joined)
+    });
+    assert_eq!(let_in, Ok(Reply::Done));
+    assert_eq!(joined, Ok(Reply::Done));
+    machine
+}
+
+pub fn wait_until<T>(mut read: impl FnMut() -> T, is_right: impl Fn(&T) -> bool) -> T
+where
+    T: std::fmt::Debug,
+{
+    let deadline = Instant::now() + WITHIN;
+    loop {
+        let now = read();
+        if is_right(&now) {
+            return now;
+        }
+
+        assert!(Instant::now() < deadline, "still {now:?}");
+        thread::yield_now();
+    }
+}
+
+/// Reads again only after the server says that something changed.
+pub fn wait_for_news<T: std::fmt::Debug>(
+    client: &mut Client,
+    read: impl Fn(&mut Client) -> T,
+    is_right: impl Fn(&T) -> bool,
+) -> T {
+    loop {
+        while client.next_message() != FromServer::NetworkChanged {}
+
+        let now = read(client);
+        if is_right(&now) {
+            return now;
+        }
+    }
+}
+
+pub fn are_online(names: &[&str]) -> impl Fn(&Vec<MachineSummary>) -> bool {
+    move |machines| {
+        let online = machines.iter().filter(|machine| machine.is_online);
+        online
+            .map(|machine| machine.name.as_str())
+            .eq(names.iter().copied())
+    }
+}
+
+pub fn settings(client: &mut Client) -> Vec<(SettingId, RawJson)> {
+    match client.ask(Command::ReadSettings).unwrap() {
+        Reply::Settings(settings) => settings,
+        reply => panic!("expected settings, got {reply:?}"),
+    }
+}
+
+pub fn mcp_servers(client: &mut Client) -> Result<Vec<ServerStatus>, CommandError> {
+    let reply = client.ask(Command::ListMcpServers)?;
+    match reply {
+        Reply::McpServers(servers) => Ok(servers),
+        reply => panic!("expected MCP servers, got {reply:?}"),
+    }
+}
+
+pub fn machine_settings(client: &mut Client, machine: &MachineId) -> Machine {
+    let wanted = SettingId::Machine(machine.clone());
+    let all = settings(client);
+    let (_, value) = all.iter().find(|(id, _)| *id == wanted).unwrap();
+    value.read().unwrap()
+}
+
+pub fn no_group(client: &mut Client) -> Group {
+    let all = settings(client);
+    let (_, value) = all
+        .iter()
+        .find(|(id, _)| *id == SettingId::Group(None))
+        .unwrap();
+    value.read().unwrap()
+}
+
+pub fn change(
+    client: &mut Client,
+    id: SettingId,
+    value: &impl Serialize,
+) -> Result<Reply, CommandError> {
+    let changes = vec![(id, Some(RawJson::of(value).unwrap()))];
+    client.ask(Command::ChangeSettings { changes })
+}
+
+pub fn reason(answer: Result<Reply, CommandError>) -> ErrorReason {
+    answer.unwrap_err().reason
+}
+
+/// Sends a prompt as soon as the chat takes one.
+pub fn prompt(client: &mut Client, chat: ChatId, text: &str) {
+    prompt_is_taken(client, &Server::prompt(chat, PromptId::generate(), text));
+}
+
+pub fn prompt_is_taken(client: &mut Client, prompt: &Command) {
+    wait_until(
+        || client.ask(prompt.clone()),
+        |answer| *answer == Ok(Reply::Done),
+    )
+    .unwrap();
+}
+
+pub fn finished_turns(client: &mut Client, chat: ChatId, count: usize) -> Transcript {
+    client.follow_until(chat, |transcript| {
+        let ended = transcript.pick(|event| matches!(event, Event::TurnEnded(_)).then_some(()));
+        ended.len() == count
+    })
+}
+
+/// The chat's entries once it has moved to `machine` and has had `turns` turns.
+pub fn moved(client: &mut Client, chat: ChatId, machine: &MachineId, turns: usize) -> Transcript {
+    client.follow_until(chat, |transcript| {
+        let newest = transcript.pick(|event| match event {
+            Event::ChatMoved(moved) => Some(moved.machine),
+            _ => None,
+        });
+        let ended = transcript.pick(|event| matches!(event, Event::TurnEnded(_)).then_some(()));
+        newest.last() == Some(machine) && ended.len() >= turns
+    })
+}
+
+pub fn reasons(transcript: &Transcript) -> Vec<Option<MoveReason>> {
+    transcript.pick(|event| match event {
+        Event::AgentStarting(starting) => Some(starting.moved),
+        _ => None,
+    })
+}
+
+/// Moves a chat out of a Git worktree on `atlas`, which is deleted then, to a machine
+/// that is lost before it sent a copy of the folder. The files have to be on `atlas`
+/// again afterwards. `prepare` gets the repository of the worktree.
+pub fn a_deleted_worktree_comes_back(
+    [at_atlas, at_orion]: [Folders; 2],
+    prepare: impl FnOnce(&mut Client, &Path),
+) {
+    let real = at_orion.home().join("bin/git");
+    let sends_nothing = format!(
+        "case \" $* \" in *\" pack-objects \"*) exit 1;; esac\nexec '{}' \"$@\"\n",
+        real.display()
+    );
+    at_orion.plant("git", &sends_nothing);
+    let [atlas, orion] = [&at_atlas, &at_orion].map(Server::start);
+    let [mut on_atlas, mut on_orion] = [&atlas, &orion].map(Server::connect);
+    create_network(&mut on_atlas, "atlas");
+    let atlas_id = on_atlas.machines()[0].machine.clone();
+    let orion_id = join(&mut on_atlas, &mut on_orion, "orion", Role::Worker);
+    on_atlas.wait_at_most(2 * WITHIN);
+
+    let around = tempfile::tempdir().unwrap();
+    let around = around.path().canonicalize().unwrap();
+    let [project, worktree] = ["project", "worktree"].map(|name| around.join(name));
+    fs::create_dir(&project).unwrap();
+    fs::write(project.join("committed.txt"), "committed").unwrap();
+    git(&project, &["init", "-q", "-b", "main"]);
+    git(&project, &["add", "."]);
+    git(&project, &["commit", "-q", "-m", "Project"]);
+    let worktree_text = worktree.to_str().unwrap();
+    git(
+        &project,
+        &["worktree", "add", "-q", "-b", "work", worktree_text],
+    );
+    fs::write(worktree.join("notes.txt"), "not committed").unwrap();
+    prepare(&mut on_atlas, &project);
+
+    let start = start_in(&worktree);
+    let chat = start.chat;
+    on_atlas.ask(Command::StartChat(start)).unwrap();
+    prompt(&mut on_atlas, chat, "work");
+    finished_turns(&mut on_atlas, chat, 1);
+    let to = Some(orion_id.clone());
+    on_atlas.ask(Command::MoveChat { chat, to }).unwrap();
+    wait_until(
+        || on_orion.list(Default::default()),
+        |chats| chats.contains(&chat),
+    );
+    moved(&mut on_orion, chat, &orion_id, 1);
+
+    fs::remove_dir_all(&worktree).unwrap();
+    orion.kill();
+
+    let transcript = moved(&mut on_atlas, chat, &atlas_id, 1);
+    let folders = transcript.pick(|event| match event {
+        Event::ChatMoved(moved) => Some(PathBuf::from(moved.folder)),
+        _ => None,
+    });
+    let back = folders.last().unwrap();
+    let read = |name| fs::read_to_string(back.join(name)).unwrap();
+    assert_eq!(read("notes.txt"), "not committed");
+    assert_eq!(read("committed.txt"), "committed");
+    assert_eq!(git(back, &["log", "--format=%s"]), "Project");
+}
+
+/// Deletes the folder of a chat whose agent waits for the next message. `prepare` sets
+/// up the network.
+pub fn a_missing_folder_pauses_its_chat(folders: &Folders, prepare: impl FnOnce(&mut Client)) {
+    let server = Server::start(folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    create_network(&mut client, "atlas");
+    prepare(&mut client);
+    let around = tempfile::tempdir().unwrap();
+    let folder = around.path().canonicalize().unwrap().join("project");
+    fs::create_dir(&folder).unwrap();
+    let start = start_in(&folder);
+    let chat = start.chat;
+    client.ask(Command::StartChat(start)).unwrap();
+    prompt(&mut client, chat, "work");
+    finished_turns(&mut client, chat, 1);
+
+    fs::remove_dir_all(&folder).unwrap();
+    prompt(&mut client, chat, "go on");
+
+    let transcript = client.follow_until(chat, |it| !it.pick(paused).is_empty());
+    let says = format!(
+        "The folder {} no longer exists. Restore it, then send any message to continue.",
+        folder.display()
+    );
+    assert_eq!(transcript.pick(paused), [says]);
+    assert!(!folder.exists());
+
+    fs::create_dir(&folder).unwrap();
+    prompt(&mut client, chat, "it is back");
+    client.follow_until(chat, |it| {
+        let taken = it.pick(|event| matches!(event, Event::PromptAccepted(_)).then_some(()));
+        let ended = it.pick(|event| matches!(event, Event::TurnEnded(_)).then_some(()));
+        taken.len() == 3 && ended.len() >= 2
+    });
+}
+
+pub fn start_in(folder: &Path) -> StartChat {
+    StartChat {
+        chat: ChatId::generate(),
+        group: None,
+        folder: ChatFolder::Chosen(folder.to_str().unwrap().to_owned()),
+        tags: Default::default(),
+        route: None,
+        limits: Default::default(),
+        place: Default::default(),
+        inputs: Default::default(),
+        agent: Some(mock_agent()),
+    }
+}
+
+pub fn paused(event: Event) -> Option<String> {
+    match event {
+        Event::ChatPaused(paused) => Some(paused.detail),
+        _ => None,
+    }
+}
+
+pub fn git(folder: &Path, arguments: &[&str]) -> String {
+    let mut git = Program::new("git");
+    git.current_dir(folder)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args(["-c", "user.name=Sam", "-c", "user.email=sam@example.com"]);
+    let done = git.args(arguments).output().unwrap();
+    assert!(done.status.success(), "{done:?}");
+    String::from_utf8(done.stdout).unwrap().trim().to_owned()
+}

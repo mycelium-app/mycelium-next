@@ -1,0 +1,1837 @@
+//! The open chat, or the page where a new one is written.
+
+use std::{
+    collections::{HashMap, HashSet},
+    os::unix::process::CommandExt,
+    path::PathBuf,
+    process::{Command, Stdio},
+    rc::Rc,
+    thread,
+};
+
+use gpui_kit::{
+    component::{
+        ActiveTheme, Icon, IconName, Sizable, Size, StyledExt, WindowExt,
+        button::{Button, ButtonVariant, ButtonVariants},
+        input::{InputEvent, Textarea, TextareaState},
+        live_region::LiveRegion,
+        menu::{DropdownMenu, PopupMenu, PopupMenuItem},
+        message_scroller::{MessageScroller, MessageScrollerState},
+        notification::Notification,
+        spinner::Spinner,
+    },
+    prelude::FluentBuilder,
+    *,
+};
+use jiff::ZonedDateTime;
+use runtime_client::{Lost, Remedy};
+use runtime_protocol::{
+    account::Login,
+    command::{ChatSummary, HarnessState},
+    id::{ChatId, GroupId, Mark, PolicyId, PromptId, RouteId},
+    log::{AgentChoice, AgentStarting, ChatFolder, RouteChanged, Status},
+    raw::RawJson,
+    settings::{Group, GroupPolicy, LimitChoices, PlaceChoice},
+};
+use ui_appearance::{
+    AppearanceForm, Sizes, appearance, group_tile, no_group_tile, palette, text, times::has_passed,
+};
+
+use crate::{
+    attached::Attached,
+    chats::{
+        Action, Chat, ChatSetup, Chats, Link, Membership, NewPlace, Problem, Refused, TakenBack,
+    },
+    form::Form,
+    images::{Message, Picture, pasted},
+    network::{self, Network},
+    place::Setup,
+    rows::{self, Place},
+    steps::{self, Summary},
+    transcript::{Answer, Ask, Delivery, Item},
+};
+
+/// The controls of gpui-component take their sizes from `text`: their own text is
+/// 7/8 of it.
+pub const SIZES: Sizes = Sizes {
+    text: px(16.),
+    code: px(12.5),
+};
+pub const TEXT: Pixels = px(14.);
+const NEW_CHAT_WIDTH: Pixels = px(664.);
+
+/// What an app adds to the view of its chats.
+pub trait Host: 'static {
+    /// The heading of the page where a new chat is written.
+    fn new_title(&self) -> SharedString;
+
+    /// What the empty message box says.
+    fn placeholder(&self, chat: Option<ChatId>, cx: &App) -> SharedString;
+
+    /// Where a new chat works. `None` while the person still has to choose.
+    fn place(&self, cx: &App) -> Option<NewPlace>;
+
+    /// Asks for the place, because a message waits for it.
+    fn choose_place(&self, _: &mut Window, _: &mut App) {}
+
+    /// What else the person chooses for a new chat, before its group and route.
+    fn choices(&self, window: &mut Window, cx: &mut Context<ChatView>) -> Vec<AnyElement>;
+
+    /// What stands between the messages and the message box.
+    fn above_message_box(
+        &self,
+        chat: ChatId,
+        window: &mut Window,
+        cx: &mut Context<ChatView>,
+    ) -> Vec<AnyElement>;
+
+    /// What the app shows below a part of the chat, also while that is folded.
+    fn below(&self, _: ChatId, _: &Item, _: &mut Context<ChatView>) -> Vec<AnyElement> {
+        Vec::new()
+    }
+
+    /// What the app shows in the place of the messages.
+    fn instead_of_messages(
+        &self,
+        _: ChatId,
+        _: &mut Window,
+        _: &mut Context<ChatView>,
+    ) -> Option<AnyElement> {
+        None
+    }
+
+    /// Limits the messages to the turn that has this prompt.
+    fn only_turn(&self, _: ChatId, _: &App) -> Option<PromptId> {
+        None
+    }
+}
+
+/// How a row shows its part of what an agent did between two messages.
+enum Steps {
+    /// By itself.
+    Apart,
+    /// The line of the first one speaks for it.
+    Hidden,
+    /// Below a line for all that finished since the place.
+    First(Place, Summary),
+}
+
+/// Whether the open chat, or a new one, has a route to run on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HasRoute {
+    /// Runtime has not said yet.
+    Unknown,
+    Yes,
+    /// The person has to choose one.
+    NotChosen,
+    /// There are none to choose from.
+    NoneToChoose,
+}
+
+pub struct ChatView {
+    chats: Entity<Chats>,
+    host: Rc<dyn Host>,
+    input: Entity<TextareaState>,
+    attached: Entity<Attached>,
+    scroller: Entity<MessageScrollerState>,
+    shown: Option<ChatId>,
+    /// The turn that the shown messages were last limited to.
+    only_turn: Option<PromptId>,
+    drafts: HashMap<Option<ChatId>, (SharedString, Entity<Attached>)>,
+    /// The group of new chats.
+    group: Option<GroupId>,
+    /// The chosen route of new chats, and the part of it they are limited to.
+    route: Option<(RouteId, Option<AgentChoice>)>,
+    /// Where new chats run, unless the app names the machine.
+    new_place: PlaceChoice,
+    /// What new chats choose of what their policy offers.
+    new_limits: LimitChoices,
+    /// What a person needs to choose a route: the menu, or else the way to the settings.
+    route_focus: FocusHandle,
+    /// The message was sent, and goes out once it has a route.
+    held: bool,
+    settings_program: PathBuf,
+    now: Rc<dyn Fn() -> ZonedDateTime>,
+    unfolded: HashSet<Place>,
+    /// Where finished steps begin that are shown one by one.
+    shown_steps: HashSet<Place>,
+    forms: HashMap<(ChatId, Mark), Entity<Form>>,
+}
+
+impl ChatView {
+    /// `settings_program` is the app that changes the settings of Runtime. `now` is
+    /// the clock and the time zone.
+    pub fn new(
+        chats: Entity<Chats>,
+        host: Rc<dyn Host>,
+        settings_program: PathBuf,
+        now: Rc<dyn Fn() -> ZonedDateTime>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let placeholder = host.placeholder(None, cx);
+        let input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder(placeholder)
+                .auto_grow(1, 8)
+                .submit_on_enter(true)
+        });
+        cx.subscribe_in(
+            &input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { shift: false, .. } => this.send(window, cx),
+                InputEvent::Change => {
+                    this.held = false;
+                    cx.notify();
+                }
+                _ => {}
+            },
+        )
+        .detach();
+        cx.observe_in(&chats, window, |this, _, window, cx| this.sync(window, cx))
+            .detach();
+        cx.subscribe_in(&chats, window, |this, _, refused: &Refused, window, cx| {
+            this.show_refusal(refused.clone(), window, cx);
+        })
+        .detach();
+        cx.subscribe_in(&chats, window, |this, _, taken: &TakenBack, window, cx| {
+            this.keep_as_draft(Some(taken.chat), &taken.message, window, cx);
+        })
+        .detach();
+        cx.subscribe_in(&chats, window, |_, _, problem: &Problem, window, cx| {
+            show_problem(problem.clone(), window, cx);
+        })
+        .detach();
+        input.update(cx, |input, cx| input.focus(window, cx));
+
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.chats.update(cx, Chats::check_agents_again);
+            }
+        })
+        .detach();
+
+        let attached = Self::watched(cx.new(|_| Attached::default()), window, cx);
+        Self {
+            chats,
+            host,
+            input,
+            attached,
+            scroller: cx.new(|cx| MessageScrollerState::new(0, cx)),
+            shown: None,
+            only_turn: None,
+            drafts: HashMap::new(),
+            group: None,
+            route: None,
+            new_place: PlaceChoice::default(),
+            new_limits: LimitChoices::default(),
+            route_focus: cx.focus_handle(),
+            held: false,
+            settings_program,
+            now,
+            unfolded: HashSet::new(),
+            shown_steps: HashSet::new(),
+            forms: HashMap::new(),
+        }
+    }
+
+    pub fn chats(&self) -> &Entity<Chats> {
+        &self.chats
+    }
+
+    /// Does it, and leaves the cursor in the message box, because the control
+    /// that asked for it goes away.
+    pub fn act(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        self.chats.update(cx, |chats, cx| chats.act(action, cx));
+        self.write(window, cx);
+    }
+
+    pub fn fold(&mut self, place: Place, cx: &mut Context<Self>) {
+        if !self.unfolded.remove(&place) {
+            self.unfolded.insert(place);
+        }
+
+        self.remeasure(place, cx);
+    }
+
+    /// Shows the finished steps from `start` one by one, or as one line again.
+    pub fn fold_steps(&mut self, start: Place, cx: &mut Context<Self>) {
+        if !self.shown_steps.remove(&start) {
+            self.shown_steps.insert(start);
+        }
+
+        let chats = self.chats.read(cx);
+        let items = chats.chat(start.chat).map(|chat| chat.transcript.items());
+        let steps = items.and_then(|items| steps::around(items, start.index));
+        if let Some(steps) = steps {
+            self.scroller
+                .update(cx, |scroller, cx| scroller.remeasure_items(steps, cx));
+        }
+
+        cx.notify();
+    }
+
+    /// Call it when a row may have changed height.
+    pub fn remeasure(&mut self, place: Place, cx: &mut Context<Self>) {
+        if self.shown == Some(place.chat) {
+            self.scroller.update(cx, |scroller, cx| {
+                scroller.remeasure_items(place.index..place.index + 1, cx);
+            });
+        }
+
+        cx.notify();
+    }
+
+    /// Without a result there is nothing to answer yet.
+    pub fn answer(
+        &mut self,
+        chat: ChatId,
+        request: Mark,
+        result: Option<RawJson>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(result) = result {
+            self.act(Action::Answer(chat, request, result), window, cx);
+        }
+    }
+
+    /// What the agent of a chat asks, to answer it in another place than the chat.
+    /// Empty until the chat is watched.
+    pub fn open_questions(
+        &mut self,
+        chat: ChatId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let chats = self.chats.read(cx).chat(chat);
+        let items = chats.map(|chat| chat.transcript.items());
+        let is_open = |item: &Item| match item {
+            Item::Question(question) => question.answer == Answer::Open,
+            _ => false,
+        };
+        let questions = items.into_iter().flatten().enumerate();
+        let questions: Vec<_> = questions
+            .filter(|(_, item)| is_open(item))
+            .map(|(index, item)| (index, item.clone()))
+            .collect();
+        questions
+            .into_iter()
+            .map(|(index, item)| {
+                let form = self.form(chat, &item, window, cx);
+                let place = Place { chat, index };
+                rows::item(place, &item, false, form, &self.chats.clone(), cx)
+            })
+            .collect()
+    }
+
+    /// Puts the cursor in the message box.
+    pub fn write(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |input, cx| input.focus(window, cx));
+    }
+
+    fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.input.read(cx).value().trim().to_owned();
+        let attached = self.attached.read(cx);
+        let message = Message {
+            text,
+            images: attached.ready(),
+        };
+        if attached.is_preparing() {
+            self.held = true;
+            cx.notify();
+            return;
+        }
+
+        if message.is_empty() || self.image_problem(cx).is_some() {
+            return;
+        }
+
+        let current = self.chats.read(cx).current();
+        if let Some(chat) = current.filter(|_| self.can_send(cx)) {
+            self.chats
+                .update(cx, |chats, cx| chats.send(chat, message, cx));
+        } else if let Some(new) = self.new_chat(cx).filter(|_| current.is_none()) {
+            self.chats
+                .update(cx, |chats, cx| chats.send_first(message, new, cx));
+            self.follow_group();
+        } else if current.is_none() && self.host.place(cx).is_none() {
+            self.host.choose_place(window, cx);
+            return;
+        } else {
+            let has_route = self.has_route(cx);
+            self.held = has_route != HasRoute::NoneToChoose;
+            if has_route != HasRoute::Unknown {
+                self.route_focus.focus(window, cx);
+            }
+
+            cx.notify();
+            return;
+        }
+
+        self.held = false;
+        let none = cx.new(|_| Attached::default());
+        self.set_draft(("".into(), none), window, cx);
+        self.scroller
+            .update(cx, |scroller, cx| scroller.scroll_to_end(cx));
+    }
+
+    /// Sends the message that waits for these images once they are ready.
+    fn watched(
+        attached: Entity<Attached>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<Attached> {
+        cx.observe_in(&attached, window, |this, attached, window, cx| {
+            if attached == this.attached {
+                this.send_held(window, cx);
+                cx.notify();
+            }
+        })
+        .detach();
+        attached
+    }
+
+    fn send_held(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let is_settled = self.can_send(cx) || self.has_route(cx) == HasRoute::NoneToChoose;
+        if self.held && is_settled && !self.attached.read(cx).is_preparing() {
+            self.held = false;
+            self.send(window, cx);
+        }
+    }
+
+    /// Takes the images of a paste. Its text is left to the text field.
+    fn paste(&mut self, clipboard: &ClipboardItem, cx: &mut Context<Self>) -> bool {
+        let images = pasted(clipboard);
+        let is_taken = !images.is_empty();
+        if is_taken {
+            self.held = false;
+            self.attached
+                .update(cx, |attached, cx| attached.add(images, cx));
+        }
+
+        is_taken
+    }
+
+    /// Lets the person choose images from their files. They go to the message that
+    /// is written now, also if another chat is opened meanwhile. If it was sent, they go to
+    /// the one that is written then.
+    fn choose_images(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let attached = self.attached.clone();
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Attach".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let (images, problems) = match chosen.await {
+                Ok(Ok(Some(paths))) => {
+                    let read = cx.background_spawn(async move {
+                        let images = paths.iter().map(|path| Picture::open(path));
+                        images.partition::<Vec<_>, _>(Result::is_ok)
+                    });
+                    read.await
+                }
+                Ok(Err(error)) => (Vec::new(), vec![Err(error.to_string())]),
+                Ok(Ok(None)) | Err(_) => return,
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                let images: Vec<_> = images.into_iter().flatten().collect();
+                if !images.is_empty() {
+                    this.held = false;
+                    let mut drafts = this.drafts.values();
+                    let is_unsent = attached == this.attached
+                        || drafts.any(|(_, attached_there)| attached == *attached_there);
+                    let attached = if is_unsent {
+                        attached
+                    } else {
+                        this.attached.clone()
+                    };
+                    attached.update(cx, |attached, cx| attached.add(images, cx));
+                }
+
+                for message in problems.into_iter().filter_map(Result::err) {
+                    let title = "The image was not attached".to_owned();
+                    show_problem(Problem { title, message }, window, cx);
+                }
+
+                this.input.update(cx, |input, cx| input.focus(window, cx));
+            });
+        })
+        .detach();
+    }
+
+    fn image_problem(&self, cx: &App) -> Option<String> {
+        let text = self.input.read(cx).value();
+        let chats = self.chats.read(cx);
+        let chat = chats.current().and_then(|chat| chats.chat(chat));
+        let agent = chat.and_then(|chat| {
+            let is_kept = chat.next_route() == chat.transcript.last_route();
+            chat.transcript.agent().filter(|_| is_kept)
+        });
+        let refused_by = if let Some(agent) = agent {
+            let known = chats.login(&login_of(agent));
+            known
+                .filter(|known| !known.takes_images)
+                .map(|known| known.name.as_str())
+        } else {
+            let chosen = match chat {
+                Some(chat) => chat.next_route().and_then(|next| next.agent.clone()),
+                None => self.new_chat(cx).and_then(|new| new.agent),
+            };
+            chosen.and_then(|agent| {
+                let known = chats.harnesses().into_iter().flatten();
+                let mut known = known.filter(|known| known.harness == agent.harness);
+                let first = known.next()?;
+                let refuses = !first.takes_images && known.all(|known| !known.takes_images);
+                refuses.then_some(first.name.as_str())
+            })
+        };
+        self.attached.read(cx).problem(&text, refused_by)
+    }
+
+    fn set_draft(
+        &mut self,
+        (text, attached): (SharedString, Entity<Attached>),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.attached = Self::watched(attached, window, cx);
+        self.input
+            .update(cx, |input, cx| input.set_value(text, window, cx));
+    }
+
+    /// Puts a message back where those of the chat are written, or new chats, above
+    /// what is written there now.
+    pub fn keep_as_draft(
+        &mut self,
+        chat: Option<ChatId>,
+        message: &Message,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_shown = self.shown == chat;
+        let (draft, attached) = if is_shown {
+            self.held = false;
+            (self.input.read(cx).value(), self.attached.clone())
+        } else {
+            let draft = self.drafts.remove(&chat);
+            draft.unwrap_or_else(|| ("".into(), cx.new(|_| Attached::default())))
+        };
+        attached.update(cx, |attached, cx| attached.add(message.images.clone(), cx));
+        let text = [message.text.as_str(), draft.trim()];
+        let text = text.into_iter().filter(|text| !text.is_empty());
+        let text = text.collect::<Vec<_>>().join("\n\n");
+        if is_shown {
+            self.input
+                .update(cx, |input, cx| input.set_value(text, window, cx));
+        } else {
+            self.drafts.insert(chat, (text.into(), attached));
+        }
+    }
+
+    /// How a new chat would start now. `None` if it has to wait.
+    fn new_chat(&self, cx: &App) -> Option<ChatSetup> {
+        let (route, agent) = self.route(cx)?;
+        let mut place = self.host.place(cx)?;
+        let group = self.group(cx);
+        let network = self.network(cx)?;
+        let sandbox = network.sandbox(group, &place.folder, &self.new_place, &self.new_limits)?;
+        place.machine = place.machine.or_else(|| self.new_place.machine.clone());
+        Some(ChatSetup {
+            group,
+            route,
+            agent,
+            place,
+            policy: self.new_place.policy,
+            limits: sandbox.choices,
+        })
+    }
+
+    /// Leaves the machine and the sandbox of the next new chat to its group.
+    fn follow_group(&mut self) {
+        self.new_place = PlaceChoice::default();
+        self.new_limits = LimitChoices::default();
+    }
+
+    /// Changes where a chat runs, or new ones.
+    pub fn set_place(
+        &mut self,
+        chat: Option<ChatId>,
+        place: PlaceChoice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(chat) = chat {
+            self.act(Action::ChangePlace(chat, place), window, cx);
+            return;
+        }
+
+        self.new_place = place;
+        self.write(window, cx);
+        cx.notify();
+    }
+
+    /// Changes all that a chat chooses of its limits, or new ones.
+    pub fn set_limits(
+        &mut self,
+        chat: Option<ChatId>,
+        limits: LimitChoices,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(chat) = chat {
+            self.act(Action::ChangeLimits(chat, limits), window, cx);
+            return;
+        }
+
+        self.new_limits = limits;
+        self.write(window, cx);
+        cx.notify();
+    }
+
+    /// Runtime says itself what is wrong with a route that a chat has lost. A chat
+    /// that never had one gets one here first.
+    fn can_send(&self, cx: &App) -> bool {
+        let chats = self.chats.read(cx);
+        let Some(chat) = chats.current() else {
+            return self.new_chat(cx).is_some();
+        };
+
+        let next = chats.chat(chat).and_then(Chat::next_route);
+        let had_route = next.is_none_or(|next| next.route.is_some());
+        had_route || self.has_route(cx) == HasRoute::Yes
+    }
+
+    fn has_route(&self, cx: &App) -> HasRoute {
+        let chats = self.chats.read(cx);
+        let current = chats.current();
+        let group = match current {
+            Some(chat) => {
+                let is_known = chats.chat(chat).and_then(Chat::next_route).is_some();
+                let Some(summary) = chats.summary(chat).filter(|_| is_known) else {
+                    return HasRoute::Unknown;
+                };
+                summary.group
+            }
+            None => self.group(cx),
+        };
+        let chosen = match current {
+            Some(chat) => self.route_of(chat, cx),
+            None => self.route(cx),
+        };
+        match chats.network() {
+            Membership::Unknown => HasRoute::Unknown,
+            _ if chosen.is_some() => HasRoute::Yes,
+            Membership::In(network) if !network.routes_of(group).is_empty() => HasRoute::NotChosen,
+            Membership::Alone | Membership::In(_) => HasRoute::NoneToChoose,
+        }
+    }
+
+    pub fn network<'a>(&self, cx: &'a App) -> Option<&'a Network> {
+        match self.chats.read(cx).network() {
+            Membership::In(network) => Some(network),
+            Membership::Unknown | Membership::Alone => None,
+        }
+    }
+
+    /// The chosen group for as long as it exists, or else No Group.
+    fn group(&self, cx: &App) -> Option<GroupId> {
+        let network = self.network(cx)?;
+        network.group(self.group).and(self.group)
+    }
+
+    /// The chosen route for as long as the group may use it, or else its default.
+    fn route(&self, cx: &App) -> Option<(RouteId, Option<AgentChoice>)> {
+        let network = self.network(cx)?;
+        let group = self.group(cx);
+        let chosen = self.route.clone();
+        let chosen = chosen.filter(|(route, only)| network.allows(group, *route, only.as_ref()));
+        chosen.or_else(|| Some((network.default_route(group)?, None)))
+    }
+
+    /// The route that the chat uses next, for as long as its group may use it.
+    fn route_of(&self, chat: ChatId, cx: &App) -> Option<(RouteId, Option<AgentChoice>)> {
+        let chats = self.chats.read(cx);
+        let network = self.network(cx)?;
+        let group = chats.summary(chat)?.group;
+        let next = chats.chat(chat)?.next_route()?;
+        let route = next.route.or_else(|| network.default_route(group))?;
+        let is_allowed = network.allows(group, route, next.agent.as_ref());
+        is_allowed.then(|| (route, next.agent.clone()))
+    }
+
+    /// Shows a page of the app that changes the settings of Runtime.
+    pub fn open_settings(&mut self, page: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_settings(&[page], window, cx);
+    }
+
+    /// Shows the policy of a chat there, or all of them if it follows none of these.
+    pub fn open_policy(&mut self, chat: ChatId, window: &mut Window, cx: &mut Context<Self>) {
+        let policy = self.policy_of(chat, cx).map(|policy| policy.to_string());
+        let arguments = ["policies"].into_iter().chain(policy.as_deref());
+        let arguments: Vec<&str> = arguments.collect();
+        self.start_settings(&arguments, window, cx);
+    }
+
+    fn policy_of(&self, chat: ChatId, cx: &App) -> Option<PolicyId> {
+        let summary = self.chats.read(cx).summary(chat)?;
+        let of_group = || {
+            let group = self.network(cx)?.group(summary.group)?;
+            Some(match summary.folder {
+                ChatFolder::Chosen(_) => group.folder_policy,
+                ChatFolder::Throwaway => group.throwaway_policy,
+            })
+        };
+        match summary.place.policy.or_else(of_group)? {
+            GroupPolicy::Policy(policy) => Some(policy),
+            GroupPolicy::Isolated | GroupPolicy::None => None,
+        }
+    }
+
+    /// Opens the sign-in to this login in the app that changes the settings.
+    fn sign_in(&mut self, login: &Login, window: &mut Window, cx: &mut Context<Self>) {
+        let login = serde_json::to_string(login).expect("a login is always valid JSON");
+        self.start_settings(&["sign-in", &login], window, cx);
+    }
+
+    fn start_settings(&mut self, arguments: &[&str], window: &mut Window, cx: &mut Context<Self>) {
+        let started = Command::new(&self.settings_program)
+            .args(arguments)
+            .stdin(Stdio::null())
+            .process_group(0)
+            .spawn();
+        match started {
+            Ok(mut app) => drop(thread::spawn(move || app.wait())),
+            Err(error) => {
+                let program = self.settings_program.display();
+                let problem = Problem {
+                    title: "The settings did not open".to_owned(),
+                    message: format!("{program} could not start: {error}"),
+                };
+                show_problem(problem, window, cx);
+            }
+        }
+    }
+
+    fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.chats.read(cx).current();
+        let count = self.row_count(cx);
+        let changed =
+            current.map(|chat| self.chats.update(cx, |chats, _| chats.take_changed(chat)));
+        if current != self.shown {
+            let draft = self.input.read(cx).value();
+            let draft = (draft, self.attached.clone());
+            self.drafts.insert(self.shown, draft);
+            self.shown = current;
+            self.held = false;
+            let draft = self.drafts.remove(&current);
+            let draft = draft.unwrap_or_else(|| ("".into(), cx.new(|_| Attached::default())));
+            self.set_draft(draft, window, cx);
+            let placeholder = self.host.placeholder(current, cx);
+            self.input.update(cx, |input, cx| {
+                input.set_placeholder(placeholder, window, cx);
+            });
+            self.scroller = cx.new(|cx| MessageScrollerState::new(count, cx));
+        } else {
+            let first_waiting = self.item_count(cx);
+            let first_changed = changed.and_then(|changed| changed.first().copied());
+            let from = first_changed.map_or(first_waiting, |first| first.min(first_waiting));
+            let chats = self.chats.read(cx);
+            let items = current.and_then(|chat| Some(chats.chat(chat)?.transcript.items()));
+            let from = items.map_or(from, |items| steps::start_before(items, from));
+            self.scroller.update(cx, |scroller, cx| {
+                let before = scroller.item_count();
+                if count > before {
+                    scroller.append(count - before, cx);
+                } else if count < before {
+                    scroller.splice(count..before, 0, cx);
+                }
+
+                if from < count {
+                    scroller.remeasure_items(from..count, cx);
+                }
+            });
+        }
+
+        let network = self.network(cx);
+        if network.is_some_and(|network| network.group(self.group).is_none()) {
+            self.group = None;
+            self.follow_group();
+            self.held = false;
+        }
+
+        self.send_held(window, cx);
+        cx.notify();
+    }
+
+    fn item_count(&self, cx: &App) -> usize {
+        let chats = self.chats.read(cx);
+        let chat = chats.current().and_then(|chat| chats.chat(chat));
+        chat.map_or(0, |chat| chat.transcript.items().len())
+    }
+
+    fn row_count(&self, cx: &App) -> usize {
+        let chats = self.chats.read(cx);
+        let chat = chats.current().and_then(|chat| chats.chat(chat));
+        chat.map_or(0, |chat| {
+            let waiting = chat.transcript.waiting().iter();
+            let shown = waiting.filter(|prompt| prompt.delivery != Delivery::Withdrawn);
+            chat.transcript.items().len() + shown.count()
+        })
+    }
+
+    fn row(
+        &mut self,
+        chat: ChatId,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let place = Place { chat, index };
+        let open = self.unfolded.contains(&place);
+        let chats = self.chats.read(cx);
+        let transcript = &chats.chat(chat)?.transcript;
+        let items = transcript.items();
+        let only = self.only_turn;
+        let is_left_out = only.is_some_and(|only| {
+            let turn = transcript.turn(only);
+            index < items.len() && turn.is_none_or(|turn| !turn.contains(&index))
+        });
+        if is_left_out {
+            return None;
+        }
+
+        if let Some(item) = items.get(index).cloned() {
+            let (line, is_shown) = match self.steps_at(place, items) {
+                Steps::Apart => (None, true),
+                Steps::Hidden => (None, false),
+                Steps::First(start, summary) => {
+                    let shown = self.shown_steps.contains(&start);
+                    (Some(rows::steps(start, summary, shown, cx)), shown)
+                }
+            };
+            let below = self.host.clone().below(chat, &item, cx);
+            let below = (!below.is_empty()).then(|| {
+                let below = div().v_flex().gap_2().pt_2().children(below);
+                below.into_any_element()
+            });
+            let item = is_shown.then(|| {
+                let form = self.form(chat, &item, window, cx);
+                rows::item(place, &item, open, form, &self.chats.clone(), cx)
+            });
+            let mut parts: Vec<AnyElement> = [line, item, below].into_iter().flatten().collect();
+            return match parts.len() {
+                0 | 1 => parts.pop(),
+                _ => Some(div().v_flex().children(parts).into_any_element()),
+            };
+        }
+
+        let connected = *chats.link() == Link::Connected;
+        let has_started = !chats.chat(chat)?.starts_with_message();
+        let mut waiting = transcript.waiting().iter();
+        let waiting = waiting
+            .by_ref()
+            .filter(|prompt| prompt.delivery != Delivery::Withdrawn)
+            .nth(index - items.len())
+            .filter(|prompt| only.is_none_or(|only| only == prompt.id))
+            .cloned();
+        waiting.map(|waiting| rows::waiting(place, &waiting, has_started, connected, cx))
+    }
+
+    fn steps_at(&self, place: Place, items: &[Item]) -> Steps {
+        let index = place.index;
+        if !steps::is_finished(items, index) {
+            return Steps::Apart;
+        }
+
+        let follows_another = steps::follows_finished(items, index);
+        if follows_another && self.shown_steps.is_empty() {
+            return Steps::Hidden;
+        }
+
+        let Some(around) = steps::around(items, index) else {
+            return Steps::Apart;
+        };
+
+        let start = Place {
+            index: around.start,
+            ..place
+        };
+        if follows_another {
+            return if self.shown_steps.contains(&start) {
+                Steps::Apart
+            } else {
+                Steps::Hidden
+            };
+        }
+
+        let finished: Vec<&Item> = around
+            .filter(|index| steps::is_finished(items, *index))
+            .map(|index| &items[index])
+            .collect();
+        if finished.len() == 1 {
+            return Steps::Apart;
+        }
+
+        Steps::First(start, steps::summary(finished.into_iter()))
+    }
+
+    /// The fields of an open question, as filled in so far.
+    fn form(
+        &mut self,
+        chat: ChatId,
+        item: &Item,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<Form>> {
+        let Item::Question(question) = item else {
+            return None;
+        };
+        let Ask::Form(schema) = &question.ask else {
+            return None;
+        };
+        if question.answer != Answer::Open {
+            return None;
+        }
+
+        let key = (chat, question.request);
+        if let Some(form) = self.forms.get(&key) {
+            return Some(form.clone());
+        }
+
+        let form = Form::new(schema, window, cx)?;
+        let form = cx.new(|_| form);
+        self.forms.insert(key, form.clone());
+        Some(form)
+    }
+
+    fn show_refusal(&mut self, refused: Refused, window: &mut Window, cx: &mut Context<Self>) {
+        let title = match &refused.action {
+            Action::Open(_) => "The chat could not be opened",
+            Action::Stop(..) => "The agent was not stopped",
+            Action::Retry(..) => "The message was not sent again",
+            Action::Withdraw(..) => "The message was not taken back",
+            Action::Answer(..) => "The answer was not sent",
+            Action::ChangeRoute(..) => "The route was not changed",
+            Action::ChangePlace(chat, wanted) => {
+                let chat = self.chats.read(cx).chat(*chat);
+                let shown = chat.map(|chat| &chat.next_place().machine);
+                if shown.is_some_and(|shown| *shown != wanted.machine) {
+                    "The machine was not changed"
+                } else {
+                    "The sandbox was not changed"
+                }
+            }
+            Action::ChangeLimits(..) => "The limits were not changed",
+            Action::SetArchived(_, true) => "The chat was not archived",
+            Action::SetArchived(_, false) => "The chat was not restored",
+            Action::Delete(_) => "The chat was not deleted",
+        };
+        let view = cx.entity();
+        let action = refused.action;
+        let notification = Notification::error(refused.message)
+            .title(title)
+            .border_0()
+            .action(move |_, _, cx| {
+                let view = view.clone();
+                let action = action.clone();
+                Button::new("try-again")
+                    .label("Try again")
+                    .on_click(cx.listener(move |notification, _, window, cx| {
+                        view.update(cx, |view, cx| view.act(action.clone(), window, cx));
+                        notification.dismiss(window, cx);
+                    }))
+            });
+        window.push_notification(notification, cx);
+    }
+
+    pub fn confirm_delete(&mut self, chat: ChatId, window: &mut Window, cx: &mut Context<Self>) {
+        let title = self.title(chat, cx);
+        let chats = self.chats.clone();
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let chats = chats.clone();
+            dialog
+                .title(format!("Delete “{title}”?"))
+                .description("It is deleted from all your machines. This cannot be undone.")
+                .ok_text("Delete")
+                .ok_variant(ButtonVariant::Danger)
+                .cancel_text("Cancel")
+                .show_cancel(true)
+                .on_ok(move |_, _, cx| {
+                    chats.update(cx, |chats, cx| chats.act(Action::Delete(chat), cx));
+                    true
+                })
+        });
+    }
+
+    pub fn title(&self, chat: ChatId, cx: &App) -> SharedString {
+        let summary = self.chats.read(cx).summary(chat);
+        summary.map_or_else(|| "Untitled chat".into(), chat_title)
+    }
+
+    /// The route the open chat last ran on, and the model. `None` while it has no
+    /// route to go on with.
+    pub fn runs_on(&self, cx: &App) -> Option<String> {
+        let chats = self.chats.read(cx);
+        let id = chats.current()?;
+        let chat = chats.chat(id)?;
+        let transcript = &chat.transcript;
+        let (next, _) = self.route_of(id, cx)?;
+        let network = self.network(cx)?;
+        let group = chats.summary(id)?.group;
+        let route = match transcript.last_route() {
+            Some(ran_on) => ran_on.route.or_else(|| network.default_route(group))?,
+            None => next,
+        };
+        let route = network.route(route)?;
+        let model = transcript.agent().and_then(|agent| {
+            let model = agent.model.as_ref()?;
+            Some(chats.model_name(&agent.harness, agent.account, model))
+        });
+        let name = route.name.clone();
+        Some(model.map_or(name.clone(), |model| format!("{name}, {model}")))
+    }
+
+    fn messages(&self, chat: ChatId, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let window = cx.entity();
+        MessageScroller::new("messages", self.scroller.clone(), move |index, view, cx| {
+            let row = window.update(cx, |this, cx| this.row(chat, index, view, cx));
+            let widest = appearance(cx).chat_width.widest();
+            div().h_flex().justify_center().children(row.map(|row| {
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .when_some(widest, Styled::max_w)
+                    .pb_4()
+                    .child(row)
+            }))
+        })
+        .with_row_style(StyleRefinement::default().pb_0())
+        .with_bottom_fade(cx.theme().background)
+        .flex_1()
+        .min_h_0()
+    }
+
+    /// What the agent is doing, said aloud by a screen reader when it changes.
+    fn progress(&self, cx: &App) -> impl IntoElement + use<> {
+        let chats = self.chats.read(cx);
+        let chat = chats.current().and_then(|chat| chats.chat(chat));
+        let text = match chat.map(|chat| (chat.status, chat.stopping())) {
+            _ if *chats.link() == Link::Connecting => "Connecting to Mycelium Runtime",
+            _ if self.held && self.attached.read(cx).is_preparing() => "Getting the images ready",
+            _ if self.held => match self.has_route(cx) {
+                HasRoute::NotChosen => "Choose a route to send this message",
+                _ => "Waiting for the list of routes",
+            },
+            _ if *chats.link() != Link::Connected => "",
+            Some((_, true)) => "Stopping",
+            Some((Status::Starting, _)) => "Starting",
+            Some((Status::Working, _)) => "Working",
+            Some((Status::Waiting, _)) => "Waiting for your answer",
+            _ => "",
+        };
+        let is_for_person = text.starts_with("Choose") || text == "Waiting for your answer";
+        let busy = !text.is_empty() && !is_for_person;
+        div()
+            .id("progress-line")
+            .test_support()
+            .aria_label(text)
+            .h_flex()
+            .gap_2()
+            .h(px(24.))
+            .text_sm()
+            .text_color(cx.theme().muted_foreground)
+            .when(busy, |this| this.child(Spinner::new().small()))
+            .child(LiveRegion::new("progress", text))
+    }
+
+    fn message_box(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let chats = self.chats.read(cx);
+        let current = chats.current();
+        let chat = current.and_then(|chat| chats.chat(chat));
+        let status = chat.map(|chat| chat.status);
+        let stopping = chat.is_some_and(Chat::stopping);
+        let working = matches!(status, Some(Status::Working | Status::Waiting));
+        let stoppable = current.zip(chat.and_then(|chat| chat.transcript.running()));
+        let has_images = !self.attached.read(cx).is_empty();
+        let empty = self.input.read(cx).value().trim().is_empty() && !has_images;
+        let problem = self.image_problem(cx).map(|problem| {
+            div()
+                .id("image-problem")
+                .test_support()
+                .role(Role::Alert)
+                .aria_label(SharedString::from(problem.clone()))
+                .h_flex()
+                .gap_2()
+                .text_sm()
+                .text_color(cx.theme().danger)
+                .child(Icon::new(IconName::CircleAlert).small())
+                .child(div().min_w_0().child(problem))
+        });
+        let view = cx.entity();
+        let choices = match current {
+            Some(chat) => self.chat_choices(chat, cx),
+            None => self.new_chat_choices(window, cx),
+        };
+        div()
+            .v_flex()
+            .gap_3()
+            .pt(px(13.))
+            .pr(px(10.))
+            .pb(px(10.))
+            .pl_4()
+            .rounded(px(14.))
+            .bg(palette(cx).raised)
+            .when(has_images, |this| this.child(self.attached.clone()))
+            .children(problem)
+            .child(
+                Textarea::new(&self.input)
+                    .on_paste(move |clipboard, _, cx| {
+                        view.update(cx, |this, cx| this.paste(clipboard, cx))
+                    })
+                    .appearance(false)
+                    .mx(-Size::Medium.input_px())
+                    .my(-Size::Medium.input_py())
+                    .accessibility_id("message")
+                    .aria_label("Message"),
+            )
+            .child(
+                div()
+                    .h_flex()
+                    .items_end()
+                    .gap(px(6.))
+                    .ml(px(-8.))
+                    .child(
+                        div()
+                            .h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .flex_wrap()
+                            .gap_x(px(6.))
+                            .gap_y(px(4.))
+                            .children(choices),
+                    )
+                    .child(
+                        Button::new("attach")
+                            .ghost()
+                            .size(px(34.))
+                            .rounded(px(9.))
+                            .icon(rows::icon(rows::ATTACH).size(px(18.)))
+                            .accessibility_label("Attach images")
+                            .tooltip("Attach images")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.choose_images(window, cx);
+                            })),
+                    )
+                    .when_some(stoppable.filter(|_| working), |this, (chat, prompt)| {
+                        this.child(
+                            Button::new("stop")
+                                .border_0()
+                                .size(px(34.))
+                                .rounded(px(9.))
+                                .child(
+                                    div()
+                                        .size(px(12.))
+                                        .rounded(px(2.))
+                                        .bg(cx.theme().foreground),
+                                )
+                                .accessibility_label("Stop")
+                                .tooltip("Stop")
+                                .loading(stopping)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.act(Action::Stop(chat, prompt), window, cx);
+                                })),
+                        )
+                    })
+                    .when(!(working && empty), |this| {
+                        this.child(
+                            Button::new("send")
+                                .primary()
+                                .size(px(34.))
+                                .rounded(px(9.))
+                                .icon(IconName::ArrowUp)
+                                .accessibility_label("Send")
+                                .tooltip("Send")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.send(window, cx);
+                                })),
+                        )
+                    }),
+            )
+    }
+
+    /// What the person can choose for a new chat.
+    fn new_chat_choices(&self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let host = self.host.clone();
+        let mut choices = host.choices(window, cx);
+        let Some(network) = self.network(cx) else {
+            return choices;
+        };
+
+        let (group, chosen) = (self.group(cx), self.route(cx));
+        let has_groups = network.groups().len() > 1;
+        let has_routes = !network.routes_of(group).is_empty();
+        let groups = has_groups.then(|| self.group_menu(cx));
+        choices.extend(groups);
+        if has_routes {
+            choices.extend(self.run_choices(None, group, chosen, cx));
+        }
+
+        choices
+    }
+
+    fn group_menu(&self, cx: &mut Context<Self>) -> AnyElement {
+        let chosen = self.group(cx);
+        let network = self.network(cx);
+        let groups: Vec<(Option<GroupId>, Group)> =
+            network.map_or_else(Vec::new, |network| network.groups().to_vec());
+        let shown = network.and_then(|network| network.group(chosen));
+        let name = shown.map_or_else(String::new, |group| group.name.clone());
+        let shown_tile = shown.map(|group| tile(chosen, group, cx));
+        let window = cx.entity();
+        Button::new("group")
+            .ghost()
+            .child(
+                div()
+                    .h_flex()
+                    .gap_2()
+                    .children(shown_tile)
+                    .child(name.clone()),
+            )
+            .accessibility_label(format!("Group: {name}"))
+            .dropdown_caret(true)
+            .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, _| {
+                let menu = menu.scrollable(true);
+                groups.iter().fold(menu, |menu, (id, group)| {
+                    let (window, id) = (window.clone(), *id);
+                    let label = group.name.clone();
+                    let group = group.clone();
+                    let item = PopupMenuItem::element(move |_, cx| {
+                        div()
+                            .h_flex()
+                            .gap_2()
+                            .child(tile(id, &group, cx))
+                            .child(group.name.clone())
+                    });
+                    let item = item.accessibility_label(label).checked(id == chosen);
+                    menu.item(item.on_click(move |_, _, cx| {
+                        window.update(cx, |this, cx| {
+                            this.group = id;
+                            this.route = None;
+                            this.follow_group();
+                            this.held = false;
+                            cx.notify();
+                        });
+                    }))
+                })
+            })
+            .into_any_element()
+    }
+
+    /// How the next turn of a chat runs. Empty if there are no routes for it, or
+    /// Runtime has not said how it runs.
+    fn chat_choices(&self, id: ChatId, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let chats = self.chats.read(cx);
+        let Some((summary, chat)) = chats.summary(id).zip(chats.chat(id)) else {
+            return Vec::new();
+        };
+
+        let group = summary.group;
+        let network = self.network(cx);
+        let has_routes = network.is_some_and(|network| !network.routes_of(group).is_empty());
+        if chat.next_route().is_none() || !has_routes {
+            return Vec::new();
+        }
+
+        let chosen = self.route_of(id, cx);
+        self.run_choices(Some(id), group, chosen, cx)
+    }
+
+    /// What a chat runs on besides its route, or new ones.
+    fn setup(&self, chat: Option<ChatId>, group: Option<GroupId>, cx: &App) -> Option<Setup> {
+        let chats = self.chats.read(cx);
+        let network = self.network(cx)?;
+        let new = match chat {
+            Some(_) => None,
+            None => self.host.place(cx),
+        };
+        let is_machine_named = new.as_ref().is_some_and(|new| new.machine.is_some());
+        let (place, limits, folder) = match chat {
+            Some(id) => {
+                let chat = chats.chat(id)?;
+                let folder = chats.summary(id)?.folder.clone();
+                (chat.next_place(), chat.next_limits(), Some(folder))
+            }
+            None => (&self.new_place, &self.new_limits, new.map(|new| new.folder)),
+        };
+        let machines = (!is_machine_named).then(|| {
+            let machines = chats.machines().iter();
+            let mut machines: Vec<_> = machines
+                .filter(|known| network.may_run_on(group, &known.machine))
+                .cloned()
+                .collect();
+            machines.sort_by_key(|machine| machine.name.to_lowercase());
+            machines
+        });
+        let machine = place.machine.as_ref().map(|machine| {
+            let name = chats.machine_name(machine);
+            name.map_or_else(|| machine.to_string(), ToOwned::to_owned)
+        });
+        Some(Setup {
+            chat,
+            machine,
+            machines,
+            group: network.group(group)?.name.clone(),
+            sandbox: folder.and_then(|folder| network.sandbox(group, &folder, place, limits)),
+            place: place.clone(),
+        })
+    }
+
+    /// The route menu of a chat or of new ones, and a control for each thing beside
+    /// the route that was changed.
+    fn run_choices(
+        &self,
+        chat: Option<ChatId>,
+        group: Option<GroupId>,
+        chosen: Option<(RouteId, Option<AgentChoice>)>,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let routes = self.route_entries(group, cx);
+        let setup = self.setup(chat, group, cx);
+        let label = chosen.as_ref().and_then(|(id, only)| {
+            let mut routes = routes.iter();
+            routes.find(|route| route.id == *id)?.chosen(only.as_ref())
+        });
+        let label = label.unwrap_or_else(|| "Choose a route".to_owned());
+        let anchor = match chat {
+            Some(_) => Anchor::BottomLeft,
+            None => Anchor::TopLeft,
+        };
+        let view = cx.entity();
+        let controls = setup.as_ref().map(|setup| setup.controls(&view, cx));
+        let route = Button::new("route")
+            .track_focus(&self.route_focus)
+            .ghost()
+            .icon(rows::icon(rows::ROUTE))
+            .label(label.clone())
+            .accessibility_label(format!("Route: {label}"))
+            .dropdown_caret(true)
+            .dropdown_menu_with_anchor(anchor, move |menu, window, cx| {
+                let menu = routes.iter().fold(menu, |menu, route| {
+                    let only = chosen.as_ref().filter(|(id, _)| *id == route.id);
+                    let check = only.map(|_| IconName::Check.into());
+                    let only = only.map(|(_, only)| only.clone());
+                    let (route, view) = (route.clone(), view.clone());
+                    menu.submenu_with_icon(check, route.label(), window, cx, move |menu, _, _| {
+                        route_items(menu, chat, &route, only.as_ref(), &view)
+                    })
+                });
+                let menu = menu.separator();
+                let menu = match &setup {
+                    Some(setup) => setup.lines(menu, &view, window, cx),
+                    None => menu,
+                };
+                let view = view.clone();
+                menu.item(
+                    PopupMenuItem::new("Edit routes")
+                        .icon(IconName::Settings)
+                        .on_click(move |_, window, cx| {
+                            view.update(cx, |this, cx| this.open_settings("routes", window, cx));
+                        }),
+                )
+            })
+            .into_any_element();
+        [route]
+            .into_iter()
+            .chain(controls.into_iter().flatten())
+            .collect()
+    }
+
+    fn route_entries(&self, group: Option<GroupId>, cx: &App) -> Vec<RouteEntry> {
+        let chats = self.chats.read(cx);
+        let Some(network) = self.network(cx) else {
+            return Vec::new();
+        };
+
+        let routes = network.routes_of(group).into_iter();
+        routes
+            .map(|(id, route)| {
+                let mut models: Vec<ModelEntry> = Vec::new();
+                for choice in network::choices(route) {
+                    let only = network::only(choice);
+                    if models.iter().any(|known| known.only == only) {
+                        continue;
+                    }
+
+                    let account = Some(choice.account);
+                    models.push(ModelEntry {
+                        name: chats.model_name(&choice.harness, account, &choice.model),
+                        harness: chats.harness_name(&choice.harness),
+                        only,
+                    });
+                }
+
+                RouteEntry {
+                    id,
+                    name: route.name.clone(),
+                    models,
+                }
+            })
+            .collect()
+    }
+
+    /// Where to make routes, while the open chat or a new one has none to choose from.
+    fn no_routes(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.has_route(cx) != HasRoute::NoneToChoose {
+            return None;
+        }
+
+        let chats = self.chats.read(cx);
+        let group = match chats.current() {
+            Some(chat) => chats.summary(chat)?.group,
+            None => self.group(cx),
+        };
+        let others = self.network(cx).filter(|network| network.has_routes());
+        let group = others.and_then(|network| network.group(group));
+        let text = group.map_or_else(
+            || "There are no routes yet".to_owned(),
+            |group| format!("{} has no routes yet", group.name),
+        );
+        let set_up = Button::new("set-up-routes")
+            .track_focus(&self.route_focus)
+            .primary()
+            .icon(IconName::ExternalLink)
+            .label("Set up routes")
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.open_settings("routes", window, cx);
+            }));
+        let problem = problem_row("no-routes".into(), text.into(), set_up);
+        Some(self.problem_panel(vec![problem], None, cx))
+    }
+
+    /// Why the open chat cannot go on, and what to do about it.
+    fn chat_problem(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let chats = self.chats.read(cx);
+        let id = chats.current()?;
+        let chat = chats.chat(id).filter(|chat| chat.needs_agent())?;
+        let agent = chat.transcript.agent()?;
+        let name = chats.harness_name(&agent.harness);
+        let login = login_of(agent);
+        let known = chats.login(&login).map(|known| known.state.clone());
+        let is_checking = chats.is_checking_harnesses();
+        let is_signed_out = chat.transcript.agent_signed_out();
+        let retry = chat.transcript.next_queued();
+        let retry = retry.map(|(prompt, content)| Action::Retry(id, prompt, content));
+        let problem = match known {
+            Some(HarnessState::Ready) => div().child(format!("{name} is ready")),
+            Some(state) => harness_problem(&name, &state, login, cx),
+            None if is_checking => div().child(format!("Checking {name}")),
+            None if is_signed_out => signed_out(&name, login, cx),
+            None => div().child(format!("Send the message again when {name} is ready")),
+        };
+        Some(self.problem_panel(vec![problem], retry, cx))
+    }
+
+    fn problem_panel(
+        &self,
+        problems: Vec<Div>,
+        retry: Option<Action>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let retry = retry.map(|retry| {
+            Button::new("send-again")
+                .primary()
+                .label("Send again")
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.act(retry.clone(), window, cx)),
+                )
+        });
+        div()
+            .v_flex()
+            .gap_3()
+            .p_3()
+            .pl(px(18.))
+            .rounded(px(14.))
+            .bg(palette(cx).raised)
+            .children(problems)
+            .children(retry.map(|retry| div().flex().child(retry)))
+            .into_any_element()
+    }
+
+    /// Why the open chat has work and does not do it.
+    fn paused(&self, cx: &App) -> Option<impl IntoElement + use<>> {
+        let chats = self.chats.read(cx);
+        let chat = chats.current().and_then(|chat| chats.chat(chat));
+        let chat = chat?;
+        let pinned = chat.next_place().machine.as_ref();
+        let pinned = pinned.filter(|_| chat.has_started());
+        let mut machines = chats.machines().iter();
+        let waits_for = machines.find(|known| !known.is_online && Some(&known.machine) == pinned);
+        let text = if let Some(machine) = waits_for {
+            format!("This chat waits for {}, which is offline", machine.name)
+        } else {
+            let paused = chat.transcript.paused();
+            let paused = paused.filter(|_| chat.status == Status::Paused)?;
+            let now = (self.now)();
+            let until = paused.until.filter(|until| !has_passed(until.0, &now));
+            match until {
+                Some(until) => format!(
+                    "{}. Runtime tries again {}",
+                    paused.detail.trim_end_matches('.'),
+                    rows::when(until, &now, cx)
+                ),
+                None => paused.detail.clone(),
+            }
+        };
+        let panel = div()
+            .id("paused")
+            .test_support()
+            .role(Role::Status)
+            .aria_label(SharedString::from(text.clone()))
+            .h_flex()
+            .gap_3()
+            .p_3()
+            .rounded(px(14.))
+            .bg(cx.theme().muted)
+            .child(Icon::new(IconName::Pause))
+            .child(div().flex_1().min_w_0().child(text));
+        Some(panel)
+    }
+
+    fn lost(&self, lost: Lost, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let remedy = lost.remedy.map(|remedy| {
+            Button::new("bring-back-runtime")
+                .primary()
+                .label(match remedy {
+                    Remedy::Start => "Start Runtime",
+                    Remedy::Restart => "Restart Runtime",
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.chats
+                        .update(cx, |chats, cx| chats.bring_back_runtime(remedy, cx));
+                    this.write(window, cx);
+                }))
+        });
+        div()
+            .id("lost")
+            .test_support()
+            .role(Role::Alert)
+            .aria_label(SharedString::from(lost.reason.clone()))
+            .h_flex()
+            .flex_wrap()
+            .gap_3()
+            .p_3()
+            .rounded(px(14.))
+            .bg(cx.theme().muted)
+            .child(Icon::new(IconName::CircleAlert).text_color(cx.theme().danger))
+            .child(div().flex_1().min_w_0().child(lost.reason))
+            .children(remedy)
+    }
+}
+
+impl Render for ChatView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let chats = self.chats.read(cx);
+        let current = chats.current();
+        let lost = match chats.link() {
+            Link::Lost(lost) => Some(lost.clone()),
+            Link::Connecting | Link::Connected => None,
+        };
+        let restart = lost.clone().or_else(|| chats.other_server().cloned());
+        let paused = lost.is_none().then(|| self.paused(cx)).flatten();
+        let chat_problem = lost.is_none().then(|| self.chat_problem(cx)).flatten();
+        let no_routes = self.no_routes(cx);
+        let widest = appearance(cx).chat_width.widest();
+        let (new_chat_routes, current_routes) = match current {
+            Some(_) => (None, no_routes),
+            None => (no_routes, None),
+        };
+        let host = self.host.clone();
+        let added = current.map(|chat| host.above_message_box(chat, window, cx));
+        let dock = div()
+            .v_flex()
+            .gap_2()
+            .w_full()
+            .min_w_0()
+            .when_some(restart, |this, lost| this.child(self.lost(lost, cx)))
+            .children(paused)
+            .children(chat_problem)
+            .children(current_routes)
+            .child(self.progress(cx))
+            .children(added.into_iter().flatten())
+            .child(self.message_box(window, cx));
+        if let Some(chat) = current {
+            let instead = host.instead_of_messages(chat, window, cx);
+            let only_turn = host.only_turn(chat, cx);
+            if self.only_turn != only_turn {
+                self.only_turn = only_turn;
+                self.scroller.update(cx, |scroller, cx| {
+                    scroller.remeasure_items(0..scroller.item_count(), cx);
+                    scroller.scroll_to_end(cx);
+                });
+            }
+
+            let messages = match instead {
+                Some(instead) => div().flex_1().min_h_0().child(instead).into_any_element(),
+                None => self.messages(chat, cx).into_any_element(),
+            };
+            let dock = dock.when_some(widest, |this, widest| this.max_w(widest + px(24.)));
+            return div()
+                .v_flex()
+                .size_full()
+                .child(messages)
+                .child(div().h_flex().justify_center().px_3().pb_4().child(dock))
+                .into_any_element();
+        }
+
+        let title = self.host.new_title();
+        let above = window.viewport_size().height * 0.18;
+        let page = div()
+            .v_flex()
+            .gap_5()
+            .w_full()
+            .max_w(NEW_CHAT_WIDTH)
+            .mx_auto()
+            .px_3()
+            .pt(above)
+            .pb_4()
+            .child(
+                div()
+                    .id("title")
+                    .test_support()
+                    .role(Role::Heading)
+                    .aria_level(1)
+                    .aria_label(title.clone())
+                    .text_size(text(px(26.), cx))
+                    .font_semibold()
+                    .child(title),
+            )
+            .child(dock)
+            .children(new_chat_routes);
+        div()
+            .id("new-chat-page")
+            .size_full()
+            .overflow_y_scroll()
+            .child(page)
+            .into_any_element()
+    }
+}
+
+pub fn tile(id: Option<GroupId>, group: &Group, cx: &App) -> AnyElement {
+    let size = px(20.);
+    match id {
+        Some(_) => group_tile(&group.icon, &group.colour, size, cx).into_any_element(),
+        None => no_group_tile(size, cx).into_any_element(),
+    }
+}
+
+/// Changes how the desktop apps look.
+pub fn show_appearance(window: &mut Window, cx: &mut App) {
+    window.open_dialog(cx, |dialog, _, cx| {
+        dialog
+            .title("Appearance")
+            .w(px(800.))
+            .border_0()
+            .text_size(text(TEXT, cx))
+            .child(AppearanceForm::in_dialog())
+    });
+}
+
+/// What can be done with a chat. `archived` is `None` if Runtime does not have it.
+pub fn chat_items(
+    menu: PopupMenu,
+    chat: ChatId,
+    archived: Option<bool>,
+    view: &Entity<ChatView>,
+) -> PopupMenu {
+    let archive = archived.map(|archived| {
+        let (name, picture) = if archived {
+            ("Restore", rows::RESTORE)
+        } else {
+            ("Archive", rows::ARCHIVE)
+        };
+        let view = view.clone();
+        PopupMenuItem::new(name)
+            .icon(rows::icon(picture))
+            .on_click(move |_, window, cx| {
+                let action = Action::SetArchived(chat, !archived);
+                view.update(cx, |this, cx| this.act(action, window, cx));
+            })
+    });
+    let view = view.clone();
+    let delete = PopupMenuItem::new("Delete")
+        .danger()
+        .icon(rows::icon(rows::DELETE))
+        .on_click(move |_, window, cx| {
+            view.update(cx, |this, cx| this.confirm_delete(chat, window, cx));
+        });
+    archive.into_iter().fold(menu, PopupMenu::item).item(delete)
+}
+
+#[derive(Clone)]
+struct RouteEntry {
+    id: RouteId,
+    name: String,
+    /// In the order in which they are tried.
+    models: Vec<ModelEntry>,
+}
+
+#[derive(Clone)]
+struct ModelEntry {
+    name: String,
+    harness: String,
+    only: AgentChoice,
+}
+
+impl RouteEntry {
+    fn label(&self) -> String {
+        let first = self.models.first();
+        first.map_or_else(
+            || self.name.clone(),
+            |first| format!("{}: {}", self.name, first.name),
+        )
+    }
+
+    /// Its name and what `only` limits it to. `None` if that is not in it.
+    fn chosen(&self, only: Option<&AgentChoice>) -> Option<String> {
+        let Some(only) = only else {
+            return Some(self.name.clone());
+        };
+
+        let mut models = self.models.iter();
+        let part = if only.model.is_some() {
+            &models.find(|model| model.only == *only)?.name
+        } else {
+            let model = models.find(|model| model.only.harness == only.harness)?;
+            &model.harness
+        };
+        Some(format!("{}, {part}", self.name))
+    }
+}
+
+/// What can be chosen of one route, for a chat or for new ones. `chosen` is set
+/// if the route is.
+fn route_items(
+    menu: PopupMenu,
+    chat: Option<ChatId>,
+    route: &RouteEntry,
+    chosen: Option<&Option<AgentChoice>>,
+    view: &Entity<ChatView>,
+) -> PopupMenu {
+    let choose = |item: PopupMenuItem, only: Option<AgentChoice>| {
+        let (view, id) = (view.clone(), route.id);
+        item.checked(chosen == Some(&only))
+            .on_click(move |_, window, cx| {
+                view.update(cx, |this, cx| {
+                    let only = only.clone();
+                    if let Some(chat) = chat {
+                        let new = RouteChanged {
+                            route: Some(id),
+                            agent: only,
+                        };
+                        this.act(Action::ChangeRoute(chat, new), window, cx);
+                        return;
+                    }
+
+                    this.route = Some((id, only));
+                    this.write(window, cx);
+                    this.sync(window, cx);
+                });
+            })
+    };
+    let first = choose(PopupMenuItem::new("First available"), None);
+    route.models.iter().fold(menu.item(first), |menu, model| {
+        let item = two_part_item(&model.name, &model.harness, false);
+        menu.item(choose(item, Some(model.only.clone())))
+    })
+}
+
+/// A menu entry with a quieter part at its end, or quiet as a whole.
+pub(crate) fn two_part_item(name: &str, detail: &str, is_quiet: bool) -> PopupMenuItem {
+    let label = format!("{name}, {detail}");
+    let (name, detail) = (name.to_owned(), detail.to_owned());
+    PopupMenuItem::element(move |_, cx| {
+        let quiet = cx.theme().muted_foreground;
+        div()
+            .h_flex()
+            .w_full()
+            .gap_6()
+            .when(is_quiet, |this| this.text_color(quiet))
+            .child(div().flex_1().child(name.clone()))
+            .child(div().text_color(quiet).child(detail.clone()))
+    })
+    .accessibility_label(label)
+}
+
+fn login_of(agent: &AgentStarting) -> Login {
+    Login {
+        machine: agent.machine.clone(),
+        harness: agent.harness.clone(),
+        account: agent.account,
+        sandboxed: agent.sandboxed,
+    }
+}
+
+pub fn show_problem(problem: Problem, window: &mut Window, cx: &mut App) {
+    let notification = Notification::error(problem.message)
+        .title(problem.title)
+        .border_0()
+        .autohide(false);
+    window.push_notification(notification, cx);
+}
+
+fn harness_problem(
+    name: &str,
+    state: &HarnessState,
+    login: Login,
+    cx: &mut Context<ChatView>,
+) -> Div {
+    match state {
+        HarnessState::Ready => div(),
+        HarnessState::NotInstalled { help } => div().child(help.clone()),
+        HarnessState::SignedOut { .. } => signed_out(name, login, cx),
+    }
+}
+
+fn signed_out(name: &str, login: Login, cx: &mut Context<ChatView>) -> Div {
+    let id = login.harness.clone();
+    let label = "Open Runtime settings";
+    let sign_in = Button::new(ElementId::Name(format!("sign-in-{id}").into()))
+        .primary()
+        .icon(IconName::ExternalLink)
+        .label(label)
+        .accessibility_label(format!("{label} to sign in to {name}"))
+        .on_click(cx.listener(move |this, _, window, cx| this.sign_in(&login, window, cx)));
+    let text = format!("{name} is signed out");
+    problem_row(format!("signed-out-{id}").into(), text.into(), sign_in)
+}
+
+/// What is wrong, and the button that helps.
+fn problem_row(id: SharedString, text: SharedString, remedy: Button) -> Div {
+    div()
+        .h_flex()
+        .flex_wrap()
+        .justify_between()
+        .gap_3()
+        .child(
+            div()
+                .id(ElementId::Name(id))
+                .test_support()
+                .role(Role::Status)
+                .aria_label(text.clone())
+                .font_semibold()
+                .child(text),
+        )
+        .child(remedy)
+}
+
+pub fn chat_title(summary: &ChatSummary) -> SharedString {
+    let title = summary.title.as_deref().unwrap_or_default();
+    match title.lines().find(|line| !line.trim().is_empty()) {
+        Some(line) => line.trim().to_owned().into(),
+        None => "Untitled chat".into(),
+    }
+}

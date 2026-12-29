@@ -1,0 +1,31 @@
+[package]
+name = "workspaces_server"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+artefacts_client = { path = "../artefacts_client" }
+base64 = "0.23.1"
+futures-util.workspace = true
+jiff.workspace = true
+pty-process.workspace = true
+runtime_client = { path = "../runtime_client" }
+runtime_protocol.workspace = true
+rustix = { version = "1.1.7", features = ["fs"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+workspaces_protocol = { path = "../workspaces_protocol" }
+
+[dev-dependencies]
+runtime_client = { path = "../runtime_client", features = ["testing"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }

@@ -1,0 +1,17 @@
+{
+  "web_search": true,
+  "internet": "off",
+  "sites": {},
+  "other_sites": "deny",
+  "local_network": false,
+  "files": "folder_only",
+  "change_files": true,
+  "extra_folders": {},
+  "open_ports": false,
+  "containers": false,
+  "graphics_card": false,
+  "environment": "basic",
+  "memory_megabytes": 8192,
+  "processes": 2000,
+  "commands": {}
+}

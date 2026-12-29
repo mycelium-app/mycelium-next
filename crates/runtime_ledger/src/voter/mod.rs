@@ -1,0 +1,512 @@
+//! Agreement on rows nobody here can read. Control plane nodes and the arbiter
+//! run the same code.
+
+mod message;
+mod store;
+mod types;
+
+use std::{
+    collections::BTreeSet,
+    io,
+    path::Path,
+    pin::pin,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::Duration,
+};
+
+use futures_util::{StreamExt, stream};
+use openraft::{
+    Config, Raft, ServerState, SnapshotPolicy,
+    async_runtime::WatchReceiver,
+    error::{ClientWriteError, Fatal},
+    raft::{StreamAppendError, WriteOption},
+};
+use serde::{Deserialize, Serialize};
+use tokio::{
+    sync::mpsc,
+    task::AbortHandle,
+    time::{Instant, sleep},
+};
+
+use message::AppendAnswer;
+pub use message::Outgoing;
+pub(crate) use message::{Post, Proposed, Question};
+pub(crate) use store::{Applied, Store};
+pub use types::Seat;
+pub(crate) use types::{Change, LeaderId, LogId, Row, RowId, Sealed, Types, Write};
+
+use runtime_protocol::id::MachineId;
+
+/// Names the stream that carries one question and its answer.
+pub const STREAM: &str = "ledger";
+
+const HAND_OVER_RETRY: Duration = Duration::from_secs(4);
+const TIDY_EVERY: Duration = Duration::from_secs(60);
+const LOOK_FOR_LEADER_EVERY: Duration = Duration::from_secs(5);
+
+#[derive(Debug, thiserror::Error)]
+pub enum VoterError {
+    #[error("the ledger's storage failed: {0}")]
+    Storage(#[from] io::Error),
+    #[error("the ledger has stopped: {0}")]
+    Stopped(String),
+    #[error("another machine sent something that is not a question for a voter: {0}")]
+    Unreadable(#[from] serde_json::Error),
+}
+
+/// One machine's vote, and its copy of the rows.
+pub struct Voter {
+    pub(crate) raft: Raft<Types, Store>,
+    pub(crate) store: Store,
+    pub(crate) post: Post,
+    seat: Seat,
+    contact: Arc<Mutex<Contact>>,
+    tasks: Vec<AbortHandle>,
+}
+
+struct Contact {
+    leader_heard: Option<Instant>,
+    /// Machines to reach besides the members, until this voter knows its
+    /// leader as a member: the one that let it in, or the newest list that
+    /// others have.
+    named: Members,
+}
+
+/// Machines, and the log entry that made them the members.
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct Members {
+    at: Option<LogId>,
+    machines: BTreeSet<MachineId>,
+}
+
+pub(crate) fn stopped(error: impl std::fmt::Display) -> VoterError {
+    VoterError::Stopped(error.to_string())
+}
+
+fn config(seat: Seat) -> Config {
+    Config {
+        cluster_name: "runtime_ledger".to_owned(),
+        heartbeat_interval: 500,
+        election_timeout_min: 2_000,
+        election_timeout_max: 3_000,
+        enable_elect: seat == Seat::ControlPlane,
+        enable_pre_vote: Some(true),
+        snapshot_policy: SnapshotPolicy::LogsSinceLast(100),
+        max_in_snapshot_log_to_keep: 0,
+        purge_batch_size: 1,
+        max_payload_entries: 8,
+        ..Config::default()
+    }
+}
+
+impl Voter {
+    /// Opens the copy at `path`, or starts an empty one that waits to be added
+    /// to a network. Fails while another voter has the same path open. The
+    /// caller delivers what arrives at the receiver.
+    pub async fn open(
+        me: MachineId,
+        seat: Seat,
+        path: &Path,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<Outgoing>), VoterError> {
+        let store = Store::open(path)?;
+        let (post, outgoing) = mpsc::unbounded_channel();
+        let post = Post(post);
+        let config = Arc::new(config(seat).validate().map_err(stopped)?);
+        let raft = Raft::new(
+            me.clone(),
+            config,
+            post.clone(),
+            store.clone(),
+            store.clone(),
+        )
+        .await
+        .map_err(stopped)?;
+        let has_read_its_copy = raft.is_initialized().await;
+        has_read_its_copy.map_err(stopped)?;
+
+        let contact = Arc::new(Mutex::new(Contact {
+            leader_heard: None,
+            named: Members::default(),
+        }));
+        let looking = look_for_leader(me, raft.clone(), post.clone(), contact.clone());
+        let mut tasks = vec![
+            tokio::spawn(tidy(raft.clone(), store.clone())).abort_handle(),
+            tokio::spawn(looking).abort_handle(),
+        ];
+        if seat == Seat::Arbiter {
+            tasks.push(tokio::spawn(hand_over_when_possible(raft.clone())).abort_handle());
+        }
+
+        let voter = Self {
+            raft,
+            store,
+            post,
+            seat,
+            contact,
+            tasks,
+        };
+        Ok((voter, outgoing))
+    }
+
+    /// The machine that let this one in. Without it, a copy that is still
+    /// empty waits for the leader to connect. Changes nothing later.
+    pub fn joined_through(&self, machine: MachineId) {
+        if self.is_empty() {
+            lock(&self.contact).named.machines.insert(machine);
+        }
+    }
+
+    /// The machines that vote, or are about to. They have to reach each other,
+    /// also one that was just removed, until it leaves this list. Until this
+    /// voter knows its leader as a member, it also has the machines of the
+    /// newest list that others have. Empty until this machine is added to a network or
+    /// knows who let it in.
+    pub fn members(&self) -> BTreeSet<MachineId> {
+        let mut members = self.own_members();
+        members.extend(self.named());
+        members
+    }
+
+    pub(crate) fn own_members(&self) -> BTreeSet<MachineId> {
+        membership_of(&self.raft).machines
+    }
+
+    pub(crate) fn named(&self) -> BTreeSet<MachineId> {
+        lock(&self.contact).named.machines.clone()
+    }
+
+    /// Whether this voter leads, or a leader was heard in the last seconds. One
+    /// that was removed is never told, and only loses touch.
+    pub fn is_in_touch(&self) -> bool {
+        is_in_touch(&self.raft, &self.contact)
+    }
+
+    /// Nobody has added this machine to a network yet.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.own_members().is_empty()
+    }
+
+    /// The machines whose votes count now.
+    pub fn voters(&self) -> BTreeSet<MachineId> {
+        let metrics = self.raft.metrics();
+        let metrics = metrics.borrow_watched();
+        metrics.membership_config.voter_ids().collect()
+    }
+
+    pub fn leader(&self) -> Option<MachineId> {
+        self.raft.metrics().borrow_watched().current_leader.clone()
+    }
+
+    /// The leader, unless it is the arbiter.
+    pub(crate) fn leading_node(&self) -> Option<MachineId> {
+        self.leader()
+            .filter(|leader| self.seat_of(leader) == Some(Seat::ControlPlane))
+    }
+
+    pub(crate) fn seat_of(&self, id: &MachineId) -> Option<Seat> {
+        let metrics = self.raft.metrics();
+        let metrics = metrics.borrow_watched();
+        metrics.membership_config.membership().get_node(id).copied()
+    }
+
+    /// Answers a question from another control plane node or the arbiter. The
+    /// caller has checked that it comes from one of [`Self::members`].
+    pub async fn answer(&self, question: &[u8]) -> Result<Vec<u8>, VoterError> {
+        self.answer_question(serde_json::from_slice(question)?)
+            .await
+    }
+
+    pub(crate) async fn answer_question(&self, question: Question) -> Result<Vec<u8>, VoterError> {
+        match question {
+            Question::Append(request) => {
+                let mut answers = pin!(self.raft.stream_append(stream::iter([request])));
+                let answer = answers.next().await.ok_or_else(|| stopped("no answer"))?;
+                let answer: AppendAnswer =
+                    answer.map_err(stopped)?.map_err(StreamAppendError::from);
+                if answer.is_ok() {
+                    lock(&self.contact).leader_heard = Some(Instant::now());
+                }
+
+                encode(&answer)
+            }
+            Question::Vote(request) => {
+                let candidate = request.last_log_id;
+                let answer = self.raft.vote(request).await.map_err(stopped)?;
+                self.lead_if_ahead(answer.vote_granted, candidate, answer.last_log_id)
+                    .await?;
+                encode(&answer)
+            }
+            Question::PreVote(request) => {
+                let candidate = request.last_log_id;
+                let answer = self.raft.pre_vote(request).await.map_err(stopped)?;
+                self.lead_if_ahead(answer.vote_granted, candidate, answer.last_log_id)
+                    .await?;
+                encode(&answer)
+            }
+            Question::Snapshot { vote, meta, rows } => {
+                let snapshot = openraft::Snapshot {
+                    meta,
+                    snapshot: rows,
+                };
+                let answer = self
+                    .raft
+                    .install_full_snapshot(vote, snapshot)
+                    .await
+                    .map_err(stopped)?;
+                encode(&answer)
+            }
+            Question::HandOver(request) => {
+                let answer = self
+                    .raft
+                    .handle_transfer_leader(request)
+                    .await
+                    .map_err(stopped)?;
+                encode(&answer)
+            }
+            Question::Members => encode(&membership_of(&self.raft)),
+            Question::Propose { seen, change } => encode(&self.propose(None, seen, change).await?),
+            Question::Renew { .. } => encode(&None::<crate::renewal::Renewal>),
+        }
+    }
+
+    /// Makes a change if this voter leads and nothing changed since `seen`. An
+    /// empty change only checks that.
+    pub(crate) async fn propose(
+        &self,
+        leader: Option<LeaderId>,
+        seen: LogId,
+        change: Change,
+    ) -> Result<Proposed, VoterError> {
+        if self.seat == Seat::Arbiter {
+            return Ok(Proposed::NotLeading);
+        }
+
+        if change.writes.is_empty() {
+            return Ok(self.is_newest(seen).await);
+        }
+
+        let mut option = WriteOption::expect_last_log_id(seen);
+        if let Some(leader) = leader {
+            option = option.with_leader(leader);
+        }
+
+        let mut results = self
+            .raft
+            .client_write_many([change], option)
+            .await
+            .map_err(stopped)?;
+        let result = results
+            .next()
+            .await
+            .ok_or_else(|| stopped("no result"))?
+            .map_err(|fatal: Fatal<Types>| stopped(fatal))?;
+        match result {
+            Ok(written) => Ok(Proposed::Done(written.log_id)),
+            Err(ClientWriteError::PreconditionFailed(_)) => Ok(Proposed::Outdated),
+            Err(ClientWriteError::ForwardToLeader(_) | ClientWriteError::LogEntryDiscarded(_)) => {
+                Ok(Proposed::NotLeading)
+            }
+            Err(error) => Err(stopped(error)),
+        }
+    }
+
+    async fn is_newest(&self, seen: LogId) -> Proposed {
+        if !self.still_leads().await {
+            return Proposed::NotLeading;
+        }
+
+        if self.raft.metrics().borrow_watched().last_log_index == Some(seen.index) {
+            Proposed::Done(seen)
+        } else {
+            Proposed::Outdated
+        }
+    }
+
+    /// Asks the other voters. If true, this voter still led after the call
+    /// began, and has applied everything agreed before it.
+    pub(crate) async fn still_leads(&self) -> bool {
+        self.raft
+            .ensure_linearizable(openraft::ReadPolicy::ReadIndex)
+            .await
+            .is_ok()
+    }
+
+    /// Returns once the file can be opened again, which takes up to five
+    /// seconds while another voter does not answer. Fails if the voter had
+    /// already stopped by itself.
+    pub async fn close(self) -> Result<(), VoterError> {
+        close(self, |voter| voter).await
+    }
+
+    async fn lead_if_ahead(
+        &self,
+        granted: bool,
+        candidate: Option<LogId>,
+        mine: Option<LogId>,
+    ) -> Result<(), VoterError> {
+        if self.seat == Seat::Arbiter && !granted && candidate < mine {
+            self.raft.trigger().elect(true).await.map_err(stopped)?;
+        }
+
+        Ok(())
+    }
+}
+
+impl Drop for Voter {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
+/// Closes the voter that `owner` holds, as [`Voter::close`] does.
+pub(crate) async fn close<Owner>(
+    owner: Owner,
+    voter: impl Fn(&Owner) -> &Voter,
+) -> Result<(), VoterError> {
+    let voter = voter(&owner);
+    let mut file_in_use = voter.store.applied();
+    let running = voter.raft.metrics().borrow_watched().running_state.clone();
+    let ended = voter.raft.try_shutdown().await;
+    drop(owner);
+    while file_in_use.changed().await.is_ok() {}
+
+    running.map_err(stopped)?;
+    ended.map_err(stopped)
+}
+
+pub(crate) fn encode(answer: &impl Serialize) -> Result<Vec<u8>, VoterError> {
+    Ok(serde_json::to_vec(answer)?)
+}
+
+fn lock(contact: &Mutex<Contact>) -> MutexGuard<'_, Contact> {
+    contact.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn membership_of(raft: &Raft<Types, Store>) -> Members {
+    let metrics = raft.metrics();
+    let metrics = metrics.borrow_watched();
+    let membership = &metrics.membership_config;
+    Members {
+        at: *membership.log_id(),
+        machines: membership.nodes().map(|(id, _)| id.clone()).collect(),
+    }
+}
+
+fn is_in_touch(raft: &Raft<Types, Store>, contact: &Mutex<Contact>) -> bool {
+    let leads = raft.metrics().borrow_watched().state == ServerState::Leader;
+    let heard = lock(contact).leader_heard;
+    leads || heard.is_some_and(|heard| heard.elapsed() < LOOK_FOR_LEADER_EVERY)
+}
+
+/// The leader may be a machine this one has never heard of, which the others
+/// know. Only the newest list counts, so a machine that was away cannot bring
+/// back one that the newest list no longer has.
+async fn look_for_leader(
+    me: MachineId,
+    raft: Raft<Types, Store>,
+    post: Post,
+    contact: Arc<Mutex<Contact>>,
+) {
+    loop {
+        sleep(LOOK_FOR_LEADER_EVERY).await;
+        let own = membership_of(&raft);
+        let in_touch = is_in_touch(&raft, &contact);
+        let leader = raft.metrics().borrow_watched().current_leader.clone();
+        let knows_leader = in_touch && leader.is_some_and(|leader| own.machines.contains(&leader));
+        let named = {
+            let mut contact = lock(&contact);
+            let is_outdated = contact.named.at.is_some() && contact.named.at <= own.at;
+            if knows_leader || is_outdated {
+                contact.named = Members::default();
+            }
+
+            contact.named.clone()
+        };
+        if in_touch {
+            continue;
+        }
+
+        let asked: BTreeSet<_> = own.machines.union(&named.machines).cloned().collect();
+        let mut newest = if named.at > own.at {
+            named
+        } else {
+            own.clone()
+        };
+        for other in asked.iter().filter(|other| **other != me) {
+            let answer = post.peer(other.clone()).ask(&Question::Members).await;
+            let theirs: Members = answer.unwrap_or_default();
+            if theirs.at > newest.at {
+                newest = theirs;
+            }
+        }
+
+        if newest.at > own.at {
+            lock(&contact).named = newest;
+        }
+    }
+}
+
+/// Replaced and removed values stay in the log until it is folded into the
+/// rows, and then in the write-ahead file until nobody reads it.
+async fn tidy(raft: Raft<Types, Store>, store: Store) {
+    loop {
+        sleep(TIDY_EVERY).await;
+        if store.empty_write_ahead_file().is_err() {
+            continue;
+        }
+
+        let (applied, snapshot, purged) = {
+            let metrics = raft.metrics();
+            let metrics = metrics.borrow_watched();
+            (metrics.last_applied, metrics.snapshot, metrics.purged)
+        };
+        if applied.is_none() {
+            continue;
+        }
+
+        let tidied = match snapshot {
+            Some(snapshot) if applied <= Some(snapshot) => {
+                if purged >= Some(snapshot) {
+                    continue;
+                }
+
+                raft.trigger().purge_log(snapshot.index).await
+            }
+            _ => raft.trigger().snapshot().await,
+        };
+        if tidied.is_err() {
+            return;
+        }
+    }
+}
+
+async fn hand_over_when_possible(raft: Raft<Types, Store>) {
+    let mut metrics = raft.metrics();
+    loop {
+        let successor = {
+            let now = metrics.borrow_and_update();
+            let caught_up = |id: &MachineId| {
+                let matched = now.replication.as_ref().and_then(|all| all.get(id));
+                matched.is_some_and(|matched| {
+                    matched.as_ref().map(|log| log.index) == now.last_log_index
+                })
+            };
+            now.membership_config.voter_ids().find(|id| {
+                now.state == ServerState::Leader
+                    && now.membership_config.membership().get_node(id) == Some(&Seat::ControlPlane)
+                    && caught_up(id)
+            })
+        };
+        if let Some(successor) = successor {
+            if raft.trigger().transfer_leader(successor).await.is_err() {
+                return;
+            }
+
+            sleep(HAND_OVER_RETRY).await;
+        } else if metrics.changed().await.is_err() {
+            return;
+        }
+    }
+}

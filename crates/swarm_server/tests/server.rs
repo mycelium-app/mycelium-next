@@ -1,0 +1,803 @@
+#![allow(clippy::unwrap_used)]
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use runtime_client::app::{
+    Caller, Runtime, ToolError,
+    testing::{PretendRuntime, group, pretend},
+};
+use runtime_protocol::{
+    app::{self, ChannelId, Event as AppEvent},
+    command::{ChatSummary, Command, CommandError, ErrorReason, FollowFrom, FromServer, Reply},
+    id::{AppId, ChatId, GroupId, MachineId, Mark, Position, PromptId, Tag, Term, Timestamp},
+    log::{
+        AcpMessage, AcpSide, Entry, Event, PromptAccepted, PromptQueued, Status, TurnEnded,
+        TurnOutcome,
+    },
+    raw::RawJson,
+    settings::{PlaceChoice, Role},
+};
+use serde_json::{Value, json};
+use swarm_protocol::{
+    TAG,
+    action::{Action, Actor, Start},
+    agent::Duty,
+    book::Book,
+    history::Outcome,
+    id::{AgentId, WakeUpId},
+    window::{self, FromWindow, Reach},
+};
+use swarm_server::{
+    keeper::{Keeper, now},
+    rounds::{claim, due},
+    server,
+};
+use tokio::{sync::mpsc, task::yield_now, time::timeout};
+
+const LONG: Duration = Duration::from_secs(60);
+
+struct Prompt {
+    machine: MachineId,
+    chat: ChatId,
+    prompt: PromptId,
+    text: String,
+}
+
+#[derive(Default)]
+struct Chats {
+    summaries: BTreeMap<ChatId, ChatSummary>,
+    logs: BTreeMap<ChatId, Vec<Entry>>,
+    deleted: BTreeSet<ChatId>,
+}
+
+impl Chats {
+    fn status(&self, chat: ChatId) -> Status {
+        self.summaries[&chat].status
+    }
+}
+
+/// Atlas, a control plane that knows every chat, and orion, a worker that knows
+/// only its own. They share the group Work. A chat runs on the one that started it.
+struct Network {
+    runtime: PretendRuntime,
+    atlas: MachineId,
+    orion: MachineId,
+    work: GroupId,
+    chats: Arc<Mutex<Chats>>,
+    prompts: mpsc::UnboundedReceiver<Prompt>,
+}
+
+fn swarm() -> AppId {
+    AppId::new(TAG)
+}
+
+impl Network {
+    fn new() -> Self {
+        let runtime = pretend();
+        let atlas = runtime.add_machine("atlas", Role::ControlPlane);
+        let orion = runtime.add_machine("orion", Role::Worker);
+        let work = GroupId::generate();
+        runtime.set_group(Some(work), group("Work", [&atlas, &orion]));
+        let chats = Arc::<Mutex<Chats>>::default();
+        let (sent, prompts) = mpsc::unbounded_channel();
+        let network = Self {
+            runtime: runtime.clone(),
+            atlas,
+            orion,
+            work,
+            chats: chats.clone(),
+            prompts,
+        };
+        let control_plane = network.atlas.clone();
+        network
+            .runtime
+            .clone()
+            .answer_with(move |machine, command| {
+                answer(&runtime, &control_plane, &chats, &sent, machine, command)
+            });
+        network
+    }
+
+    /// Without servers: what each machine knows of the records.
+    fn keepers(&self) -> [Keeper; 2] {
+        [&self.atlas, &self.orion].map(|machine| {
+            let (runtime, _) = self.runtime.start_server(&swarm(), machine);
+            Keeper::new(runtime)
+        })
+    }
+
+    fn start_servers(&self) {
+        for machine in [&self.atlas, &self.orion] {
+            let (runtime, events) = self.runtime.start_server(&swarm(), machine);
+            tokio::spawn(server::run(runtime, events));
+        }
+    }
+
+    async fn window(&self, machine: &MachineId) -> Window {
+        let (runtime, messages) = self.runtime.open_window(machine);
+        let open = app::Command::OpenChannel {
+            app: swarm(),
+            machine: None,
+        };
+        let opened = runtime.request(Command::App(open)).await.unwrap();
+        let Reply::App(app::Reply::ChannelOpened { channel }) = opened else {
+            panic!("no channel");
+        };
+        let mut window = Window {
+            runtime,
+            messages,
+            channel,
+            book: Book::default(),
+            reach: None,
+            has_everything: false,
+            requests: 0,
+        };
+        window.say(&FromWindow::Open).await;
+        window
+            .until(|window| window.has_everything && window.reach == Some(Reach::Store))
+            .await;
+        window
+    }
+
+    async fn prompt(&mut self) -> Prompt {
+        let prompt = timeout(LONG, self.prompts.recv()).await;
+        prompt.expect("a round in time").unwrap()
+    }
+
+    /// The agent answers, and its turn ends.
+    fn finish(&self, round: &Prompt, answer: &str, tokens: Option<u64>) {
+        let content = RawJson::parse("[]".into()).unwrap();
+        let prompt = round.prompt;
+        let said = json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "s",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "messageId": prompt.to_string(),
+                    "content": { "type": "text", "text": answer },
+                },
+            },
+        });
+        let events: [Event; 4] = [
+            PromptQueued { prompt, content }.into(),
+            PromptAccepted {
+                prompt,
+                message_id: "m".into(),
+            }
+            .into(),
+            AcpMessage {
+                from: AcpSide::Agent,
+                message: RawJson::of(&said).unwrap(),
+            }
+            .into(),
+            TurnEnded {
+                outcome: TurnOutcome::Finished,
+                tokens,
+            }
+            .into(),
+        ];
+        let (entries, summary) = {
+            let mut chats = self.chats.lock().unwrap();
+            let log = chats.logs.entry(round.chat).or_default();
+            let known = log.len();
+            for event in events {
+                log.push(Entry {
+                    position: Position(log.len() as u64 + 1),
+                    term: Term::FIRST,
+                    at: now(),
+                    kind: event.kind().to_owned(),
+                    data: event.data().unwrap(),
+                });
+            }
+
+            let entries = log[known..].to_vec();
+            let summary = chats.summaries.get_mut(&round.chat).unwrap();
+            summary.status = Status::Idle;
+            (entries, summary.clone())
+        };
+        let chat = round.chat;
+        let entries = FromServer::Entries { chat, entries };
+        self.runtime.send(&swarm(), &round.machine, entries);
+        report(&self.runtime, &self.atlas, &summary);
+    }
+
+    /// A person deletes a chat.
+    fn delete(&self, round: &Prompt) {
+        let mut chats = self.chats.lock().unwrap();
+        chats.summaries.remove(&round.chat);
+        chats.logs.remove(&round.chat);
+        chats.deleted.insert(round.chat);
+        drop(chats);
+        let gone = FromServer::ChatGone { chat: round.chat };
+        self.runtime.send(&swarm(), &round.machine, gone);
+    }
+
+    /// Everything in the chat's log was written by an owner that was cut off.
+    fn rewind(&self, round: &Prompt) {
+        self.chats.lock().unwrap().logs.remove(&round.chat);
+        let chat = round.chat;
+        let rewound = FromServer::Rewound { chat, to: None };
+        self.runtime.send(&swarm(), &round.machine, rewound);
+    }
+
+    async fn call(
+        &self,
+        round: &Prompt,
+        tool: &str,
+        arguments: Value,
+    ) -> Result<String, ToolError> {
+        let caller = Caller {
+            chat: round.chat,
+            group: Some(self.work),
+            agent: "An agent".into(),
+            approved: false,
+        };
+        let app = swarm();
+        let called = self
+            .runtime
+            .call_tool(&app, &self.atlas, caller, tool, arguments);
+        called.await.map(|output| output.text)
+    }
+}
+
+fn knows(control_plane: &MachineId, machine: &MachineId, chat: &ChatSummary) -> bool {
+    machine == control_plane || chat.machine.as_ref() == Some(machine)
+}
+
+/// Tells each machine that knows the chat.
+fn report(runtime: &PretendRuntime, control_plane: &MachineId, chat: &ChatSummary) {
+    let machines = BTreeSet::from([Some(control_plane.clone()), chat.machine.clone()]);
+    for machine in machines.iter().flatten() {
+        runtime.send(&swarm(), machine, FromServer::ChatChanged(chat.clone()));
+    }
+}
+
+fn refusal(reason: ErrorReason, message: String) -> CommandError {
+    CommandError { reason, message }
+}
+
+/// What Runtime does with chats, as far as Swarm sees it.
+fn answer(
+    runtime: &PretendRuntime,
+    control_plane: &MachineId,
+    chats: &Mutex<Chats>,
+    prompts: &mpsc::UnboundedSender<Prompt>,
+    machine: &MachineId,
+    command: &Command,
+) -> Result<Reply, CommandError> {
+    let mut chats = chats.lock().unwrap();
+    let changed = match command {
+        Command::ListMachines => return Ok(Reply::Machines(Vec::new())),
+        Command::FollowChats { .. } => {
+            let known = chats.summaries.values();
+            let known = known.filter(|chat| knows(control_plane, machine, chat));
+            return Ok(Reply::Chats(known.cloned().collect()));
+        }
+        Command::Follow { chat, from } => {
+            let mut entries = chats.logs.get(chat).cloned().unwrap_or_default();
+            let newest: Option<Mark> = entries.last().map(Entry::mark);
+            let status = chats.status(*chat);
+            drop(chats);
+            let after = match from {
+                FollowFrom::After(mark) => entries.iter().position(|entry| entry.mark() == *mark),
+                _ => None,
+            };
+            let chat = *chat;
+            if matches!(from, FollowFrom::After(_)) && after.is_none() {
+                let rewound = FromServer::Rewound { chat, to: None };
+                runtime.send(&swarm(), machine, rewound);
+            }
+
+            let entries = entries.split_off(after.map_or(0, |after| after + 1));
+            if !entries.is_empty() {
+                let entries = FromServer::Entries { chat, entries };
+                runtime.send(&swarm(), machine, entries);
+            }
+
+            return Ok(Reply::Following { newest, status });
+        }
+        Command::StartChat(start) => {
+            let is_elsewhere = chats
+                .summaries
+                .get(&start.chat)
+                .is_some_and(|known| known.machine.as_ref() != Some(machine));
+            if is_elsewhere || chats.deleted.contains(&start.chat) {
+                let message = "Start the chat with a new ID".to_owned();
+                return Err(refusal(ErrorReason::Conflict, message));
+            }
+
+            let summary = ChatSummary {
+                chat: start.chat,
+                title: None,
+                group: start.group,
+                machine: Some(machine.clone()),
+                place: PlaceChoice::default(),
+                folder: start.folder.clone(),
+                path: None,
+                agent: None,
+                tags: BTreeSet::from([Tag::new(TAG)]),
+                status: Status::Idle,
+                last_active: Timestamp(0),
+                archived: false,
+            };
+            chats.summaries.insert(start.chat, summary.clone());
+            summary
+        }
+        Command::SendPrompt {
+            chat,
+            prompt,
+            content,
+        } => {
+            let content: Value = content.read().unwrap();
+            let sent = Prompt {
+                machine: machine.clone(),
+                chat: *chat,
+                prompt: *prompt,
+                text: content[0]["text"].as_str().unwrap().to_owned(),
+            };
+            prompts.send(sent).unwrap();
+            let summary = chats.summaries.get_mut(chat).unwrap();
+            summary.status = Status::Working;
+            summary.clone()
+        }
+        other => {
+            let message = format!("No test expects {other:?}");
+            return Err(refusal(ErrorReason::Internal, message));
+        }
+    };
+    drop(chats);
+    report(runtime, control_plane, &changed);
+    Ok(Reply::Done)
+}
+
+struct Window {
+    runtime: Runtime,
+    messages: mpsc::UnboundedReceiver<FromServer>,
+    channel: ChannelId,
+    book: Book,
+    reach: Option<Reach>,
+    has_everything: bool,
+    requests: u64,
+}
+
+impl Window {
+    async fn say(&self, message: &FromWindow) {
+        let send = app::Command::Send {
+            channel: self.channel,
+            message: RawJson::of(message).unwrap(),
+        };
+        self.runtime.request(Command::App(send)).await.unwrap();
+    }
+
+    /// `None` once the server has closed the channel.
+    async fn hear(&mut self) -> Option<window::FromServer> {
+        loop {
+            let message = timeout(LONG, self.messages.recv()).await;
+            match message.expect("a message in time").unwrap() {
+                FromServer::App(AppEvent::Message { message, .. }) => {
+                    let message: window::FromServer = message.read().unwrap();
+                    self.keep(&message);
+                    return Some(message);
+                }
+                FromServer::App(AppEvent::ChannelClosed { .. }) => return None,
+                _ => {}
+            }
+        }
+    }
+
+    fn keep(&mut self, message: &window::FromServer) {
+        match message {
+            window::FromServer::Records {
+                changed,
+                gone,
+                more,
+            } => {
+                changed.iter().for_each(|record| self.book.put(record));
+                gone.iter().for_each(|address| self.book.remove(address));
+                self.has_everything = !more;
+            }
+            window::FromServer::Reach(reach) => self.reach = Some(*reach),
+            _ => {}
+        }
+    }
+
+    async fn until(&mut self, is_so: impl Fn(&Self) -> bool) {
+        while !is_so(self) {
+            self.hear().await.expect("the channel is open");
+        }
+    }
+
+    async fn act(&mut self, action: Action) -> Result<(), String> {
+        self.requests += 1;
+        let asked = self.requests;
+        self.say(&FromWindow::Act {
+            request: asked,
+            action,
+        })
+        .await;
+        loop {
+            match self.hear().await.expect("the channel is open") {
+                window::FromServer::Done { request } if request == asked => return Ok(()),
+                window::FromServer::Refused { request, message } if request == asked => {
+                    return Err(message);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    async fn start(&mut self, name: &str, group: Option<GroupId>, duty: Duty) -> AgentId {
+        let agent = AgentId::generate();
+        let start = Start {
+            agent,
+            chat: ChatId::generate(),
+            name: name.into(),
+            group,
+            duty,
+            instructions: String::new(),
+        };
+        self.act(Action::Start(Box::new(start))).await.unwrap();
+        agent
+    }
+}
+
+fn duty() -> Duty {
+    Duty {
+        text: "Keep every machine below 80% full.".into(),
+        timer: None,
+        pushed: None,
+        works_on: Vec::new(),
+        may_start: 1,
+        route: None,
+        tokens_a_day: 5_000_000,
+    }
+}
+
+/// Lets every task go on until none has anything left to do.
+async fn settle() {
+    for _ in 0..1000 {
+        yield_now().await;
+    }
+}
+
+#[tokio::test]
+async fn of_two_machines_that_claim_the_same_round_the_store_lets_one() {
+    let network = Network::new();
+    let machines = [&network.atlas, &network.orion];
+    let keepers = network.keepers();
+    let (agent, start) = start(network.work);
+    let started = keepers[0].act(Actor::Person, &start).await.unwrap();
+    let started = started.changed.iter();
+    started.for_each(|record| keepers[1].has_changed(record));
+
+    let mut claimed = Vec::new();
+    for (keeper, machine) in keepers.iter().zip(machines) {
+        assert!(keeper.book().agent(agent).unwrap().claim.is_none());
+        let prompt = PromptId::generate();
+        let written = keeper.write(|book| {
+            let wakes = due(book, agent, true, now());
+            if wakes.is_empty() {
+                return Ok(Vec::new());
+            }
+
+            Ok(claim(book, agent, wakes, prompt, machine, now()))
+        });
+        claimed.push(!written.await.unwrap().is_empty());
+    }
+
+    assert_eq!(claimed, [true, false]);
+    for keeper in &keepers {
+        let agent = keeper.book().agent(agent).cloned().unwrap();
+        assert_eq!(agent.claim.unwrap().machine, network.atlas);
+    }
+}
+
+fn start(group: GroupId) -> (AgentId, Action) {
+    let agent = AgentId::generate();
+    let start = Start {
+        agent,
+        chat: ChatId::generate(),
+        name: "Disk keeper".into(),
+        group: Some(group),
+        duty: duty(),
+        instructions: String::new(),
+    };
+    (agent, Action::Start(Box::new(start)))
+}
+
+#[tokio::test]
+async fn an_agent_does_not_start_more_than_it_may_through_two_machines() {
+    let network = Network::new();
+    let keepers = network.keepers();
+    let (lead, first) = start(network.work);
+    let started = keepers[0].act(Actor::Person, &first).await.unwrap();
+    let started = started.changed.iter();
+    started.for_each(|record| keepers[1].has_changed(record));
+
+    let by = Actor::Agent(lead);
+    let child = || {
+        let (_, mut child) = start(network.work);
+        if let Action::Start(child) = &mut child {
+            child.duty.may_start = 0;
+        }
+
+        child
+    };
+    assert!(keepers[0].act(by, &child()).await.is_ok());
+    let refused = keepers[1].act(by, &child()).await.unwrap_err();
+    assert!(refused.to_string().contains("at one time"), "{refused}");
+}
+
+#[tokio::test]
+async fn more_agents_than_fit_in_one_write_are_paused() {
+    let network = Network::new();
+    let [keeper, _] = network.keepers();
+    for _ in 0..70 {
+        let (_, start) = start(network.work);
+        keeper.act(Actor::Person, &start).await.unwrap();
+    }
+
+    let paused = keeper.act(Actor::Person, &Action::PauseEveryAgent).await;
+    assert_eq!(paused.unwrap().changed.len(), 140);
+    let book = keeper.book();
+    assert!(book.agents.values().all(|kept| kept.value.paused));
+}
+
+#[tokio::test]
+async fn a_round_starts_where_the_chat_is_and_not_on_a_machine_that_cannot_see_it() {
+    let mut network = Network::new();
+    let (runtime, events) = network.runtime.start_server(&swarm(), &network.atlas);
+    tokio::spawn(server::run(runtime, events));
+    let mut window = network.window(&network.atlas).await;
+    let agent = window
+        .start("Disk keeper", Some(network.work), duty())
+        .await;
+    let first = network.prompt().await;
+    network.finish(&first, "Freed 4 GB on atlas.", None);
+    window
+        .until(|window| window.book.rounds.contains_key(&agent))
+        .await;
+
+    let (runtime, events) = network.runtime.start_server(&swarm(), &network.orion);
+    tokio::spawn(server::run(runtime, events));
+    let mut far = network.window(&network.orion).await;
+    for _ in 0..3 {
+        far.act(run_now(agent)).await.unwrap();
+        let round = network.prompt().await;
+        assert_eq!((&round.machine, round.chat), (&network.atlas, first.chat));
+        network.finish(&round, "Freed 1 GB on atlas.", None);
+        far.until(|window| {
+            let rounds = window.book.rounds.get(&agent);
+            rounds.is_some_and(|rounds| rounds.contains_key(&round.prompt))
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn an_agent_goes_on_in_a_new_chat_when_its_chat_was_deleted() {
+    let mut network = Network::new();
+    network.start_servers();
+    let mut window = network.window(&network.atlas).await;
+    let agent = window
+        .start("Disk keeper", Some(network.work), duty())
+        .await;
+    let first = network.prompt().await;
+    settle().await;
+
+    network.delete(&first);
+    window
+        .until(|window| {
+            let agent = window.book.agent(agent).unwrap();
+            agent.chat != first.chat
+        })
+        .await;
+    let stopped = &window.book.rounds[&agent][&first.prompt].value;
+    assert_eq!(stopped.outcome, Outcome::Stopped);
+
+    window.act(run_now(agent)).await.unwrap();
+    let second = network.prompt().await;
+    assert_ne!(second.chat, first.chat);
+}
+
+#[tokio::test]
+async fn a_round_that_an_owner_lost_is_followed_by_the_ones_that_replace_it() {
+    let mut network = Network::new();
+    network.start_servers();
+    let mut window = network.window(&network.atlas).await;
+    let agent = window
+        .start("Disk keeper", Some(network.work), duty())
+        .await;
+    let first = network.prompt().await;
+    network.finish(&first, "Freed 4 GB on atlas.", None);
+    window
+        .until(|window| window.book.rounds.contains_key(&agent))
+        .await;
+
+    network.rewind(&first);
+    let asked = Prompt {
+        prompt: PromptId::generate(),
+        ..first
+    };
+    network.finish(&asked, "atlas is at 61%.", None);
+    window
+        .until(|window| window.book.rounds[&agent].contains_key(&asked.prompt))
+        .await;
+}
+
+fn run_now(agent: AgentId) -> Action {
+    let id = WakeUpId::generate();
+    Action::RunNow { agent, id }
+}
+
+#[tokio::test]
+async fn a_window_has_what_is_gone_before_it_hears_that_it_is_done() {
+    let mut network = Network::new();
+    network.start_servers();
+    let mut window = network.window(&network.atlas).await;
+    let agent = window
+        .start("Disk keeper", Some(network.work), duty())
+        .await;
+    network.prompt().await;
+    window.act(Action::Delete { agent }).await.unwrap();
+    assert!(window.book.agent(agent).is_none());
+}
+
+#[tokio::test]
+async fn a_round_runs_once_and_every_window_sees_what_came_of_it() {
+    let mut network = Network::new();
+    network.start_servers();
+    let mut near = network.window(&network.atlas).await;
+    let mut far = network.window(&network.orion).await;
+
+    let agent = near.start("Disk keeper", Some(network.work), duty()).await;
+    let round = network.prompt().await;
+    settle().await;
+    assert!(network.prompts.try_recv().is_err(), "it started twice");
+    assert!(round.text.contains("Keep every machine below 80% full."));
+
+    network.finish(&round, "Freed 4 GB on atlas.", Some(1200));
+    for window in [&mut near, &mut far] {
+        window
+            .until(|window| window.book.rounds.contains_key(&agent))
+            .await;
+        let kept = &window.book.rounds[&agent][&round.prompt].value;
+        assert_eq!(kept.outcome, Outcome::Done);
+        assert_eq!(kept.summary, "Freed 4 GB on atlas.");
+        assert_eq!(kept.tokens, Some(1200));
+        assert!(window.book.agent(agent).unwrap().claim.is_none());
+    }
+}
+
+#[tokio::test]
+async fn what_one_agent_says_starts_a_round_of_the_other() {
+    let mut network = Network::new();
+    network.start_servers();
+    let mut window = network.window(&network.atlas).await;
+    let work = Some(network.work);
+    window.start("Release captain", work, duty()).await;
+    let captain = network.prompt().await;
+    let reviewer = window.start("Reviewer", work, duty()).await;
+    let first = network.prompt().await;
+    network.finish(&first, "Nothing to review.", None);
+    window
+        .until(|window| window.book.rounds.contains_key(&reviewer))
+        .await;
+
+    let said = json!({
+        "title": "Release harbour before billing?",
+        "with": [reviewer],
+        "text": "Is harbour ready?",
+    });
+    network.call(&captain, "say", said).await.unwrap();
+
+    let second = network.prompt().await;
+    assert_eq!(second.chat, first.chat);
+    assert!(second.text.contains("Is harbour ready?"));
+    assert!(second.text.contains("Release captain"));
+}
+
+#[tokio::test]
+async fn a_chat_without_a_duty_can_read_and_cannot_act() {
+    let mut network = Network::new();
+    network.start_servers();
+    let mut window = network.window(&network.atlas).await;
+    let work = Some(network.work);
+    let agent = window.start("Disk keeper", work, duty()).await;
+    let round = network.prompt().await;
+    let elsewhere = Prompt {
+        chat: ChatId::generate(),
+        ..round
+    };
+
+    let listed = network.call(&elsewhere, "list_agents", json!({})).await;
+    assert!(listed.unwrap().contains("Disk keeper"));
+
+    let stopped = network.call(&elsewhere, "stop_any_agent", json!({ "agent": agent }));
+    assert!(matches!(stopped.await, Err(ToolError::Failed(_))));
+}
+
+#[tokio::test]
+async fn a_window_sees_only_the_groups_of_its_machine() {
+    let mut network = Network::new();
+    let home = GroupId::generate();
+    let only_atlas = group("Home", [&network.atlas]);
+    network.runtime.set_group(Some(home), only_atlas);
+    network.start_servers();
+    let mut near = network.window(&network.atlas).await;
+    let hidden = near.start("Gardener", Some(home), duty()).await;
+    let round = network.prompt().await;
+    assert_eq!(round.machine, network.atlas);
+
+    let mut far = network.window(&network.orion).await;
+    assert!(far.book.agent(hidden).is_none());
+    let refused = far.act(Action::Pause { agent: hidden }).await;
+    assert!(refused.is_err());
+
+    let seen = far.start("Disk keeper", Some(network.work), duty()).await;
+    assert!(far.book.agent(seen).is_some());
+    assert!(far.book.agent(hidden).is_none());
+}
+
+#[tokio::test]
+async fn a_window_that_may_see_another_group_now_is_opened_again() {
+    let network = Network::new();
+    network.start_servers();
+    let mut window = network.window(&network.orion).await;
+    let work = Some(network.work);
+    window.start("Disk keeper", work, duty()).await;
+
+    let without_orion = group("Work", [&network.atlas]);
+    network.runtime.set_group(work, without_orion);
+
+    while window.hear().await.is_some() {}
+}
+
+#[tokio::test]
+async fn an_agent_is_back_when_its_group_comes_back_to_a_machine() {
+    let network = Network::new();
+    network.start_servers();
+    let work = Some(network.work);
+    let mut window = network.window(&network.orion).await;
+    let agent = window.start("Disk keeper", work, duty()).await;
+
+    network
+        .runtime
+        .set_group(work, group("Work", [&network.atlas]));
+    settle().await;
+    let without = network.window(&network.orion).await;
+    assert!(without.book.agent(agent).is_none());
+
+    let both = group("Work", [&network.atlas, &network.orion]);
+    network.runtime.set_group(work, both);
+    settle().await;
+    let again = network.window(&network.orion).await;
+    assert!(again.book.agent(agent).is_some());
+}
+
+#[tokio::test]
+async fn a_machine_that_is_cut_off_says_so_and_goes_on_afterwards() {
+    let mut network = Network::new();
+    network.start_servers();
+    let mut window = network.window(&network.orion).await;
+
+    network.runtime.cut_off(&network.orion);
+    window
+        .until(|window| window.reach == Some(Reach::OutOfReach))
+        .await;
+    network.runtime.reconnect(&network.orion);
+    window
+        .until(|window| window.reach == Some(Reach::Store))
+        .await;
+
+    window
+        .start("Disk keeper", Some(network.work), duty())
+        .await;
+    network.prompt().await;
+}

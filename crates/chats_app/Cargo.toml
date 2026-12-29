@@ -1,0 +1,27 @@
+[package]
+name = "chats_app"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = "1.0.104"
+env_logger = "0.11.11"
+gpui-kit = { version = "=1.1.0", default-features = false, features = ["gpui-pre", "component", "assets", "syntect"] }
+jiff = "1.1.1"
+runtime_client = { path = "../runtime_client" }
+runtime_protocol = { workspace = true, features = ["client"] }
+tokio.workspace = true
+ui_appearance = { path = "../ui_appearance" }
+ui_chat = { path = "../ui_chat" }
+
+[dev-dependencies]
+agent-client-protocol.workspace = true
+image = { version = "0.25.10", default-features = false, features = ["bmp", "jpeg", "png", "tiff"] }
+gpui-kit = { version = "=1.1.0", default-features = false, features = ["test-support"] }
+rustix = { version = "1.1.7", features = ["fs"] }
+tempfile.workspace = true
+serde_json.workspace = true

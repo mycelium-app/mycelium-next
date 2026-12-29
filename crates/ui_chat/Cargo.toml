@@ -1,0 +1,28 @@
+[package]
+name = "ui_chat"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+agent-client-protocol.workspace = true
+anyhow.workspace = true
+base64 = "0.23.1"
+gpui-kit = { version = "=1.1.0", default-features = false, features = ["gpui-pre", "component", "assets", "syntect"] }
+image = { version = "0.25.10", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
+jiff = "1.1.1"
+log = "0.4"
+runtime_client = { path = "../runtime_client" }
+runtime_protocol = { workspace = true, features = ["client"] }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+ui_appearance = { path = "../ui_appearance" }
+
+[dev-dependencies]
+gpui-kit = { version = "=1.1.0", default-features = false, features = ["test-support"] }
+image = { version = "0.25.10", default-features = false, features = ["bmp", "tiff"] }
+tempfile.workspace = true

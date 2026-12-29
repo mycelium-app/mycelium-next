@@ -1,0 +1,1314 @@
+//! What Runtime says about the network. Every change shows at once, and Runtime
+//! confirms it or it is taken back.
+
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    rc::Rc,
+};
+
+use gpui_kit::{App, Context, Entity, EventEmitter};
+use runtime_client::{Answer, Connection, Lost, Remedy, Update};
+use runtime_protocol::{
+    account::{
+        AccountModels, AccountStatus, ChoiceStatus, Login, LoginState, RouteStatus, SignInEvent,
+    },
+    client::RequestError,
+    command::{
+        Command, ErrorReason, FromServer, HarnessSummary, MachineSummary, Picture, RelayStatus,
+        Reply, SecretChange,
+    },
+    harness::{HarnessSettingList, HarnessSettings},
+    id::{
+        AccountId, CommandSetId, GroupId, HarnessId, MachineId, McpServerId, ModelId, PolicyId,
+        RouteId,
+    },
+    mcp::{Instructions, McpSecrets, Secret, ServerStatus},
+    raw::RawJson,
+    settings::{
+        Account, AccountKind, CommandRule, CommandSet, Group, Handover, Machine, McpServer,
+        McpServerKind, Policy, Relays, Role, Route, RouteChoice, Rule, Runner, SettingId,
+    },
+};
+use serde::{Serialize, de::DeserializeOwned};
+use tokio::sync::{mpsc, oneshot};
+use ui_appearance::short_model_name;
+
+use crate::tool_rules::set_server_rule;
+
+pub type Changes = Vec<(SettingId, Option<RawJson>)>;
+
+/// Works a change out from the settings as they are. `None` if it no longer
+/// makes sense with them.
+pub type Edit = Rc<dyn Fn(&Network) -> Option<Changes>>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Link {
+    Connecting,
+    Connected,
+    Lost(Lost),
+}
+
+/// A machine used the invitation of this app.
+#[derive(Clone, Debug)]
+pub struct Joining {
+    pub machine: MachineId,
+    pub name: Option<String>,
+    pub pictures: Vec<Picture>,
+}
+
+/// Runtime refused something, and it no longer shows.
+#[derive(Clone)]
+pub struct Refused {
+    pub title: String,
+    pub message: String,
+    pub again: Option<Again>,
+}
+
+/// What a refused action would have done.
+#[derive(Clone)]
+pub enum Again {
+    Save(Edit),
+    SignOut(Login),
+    ReplaceKey(AccountId, Secret),
+    AddMcpServer(NewMcpServer),
+    SetMcpSecrets(McpServerId, McpSecrets),
+    ReplaceMcpAddress(McpServerId, Secret),
+    /// Something that a page asked for by itself.
+    Ask(Rc<dyn Fn(&mut App)>),
+}
+
+#[derive(Clone, Debug)]
+pub struct NewMcpServer {
+    pub id: McpServerId,
+    pub server: McpServer,
+    pub secrets: McpSecrets,
+    /// For every tool of the server. A group that is not here is denied them.
+    pub rules: BTreeMap<Option<GroupId>, Rule>,
+}
+
+/// What an account offers, as far as Runtime could say.
+#[derive(Clone, Debug)]
+pub enum Models {
+    Reading,
+    Read(AccountModels),
+    /// The text is for a person to read.
+    Failed(String),
+}
+
+/// What a harness lets people set, as far as Runtime could say.
+#[derive(Clone, Debug)]
+pub enum Offered {
+    Reading,
+    Read(Box<HarnessSettingList>),
+    /// The text is for a person to read.
+    Failed(String),
+}
+
+struct Saving {
+    edit: Edit,
+    changes: Changes,
+    again: Again,
+    /// Hears whether Runtime saved it.
+    done: Option<oneshot::Sender<bool>>,
+}
+
+pub struct Network {
+    connection: Connection,
+    link: Link,
+    other_server: Option<Lost>,
+    machines: Option<Vec<MachineSummary>>,
+    settings: Option<BTreeMap<SettingId, RawJson>>,
+    /// Runtime saves the first one now.
+    saving: VecDeque<Saving>,
+    accounts: Vec<AccountStatus>,
+    open_sign_in: Option<Login>,
+    routes: Vec<RouteStatus>,
+    relays: Vec<RelayStatus>,
+    harnesses: Vec<HarnessSummary>,
+    models: HashMap<AccountId, Models>,
+    offered: HashMap<HarnessId, Offered>,
+    mcp_servers: Vec<ServerStatus>,
+    /// The servers whose new address Runtime took, until a page has used them.
+    new_addresses: HashSet<McpServerId>,
+    /// Something changed while it was being read.
+    is_outdated: bool,
+    /// How many answers about the network are due.
+    reading: usize,
+}
+
+impl EventEmitter<Refused> for Network {}
+impl EventEmitter<SignInEvent> for Network {}
+impl EventEmitter<Joining> for Network {}
+
+impl Network {
+    pub fn new(
+        connection: Connection,
+        mut updates: mpsc::UnboundedReceiver<Update>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        cx.spawn(async move |this, cx| {
+            while let Some(update) = updates.recv().await {
+                let handled = this.update(cx, |this, cx| this.handle(update, cx));
+                if handled.is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+
+        Self {
+            connection,
+            link: Link::Connecting,
+            other_server: None,
+            machines: None,
+            settings: None,
+            saving: VecDeque::new(),
+            accounts: Vec::new(),
+            open_sign_in: None,
+            routes: Vec::new(),
+            relays: Vec::new(),
+            harnesses: Vec::new(),
+            models: HashMap::new(),
+            offered: HashMap::new(),
+            mcp_servers: Vec::new(),
+            new_addresses: HashSet::new(),
+            is_outdated: false,
+            reading: 0,
+        }
+    }
+
+    pub fn link(&self) -> &Link {
+        &self.link
+    }
+
+    /// Set while Runtime can be used, but is not the one of this app.
+    pub fn other_server(&self) -> Option<&Lost> {
+        self.other_server.as_ref()
+    }
+
+    /// Empty if this machine is in no network. `None` until Runtime has said.
+    pub fn machines(&self) -> Option<&[MachineSummary]> {
+        self.machines.as_deref()
+    }
+
+    pub fn this_machine(&self) -> Option<&MachineSummary> {
+        let mut machines = self.machines.iter().flatten();
+        machines.find(|machine| machine.is_this_machine)
+    }
+
+    /// The name of a machine that is still in the network.
+    pub fn machine_name(&self, machine: &MachineId) -> Option<&str> {
+        let mut machines = self.machines.iter().flatten();
+        let machine = machines.find(|known| known.machine == *machine)?;
+        Some(&machine.name)
+    }
+
+    pub fn machine(&self, machine: &MachineId) -> Option<Machine> {
+        self.setting(&SettingId::Machine(machine.clone()))
+    }
+
+    /// What to do before the machines that vote can agree on anything again.
+    /// `None` while enough of them are online.
+    pub fn voting_stopped(&self) -> Option<String> {
+        let machines = self.machines.iter().flatten();
+        let (online, offline): (Vec<_>, Vec<_>) = machines
+            .filter(|machine| {
+                let role = self.machine(&machine.machine).map(|machine| machine.role);
+                matches!(role, Some(Role::ControlPlane | Role::Arbiter))
+            })
+            .partition(|machine| machine.is_online);
+        let majority = usize::midpoint(online.len(), offline.len()) + 1;
+        let majority = majority.min(online.len() + offline.len());
+        let missing = majority
+            .checked_sub(online.len())
+            .filter(|missing| *missing > 0)?;
+        let names: Vec<_> = offline
+            .iter()
+            .map(|machine| machine.name.as_str())
+            .collect();
+        Some(match missing {
+            1 => names.join(" or "),
+            _ if missing == names.len() => names.join(" and "),
+            _ => format!("{missing} of {}", names.join(", ")),
+        })
+    }
+
+    /// The network's own relays, and whether public ones are used after them.
+    pub fn relays(&self) -> Relays {
+        let relays = self.setting(&relays_id());
+        relays.unwrap_or(Relays {
+            addresses: Vec::new(),
+            use_public: true,
+        })
+    }
+
+    /// `None` until Runtime has said.
+    pub fn reaches_relay(&self, address: &str) -> Option<bool> {
+        let mut relays = self.relays.iter();
+        let relay = relays.find(|relay| relay.address == address)?;
+        Some(relay.is_online)
+    }
+
+    /// Whether the settings of the network were read at least once.
+    pub fn is_read(&self) -> bool {
+        self.settings.is_some()
+    }
+
+    /// The machines that may change settings, if this one may not.
+    pub fn use_instead(&self) -> Option<Vec<String>> {
+        let own = SettingId::Machine(self.this_machine()?.machine.clone());
+        if self.setting::<Machine>(&own)?.can_change_settings {
+            return None;
+        }
+
+        let machines = self.pick(|id| matches!(id, SettingId::Machine(_)).then_some(()));
+        let may = machines
+            .into_iter()
+            .filter(|((), machine): &((), Machine)| machine.can_change_settings);
+        Some(may.map(|((), machine)| machine.name).collect())
+    }
+
+    /// By name.
+    pub fn accounts(&self) -> Vec<(AccountId, Account)> {
+        let mut accounts = self.pick(|id| match id {
+            SettingId::Account(id) => Some(*id),
+            _ => None,
+        });
+        accounts.sort_by_key(|(_, account): &(_, Account)| account.name.to_lowercase());
+        accounts
+    }
+
+    /// The accounts whose models a route can use. OpenCode's free models need no account
+    /// before they are chosen, so they are always among them.
+    pub fn accounts_with_models(&self) -> Vec<(AccountId, Account)> {
+        let mut accounts = self.accounts();
+        let free = AccountId::OPENCODE_FREE;
+        if accounts.iter().all(|(id, _)| *id != free) {
+            accounts.push((free, opencode_free()));
+        }
+
+        accounts
+    }
+
+    /// By name, and No Group last.
+    pub fn groups(&self) -> Vec<(Option<GroupId>, Group)> {
+        let mut groups = self.pick(|id| match id {
+            SettingId::Group(id) => Some(*id),
+            _ => None,
+        });
+        groups.sort_by_key(|(id, group): &(_, Group)| (id.is_none(), group.name.to_lowercase()));
+        groups
+    }
+
+    /// By name.
+    pub fn routes(&self) -> Vec<(RouteId, Route)> {
+        let mut routes = self.pick(|id| match id {
+            SettingId::Route(id) => Some(*id),
+            _ => None,
+        });
+        routes.sort_by_key(|(_, route): &(_, Route)| route.name.to_lowercase());
+        routes
+    }
+
+    /// By name.
+    pub fn policies(&self) -> Vec<(PolicyId, Policy)> {
+        let mut policies = self.pick(|id| match id {
+            SettingId::Policy(id) => Some(*id),
+            _ => None,
+        });
+        policies.sort_by_key(|(_, policy): &(_, Policy)| policy.name.to_lowercase());
+        policies
+    }
+
+    /// By name.
+    pub fn command_sets(&self) -> Vec<(CommandSetId, CommandSet)> {
+        let mut sets = self.pick(|id| match id {
+            SettingId::CommandSet(id) => Some(*id),
+            _ => None,
+        });
+        sets.sort_by_key(|(_, set): &(_, CommandSet)| set.name.to_lowercase());
+        sets
+    }
+
+    /// The rules of a policy for each command, from all of its sets.
+    pub fn rules_of(&self, policy: &Policy) -> BTreeMap<String, CommandRule> {
+        let sets = self.command_sets().into_iter();
+        let used = sets.filter(|(id, _)| policy.command_sets.contains(id));
+        used.flat_map(|(_, set)| set.commands).collect()
+    }
+
+    /// By name.
+    pub fn mcp_servers(&self) -> Vec<(McpServerId, McpServer)> {
+        let mut servers = self.pick(|id| match id {
+            SettingId::McpServer(id) => Some(*id),
+            _ => None,
+        });
+        servers.sort_by_key(|(_, server): &(_, McpServer)| server.name.to_lowercase());
+        servers
+    }
+
+    /// The servers of the apps on Runtime, in its order. They are not among the
+    /// settings.
+    pub fn internal_servers(&self) -> Vec<(McpServerId, String)> {
+        let servers = self.mcp_servers.iter();
+        let internal = servers.filter_map(|status| {
+            let app = status.app.as_ref()?;
+            Some((status.server, app.name.clone()))
+        });
+        internal.collect()
+    }
+
+    /// `None` until Runtime has said how it is doing.
+    pub fn mcp_status(&self, server: McpServerId) -> Option<&ServerStatus> {
+        let mut servers = self.mcp_servers.iter();
+        servers.find(|known| known.server == server)
+    }
+
+    /// Whether this server sent instructions for the agents, which only Artefacts does.
+    pub fn has_instructions(&self, server: McpServerId) -> bool {
+        let id = SettingId::Instructions(server);
+        self.setting::<Instructions>(&id).is_some()
+    }
+
+    /// Nothing tells Artefacts apart before its first connection, except the name
+    /// that the person gave it.
+    pub fn is_artefacts(&self, id: McpServerId, server: &McpServer) -> bool {
+        self.has_instructions(id) || server.name.eq_ignore_ascii_case("Artefacts")
+    }
+
+    /// Whether the address was entered just now, and the server has not answered yet.
+    pub fn has_new_address(&self, server: McpServerId) -> bool {
+        self.new_addresses.contains(&server)
+    }
+
+    pub fn forget_new_addresses(&mut self) {
+        self.new_addresses.clear();
+    }
+
+    /// The names of the machines with this role.
+    pub fn machines_with(&self, role: Role) -> Vec<String> {
+        let machines = self.pick(|id| matches!(id, SettingId::Machine(_)).then_some(()));
+        let machines = machines.into_iter();
+        let machines = machines.filter(|((), machine): &((), Machine)| machine.role == role);
+        let mut names: Vec<String> = machines.map(|((), machine)| machine.name).collect();
+        names.sort_by_key(|name| name.to_lowercase());
+        names
+    }
+
+    /// `None` until Runtime has said how it is doing.
+    pub fn account_status(&self, account: AccountId) -> Option<&AccountStatus> {
+        let mut accounts = self.accounts.iter();
+        accounts.find(|known| known.account == account)
+    }
+
+    pub fn is_signing_in(&self, account: AccountId, machine: &MachineSummary) -> bool {
+        self.open_sign_in.as_ref().is_some_and(|login| {
+            let is_there = match &login.machine {
+                Some(known) => *known == machine.machine,
+                None => machine.is_this_machine,
+            };
+            is_there && login.account == Some(account)
+        })
+    }
+
+    /// `None` once it has finished or was cancelled.
+    pub fn set_open_sign_in(&mut self, login: Option<Login>, cx: &mut Context<Self>) {
+        self.open_sign_in = login;
+        cx.notify();
+    }
+
+    /// `None` until Runtime has said how it is doing.
+    pub fn choice_status(&self, route: RouteId, choice: &RouteChoice) -> Option<&ChoiceStatus> {
+        let mut routes = self.routes.iter();
+        let route = routes.find(|known| known.route == route)?;
+        let mut choices = route.choices.iter();
+        choices.find(|known| known.choice == *choice)
+    }
+
+    /// Those Runtime knows, whether or not they can be used.
+    pub fn harnesses(&self) -> Vec<(HarnessId, String)> {
+        let mut known: Vec<(HarnessId, String)> = Vec::new();
+        for harness in &self.harnesses {
+            if !known.iter().any(|(id, _)| *id == harness.harness) {
+                known.push((harness.harness.clone(), harness.name.clone()));
+            }
+        }
+
+        known
+    }
+
+    /// The name people know it by, or its ID until Runtime has sent the names.
+    pub fn harness_name(&self, harness: &HarnessId) -> String {
+        let mut known = self.harnesses.iter();
+        let known = known.find(|known| known.harness == *harness);
+        known.map_or_else(|| harness.to_string(), |known| known.name.clone())
+    }
+
+    /// `None` until they were asked for.
+    pub fn models(&self, account: AccountId) -> Option<&Models> {
+        self.models.get(&account)
+    }
+
+    /// `None` until it was asked for.
+    pub fn offered_settings(&self, harness: &HarnessId) -> Option<&Offered> {
+        self.offered.get(harness)
+    }
+
+    /// Those of one harness, or the ones shared by all.
+    pub fn harness_settings(&self, harness: Option<&HarnessId>) -> HarnessSettings {
+        let settings = self.setting(&SettingId::Harness(harness.cloned()));
+        settings.unwrap_or_default()
+    }
+
+    pub fn handover(&self) -> Handover {
+        self.setting(&handover_id()).unwrap_or_default()
+    }
+
+    /// The name the account's list has for this model, or its ID.
+    pub fn model_name(&self, choice: &RouteChoice) -> String {
+        let listed = match self.models.get(&choice.account) {
+            Some(Models::Read(read)) => read.models.iter().flatten().collect(),
+            _ => Vec::new(),
+        };
+        let mut listed = listed.into_iter();
+        let model = listed.find(|offered| offered.model == choice.model);
+        model.map_or_else(
+            || choice.model.to_string(),
+            |model| short_model_name(&model.name).to_owned(),
+        )
+    }
+
+    /// The name of the model that a usage limit of the account counts. An agent may
+    /// give a short form of the ID, such as `fable`. `None` if no list names exactly
+    /// one such model, or only repeats the ID.
+    pub fn name_of_limited_model(
+        &self,
+        account: AccountId,
+        harness: &HarnessId,
+        model: &ModelId,
+    ) -> Option<String> {
+        let of_account = match self.models.get(&account) {
+            Some(Models::Read(read)) => read.models.as_deref().unwrap_or_default(),
+            _ => &[],
+        };
+        let of_account = of_account.iter().map(|it| (&it.model, &it.name));
+        let harnesses = self.harnesses.iter().filter(|it| it.harness == *harness);
+        let of_harness = harnesses.flat_map(|it| &it.models);
+        let of_harness = of_harness.map(|it| (&it.model, &it.name));
+        let named: Vec<_> = of_account
+            .chain(of_harness)
+            .filter(|(id, name)| id.as_str() != name.as_str())
+            .collect();
+        if let Some((_, name)) = named.iter().find(|(id, _)| *id == model) {
+            return Some(short_model_name(name).to_owned());
+        }
+
+        let short = letters_and_digits(model.as_str());
+        let alike = named
+            .iter()
+            .filter(|(id, _)| letters_and_digits(id.as_str()).contains(&short));
+        let alike: BTreeSet<&String> = alike.map(|(_, name)| *name).collect();
+        let only = alike.first().filter(|_| alike.len() == 1);
+        only.map(|name| short_model_name(name).to_owned())
+    }
+
+    pub fn bring_back_runtime(&mut self, remedy: Remedy, cx: &mut Context<Self>) {
+        self.link = Link::Connecting;
+        self.other_server = None;
+        match remedy {
+            Remedy::Start => self.connection.start_runtime(),
+            Remedy::Restart => self.connection.restart_runtime(),
+        }
+
+        cx.notify();
+    }
+
+    pub fn connection(&self) -> &Connection {
+        &self.connection
+    }
+
+    /// Sends a command whose answer only the caller needs.
+    pub fn request(&self, command: Command) -> impl Future<Output = Answer> + use<> {
+        self.connection.request(command)
+    }
+
+    /// The address the browser comes back to from a sign-in page.
+    pub fn browser_return(&self) -> impl Future<Output = Option<Secret>> + use<> {
+        self.connection.browser_return()
+    }
+
+    /// Reads everything again.
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.reading > 0 {
+            self.is_outdated = true;
+            return;
+        }
+
+        self.is_outdated = false;
+        for command in [
+            Command::ListMachines,
+            Command::ReadSettings,
+            Command::ListAccounts,
+            Command::ListRoutes,
+            Command::ListRelays,
+            Command::ListMcpServers,
+        ] {
+            self.read_from_runtime(command, cx);
+        }
+    }
+
+    pub fn load_models(&mut self, account: AccountId, refresh: bool, cx: &mut Context<Self>) {
+        if !refresh && !matches!(self.models.get(&account), None | Some(Models::Failed(_))) {
+            return;
+        }
+
+        self.models.insert(account, Models::Reading);
+        let answer = self
+            .connection
+            .request(Command::ListModels { account, refresh });
+        cx.spawn(async move |this, cx| {
+            let models = match answer.await {
+                Ok(Reply::Models(models)) => Models::Read(models),
+                Ok(_) => return,
+                Err(error) => Models::Failed(error.to_string()),
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.models.insert(account, models);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn load_offered_settings(&mut self, harness: HarnessId, cx: &mut Context<Self>) {
+        self.offered.insert(harness.clone(), Offered::Reading);
+        let answer = self.connection.request(Command::ListHarnessSettings {
+            harness: harness.clone(),
+        });
+        cx.spawn(async move |this, cx| {
+            let offered = match answer.await {
+                Ok(Reply::HarnessSettings(list)) => Offered::Read(Box::new(list)),
+                Ok(_) => return,
+                Err(error) => Offered::Failed(error.to_string()),
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.offered.insert(harness, offered);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Shows what an edit changes, and has Runtime save all of it or nothing. The
+    /// edit runs again whenever the settings under it have changed.
+    pub fn save(
+        &mut self,
+        edit: impl Fn(&Self) -> Option<Changes> + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let edit: Edit = Rc::new(edit);
+        self.start(edit.clone(), Again::Save(edit), None, cx);
+    }
+
+    /// As [`Self::save`], but offers `again` if Runtime refuses it, and says
+    /// whether it was saved.
+    fn save_or(
+        &mut self,
+        edit: impl Fn(&Self) -> Option<Changes> + 'static,
+        again: Again,
+        cx: &mut Context<Self>,
+    ) -> oneshot::Receiver<bool> {
+        let (done, saved) = oneshot::channel();
+        self.start(Rc::new(edit), again, Some(done), cx);
+        saved
+    }
+
+    fn start(
+        &mut self,
+        edit: Edit,
+        again: Again,
+        done: Option<oneshot::Sender<bool>>,
+        cx: &mut Context<Self>,
+    ) {
+        let is_idle = self.saving.is_empty();
+        self.queue(edit, again, done, cx);
+        if is_idle {
+            self.send_next(cx);
+        }
+    }
+
+    /// Changes a part of one setting, and leaves the rest as it is by then.
+    pub fn change<T: Serialize + DeserializeOwned>(
+        &mut self,
+        id: SettingId,
+        change: impl Fn(&mut T) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let edit = move |network: &Self| {
+            let mut value = network.setting(&id)?;
+            change(&mut value);
+            Some(vec![set(id.clone(), &value)])
+        };
+        self.save(edit, cx);
+    }
+
+    fn queue(
+        &mut self,
+        edit: Edit,
+        again: Again,
+        done: Option<oneshot::Sender<bool>>,
+        cx: &mut Context<Self>,
+    ) {
+        match edit(self) {
+            Some(changes) if changes.is_empty() => {
+                if let Some(done) = done {
+                    let _ = done.send(true);
+                }
+            }
+            Some(changes) => self.saving.push_back(Saving {
+                edit,
+                changes,
+                again,
+                done,
+            }),
+            None => cx.emit(Refused {
+                title: "The change was not saved".to_owned(),
+                message: "The settings have changed meanwhile. Check them and try again".to_owned(),
+                again: None,
+            }),
+        }
+
+        cx.notify();
+    }
+
+    fn send_next(&mut self, cx: &mut Context<Self>) {
+        let Some(next) = self.saving.front() else {
+            return;
+        };
+
+        let changes = next.changes.clone();
+        let answer = self.connection.request(Command::ChangeSettings { changes });
+        cx.spawn(async move |this, cx| {
+            let answer = answer.await;
+            let _ = this.update(cx, |this, cx| this.saved(answer, cx));
+        })
+        .detach();
+    }
+
+    fn saved(&mut self, answer: Answer, cx: &mut Context<Self>) {
+        let Some(saved) = self.saving.pop_front() else {
+            return;
+        };
+
+        if let Some(done) = saved.done {
+            let _ = done.send(answer.is_ok());
+        }
+
+        match answer {
+            Ok(_) => {
+                let settings = self.settings.get_or_insert_default();
+                for (id, value) in saved.changes {
+                    match value {
+                        Some(value) => drop(settings.insert(id, value)),
+                        None => drop(settings.remove(&id)),
+                    }
+                }
+            }
+            Err(error) => cx.emit(Refused {
+                title: "The change was not saved".to_owned(),
+                message: error.to_string(),
+                again: Some(saved.again),
+            }),
+        }
+
+        self.edit_again(0, cx);
+        self.send_next(cx);
+    }
+
+    /// Runs the edits from this one on again, on what the settings are now.
+    fn edit_again(&mut self, from: usize, cx: &mut Context<Self>) {
+        let from = from.min(self.saving.len());
+        for waiting in self.saving.split_off(from) {
+            self.queue(waiting.edit, waiting.again, waiting.done, cx);
+        }
+    }
+
+    pub fn sign_out(&mut self, login: Login, cx: &mut Context<Self>) {
+        let own = self.this_machine().map(|machine| machine.machine.clone());
+        let machine = login.machine.clone().or(own);
+        let mut accounts = self.accounts.iter_mut();
+        let status = accounts.find(|status| Some(status.account) == login.account);
+        for known in status.into_iter().flat_map(|status| &mut status.logins) {
+            if Some(&known.machine) == machine.as_ref() && known.sandboxed == login.sandboxed {
+                known.state = LoginState::SignedOut;
+            }
+        }
+
+        let command = Command::SignOut(login.clone());
+        self.ask(
+            command,
+            "The account was not signed out",
+            Again::SignOut(login),
+            cx,
+        );
+    }
+
+    pub fn replace_key(&mut self, account: AccountId, key: Secret, cx: &mut Context<Self>) {
+        self.models.remove(&account);
+        let mut accounts = self.accounts.iter_mut();
+        if let Some(status) = accounts.find(|status| status.account == account) {
+            status.key_works = None;
+        }
+
+        let command = Command::SetSecret(SecretChange::Account {
+            account,
+            key: Some(key.clone()),
+        });
+        let again = Again::ReplaceKey(account, key);
+        self.ask(command, "The key was not saved", again, cx);
+    }
+
+    pub fn add_mcp_server(&mut self, new: NewMcpServer, cx: &mut Context<Self>) {
+        let (server, rules) = (new.server.clone(), new.rules.clone());
+        let add = move |network: &Self| {
+            let mut changes = vec![set(SettingId::McpServer(new.id), &server)];
+            let rules = rules.iter().filter(|(_, rule)| **rule != Rule::Deny);
+            for (id, rule) in rules {
+                let id = SettingId::Group(*id);
+                if let Some(mut group) = network.setting::<Group>(&id) {
+                    set_server_rule(&mut group, new.id, *rule, false);
+                    changes.push(set(id, &group));
+                }
+            }
+
+            Some(changes)
+        };
+        let again = Again::AddMcpServer(new.clone());
+        let saved = self.save_or(add, again, cx);
+        cx.spawn(async move |this, cx| {
+            if saved.await == Ok(true) {
+                let _ = this.update(cx, |this, cx| {
+                    this.set_mcp_secrets(new.id, new.secrets, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// The person confirmed that this server is on a private network.
+    pub fn allow_private_address(&mut self, id: McpServerId, cx: &mut Context<Self>) {
+        let allow = |server: &mut McpServer| {
+            if let McpServerKind::Http {
+                allow_private_addresses,
+                ..
+            } = &mut server.kind
+            {
+                *allow_private_addresses = true;
+            }
+        };
+        self.change(SettingId::McpServer(id), allow, cx);
+    }
+
+    /// Saves the ID that a server gave this app, and says whether it was saved.
+    pub fn set_client_id(
+        &mut self,
+        id: McpServerId,
+        client_id: String,
+        cx: &mut Context<Self>,
+    ) -> oneshot::Receiver<bool> {
+        let edit: Edit = Rc::new(move |network: &Self| {
+            let setting = SettingId::McpServer(id);
+            let mut server: McpServer = network.setting(&setting)?;
+            let McpServerKind::Http {
+                client_id: known, ..
+            } = &mut server.kind
+            else {
+                return None;
+            };
+            *known = Some(client_id.clone());
+            Some(vec![set(setting, &server)])
+        });
+        let (done, saved) = oneshot::channel();
+        self.start(edit.clone(), Again::Save(edit), Some(done), cx);
+        saved
+    }
+
+    /// Forgets everything that belongs to the old address. If Runtime refuses the
+    /// new one, the server gets its client ID back. It does not get the permission
+    /// to use a private network back, as nobody can tell which address it has.
+    pub fn replace_mcp_address(
+        &mut self,
+        id: McpServerId,
+        address: Secret,
+        cx: &mut Context<Self>,
+    ) {
+        let setting = SettingId::McpServer(id);
+        let Some(before) = self.setting::<McpServer>(&setting) else {
+            return;
+        };
+        let client_id = match before.kind {
+            McpServerKind::Http { client_id, .. } => client_id,
+            _ => None,
+        };
+
+        let forget = move |network: &Self| {
+            let setting = SettingId::McpServer(id);
+            let mut server: McpServer = network.setting(&setting)?;
+            server.kind = McpServerKind::Http {
+                allow_private_addresses: false,
+                client_id: None,
+            };
+            Some(vec![set(setting, &server)])
+        };
+        self.mcp_servers.retain(|status| status.server != id);
+        let again = Again::ReplaceMcpAddress(id, address.clone());
+        let saved = self.save_or(forget, again.clone(), cx);
+        cx.spawn(async move |this, cx| {
+            if saved.await != Ok(true) {
+                let _ = this.update(cx, |this, cx| this.refresh(cx));
+                return;
+            }
+
+            let secrets = McpSecrets {
+                address: Some(address),
+                ..McpSecrets::default()
+            };
+            let title = "The address was not replaced";
+            let _ = this.update(cx, |this, cx| {
+                this.enter_mcp_secrets(id, secrets, title, again, client_id, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn set_mcp_secrets(
+        &mut self,
+        server: McpServerId,
+        secrets: McpSecrets,
+        cx: &mut Context<Self>,
+    ) {
+        let again = Again::SetMcpSecrets(server, secrets.clone());
+        let title = "The server's address was not saved";
+        self.enter_mcp_secrets(server, secrets, title, again, None, cx);
+    }
+
+    /// Has Runtime keep what was entered for a server, which gets `client_id` back
+    /// if nothing was kept.
+    fn enter_mcp_secrets(
+        &mut self,
+        id: McpServerId,
+        secrets: McpSecrets,
+        title: &'static str,
+        again: Again,
+        client_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let command = Command::SetSecret(SecretChange::McpServer {
+            server: id,
+            secrets: Some(secrets),
+        });
+        let answer = self.connection.request(command);
+        cx.spawn(async move |this, cx| {
+            let answer = answer.await;
+            let _ = this.update(cx, |this, cx| {
+                match answer {
+                    Ok(_) => {
+                        this.mcp_servers.retain(|status| status.server != id);
+                        this.new_addresses.insert(id);
+                    }
+                    Err(error) => {
+                        if client_id.is_some() && was_refused_outright(&error) {
+                            let restore = move |server: &mut McpServer| {
+                                if let McpServerKind::Http {
+                                    client_id: known, ..
+                                } = &mut server.kind
+                                {
+                                    *known = known.take().or_else(|| client_id.clone());
+                                }
+                            };
+                            this.change(SettingId::McpServer(id), restore, cx);
+                        }
+
+                        cx.emit(Refused {
+                            title: title.to_owned(),
+                            message: error.to_string(),
+                            again: Some(again),
+                        });
+                    }
+                }
+
+                this.refresh(cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn try_again(&mut self, again: Again, cx: &mut Context<Self>) {
+        match again {
+            Again::Save(edit) => self.save(move |network| edit(network), cx),
+            Again::SignOut(login) => self.sign_out(login, cx),
+            Again::ReplaceKey(account, key) => self.replace_key(account, key, cx),
+            Again::Ask(ask) => cx.defer(move |cx| ask(cx)),
+            Again::AddMcpServer(new) => self.add_mcp_server(new, cx),
+            Again::ReplaceMcpAddress(server, address) => {
+                self.replace_mcp_address(server, address, cx);
+            }
+            Again::SetMcpSecrets(server, secrets) => self.set_mcp_secrets(server, secrets, cx),
+        }
+    }
+
+    fn ask(&mut self, command: Command, title: &str, again: Again, cx: &mut Context<Self>) {
+        let title = title.to_owned();
+        let answer = self.connection.request(command);
+        cx.spawn(async move |this, cx| {
+            let answer = answer.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Err(error) = answer {
+                    cx.emit(Refused {
+                        title,
+                        message: error.to_string(),
+                        again: Some(again),
+                    });
+                }
+
+                this.refresh(cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn handle(&mut self, update: Update, cx: &mut Context<Self>) {
+        if !matches!(update, Update::Message(_)) {
+            self.other_server = None;
+        }
+
+        match update {
+            Update::Connected => self.connected(cx),
+            Update::OtherServer(other) => self.other_server = Some(other),
+            Update::Connecting => self.lose(Link::Connecting, cx),
+            Update::Disconnected(lost) => self.lose(Link::Lost(lost), cx),
+            Update::Message(FromServer::NetworkChanged) => self.refresh(cx),
+            Update::Message(FromServer::SignIn(event)) => cx.emit(event),
+            Update::Message(FromServer::MachineJoining {
+                machine,
+                name,
+                pictures,
+            }) => cx.emit(Joining {
+                machine,
+                name,
+                pictures,
+            }),
+            Update::Message(_) => {}
+        }
+
+        cx.notify();
+    }
+
+    fn lose(&mut self, link: Link, cx: &mut Context<Self>) {
+        if self.link == Link::Connected {
+            cx.emit(SignInEvent::Failed(RequestError::Disconnected.to_string()));
+        }
+
+        self.link = link;
+    }
+
+    fn connected(&mut self, cx: &mut Context<Self>) {
+        self.link = Link::Connected;
+        self.models.clear();
+        self.offered.clear();
+        drop(self.connection.request(Command::FollowNetwork));
+        self.refresh(cx);
+        let harnesses = self.connection.request(Command::ListHarnesses);
+        cx.spawn(async move |this, cx| {
+            if let Ok(Reply::Harnesses(harnesses)) = harnesses.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.harnesses = harnesses;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn read_from_runtime(&mut self, command: Command, cx: &mut Context<Self>) {
+        self.reading += 1;
+        let answer = self.connection.request(command);
+        cx.spawn(async move |this, cx| {
+            let answer = answer.await;
+            let _ = this.update(cx, |this, cx| {
+                this.reading -= 1;
+                match answer {
+                    Ok(Reply::Machines(machines)) => this.machines = Some(machines),
+                    Ok(Reply::Settings(settings)) => {
+                        this.settings = Some(settings.into_iter().collect());
+                        this.edit_again(1, cx);
+                    }
+                    Ok(Reply::Accounts(accounts)) => this.accounts = accounts,
+                    Ok(Reply::Routes(routes)) => this.routes = routes,
+                    Ok(Reply::Relays(relays)) => this.relays = relays,
+                    Ok(Reply::McpServers(servers)) => {
+                        this.mcp_servers = servers;
+                    }
+                    Ok(_) | Err(_) => {}
+                }
+
+                if this.reading == 0 && this.is_outdated {
+                    this.refresh(cx);
+                }
+
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn pick<K, T: DeserializeOwned>(&self, key: impl Fn(&SettingId) -> Option<K>) -> Vec<(K, T)> {
+        let settings = self.settings.iter().flatten();
+        let mut picked: BTreeMap<&SettingId, &RawJson> = settings.collect();
+        for (id, value) in self.saving.iter().flat_map(|save| &save.changes) {
+            match value {
+                Some(value) => drop(picked.insert(id, value)),
+                None => drop(picked.remove(id)),
+            }
+        }
+
+        let picked = picked.into_iter();
+        picked
+            .filter_map(|(id, value)| Some((key(id)?, value.read().ok()?)))
+            .collect()
+    }
+
+    /// With the changes that Runtime has not confirmed yet.
+    pub fn setting<T: DeserializeOwned>(&self, id: &SettingId) -> Option<T> {
+        self.pick(|known| (known == id).then_some(()))
+            .pop()
+            .map(|((), value)| value)
+    }
+}
+
+/// Whether Runtime certainly changed nothing.
+fn was_refused_outright(error: &RequestError) -> bool {
+    let RequestError::Refused(error) = error else {
+        return false;
+    };
+    matches!(
+        error.reason,
+        ErrorReason::Conflict | ErrorReason::NotAllowed | ErrorReason::InvalidRequest
+    )
+}
+
+/// A setting with a new value.
+pub fn set<T: Serialize>(id: SettingId, value: &T) -> (SettingId, Option<RawJson>) {
+    let value = RawJson::of(value).expect("settings are always valid JSON");
+    (id, Some(value))
+}
+
+/// The setting that holds [`Relays`].
+pub fn relays_id() -> SettingId {
+    SettingId::Named("relays".to_owned())
+}
+
+/// The setting that holds a [`Handover`].
+pub fn handover_id() -> SettingId {
+    SettingId::Named("handover".to_owned())
+}
+
+/// Removes a machine, and its place in every group.
+pub fn without_machine(network: &Network, machine: &MachineId) -> Changes {
+    let mut changes: Changes = vec![(SettingId::Machine(machine.clone()), None)];
+    for (id, mut group) in network.groups() {
+        if group.machines.remove(machine) {
+            changes.push(set(SettingId::Group(id), &group));
+        }
+    }
+
+    changes
+}
+
+fn opencode_free() -> Account {
+    Account {
+        name: "OpenCode".to_owned(),
+        kind: AccountKind::Free {
+            harness: HarnessId::new("opencode"),
+        },
+    }
+}
+
+/// Adds the account for OpenCode's free models, if `account` is that one and it is not
+/// there yet.
+pub fn with_free_account(network: &Network, account: AccountId) -> Changes {
+    let id = SettingId::Account(account);
+    let is_missing = network.setting::<Account>(&id).is_none();
+    let is_needed = account == AccountId::OPENCODE_FREE && is_missing;
+    is_needed
+        .then(|| set(id, &opencode_free()))
+        .into_iter()
+        .collect()
+}
+
+/// Removes an account, and every use of it.
+pub fn without_account(network: &Network, account: AccountId) -> Changes {
+    let mut changes: Changes = vec![(SettingId::Account(account), None)];
+    for (id, mut route) in network.routes() {
+        let before = route.clone();
+        for step in &mut route.steps {
+            step.choices.retain(|choice| choice.account != account);
+        }
+
+        route.steps.retain(|step| !step.choices.is_empty());
+        if route != before {
+            changes.push(set(SettingId::Route(id), &route));
+        }
+    }
+
+    changes
+}
+
+/// Removes a route, and every use of it.
+pub fn without_route(network: &Network, route: RouteId) -> Changes {
+    let mut changes: Changes = vec![(SettingId::Route(route), None)];
+    for (id, mut group) in network.groups() {
+        if group.routes.remove(&route) {
+            if group.default_route == Some(route) {
+                group.default_route = group.routes.first().copied();
+            }
+
+            changes.push(set(SettingId::Group(id), &group));
+        }
+    }
+
+    changes
+}
+
+/// Removes a policy, and the command sets that only it uses. Runtime refuses this
+/// while a group uses it.
+pub fn without_policy(network: &Network, policy: PolicyId) -> Changes {
+    let mut changes: Changes = vec![(SettingId::Policy(policy), None)];
+    let (own, others): (Vec<_>, Vec<_>) = network
+        .policies()
+        .into_iter()
+        .partition(|(id, _)| *id == policy);
+    let own = own.into_iter().flat_map(|(_, policy)| policy.command_sets);
+    let is_unused = |id: &CommandSetId| {
+        let mut others = others.iter();
+        !others.any(|(_, other)| other.command_sets.contains(id))
+    };
+    let unused = own.filter(is_unused);
+    changes.extend(unused.map(|id| (SettingId::CommandSet(id), None)));
+    changes
+}
+
+/// Removes the rules for a command from a set, and the set itself if they were
+/// its last. Nothing else in the policies that use it runs the command any more.
+pub fn without_command(network: &Network, id: CommandSetId, command: &str) -> Option<Changes> {
+    let set_id = SettingId::CommandSet(id);
+    let known: CommandSet = network.setting(&set_id)?;
+    if !known.commands.contains_key(command) {
+        return None;
+    }
+
+    let runner = Runner::Command(command.to_owned());
+    let policies = network.policies().into_iter();
+    let users: Vec<_> = policies
+        .filter(|(_, policy)| policy.command_sets.contains(&id))
+        .collect();
+    let mut changes = Changes::new();
+    for (other, mut changed) in network.command_sets() {
+        let before = changed.clone();
+        if other == id {
+            changed.commands.remove(command);
+        }
+
+        let mut users = users.iter();
+        if users.any(|(_, policy)| policy.command_sets.contains(&other)) {
+            for rule in changed.commands.values_mut() {
+                rule.run_by.remove(&runner);
+            }
+        }
+
+        if changed.commands.is_empty() {
+            changes.push((SettingId::CommandSet(other), None));
+        } else if changed != before {
+            changes.push(set(SettingId::CommandSet(other), &changed));
+        }
+    }
+
+    let is_deleted = changes.contains(&(set_id, None));
+    for (user, mut policy) in users.into_iter().filter(|_| is_deleted) {
+        policy.command_sets.remove(&id);
+        changes.push(set(SettingId::Policy(user), &policy));
+    }
+
+    Some(changes)
+}
+
+/// Removes an MCP server, and every rule about its tools.
+pub fn without_mcp_server(network: &Network, server: McpServerId) -> Changes {
+    let mut changes: Changes = vec![(SettingId::McpServer(server), None)];
+    for (id, mut group) in network.groups() {
+        let had_rules = group.tools.remove(&server).is_some();
+        let had_rule = group.server_rules.remove(&server).is_some();
+        if had_rules || had_rule {
+            changes.push(set(SettingId::Group(id), &group));
+        }
+    }
+
+    changes
+}
+
+/// Removes a group, and its right to read the chats of others.
+pub fn without_group(network: &Network, group: GroupId) -> Changes {
+    let mut changes: Changes = vec![(SettingId::Group(Some(group)), None)];
+    for (id, mut other) in network.groups() {
+        if id != Some(group) && other.readers.remove(&Some(group)) {
+            changes.push(set(SettingId::Group(id), &other));
+        }
+    }
+
+    changes
+}
+
+/// The harness that signs in to the account, unless it is used with a key.
+/// Asks for the models of these accounts, apart from those that were asked for
+/// before.
+pub fn load_missing_models(network: &Entity<Network>, accounts: BTreeSet<AccountId>, cx: &mut App) {
+    let known = network.read(cx);
+    let missing: Vec<_> = accounts
+        .into_iter()
+        .filter(|account| known.models(*account).is_none())
+        .collect();
+    if missing.is_empty() {
+        return;
+    }
+
+    let network = network.downgrade();
+    cx.defer(move |cx| {
+        let _ = network.update(cx, |network, cx| {
+            for account in missing {
+                network.load_models(account, false, cx);
+            }
+        });
+    });
+}
+
+fn letters_and_digits(text: &str) -> String {
+    let kept = text.chars().filter(char::is_ascii_alphanumeric);
+    kept.map(|it| it.to_ascii_lowercase()).collect()
+}
+
+/// Whether these are models that need no sign-in and no key. Such an account is only
+/// for routes, and people do not see it among their accounts.
+pub fn is_free(account: &Account) -> bool {
+    matches!(account.kind, AccountKind::Free { .. })
+}
+
+pub fn subscription(account: &Account) -> Option<&HarnessId> {
+    match &account.kind {
+        AccountKind::Subscription { harness } => Some(harness),
+        AccountKind::Free { .. } | AccountKind::ApiKey { .. } => None,
+    }
+}

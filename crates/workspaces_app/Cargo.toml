@@ -1,0 +1,34 @@
+[package]
+name = "workspaces_app"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+alacritty_terminal.workspace = true
+anyhow = "1.0.104"
+artefacts_client = { path = "../artefacts_client" }
+base64 = "0.23.1"
+env_logger = "0.11.11"
+gpui-kit = { version = "=1.1.0", default-features = false, features = ["gpui-pre", "component", "assets", "syntect"] }
+jiff = "1.1.1"
+log = "0.4"
+runtime_client = { path = "../runtime_client" }
+runtime_protocol = { workspace = true, features = ["client"] }
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+ui_appearance = { path = "../ui_appearance" }
+ui_artefacts = { path = "../ui_artefacts" }
+ui_chat = { path = "../ui_chat" }
+uuid.workspace = true
+workspaces_protocol = { path = "../workspaces_protocol" }
+
+[dev-dependencies]
+agent-client-protocol.workspace = true
+gpui-kit = { version = "=1.1.0", default-features = false, features = ["test-support"] }
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+serde.workspace = true

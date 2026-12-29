@@ -1,0 +1,25 @@
+[package]
+name = "runtime_sandbox"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+httparse = "1.10.1"
+landlock = "0.4.8"
+libc = "0.2"
+rustix = { version = "1.1.7", features = ["fs", "process"] }
+seccompiler = "0.5.0"
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+acp_mock.workspace = true
