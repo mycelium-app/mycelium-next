@@ -876,6 +876,7 @@ fn a_machine_that_cannot_change_settings_only_shows_them(cx: &mut TestAppContext
         name: "atlas".to_owned(),
         role: Role::Worker,
         can_change_settings: false,
+        vnc: false,
     };
     let (own, _) = own_machine();
     let (id, standard) = policy("Standard");

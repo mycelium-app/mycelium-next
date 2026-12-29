@@ -15,9 +15,8 @@ use runtime_proxy::messages::{Command, Reply};
 use crate::{
     chats::Chats,
     clock::now,
-    logins::{IfNotMoved, turn},
+    logins::{LoginUse, PreparedLogin},
     refusal::refusal,
-    sign_in::unusable_login,
 };
 
 impl Chats {
@@ -123,11 +122,8 @@ impl Chats {
         let Some(login) = login else {
             return Ok(None);
         };
-        let (_, spec, _place) = self.spec_of(&login, IfNotMoved::TryAgain).await?;
-        let _turn = match &spec.login {
-            Some(login) => Some(turn(login).await.map_err(unusable_login)?),
-            None => None,
-        };
+        let (_, prepared) = self.login_for(&login, LoginUse::Look).await?;
+        let PreparedLogin { spec, held: _held } = prepared;
         let models = offered_models(&spec).await;
         models.map(Some).ok_or_else(|| {
             refusal(

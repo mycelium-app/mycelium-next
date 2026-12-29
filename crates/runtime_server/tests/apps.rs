@@ -3,9 +3,12 @@
 mod server;
 
 use std::{
-    fs::{self, File},
+    fs::{self, DirBuilder, File},
     io::{BufRead, BufReader},
-    os::unix::fs::PermissionsExt,
+    os::unix::{
+        fs::{DirBuilderExt, PermissionsExt},
+        net::UnixListener,
+    },
     path::{Path, PathBuf},
     process::{Child, Command as Program, Stdio},
     time::{Duration, SystemTime},
@@ -13,6 +16,7 @@ use std::{
 
 use runtime_protocol::{
     app::{self, ChannelId, Event, OpenedBy, Started, Terminal},
+    client::RUNTIME_FOLDER_VARIABLE,
     command::{
         Command, CommandError, ErrorReason, FromClient, FromServer, Reply, StartChat, VERSION,
     },
@@ -24,11 +28,11 @@ use runtime_protocol::{
 use serde_json::{Value, json};
 
 use crate::server::{
-    Client, Folders, Server, Transcript,
+    Client, DISPLAY_OF_MACHINE, Folders, Server, Transcript,
     agent::{FINISHES, agent},
     mock_agent,
     network::{WITHIN, create_network, finished_turns, join, prompt, start_in, wait_until},
-    policy::{isolated, limit_all_chats},
+    policy::{free_throwaway_chats, isolated, limit_all_chats},
 };
 
 /// Sends these requests, and then keeps every line that it gets.
@@ -496,6 +500,22 @@ fn a_viewer_runs_no_servers() {
 }
 
 #[test]
+fn a_server_finds_runtime_in_the_folder_that_was_chosen_for_it() {
+    let folders = Folders::new();
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"${RUNTIME_FOLDER_VARIABLE}\" > told\nexec /bin/cat > /dev/null\n"
+    );
+    let app = folders.install_app("notes", &script);
+
+    let _server = Server::start(&folders);
+
+    let told = || fs::read_to_string(app.join("told")).unwrap_or_default();
+    let told = wait_until(told, |told| told.ends_with('\n'));
+    let chosen = folders.runtime().canonicalize().unwrap();
+    assert_eq!(told.trim_end(), chosen.to_str().unwrap());
+}
+
+#[test]
 fn a_server_that_ends_is_started_again() {
     let folders = Folders::new();
     let app = folders.install_app("notes", "#!/bin/sh\necho run >> runs\necho broken >&2\n");
@@ -712,6 +732,44 @@ fn a_sandbox_for_an_app_stays_until_its_program_ends() {
     folder.set_modified(an_hour_ago).unwrap();
     app.prepare(&mut window, chat, None).unwrap();
     assert!(!sandboxes_for_apps(&folders).contains(&unfinished));
+}
+
+#[test]
+fn a_program_finds_the_desktop_of_its_chat_only_while_that_runs() {
+    let folders = Folders::new();
+    let app = folders.install_app("notes", &passes_on());
+    let server = Server::start(&folders);
+    let mut window = server.connect();
+    window.wait_at_most(WITHIN);
+    create_network(&mut window, "atlas");
+    free_throwaway_chats(&mut window);
+    let chat = window.start_chat();
+    let mut app = App::open(app, &mut window);
+    let sandboxes = folders.runtime().join("sandbox");
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&sandboxes)
+        .unwrap();
+    let display = sandboxes.join(format!("{chat}.wl"));
+    let display = display.to_str().unwrap();
+    let running = UnixListener::bind(display).unwrap();
+
+    let free = app.prepare(&mut window, chat, None).unwrap();
+    assert_eq!(free.environment["WAYLAND_DISPLAY"], display);
+
+    limit_all_chats(&mut window, &isolated());
+    let limited = app.prepare(&mut window, chat, None).unwrap();
+    assert!(!limited.environment.contains_key("WAYLAND_DISPLAY"));
+    let sandbox = sandboxes_for_apps(&folders).remove(0);
+    let settings = fs::read(sandbox.join("settings.json")).unwrap();
+    let settings: Value = serde_json::from_slice(&settings).unwrap();
+    assert_eq!(settings["display"], display);
+
+    free_throwaway_chats(&mut window);
+    drop(running);
+    let without = app.prepare(&mut window, chat, None).unwrap();
+    assert_eq!(without.environment["WAYLAND_DISPLAY"], DISPLAY_OF_MACHINE);
 }
 
 #[test]

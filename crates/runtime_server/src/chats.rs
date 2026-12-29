@@ -31,7 +31,7 @@ use runtime_protocol::{
 };
 use runtime_proxy::messages::Provider;
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
     task::JoinHandle,
     time::{Instant, interval, timeout},
 };
@@ -44,12 +44,15 @@ use crate::{
     clock::now,
     copying::{LogCopy, SessionFilesCopy},
     copying_folders::{CopySender, FolderCopy},
+    desktop::{Tickets, Viewer},
     folders::make_private,
     follow::Following,
     list::{FollowingList, list},
-    logins::{IfNotMoved, LoginPlace, place_login, turn},
+    logins::{HeldLogin, IfNotMoved, LoginUse, PreparedLogin, place_login, turn},
     moves::{Fetch, LOOK_FOR_STRANDED_CHATS_EVERY, path_text},
-    network::{Arriving, ChatChange, ChatChanged, CopyArriving, FolderStream, Network},
+    network::{
+        Arriving, ChatChange, ChatChanged, CopyArriving, FolderStream, Network, write_message,
+    },
     providers::Served,
     refusal::{refusal, refused},
     rights::Right,
@@ -58,6 +61,8 @@ use crate::{
 };
 
 const REQUESTS_WAITING_FOR_CHAT: usize = 16;
+/// Each costs this machine a compressed copy of every frame.
+const DESKTOPS_PER_MACHINE: usize = 16;
 const INSPECT_EVERY: Duration = Duration::from_secs(10 * 60);
 const LOOK_AT_KEYS_EVERY: Duration = Duration::from_secs(5);
 
@@ -72,6 +77,8 @@ struct Shared {
     setup: Arc<Setup>,
     network: Network,
     changes: Changes,
+    tickets: Tickets,
+    desktops_elsewhere: Mutex<HashMap<MachineId, Arc<Semaphore>>>,
     tasks: Mutex<HashMap<ChatId, mpsc::Sender<Request>>>,
     /// Held while a chat's copy grows or goes.
     copies: Mutex<HashMap<(ChatId, CopyOf), CopyLock>>,
@@ -124,6 +131,8 @@ impl Chats {
             setup: Arc::new(setup),
             network,
             changes: Changes::new(),
+            tickets: Tickets::default(),
+            desktops_elsewhere: Mutex::default(),
             tasks: Mutex::default(),
             copies: Mutex::default(),
             inspecting: tokio::sync::Mutex::default(),
@@ -438,12 +447,8 @@ impl Chats {
         harness: Harness,
         login: &Login,
     ) -> anyhow::Result<HarnessSummary> {
-        let prepared = self.prepared_login_spec(harness, login, IfNotMoved::TryAgain);
-        let (spec, _place) = prepared.await?;
-        let _turn = match &spec.login {
-            Some(folder) => Some(turn(folder).await?),
-            None => None,
-        };
+        let prepared = self.prepare_login(harness, login, LoginUse::Look);
+        let PreparedLogin { spec, held: _held } = prepared.await?;
         let mut found = inspect(&spec).await;
         if let HarnessState::SignedOut { command } = &mut found.state
             && login.sandboxed
@@ -456,15 +461,20 @@ impl Chats {
         Ok(found)
     }
 
-    /// What looks after this login, whose folder is made if it is missing. It stays there
-    /// as long as its place exists.
-    pub async fn prepared_login_spec(
+    /// What looks after this login, whose folder is made if it is missing. Nobody else looks
+    /// after it meanwhile. A sign-in can take minutes, so that one leaves the turn to others
+    /// and gets a sandbox of its own, which they do not change.
+    pub async fn prepare_login(
         &self,
         harness: Harness,
         login: &Login,
-        if_not_moved: IfNotMoved,
-    ) -> anyhow::Result<(Spec, Option<LoginPlace>)> {
+        login_use: LoginUse,
+    ) -> anyhow::Result<PreparedLogin> {
         let setup = &self.0.setup;
+        let if_not_moved = match login_use {
+            LoginUse::Look => IfNotMoved::TryAgain,
+            LoginUse::SignIn | LoginUse::SignOut => IfNotMoved::LeaveBehind,
+        };
         let place = if login.sandboxed {
             let (log, me) = (self.log(), self.network().machine());
             let placed = place_login(setup, log, me, harness, login.account, if_not_moved);
@@ -483,11 +493,31 @@ impl Chats {
         let folder = setup.data_folder.to_string_lossy().into_owned();
         let mut spec = login_spec(harness, login_folder.clone(), folder);
         spec.only_free_models = login.account.is_some_and(|it| self.network().is_free(it));
-        if let Some(folder) = login_folder.filter(|_| login.sandboxed) {
-            setup.sandbox.prepare_login(&folder, &mut spec).await?;
-        }
+        let held = match (login_folder, login_use) {
+            (None, _) => HeldLogin::default(),
+            (Some(_), LoginUse::SignIn) => HeldLogin {
+                _sandbox: match login.sandboxed {
+                    true => Some(setup.sandbox.prepare_sign_in(&mut spec).await?),
+                    false => None,
+                },
+                _place: place,
+                _turn: None,
+            },
+            (Some(folder), LoginUse::Look | LoginUse::SignOut) => {
+                let turn = turn(&folder).await?;
+                if login.sandboxed {
+                    setup.sandbox.prepare_login(&folder, &mut spec).await?;
+                }
 
-        Ok((spec, place))
+                HeldLogin {
+                    _place: place,
+                    _turn: Some(turn),
+                    _sandbox: None,
+                }
+            }
+        };
+
+        Ok(PreparedLogin { spec, held })
     }
 
     /// `app` is set if an app's server starts the chat.
@@ -772,11 +802,19 @@ impl Chats {
         environment.insert("TERM".to_owned(), "xterm-256color".to_owned());
         let shell = environment.get("SHELL").filter(|it| it.starts_with('/'));
         let shell = shell.map_or("/bin/sh", String::as_str).to_owned();
+        let sandbox = &setup.sandbox;
+        let display = sandbox.running_display(chat).await;
+        environment.remove("WAYLAND_SOCKET");
+        if policy.is_some() {
+            environment.remove("WAYLAND_DISPLAY");
+        } else if let Some(display) = &display {
+            environment.insert("WAYLAND_DISPLAY".to_owned(), path_text(display)?);
+        }
+
         let mut whole = Vec::new();
         if let Some(policy) = &policy {
-            let sandbox = &setup.sandbox;
-            let wrapper =
-                sandbox.prepare_for_app(chat, folder.clone(), policy, PathBuf::from(&shell));
+            let program = PathBuf::from(&shell);
+            let wrapper = sandbox.prepare_for_app(chat, folder.clone(), policy, program, display);
             let wrapper = wrapper.await.map_err(|error| {
                 let problem = format!("The sandbox could not be prepared: {error:#}");
                 refusal(ErrorReason::Internal, problem)
@@ -870,7 +908,7 @@ impl Chats {
     ) -> RequestedChange {
         let is_deletion = change.is_deletion();
         let (answer, answered) = oneshot::channel();
-        let request = Request {
+        let request = Request::Change {
             change,
             from,
             answer,
@@ -957,6 +995,66 @@ impl Chats {
                 "The chat stopped unexpectedly. Try again",
             )),
         }
+    }
+
+    pub fn desktop_tickets(&self) -> &Tickets {
+        &self.0.tickets
+    }
+
+    /// Opens the desktop of a chat on whichever machine runs it, for a window here or, if
+    /// `is_server`, for the server of Workspaces.
+    pub async fn open_desktop(
+        &self,
+        chat: ChatId,
+        is_server: bool,
+    ) -> Result<Viewer, CommandError> {
+        let network = self.network();
+        if let Some(stream) = network.desktop_stream(chat, is_server).await? {
+            return Ok(Viewer::Remote(stream));
+        }
+
+        let by = match (is_server, network.machine()) {
+            (false, here) => app::OpenedBy::Window(here),
+            (true, Some(here)) => app::OpenedBy::Server(here),
+            (true, None) => {
+                return Err(refusal(
+                    ErrorReason::Unavailable,
+                    "This machine is in no network. Create or join one first",
+                ));
+            }
+        };
+        self.desktop_here(chat, by).await
+    }
+
+    async fn desktop_here(&self, chat: ChatId, by: app::OpenedBy) -> Result<Viewer, CommandError> {
+        let log = self.log();
+        let state = blocking(move || log.state(chat)).await.map_err(refused)?;
+        if let app::OpenedBy::Window(Some(machine)) | app::OpenedBy::Server(machine) = &by {
+            self.network().may_open(state.group, machine)?;
+        }
+
+        let (reply, received) = oneshot::channel();
+        let request = Request::Desktop { by, reply };
+        let _ = self.task(chat).send(request).await;
+
+        let opened = received.await;
+        opened.map_err(|_| refusal(ErrorReason::ChatNotFound, "The chat is no longer here"))?
+    }
+
+    /// Lets another machine show one more desktop until this is dropped.
+    fn admit_desktop(&self, machine: &MachineId) -> Result<OwnedSemaphorePermit, CommandError> {
+        let desktops = &self.0.desktops_elsewhere;
+        let mut desktops = desktops.lock().unwrap_or_else(PoisonError::into_inner);
+        let room = desktops
+            .entry(machine.clone())
+            .or_insert_with(|| Arc::new(Semaphore::new(DESKTOPS_PER_MACHINE)));
+
+        room.clone().try_acquire_owned().map_err(|_| {
+            refusal(
+                ErrorReason::Unavailable,
+                "Too many desktops of that machine are open here. Close one first",
+            )
+        })
     }
 
     fn task(&self, chat: ChatId) -> mpsc::Sender<Request> {
@@ -1176,6 +1274,27 @@ async fn receive_copies(chats: Weak<Shared>, mut arriving: mpsc::Receiver<CopyAr
                     reply
                         .answer(chats.change_for(from, chat, change).await)
                         .await;
+                }
+                Arriving::Desktop(chat, server, mut stream) => {
+                    let admitted = chats.admit_desktop(&from);
+                    let by = if server {
+                        app::OpenedBy::Server(from)
+                    } else {
+                        app::OpenedBy::Window(Some(from))
+                    };
+                    let viewer = match &admitted {
+                        Ok(_) => chats.desktop_here(chat, by).await,
+                        Err(error) => Err(error.clone()),
+                    };
+                    let Ok(reply) = serde_json::to_vec(&viewer.as_ref().map(drop)) else {
+                        return;
+                    };
+                    let sent = write_message(&mut stream.send, &reply).await;
+                    if sent.is_ok()
+                        && let Ok(viewer) = viewer
+                    {
+                        viewer.serve_elsewhere(stream).await;
+                    }
                 }
                 Arriving::ModelRequest(request, stream) => {
                     let served = chats.serve_model_request(from, request, stream).await;

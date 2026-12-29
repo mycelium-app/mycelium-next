@@ -189,7 +189,10 @@ in
           (places command [
             flake.packages.${system}.default
             pkgs.curl
+            pkgs.sway
             pkgs.util-linux
+            pkgs.wayland-utils
+            pkgs.wayvnc
           ])
         ];
         virtualisation.diskSize = 8192;

@@ -345,6 +345,7 @@ pub fn own_machine() -> (SettingId, Option<RawJson>) {
         name: "atlas".to_owned(),
         role: Role::ControlPlane,
         can_change_settings: true,
+        vnc: false,
     };
     set(SettingId::Machine(atlas()), &machine)
 }

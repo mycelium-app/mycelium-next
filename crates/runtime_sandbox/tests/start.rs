@@ -300,32 +300,22 @@ fn a_folder_with_runtimes_programs_cannot_be_changed() {
 }
 
 #[test]
-fn a_socket_that_the_agent_must_not_have_is_refused() {
+fn a_display_that_the_agent_could_replace_is_refused() {
     let mut chat = Chat::new(&isolated());
-    let _in_the_chat = UnixListener::bind(chat.path("chat/tools")).unwrap();
-    let _in_a_login = UnixListener::bind(chat.path("outside/tools")).unwrap();
-    fs::create_dir(chat.path("server/chat")).unwrap();
-    let _in_a_hidden_chat = UnixListener::bind(chat.path("server/chat/tools")).unwrap();
-    symlink(chat.path("server/approvals"), chat.path("server/link")).unwrap();
-    chat.settings["harness"]["change"] = json!([chat.path("outside")]);
-    for (socket, reason) in [
-        ("chat/tools", "could replace it"),
-        ("outside/tools", "could replace it"),
-        ("server/chat/tools", "could replace it"),
-        ("server/approvals", "own questions"),
-        ("server/link", "not the full path of a socket"),
-        ("server/missing", "not the full path of a socket"),
-        ("server", "not the full path of a socket"),
+    chat.settings["harness"]["change"] = json!([chat.path("server/login")]);
+    fs::create_dir(chat.path("server/login")).unwrap();
+    symlink(chat.path("chat"), chat.path("server/link")).unwrap();
+    for display in [
+        "chat/display",
+        "outside/display",
+        "server/login/display",
+        "server/link/display",
     ] {
-        let folder = if socket.starts_with("server/chat") {
-            "server/chat"
-        } else {
-            "chat"
-        };
-        chat.settings["folder"] = json!(chat.path(folder));
-        chat.settings["harness"]["sockets"] = json!([chat.path(socket)]);
+        let _desktop = UnixListener::bind(chat.path(display)).unwrap();
+        chat.settings["display"] = json!(chat.path(display));
 
-        refused(&chat, reason);
+        refused(&chat, "could replace it");
+        fs::remove_file(chat.path(display)).unwrap();
     }
 }
 

@@ -53,6 +53,7 @@ fn joined(name: &str, role: Role) -> Changes {
         name: name.to_owned(),
         role,
         can_change_settings: role != Role::Arbiter,
+        vnc: false,
     };
     vec![set(SettingId::Machine(id(name)), &machine)]
 }

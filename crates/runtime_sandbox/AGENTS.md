@@ -24,8 +24,9 @@ reaches the agent. Start it only for a chat with a policy.
       "hidden_folders": ["/runtimes/data", "/runtimes/sockets"],
       "programs": ["/usr/local/bin/runtime_server", "/usr/bin/git"],
       "approvals": "/runtimes/sockets/chat-1.sock",
+      "display": "/runtimes/sockets/chat-1.wl",
       "harness": { "read": [], "change": [], "environment": [], "sites": [], "ports": [],
-                   "sockets": [], "logins": [] },
+                   "logins": [] },
       "policy": { ... }
     }
 
@@ -37,6 +38,7 @@ reaches the agent. Start it only for a chat with a policy.
   has ended. Keep it in memory, such as in `$XDG_RUNTIME_DIR`: `nono` waits for
   its own files to reach the disk, which made starts take up to a minute on a busy
   machine.
+- `display` may be left out. See "Desktop".
 - `harness` is what the agent program needs whatever the policy says: its login
   folder, its provider's site, and the port of `runtime_proxy`.
 - `folder` and the folders in the policy must be real paths without links, and may
@@ -57,9 +59,6 @@ reaches the agent. Start it only for a chat with a policy.
   the agent does not. The value is then in `private_folder` until the command ends. A
   name that the sandbox sets itself stops the start. A `PATH` replaces the whole path of
   the agent, so it has to include what the agent program needs, such as `node`.
-- `harness.sockets` are the server's own Unix sockets that the agent may connect to
-  but not replace. Each one must exist at the start, in a hidden folder. The rule
-  goes by its path, so the server may remove it and make it again at any time.
 - `policy` has every field of `tests/isolated.json`, the built-in
   `Isolated` policy of `runtime_access`. None may be left out.
 
@@ -100,6 +99,28 @@ carries one question and waits for its answer:
 
 Anything else, or a closed connection, is a no. If the sandbox hangs up first,
 nobody waits for the answer any more. The server remembers answers.
+
+## Desktop
+
+The library starts a chat's desktop for Runtime. `DesktopLaunch::launch` returns the RFB
+connection to the screen and a `DesktopGuard`. Dropping the guard, or the launch before it
+is done, ends Sway and WayVNC. So does the end of Runtime or of the service between them.
+It needs Sway 1.9 and WayVNC 0.9 or later, and the error says why a desktop did not start.
+
+- Only Runtime gets the RFB connection. The chat's programs get the socket `display`,
+  which Sway serves with a security context: what connects there cannot capture the
+  screen, make up input or watch the clipboard. Copy and paste between its own windows
+  works.
+- With `bubblewrap`, Sway and WayVNC have their own processes, network and `/tmp`, and
+  their other sockets are in there.
+- Without `bubblewrap`, the desktop starts too, but nothing keeps an agent of the same
+  user from its other sockets. The caller decides whether a chat may have that.
+- Under a policy, the socket goes into `display` in the settings, and has to be in a hidden
+  folder. The guard connects to it before it refuses Unix sockets, and gives the program
+  that connection as `WAYLAND_SOCKET`. We do not open the path to the program, because it
+  could then reach any socket of the person by swapping a path. So a second program that
+  the first one starts gets no window. If the desktop has ended, the program starts
+  without one.
 
 ## How it is built
 
@@ -144,6 +165,9 @@ nobody waits for the answer any more. The server remembers answers.
 - The guard closes everything that is open except the program's input, output and
   errors. `nono` leaves a socket open on which a program can ask for any file, and
   opens it if a person in the terminal agrees.
+- `nono` opens everything that a chat may use at once, so it starts with the highest
+  limit of open files that the machine allows. The guard gives the agent and each
+  command the limit that the server had.
 - The guard also refuses new Unix sockets. `nono` checks the path of a connection
   before the kernel follows it, so an agent could swap the path in between.
 - A command with a rule is a stand-in, first on the agent's path. It asks our filter
@@ -160,11 +184,10 @@ nobody waits for the answer any more. The server remembers answers.
   moved to a session of its own.
 - `runtime_sandbox check-login` reads one login as JSON and exits with 0 if it can be
   read now. Otherwise it prints one sentence that says what to do.
-- A login that comes from a command is read outside the sandbox, in `/`. For the agent's
-  own accounts it runs in the chat's folder, so name only a program that loads nothing
-  from there. With `bubblewrap` it can also change no file that the chat may not. Never start a
-  program there from the caller's folder: many load files from it by themselves, and
-  the agent can write them.
+- A login that comes from a command is read outside the sandbox, in `/`, also for the
+  agent's own accounts. With `bubblewrap` the program for those can also change no file
+  that the chat may not. Never start a program there from the caller's folder: many
+  load files from it by themselves, and the agent can write them.
 - If an agent cannot open the person's Git settings, `GIT_CONFIG_GLOBAL` leads it to a
   file with only their name and email address, because Git stops at settings that it
   may not read. The Git in `programs` is asked for both, outside the sandbox. Neither
@@ -197,9 +220,8 @@ nobody waits for the answer any more. The server remembers answers.
 - The policy's limits on memory and processes hold for the agent and for each command
   by itself. A chat runs at most 64 commands at once.
 - Commands with a rule need `kernel.yama.ptrace_scope` at 0 or 1, the usual values.
-- With `containers` or `harness.sockets`, Unix sockets stay open
-  because the agent needs them. The agent can then reach other sockets of the person,
-  also Runtime's.
+- With `containers`, Unix sockets stay open because the agent needs them. The agent can
+  then reach other sockets of the person, also Runtime's.
 - With the whole machine open to changes, an agent can change the person's own
   startup files, such as `.bashrc`, and what they start then runs outside the
   sandbox. `runtime_sandbox`, `nono` and what the server lists in `programs` stay
@@ -236,6 +258,9 @@ nobody waits for the answer any more. The server remembers answers.
   in them can be opened by name.
 - A login needs an address with a name, because `nono` cannot add one to a request
   to a bare IP address.
+- An agent without a policy runs as Runtime's own user, so it can reach the desktop's
+  other sockets and act there while a person has control. So can one whose policy allows
+  `containers`, or what runs in a command that uses the SSH key agent.
 - The rest are in `docs-agent/deviations.md` under "Known limits".
 
 ## Tests
@@ -247,6 +272,9 @@ stand-in for `bubblewrap`, because many machines refuse namespaces.
 They need `nono` 0.84.0 on the path, and try each rule from inside. After a change
 to logins, also run the one that sends a made-up login to a public echo service:
 `cargo test -p runtime_sandbox -- --ignored`.
+
+`cargo test -p runtime_sandbox --test desktop -- --ignored` starts a real desktop through the
+library. It needs `sway` and `wayvnc` on the path.
 
 `tests/ordinary_work.sh` compares ordinary coding under `Isolated` with and without
 Unix sockets. Run it on a built program after a change to what the agent may open.

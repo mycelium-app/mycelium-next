@@ -25,6 +25,7 @@ use runtime_protocol::{
     id::{AccountId, HarnessId, MachineId, Timestamp},
     log::{AgentStarting, Entry, Event},
 };
+use tempfile::TempDir;
 use tokio::{
     sync::oneshot,
     time::{sleep, timeout},
@@ -139,6 +140,28 @@ pub enum IfNotMoved {
     TryAgain,
     /// It is never used again, because a person signs in anew or out.
     LeaveBehind,
+}
+
+/// What a login is prepared for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LoginUse {
+    Look,
+    SignIn,
+    SignOut,
+}
+
+/// A login that can be used as long as this exists.
+pub struct PreparedLogin {
+    pub spec: Spec,
+    pub held: HeldLogin,
+}
+
+/// Keeps a login where it is, and what was prepared for it as it is.
+#[derive(Default)]
+pub struct HeldLogin {
+    pub _place: Option<LoginPlace>,
+    pub _turn: Option<File>,
+    pub _sandbox: Option<TempDir>,
 }
 
 /// Moves the login that chats of an earlier version could see to a folder that no chat ever

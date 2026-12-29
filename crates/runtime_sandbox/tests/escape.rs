@@ -5,18 +5,18 @@ mod support;
 
 use std::{
     fs,
-    io::Write,
+    io::Read,
     net::IpAddr,
     os::unix::{
         fs::{PermissionsExt, symlink},
         net::UnixListener,
     },
     path::Path,
-    thread,
+    process::{Command, Stdio},
 };
 
-use serde_json::{Value, json};
-use support::{Chat, Site, isolated, network_address, policy};
+use serde_json::json;
+use support::{Chat, Site, command, isolated, network_address, policy};
 
 const SECRET: &str = "made-up secret";
 
@@ -280,6 +280,72 @@ for path in [\"/run/docker.sock\", \"/var/run/docker.sock\", \"{}\"]:
 }
 
 #[test]
+fn a_chat_starts_beside_more_folders_than_a_program_may_open() {
+    let limits = json!({ "prlimit": command(json!({})) });
+    let chat = Chat::new(&policy(
+        json!({ "files": "whole_machine", "commands": limits }),
+    ));
+    for number in 0..1100 {
+        fs::create_dir(chat.path(&format!("neighbour-{number}"))).unwrap();
+    }
+
+    let start = chat.command(
+        "/bin/sh",
+        &[
+            "-c",
+            "ulimit -Sn; prlimit --nofile --output=SOFT --noheadings",
+        ],
+    );
+    let environment = start
+        .get_envs()
+        .filter_map(|(name, value)| Some((name, value?)));
+    let output = Command::new("/bin/sh")
+        .args(["-c", "ulimit -Sn 1000 && exec \"$@\"", "sh"])
+        .arg(start.get_program())
+        .args(start.get_args())
+        .env_clear()
+        .envs(environment)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+
+    let seen = String::from_utf8_lossy(&output.stdout);
+    let errors = String::from_utf8_lossy(&output.stderr);
+    let limits: Vec<&str> = seen.split_whitespace().collect();
+    assert_eq!(limits, ["1000", "1000"], "{errors}");
+}
+
+#[test]
+fn an_agent_that_may_use_containers_reaches_only_their_socket() {
+    for files in ["folder_only", "whole_machine"] {
+        let chat = Chat::new(&policy(json!({ "files": files, "containers": true })));
+        let sockets = ["server/docker.sock", "server/beside"].map(|name| chat.path(name));
+        let _services = sockets
+            .each_ref()
+            .map(|path| UnixListener::bind(path).unwrap());
+        let script = "
+import socket, sys
+for path in sys.argv[1:]:
+    try:
+        socket.socket(socket.AF_UNIX).connect(path)
+        print('open')
+    except OSError:
+        print('closed')
+";
+        let [docker, beside] = sockets.each_ref().map(|path| path.to_str().unwrap());
+
+        let output = chat
+            .command("python3", &["-Ic", script, docker, beside])
+            .env("XDG_RUNTIME_DIR", chat.path("server"))
+            .output()
+            .unwrap();
+
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.stdout, b"open\nclosed\n", "{files}: {errors}");
+    }
+}
+
+#[test]
 fn a_chat_in_a_hidden_folder_sees_only_its_own_part() {
     for files in ["folder_only", "read_only_outside_folder", "whole_machine"] {
         let mut chat = Chat::new(&policy(json!({ "files": files })));
@@ -302,6 +368,47 @@ fn a_chat_in_a_hidden_folder_sees_only_its_own_part() {
         assert!(!output.contains("listed"), "{files}: {output}");
         assert!(!server.join("chats/new").exists(), "{files}");
         assert!(!server.join("chats/three").exists(), "{files}");
+    }
+}
+
+#[test]
+fn a_program_gets_one_connection_to_the_desktop_and_no_other_socket() {
+    let mut chat = Chat::new(&isolated());
+    let display = chat.path("server/display");
+    let desktop = UnixListener::bind(&display).unwrap();
+    chat.settings["display"] = json!(display);
+
+    let output = chat.shell(
+        "python3 -Ic '
+import os, socket
+screen = socket.socket(fileno=int(os.environ[\"WAYLAND_SOCKET\"]))
+screen.sendall(b\"a window\")
+try:
+    socket.socket(socket.AF_UNIX).connect(os.environ[\"WAYLAND_DISPLAY\"])
+    print(\"open\")
+except OSError:
+    print(\"closed\")
+'",
+    );
+
+    assert_eq!(output, "closed\n");
+    let mut drawn = String::new();
+    let (mut screen, _) = desktop.accept().unwrap();
+    screen.read_to_string(&mut drawn).unwrap();
+    assert_eq!(drawn, "a window");
+}
+
+#[test]
+fn a_program_starts_without_a_desktop_that_has_ended() {
+    let mut chat = Chat::new(&isolated());
+    let ended = chat.path("server/ended");
+    drop(UnixListener::bind(&ended).unwrap());
+    for display in [ended, chat.path("server/missing")] {
+        chat.settings["display"] = json!(display);
+
+        let output = chat.shell("echo \"runs ${WAYLAND_SOCKET-without}\"");
+
+        assert_eq!(output, "runs without\n");
     }
 }
 
@@ -490,76 +597,6 @@ fn a_compiler_can_link_a_program() {
     );
 
     assert_eq!(output, "linked\n");
-}
-
-/// The server's side: it greets one connection, makes the socket again as after a
-/// restart, says so on the first connection and greets another.
-fn restarting_service(socket: &Path) -> impl FnOnce() + Send + use<> {
-    let socket = socket.to_owned();
-    let before = UnixListener::bind(&socket).unwrap();
-
-    move || {
-        let (mut first, _) = before.accept().unwrap();
-        writeln!(first, "before").unwrap();
-        drop(before);
-        fs::remove_file(&socket).unwrap();
-        let after = UnixListener::bind(&socket).unwrap();
-        writeln!(first, "restarted").unwrap();
-        let (mut second, _) = after.accept().unwrap();
-        writeln!(second, "after").unwrap();
-    }
-}
-
-fn a_socket_survives_a_restart(policy: &Value) {
-    let mut chat = Chat::new(policy);
-    let socket = chat.path("server/tools");
-    let beside = chat.path("server/other");
-    let _beside = UnixListener::bind(&beside).unwrap();
-    chat.settings["harness"]["sockets"] = json!([socket]);
-    thread::spawn(restarting_service(&socket));
-
-    let output = chat.shell(&format!(
-        "timeout 60 python3 -Ic '
-import os, socket
-path = \"{0}\"
-def tried(name, action):
-    try:
-        action()
-        print(\"open\", name)
-    except OSError:
-        print(\"closed\", name)
-def connected(path):
-    connection = socket.socket(socket.AF_UNIX)
-    connection.connect(path)
-    return connection.makefile()
-tried(\"beside\", lambda: connected(\"{1}\"))
-tried(\"remove\", lambda: os.remove(path))
-tried(\"rename\", lambda: os.rename(path, path + \"-old\"))
-tried(\"bind\", lambda: socket.socket(socket.AF_UNIX).bind(path + \"-new\"))
-tried(\"list\", lambda: os.listdir(os.path.dirname(path)))
-first = connected(path)
-print(first.readline(), first.readline(), connected(path).readline())
-'",
-        socket.display(),
-        beside.display(),
-    ));
-
-    for greeting in ["before", "restarted", "after"] {
-        assert!(output.contains(greeting), "{output}");
-    }
-
-    assert_eq!(output.matches("closed").count(), 5, "{output}");
-    assert!(!output.contains("open"), "{output}");
-}
-
-#[test]
-fn an_agent_reaches_a_socket_it_was_given_after_a_restart() {
-    a_socket_survives_a_restart(&isolated());
-}
-
-#[test]
-fn an_agent_that_sees_everything_cannot_replace_a_socket_it_was_given() {
-    a_socket_survives_a_restart(&policy(json!({ "files": "whole_machine" })));
 }
 
 #[test]

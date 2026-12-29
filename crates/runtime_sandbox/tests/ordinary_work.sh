@@ -72,16 +72,16 @@ bash -c "$variables; ($pnpm_install); (cd rust && cargo fetch); \
 
 python3 -Ic 'import socket, sys
 for path in sys.argv[1:]: socket.socket(socket.AF_UNIX).bind(path)' \
-  "$root/server/approvals" "$root/server/other"
+  "$root/server/approvals"
 
 run() {
-  local sockets=$1 command=$2
+  local containers=$1 command=$2
   cat > "$root/server/settings.json" <<J
 { "nono": "$(program nono)", "folder": "$chat", "private_folder": "$root/private",
   "hidden_folders": ["$root/server", "$root/private"], "approvals": "$root/server/approvals",
-  "harness": { "sockets": $sockets,
+  "harness": {
     "read": ["$java_home", "$node_folder", "$pnpm_folder", "$gradle_folder", "$rust_folder"] },
-  "policy": $policy }
+  "policy": ${policy/\"containers\": false/\"containers\": $containers} }
 J
   timeout -k 5 240 env -i PATH="$PATH" HOME="$HOME" USER="${USER:-sam}" LANG=C.UTF-8 \
     "$sandbox" run "$root/server/settings.json" -- \
@@ -89,11 +89,11 @@ J
 }
 
 try() {
-  local name=$1 command=$2 sockets label code
-  for sockets in '[]' "[\"$root/server/other\"]"; do
-    label=$([ "$sockets" = '[]' ] && echo "filter" || echo "no filter")
+  local name=$1 command=$2 containers label code
+  for containers in false true; do
+    label=$([ "$containers" = false ] && echo "filter" || echo "no filter")
     code=0
-    run "$sockets" "$command" || code=$?
+    run "$containers" "$command" || code=$?
     if [ "$code" = 0 ]; then
       printf '%-26s %-10s works\n' "$name" "$label"
     else

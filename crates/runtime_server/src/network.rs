@@ -46,7 +46,7 @@ use tokio::{
         watch,
     },
     task::JoinSet,
-    time::{interval, sleep, timeout},
+    time::{Instant, interval, sleep, timeout},
 };
 use tokio_util::io::SyncIoBridge;
 
@@ -95,6 +95,7 @@ const COPY_LOG: &str = "copy_log";
 const COPY_SESSION: &str = "copy_session";
 const COPY_FOLDER: &str = "copy_folder";
 const PASS_ON: &str = "pass_on";
+const DESKTOP: &str = "desktop";
 const OWNER: &str = "owner";
 const HOLDING: &str = "holding";
 const FETCH_LOG: &str = "fetch_log";
@@ -279,6 +280,7 @@ pub enum Arriving {
     /// What a client of the other machine asks of a chat that runs here.
     Change(ChatId, Change, CopyReply),
     Holding(ChatId, CopyReply),
+    Desktop(ChatId, bool, Stream),
     ModelRequest(ModelRequest, ModelStream),
     Backup(BackupQuestion, CopyReply),
     SignIn(Login, Stream),
@@ -425,6 +427,7 @@ impl Network {
             name,
             role: Role::ControlPlane,
             can_change_settings: true,
+            vnc: false,
         };
         let settings = BTreeMap::from([
             (SettingId::Machine(me.clone()), json(&machine)?),
@@ -622,6 +625,50 @@ impl Network {
             RelayStatus { address, is_online }
         });
         Ok(statuses.collect())
+    }
+
+    pub(crate) async fn desktop_stream(
+        &self,
+        chat: ChatId,
+        server: bool,
+    ) -> Answer<Option<Stream>> {
+        if self.machine().is_none() || matches!(self.right(chat), Right::Owned { .. }) {
+            return Ok(None);
+        }
+
+        let place = self.place()?;
+        let owner = place.find_owner(chat).await?;
+        if owner == *place.mesh.machine() {
+            return Ok(None);
+        }
+
+        let opening = async {
+            let mut stream = place.mesh.open(&owner, DESKTOP, Priority::Normal).await?;
+            write_message(&mut stream.send, &serde_json::to_vec(&(chat, server))?).await?;
+            let reply = read_message(&mut stream.recv).await?;
+            let accepted: Answer<()> = serde_json::from_slice(&reply)?;
+
+            anyhow::Ok(accepted.map(|()| Some(stream)))
+        };
+
+        match timeout(TAKE_REQUEST_WITHIN, opening).await {
+            Ok(Ok(answer)) => answer,
+            _ => Err(no_answer_from(&place.name_of(&owner))),
+        }
+    }
+
+    pub(crate) fn desktop_enabled(&self) -> bool {
+        let Ok(place) = self.place() else {
+            return false;
+        };
+
+        place
+            .settings_of(place.mesh.machine())
+            .is_some_and(|machine| machine.vnc)
+    }
+
+    pub(crate) fn check_desktop_role(&self, machine: &MachineId, server: bool) -> Answer<()> {
+        self.place()?.check_channel_role(machine, server)
     }
 
     pub fn settings(&self) -> Answer<Vec<(SettingId, RawJson)>> {
@@ -1475,6 +1522,11 @@ impl Network {
         }
     }
 
+    /// See [`Rights::may_start_until`].
+    pub fn may_start_until(&self, chat: ChatId) -> Option<Instant> {
+        self.place().ok()?.rights.may_start_until(chat)
+    }
+
     /// Wakes each time [`Network::right`] may have changed, and at least each
     /// time the control plane answered.
     pub fn follow_rights(&self) -> watch::Receiver<()> {
@@ -1802,6 +1854,7 @@ impl Place {
             name,
             role,
             can_change_settings: role == Role::ControlPlane,
+            vnc: false,
         };
         let id = SettingId::Machine(machine.clone());
         let mut changes = vec![(id, Some(json(&settings)?))];
@@ -2223,6 +2276,14 @@ impl Place {
             LOCK_LOGIN => {
                 if let Ok(server) = serde_json::from_slice(&question) {
                     self.lend_login(&from, server, stream).await;
+                }
+
+                return;
+            }
+            DESKTOP => {
+                if let Ok((chat, server)) = serde_json::from_slice(&question) {
+                    let copy = Arriving::Desktop(chat, server, stream);
+                    let _ = self.copies.send(CopyArriving { from, copy }).await;
                 }
 
                 return;

@@ -16,7 +16,7 @@ use std::{
 };
 
 use serde_json::{Value, json};
-use support::{Chat, command, network_address, policy, token_login};
+use support::{Chat, command, isolated, network_address, policy, token_login};
 
 const TOKEN: &str = "ghp_0123456789madeup";
 
@@ -121,6 +121,30 @@ fn a_login_program_loads_nothing_that_an_agent_planted() {
     assert!(!attacked.exists(), "{folders:?}");
     assert!(folders.len() > 1, "{folders:?} {errors}");
     assert!(folders.iter().all(|folder| *folder == "/"), "{folders:?}");
+}
+
+#[test]
+fn a_program_for_the_agents_own_login_loads_nothing_that_it_planted() {
+    let mut chat = Chat::new(&isolated());
+    let ran_in = chat.path("outside/ran_in");
+    let attacked = chat.path("outside/attacked");
+    let script = format!(
+        "pwd >> '{}'; if [ -e planted ]; then . ./planted; fi; echo {TOKEN}",
+        ran_in.display()
+    );
+    let login = token_login(json!({ "command": ["/bin/sh", "-c", script] }));
+    chat.settings["harness"]["logins"] = json!([login["token"]]);
+
+    let output = chat.shell(&format!(
+        "echo \"touch '{}'\" > planted; curl -sS --max-time 9 https://service.invalid/",
+        attacked.display()
+    ));
+
+    let ran_in = fs::read_to_string(ran_in).unwrap_or_default();
+    assert!(chat.path("chat/planted").exists(), "{output}");
+    assert!(!attacked.exists(), "{ran_in}");
+    assert!(!ran_in.is_empty(), "{output}");
+    assert!(ran_in.lines().all(|folder| folder == "/"), "{ran_in}");
 }
 
 #[test]

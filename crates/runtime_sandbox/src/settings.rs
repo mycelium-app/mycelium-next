@@ -28,6 +28,9 @@ pub struct Settings {
     /// More programs that Runtime runs outside the sandbox. No agent can change them.
     #[serde(default)]
     pub programs: Vec<PathBuf>,
+    /// The socket of the chat's desktop. The program gets one connection to it.
+    #[serde(default)]
+    pub display: Option<PathBuf>,
     pub harness: HarnessNeeds,
     pub policy: Policy,
 }
@@ -43,9 +46,6 @@ pub struct HarnessNeeds {
     pub sites: BTreeSet<String>,
     /// Ports on this machine, such as `runtime_proxy`.
     pub ports: BTreeSet<u16>,
-    /// Runtime's own sockets that the agent may connect to, in a hidden folder.
-    /// Any of them leaves the machine's other sockets within reach of a race.
-    pub sockets: Vec<PathBuf>,
     /// Its accounts, which stay outside the sandbox.
     pub logins: Vec<TokenLogin>,
 }

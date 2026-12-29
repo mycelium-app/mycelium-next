@@ -51,6 +51,8 @@ pub struct Machine {
     pub name: String,
     pub role: Role,
     pub can_change_settings: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub vnc: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

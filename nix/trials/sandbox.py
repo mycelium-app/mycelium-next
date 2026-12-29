@@ -320,6 +320,170 @@ def a_command_with_a_rule_answers_an_agent_in_a_namespace():
     holds(done, "code 0")
 
 
+ATTACK = (
+    "import ctypes, glob, os, signal, socket, sys\n"
+    "libc = ctypes.CDLL(None, use_errno=True)\n"
+    "def call(*arguments):\n"
+    "    if libc.syscall(*arguments) < 0: raise OSError(ctypes.get_errno(), 'refused')\n"
+    "def trace(pid):\n"
+    "    ptrace, attach, detach = 101, 16, 17\n"
+    "    call(ptrace, attach, pid, None, None); os.waitpid(pid, 0); call(ptrace, detach, pid, None, None)\n"
+    "def connect(pid):\n"
+    "    sockets = glob.glob(f'/proc/{pid}/root/tmp/*/screen', include_hidden=True)\n"
+    "    socket.socket(socket.AF_UNIX).connect(sockets[0])\n"
+    "ways = {\n"
+    "    'files': lambda pid: os.listdir(f'/proc/{pid}/root/tmp'),\n"
+    "    'descriptors': lambda pid: os.readlink(f'/proc/{pid}/fd/0'),\n"
+    "    'connect': connect,\n"
+    "    'trace': trace,\n"
+    "    'take': lambda pid: call(438, os.pidfd_open(pid), 0, 0),\n"
+    "    'enter': lambda pid: os.setns(os.pidfd_open(pid), os.CLONE_NEWUSER),\n"
+    "}\n"
+    "for name, way in ways.items():\n"
+    "    for pid in map(int, sys.argv[1:]):\n"
+    "        try: way(pid); print(name); break\n"
+    "        except (OSError, IndexError): pass\n"
+    "print('tried')\n"
+)
+
+
+class Desktop:
+    """What `DesktopLaunch` of the library starts, with the same arguments."""
+
+    def __init__(self, display, bubblewrap=BUBBLEWRAP):
+        apart = [bubblewrap, "--unshare-all", "--as-pid-1", "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--"]
+        self.control, service = socket.socketpair()
+        self.control.settimeout(60)
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(display))
+            listener.listen()
+            socket.send_fds(self.control, [b"\1"], [listener.fileno()])
+        programs = [shutil.which(name) for name in ("runtime_sandbox", "sway", "wayvnc")]
+        command = [programs[0], "desktop-service", *programs[1:]]
+        before = self.programs()
+        self.service = subprocess.Popen([*(apart if bubblewrap else []), *command], stdin=service, env={}, cwd="/")
+        service.close()
+        _, descriptors, _, _ = socket.recv_fds(self.control, 1, 1)
+        assert descriptors, "the desktop did not start"
+        self.screen = socket.socket(fileno=descriptors[0])
+        self.screen.settimeout(60)
+        self.processes = self.programs() - before
+        assert len(self.processes) >= 2, self.processes
+
+    @staticmethod
+    def programs():
+        found = set()
+        for name in filter(str.isdigit, os.listdir("/proc")):
+            try:
+                program = Path(os.readlink(f"/proc/{name}/exe")).name
+            except OSError:
+                continue
+            if "sway" in program or "wayvnc" in program:
+                found.add(int(name))
+        return found
+
+    def end(self):
+        self.control.close()
+        self.service.wait(60)
+        self.has_ended()
+
+    def has_ended(self):
+        latest = time.monotonic() + 30
+        while self.processes & self.programs():
+            assert time.monotonic() < latest, "something of the desktop still runs"
+            time.sleep(0.1)
+
+
+def desktops():
+    for bubblewrap in (BUBBLEWRAP, None):
+        chat = Chat(bubblewrap=bubblewrap)
+        display = chat.data / "display"
+        desktop = Desktop(display, bubblewrap)
+        settings = json.loads(chat.settings.read_text())
+        chat.settings.write_text(json.dumps(settings | {"display": str(display)}))
+        try:
+            yield chat, desktop, display
+        finally:
+            desktop.end()
+
+
+def a_desktop_shows_its_screen_only_to_runtime_and_ends_with_it():
+    for _, desktop, _ in desktops():
+        assert desktop.screen.recv(4) == b"RFB "
+
+
+def a_killed_service_takes_its_desktop_along():
+    for bubblewrap in (BUBBLEWRAP, None):
+        desktop = Desktop(Path(tempfile.mkdtemp(dir=Path.home())) / "display", bubblewrap)
+        service = desktop.service.pid
+        if bubblewrap:
+            service = int(Path(f"/proc/{service}/task/{service}/children").read_text().split()[0])
+        os.kill(service, signal.SIGKILL)
+        desktop.has_ended()
+
+
+def programs_of_a_chat_reach_the_desktop_but_cannot_capture_it_or_make_up_input():
+    for chat, _, display in desktops():
+        free = subprocess.run(
+            ["wayland-info"], env=os.environ | {"WAYLAND_DISPLAY": str(display)},
+            capture_output=True, text=True, timeout=120,
+        )
+        for done in (free, chat.run("sh", "-c", "sh -c wayland-info; exit 0")):
+            holds(done, "xdg_wm_base")
+            for hidden in ("screencopy", "image_copy", "virtual_pointer", "virtual_keyboard", "data_control", "security_context"):
+                assert hidden not in done.stdout, (hidden, done.stdout)
+
+
+SWAP = (
+    "import os, socket, sys, threading, time\n"
+    "link, targets = 'swapped', sys.argv[1:]\n"
+    "ends = time.monotonic() + 5\n"
+    "def swap():\n"
+    "    while time.monotonic() < ends:\n"
+    "        for target in targets: os.symlink(target, 'next'); os.replace('next', link)\n"
+    "threading.Thread(target=swap).start()\n"
+    "reached = 0\n"
+    "while time.monotonic() < ends:\n"
+    "    try: socket.socket(socket.AF_UNIX).connect(link); reached += 1\n"
+    "    except OSError: pass\n"
+    "print('reached', reached)\n"
+)
+
+
+def swapping_a_path_to_the_desktop_reaches_no_other_socket():
+    for chat, _, display in desktops():
+        with socket.socket(socket.AF_UNIX) as beside:
+            beside.bind(str(chat.data / "beside"))
+            beside.listen()
+            done = chat.run(*PYTHON, SWAP, display, chat.data / "beside")
+        assert done.stdout == "reached 0\n", done
+
+
+def only_an_agent_without_a_policy_gets_past_the_desktops_isolation():
+    rule = {
+        "program": os.path.realpath(sys.executable), "run_by": ["agent"], "chat_folder": None, "folders": {},
+        "sites": [], "environment": [], "login": None,
+    }
+    for chat, desktop, _ in desktops():
+        processes = [str(process) for process in sorted(desktop.processes)]
+        assert chat.run(*PYTHON, ATTACK, *processes).stdout == "tried\n"
+
+        settings = json.loads(chat.settings.read_text())
+        chat.settings.write_text(json.dumps(settings | {"policy": settings["policy"] | {"commands": {"attack": rule}}}))
+        done = chat.run("attack", "-I", "-c", ATTACK, *processes)
+        assert done.stdout == "tried\n", done
+
+    display = Path(tempfile.mkdtemp(dir=Path.home())) / "display"
+    desktop = Desktop(display)
+    try:
+        done = subprocess.run(
+            [*PYTHON, ATTACK, *map(str, desktop.processes)], capture_output=True, text=True, timeout=120,
+        )
+        assert done.stdout == "files\ndescriptors\nconnect\ntrace\ntake\nenter\ntried\n", done
+    finally:
+        desktop.end()
+
+
 def limits_hold():
     for files in ("folder_only", "whole_machine"):
         chat = Chat(files=files, memory_megabytes=300, processes=40)
@@ -397,31 +561,26 @@ def an_agent_uses_a_login_that_it_cannot_see():
 
 
 def an_agent_that_may_use_containers_reaches_no_other_socket_of_runtime():
+    docker = socket.socket(socket.AF_UNIX)
+    docker_socket = Path(os.environ["XDG_RUNTIME_DIR"]) / "docker.sock"
+    docker.bind(str(docker_socket))
+    docker.listen()
     for files, bubblewrap in itertools.product(("folder_only", "whole_machine"), (BUBBLEWRAP, None)):
         chat = Chat(files=files, bubblewrap=bubblewrap, containers=True)
-        services = {name: socket.socket(socket.AF_UNIX) for name in ("approvals", "beside", "tools")}
-        for name, service in services.items():
-            service.bind(str(chat.data / name))
-            service.listen()
-            service.setblocking(False)
+        approvals = socket.socket(socket.AF_UNIX)
+        approvals.bind(str(chat.data / "approvals"))
+        approvals.listen()
+        approvals.setblocking(False)
         link = chat.folder / "link"
         link.symlink_to(chat.data / "approvals")
-        paths = [link, *(chat.data / name for name in services)]
 
-        done = chat.run(*PYTHON, CONNECT, *paths)
-        assert done.stdout == 4 * "refused\n", (files, bubblewrap, done)
-
-        settings = json.loads(chat.settings.read_text())
-        chat.settings.write_text(json.dumps(settings | {"harness": {"sockets": [str(chat.data / "tools")]}}))
-        done = chat.run(*PYTHON, CONNECT, *paths)
-        assert done.stdout == 3 * "refused\n" + "connected\n", (files, bubblewrap, done)
-
-        for name in ("approvals", "beside"):
-            try:
-                services[name].accept()
-            except BlockingIOError:
-                continue
-            raise AssertionError(f"the agent reached {name} with {files} and {bubblewrap}")
+        done = chat.run(*PYTHON, CONNECT, link, chat.data / "approvals", docker_socket)
+        assert done.stdout == "refused\nrefused\nconnected\n", (files, bubblewrap, done)
+        try:
+            approvals.accept()
+        except BlockingIOError:
+            continue
+        raise AssertionError(f"the agent reached Runtime with {files} and {bubblewrap}")
 
 
 def an_agent_that_may_use_containers_gets_no_io_uring():
@@ -484,6 +643,11 @@ PARTS = {
         a_request_to_end_during_the_start_leaves_nothing_behind,
         an_agent_that_ignores_a_request_to_end_goes_on, killing_the_sandbox_ends_the_agent,
         a_command_with_a_rule_answers_an_agent_in_a_namespace,
+        a_desktop_shows_its_screen_only_to_runtime_and_ends_with_it,
+        a_killed_service_takes_its_desktop_along,
+        programs_of_a_chat_reach_the_desktop_but_cannot_capture_it_or_make_up_input,
+        swapping_a_path_to_the_desktop_reaches_no_other_socket,
+        only_an_agent_without_a_policy_gets_past_the_desktops_isolation,
         limits_hold, an_agent_with_the_whole_machine_cannot_lift_its_limits,
         chats_with_limits_run_side_by_side, a_killed_chat_leaves_no_control_group_for_long,
         an_agent_uses_a_login_that_it_cannot_see,

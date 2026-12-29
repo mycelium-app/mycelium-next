@@ -4,10 +4,10 @@ use std::{
     collections::BTreeMap,
     env,
     ffi::OsString,
-    fs::{self, File},
+    fs::{self, File, Permissions},
     io,
     net::{Ipv4Addr, TcpListener},
-    os::unix::process::CommandExt,
+    os::unix::{fs::PermissionsExt, process::CommandExt},
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -20,11 +20,14 @@ use runtime_protocol::{
     id::ChatId,
     settings::{Internet, Login},
 };
+use runtime_worker_vnc::Programs;
 use rustix::io::{FdFlags, fcntl_setfd};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tempfile::TempDir;
 use tokio::{
     io::{AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::UnixStream,
     process::Command,
     sync::Mutex,
     time::{Instant, timeout},
@@ -85,6 +88,11 @@ const IN_USE: &str = "in-use";
 /// An app starts a program right after it was prepared.
 const STARTS_WITHIN: Duration = Duration::from_secs(10 * 60);
 
+#[cfg(target_os = "linux")]
+type DesktopGuard = runtime_sandbox::DesktopGuard;
+#[cfg(not(target_os = "linux"))]
+type DesktopGuard = ();
+
 /// The copy's ID, or why there is none.
 type Taken = std::result::Result<String, String>;
 
@@ -127,6 +135,8 @@ struct Inside {
     /// How requests get the logins in `needs`.
     logins: Vec<Value>,
     environment: Vec<String>,
+    /// The desktop that the sandbox connects the program to.
+    display: Option<PathBuf>,
 }
 
 /// The full path of `chosen`, or of the first `nono` in `PATH`. An agent that may
@@ -371,6 +381,18 @@ impl Sandbox {
         self.runtime_folder.join("sandbox").join(name)
     }
 
+    /// Where programs of a chat find its desktop. `None` if none runs.
+    pub async fn running_display(&self, chat: ChatId) -> Option<PathBuf> {
+        let display = self.display(chat);
+        let found = UnixStream::connect(&display).await;
+        found.is_ok().then_some(display)
+    }
+
+    fn display(&self, chat: ChatId) -> PathBuf {
+        let name = format!("{chat}.wl");
+        self.runtime_folder.join("sandbox").join(name)
+    }
+
     /// Prepares a sandbox and has the agent start in it. `proxy` is the port of
     /// `runtime_proxy`, and `tools` leads to the MCP servers at a port, if the agent uses them.
     pub async fn prepare(
@@ -386,10 +408,30 @@ impl Sandbox {
     }
 
     /// The same for an agent that only looks after its login, in an empty folder.
-    /// What this prepared stays, so that a person can sign in with it.
+    /// What this prepared stays, so that a person can sign in with it. Only whoever has the
+    /// login's [`turn`](crate::logins::turn) may call this and use the spec.
     pub async fn prepare_login(&self, login: &Path, spec: &mut Spec) -> Result<()> {
         let name = login.file_name().context("the login folder has no name")?;
         let sandbox = self.runtime_folder.join("sandbox").join(name);
+        self.prepare_in_empty_folder(sandbox, spec).await
+    }
+
+    /// The same for one sign-in, which needs the sandbox until it is over.
+    pub async fn prepare_sign_in(&self, spec: &mut Spec) -> Result<TempDir> {
+        let sandboxes = self.runtime_folder.join("sandbox");
+        let made = blocking(move || {
+            make_private(&sandboxes)?;
+            let mut sandbox = tempfile::Builder::new();
+            sandbox.permissions(Permissions::from_mode(0o700));
+            anyhow::Ok(sandbox.prefix("sign-in-").tempdir_in(sandboxes)?)
+        });
+        let sandbox = made.await?;
+        self.prepare_in_empty_folder(sandbox.path().to_owned(), spec)
+            .await?;
+        Ok(sandbox)
+    }
+
+    async fn prepare_in_empty_folder(&self, sandbox: PathBuf, spec: &mut Spec) -> Result<()> {
         let empty = sandbox.join("work");
         let folder = empty.clone().into_os_string().into_string();
         spec.folder = folder.map_err(|_| anyhow!("the runtime folder's path is not valid text"))?;
@@ -513,6 +555,7 @@ impl Sandbox {
             approvals: sandbox.join(APPROVALS),
             logins: Vec::new(),
             environment: vec!["XDG_CONFIG_HOME".to_owned()],
+            display: None,
         };
         let wrapper = self.enclose(sandbox.to_owned(), inside, &policy).await?;
         let mut command = Command::new(&wrapper[0]);
@@ -532,6 +575,7 @@ impl Sandbox {
         folder: PathBuf,
         policy: &ChatPolicy,
         shell: PathBuf,
+        display: Option<PathBuf>,
     ) -> Result<Vec<OsString>> {
         let sandboxes = self.runtime_folder.join("sandbox");
         let looked_in = sandboxes.clone();
@@ -552,6 +596,7 @@ impl Sandbox {
             approvals: self.approvals_of_commands(chat),
             logins: Vec::new(),
             environment: Vec::new(),
+            display,
         };
         let wrapper = self.enclose(sandbox, inside, policy).await?;
         let mut command = vec![
@@ -562,6 +607,31 @@ impl Sandbox {
         command.extend(wrapper);
         blocking(move || write_private(&in_use, b"")).await?;
         Ok(command)
+    }
+
+    /// Starts the chat's desktop, which ends when the guard is dropped. The agent of a chat
+    /// without a policy could reach it past a person who took it over.
+    pub async fn launch_desktop(
+        &self,
+        chat: ChatId,
+        has_policy: bool,
+    ) -> Result<(UnixStream, DesktopGuard)> {
+        let programs = Programs::discover();
+        let programs =
+            programs.map_err(|missing| anyhow!("{} is not installed", missing.join(" and ")))?;
+        let refused = self.refusals().await.namespaces;
+        let bubblewrap = self.bubblewrap.clone().filter(|_| refused.is_none());
+        ensure!(
+            bubblewrap.is_some() || !has_policy,
+            "the chat has a policy, and this machine cannot keep its agent away from the screen"
+        );
+        let display = self.display(chat);
+        let folder = display.parent().map(Path::to_owned);
+        let folder = folder.context("the desktop's socket has no folder")?;
+        let made = blocking(move || make_private(&folder)).await;
+        made.map_err(|_| anyhow!("no private folder can be made for its socket"))?;
+        let started = start_desktop(self.program.clone(), bubblewrap, display, programs).await?;
+        Ok(started)
     }
 
     /// A short command that runs `command`, which signs in to `login`, once
@@ -620,6 +690,7 @@ impl Sandbox {
             approvals: sandbox.join(APPROVALS),
             logins,
             environment: spec.variables(),
+            display: None,
         };
         spec.wrapper = self.enclose(sandbox, inside, policy).await?;
         Ok(())
@@ -649,7 +720,7 @@ impl Sandbox {
         ];
         blocking(move || {
             make_private(&sandbox)?;
-            let told = json!({
+            let mut told = json!({
                 "nono": nono,
                 "bubblewrap": bubblewrap,
                 "folder": inside.folder,
@@ -667,6 +738,10 @@ impl Sandbox {
                 },
                 "policy": policy,
             });
+            if let Some(display) = inside.display {
+                told["display"] = json!(display);
+            }
+
             write_private(&settings, told.to_string().as_bytes())
                 .with_context(|| format!("{} could not be written", settings.display()))
         })
@@ -748,6 +823,33 @@ impl Sandbox {
     fn settings(&self, chat: ChatId) -> PathBuf {
         self.folder(chat).join(SETTINGS)
     }
+}
+
+#[cfg(target_os = "linux")]
+async fn start_desktop(
+    sandbox: PathBuf,
+    bubblewrap: Option<PathBuf>,
+    display: PathBuf,
+    Programs { sway, wayvnc }: Programs,
+) -> io::Result<(UnixStream, DesktopGuard)> {
+    let launch = runtime_sandbox::DesktopLaunch {
+        sandbox,
+        bubblewrap,
+        display,
+        sway,
+        wayvnc,
+    };
+    launch.launch().await
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn start_desktop(
+    _: PathBuf,
+    _: Option<PathBuf>,
+    _: PathBuf,
+    _: Programs,
+) -> io::Result<(UnixStream, DesktopGuard)> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 /// Gives the program in a sandbox what is wanted, and passes on what it writes.

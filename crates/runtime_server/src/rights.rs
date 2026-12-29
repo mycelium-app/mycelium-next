@@ -12,7 +12,7 @@ use runtime_ledger::renewal::{
     Asked, MayRun, OwnedChat, PAUSE_AFTER, Renewal, RenewalRequest, RightToRun, STOP_AFTER,
 };
 use runtime_protocol::id::{ChatId, Term};
-use tokio::sync::watch;
+use tokio::{sync::watch, time::Instant};
 
 use crate::{blocking::blocking, clock::since_boot, files::write_private};
 
@@ -200,6 +200,17 @@ impl Rights {
                 None => Stops::NotKnown,
             },
         }
+    }
+
+    /// When the machine may no longer start anything for the chat, unless the control
+    /// plane answers before. `None` if it never has to stop, or already had to.
+    pub fn may_start_until(&self, chat: ChatId) -> Option<Instant> {
+        let held = self.lock();
+        let owned = held.right.chats().find(|owned| owned.chat == chat)?;
+        let pauses_at = held.right.pauses_at().filter(|_| owned.stops_when_cut_off);
+        let left = pauses_at?.checked_sub(since_boot())?;
+
+        Some(Instant::now() + left)
     }
 
     fn lock(&self) -> MutexGuard<'_, Held> {

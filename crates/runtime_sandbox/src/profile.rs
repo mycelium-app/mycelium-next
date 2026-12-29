@@ -7,7 +7,6 @@ use std::{
     fs,
     io::ErrorKind,
     net::IpAddr,
-    os::unix::fs::FileTypeExt,
     path::{Component, Path, PathBuf},
 };
 
@@ -189,6 +188,8 @@ pub struct Translator<'a> {
     this_program: PathBuf,
     commands: Vec<Command<'a>>,
     network: Network,
+    /// How many files the agent and its commands may open, or `None` for no limit.
+    open_files: Option<u64>,
 }
 
 /// A command rule whose program is on this machine.
@@ -207,6 +208,7 @@ impl<'a> Translator<'a> {
         settings: &'a Settings,
         private: &'a PrivateFolders,
         this_program: PathBuf,
+        open_files: Option<u64>,
     ) -> Result<Self, Refusal> {
         check(settings, &this_program)?;
         let policy = &settings.policy;
@@ -260,6 +262,7 @@ impl<'a> Translator<'a> {
             this_program,
             commands,
             network,
+            open_files,
         })
     }
 
@@ -276,7 +279,9 @@ impl<'a> Translator<'a> {
             read: open.read.iter().cloned().collect(),
             change,
             no_unix_sockets: self.no_unix_sockets(),
+            open_files: self.open_files,
             started: self.started().map(Path::to_owned),
+            display: self.settings.display.clone(),
         })
     }
 
@@ -288,7 +293,7 @@ impl<'a> Translator<'a> {
     }
 
     fn no_unix_sockets(&self) -> bool {
-        !self.settings.policy.containers && self.settings.harness.sockets.is_empty()
+        !self.settings.policy.containers
     }
 
     pub fn needs_filter(&self) -> bool {
@@ -371,7 +376,9 @@ impl<'a> Translator<'a> {
                 read: open.read.iter().cloned().collect(),
                 change: open.change.iter().cloned().collect(),
                 no_unix_sockets: !matches!(command.login, Some(Login::KeyAgent)),
+                open_files: self.open_files,
                 started: None,
+                display: None,
             };
             fs::write(folder.join(GUARD), serde_json::to_vec(&guard)?)?;
             let profile = self.command_profile(command, &open, ports);
@@ -566,7 +573,7 @@ impl<'a> Translator<'a> {
     }
 
     fn sockets(&self) -> Vec<PathBuf> {
-        let mut sockets = Vec::new();
+        let mut sockets = Vec::from_iter(self.settings.display.clone());
         if self.settings.policy.containers {
             sockets.push(PathBuf::from("/run/docker.sock"));
             sockets.push(PathBuf::from("/run/podman/podman.sock"));
@@ -574,11 +581,9 @@ impl<'a> Translator<'a> {
                 sockets.push(folder.join("docker.sock"));
                 sockets.push(folder.join("podman/podman.sock"));
             }
-
-            sockets.retain(|socket| socket.exists());
         }
 
-        sockets.extend(self.settings.harness.sockets.iter().cloned());
+        sockets.retain(|socket| socket.exists());
         sockets
     }
 
@@ -993,6 +998,22 @@ fn check(settings: &Settings, this_program: &Path) -> Result<(), Refusal> {
         }
     }
 
+    if let Some(display) = &settings.display {
+        let full = |path: &PathBuf| path.canonicalize().unwrap_or_else(|_| path.clone());
+        let place = full(display);
+        let mut changed = settings.harness.change.iter().chain([&settings.folder]);
+        let mut closed = settings.hidden_folders.iter();
+        if !closed.any(|folder| place.starts_with(full(folder)))
+            || changed.any(|folder| place.starts_with(full(folder)))
+        {
+            let reason = format!(
+                "{} is not in a hidden folder that is closed to the agent, which could replace it",
+                display.display()
+            );
+            return Err(refuse("display", reason));
+        }
+    }
+
     let harness = settings.harness.read.iter().chain(&settings.harness.change);
     let shown = harness.map(|folder| ("harness", folder));
     for (rule, folder) in shown.chain([("folder", &settings.folder)]) {
@@ -1010,8 +1031,6 @@ fn check(settings: &Settings, this_program: &Path) -> Result<(), Refusal> {
             ));
         }
     }
-
-    check_sockets(settings)?;
 
     let commands = policy.commands.values();
     let system = SYSTEM_FOLDERS.iter().chain(&NIX_FOLDERS).map(PathBuf::from);
@@ -1082,43 +1101,6 @@ fn check(settings: &Settings, this_program: &Path) -> Result<(), Refusal> {
                     format!("\"{caller}\" has no rule of its own"),
                 ));
             }
-        }
-    }
-
-    Ok(())
-}
-
-/// A socket the agent could replace, or that answers its questions, would let it
-/// speak for Runtime.
-fn check_sockets(settings: &Settings) -> Result<(), Refusal> {
-    let full = |path: &PathBuf| path.canonicalize().unwrap_or_else(|_| path.clone());
-    let approvals = full(&settings.approvals);
-    let changeable = settings.harness.change.iter().chain([&settings.folder]);
-    let changeable: Vec<PathBuf> = changeable.map(full).collect();
-    for socket in &settings.harness.sockets {
-        let refused = |reason: &str| {
-            let reason = format!("{} {reason}", socket.display());
-            Err(refuse("harness sockets", reason))
-        };
-        let is_socket = socket
-            .symlink_metadata()
-            .is_ok_and(|found| found.file_type().is_socket());
-        if !socket.is_absolute() || !is_socket {
-            return refused("is not the full path of a socket");
-        }
-
-        let place = full(socket);
-        if place == approvals || place.starts_with(&settings.private_folder) {
-            return refused("answers the sandbox's own questions");
-        }
-
-        let hidden = &settings.hidden_folders;
-        if !hidden.iter().any(|folder| place.starts_with(folder))
-            || changeable.iter().any(|folder| place.starts_with(folder))
-        {
-            return refused(
-                "is not in a hidden folder that is closed to the agent, which could replace it",
-            );
         }
     }
 

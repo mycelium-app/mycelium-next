@@ -9,7 +9,6 @@ use runtime_harness::{
     harness::Harness,
     login::remove_login,
     sign_in::{SignIn, SignInError, sign_out},
-    spec::Spec,
 };
 use runtime_mesh::Stream;
 use runtime_protocol::{
@@ -24,7 +23,7 @@ use tokio::sync::mpsc;
 use crate::{
     blocking::blocking,
     chats::Chats,
-    logins::{IfNotMoved, LoginPlace, is_login_used, turn},
+    logins::{HeldLogin, LoginUse, PreparedLogin, is_login_used},
     network::{internal, read_message, write_message},
     refusal::{refusal, refused},
 };
@@ -38,7 +37,7 @@ pub enum SigningIn {
         harness: Harness,
         account: Option<AccountId>,
         sign_in: Box<SignIn>,
-        place: Option<LoginPlace>,
+        held: HeldLogin,
     },
     There(Stream),
 }
@@ -51,8 +50,8 @@ impl SigningIn {
                 chats,
                 harness,
                 account,
+                held: _held,
                 mut sign_in,
-                place: _place,
             } => loop {
                 tokio::select! {
                     event = sign_in.next() => {
@@ -130,14 +129,15 @@ impl Chats {
             ));
         }
 
-        let (harness, spec, place) = self.spec_of(login, IfNotMoved::LeaveBehind).await?;
+        let (harness, prepared) = self.login_for(login, LoginUse::SignIn).await?;
+        let PreparedLogin { spec, held } = prepared;
         let sign_in = SignIn::start(&spec).await.map_err(not_done)?;
         Ok(SigningIn::Here {
             chats: self.clone(),
             harness,
             account: login.account,
             sign_in: Box::new(sign_in),
-            place,
+            held,
         })
     }
 
@@ -204,7 +204,8 @@ impl Chats {
     }
 
     async fn sign_out_here(&self, login: &Login) -> Result<(), CommandError> {
-        let (harness, spec, place) = self.spec_of(login, IfNotMoved::LeaveBehind).await?;
+        let (harness, prepared) = self.login_for(login, LoginUse::SignOut).await?;
+        let PreparedLogin { spec, held } = prepared;
         let (log, setup) = (self.log(), self.setup().clone());
         let (me, used) = (self.network().machine(), spec.login.clone());
         let is_used =
@@ -216,14 +217,8 @@ impl Chats {
             ));
         }
 
-        let signed_out = {
-            let _turn = match &spec.login {
-                Some(login) => Some(turn(login).await.map_err(unusable_login)?),
-                None => None,
-            };
-            sign_out(&spec).await
-        };
-        drop(place);
+        let signed_out = sign_out(&spec).await;
+        drop(held);
         let earlier = self
             .setup()
             .earlier_login_folder(&login.harness, login.account);
@@ -256,13 +251,12 @@ impl Chats {
         login.machine.clone().filter(|it| Some(it) != me.as_ref())
     }
 
-    /// What signs in to the login on this machine, and where the login is if it is for
-    /// chats with a policy.
-    pub async fn spec_of(
+    /// The login on this machine, ready to be used.
+    pub async fn login_for(
         &self,
         login: &Login,
-        if_not_moved: IfNotMoved,
-    ) -> Result<(Harness, Spec, Option<LoginPlace>), CommandError> {
+        login_use: LoginUse,
+    ) -> Result<(Harness, PreparedLogin), CommandError> {
         let harness = Harness::from_id(&login.harness).ok_or_else(|| {
             let reason = format!("Mycelium Runtime has no agent called {}", login.harness);
             refusal(ErrorReason::InvalidRequest, reason)
@@ -283,9 +277,8 @@ impl Chats {
             return Err(refusal(ErrorReason::Unavailable, obstacle));
         }
 
-        let prepared = self.prepared_login_spec(harness, login, if_not_moved);
-        let (spec, place) = prepared.await.map_err(unusable_login)?;
-        Ok((harness, spec, place))
+        let prepared = self.prepare_login(harness, login, login_use).await;
+        Ok((harness, prepared.map_err(unusable_login)?))
     }
 }
 

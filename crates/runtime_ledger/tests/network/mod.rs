@@ -52,6 +52,7 @@ pub fn machine(role: Role) -> RawJson {
         name: "machine".to_owned(),
         role,
         can_change_settings: role == Role::ControlPlane,
+        vnc: false,
     })
     .unwrap()
 }

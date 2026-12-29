@@ -549,6 +549,7 @@ fn a_machine_that_may_not_change_settings_only_shows_them(cx: &mut TestAppContex
         name: name.to_owned(),
         role: Role::Worker,
         can_change_settings,
+        vnc: false,
     };
     let orion = SettingId::Machine(MachineId::new("orion-id"));
     let settings = vec![

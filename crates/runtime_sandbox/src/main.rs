@@ -5,6 +5,8 @@ mod again;
 mod commands;
 mod connect;
 mod control_group;
+#[cfg(target_os = "linux")]
+mod desktop;
 mod files;
 mod filter;
 mod git;
@@ -38,7 +40,7 @@ use std::{
 
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
-use rustix::process::{Signal, getpid, kill_process};
+use rustix::process::{Resource, Rlimit, Signal, getpid, getrlimit, kill_process, setrlimit};
 use serde::Serialize;
 
 use crate::{
@@ -63,6 +65,10 @@ struct Arguments {
 
 #[derive(Subcommand)]
 enum Action {
+    #[cfg(target_os = "linux")]
+    /// Run a chat's desktop until the input is closed.
+    #[command(hide = true)]
+    DesktopService { sway: PathBuf, wayvnc: PathBuf },
     /// Run a command under the policy in a settings file.
     Run {
         settings: PathBuf,
@@ -120,6 +126,8 @@ enum Action {
 
 fn main() -> anyhow::Result<()> {
     match Arguments::parse().action {
+        #[cfg(target_os = "linux")]
+        Action::DesktopService { sway, wayvnc } => desktop::serve(&sway, &wayvnc),
         Action::Run { settings, command } => run(&settings, &command),
         Action::RunOnce {
             settings,
@@ -161,7 +169,8 @@ fn main() -> anyhow::Result<()> {
                 .filter_map(|variable| variable.split_once('='));
             let mut program = Command::new(&command[0]);
             given::keep_from(&mut program);
-            let error = program.args(&command[1..]).envs(variables).exec();
+            let program = program.args(&command[1..]).envs(variables);
+            let error = program.current_dir("/").exec();
 
             Err(error).with_context(|| format!("cannot start {}", command[0].display()))
         }
@@ -283,7 +292,8 @@ fn become_nono(mut settings: Settings, command: &[OsString]) -> anyhow::Result<(
     make_private(&private.nono)?;
     make_private(&private.tmp)?;
     make_private(&private.of(&Runner::Agent))?;
-    let translator = Translator::new(&settings, &private, env::current_exe()?)?;
+    let open_files = allow_more_open_files().context("cannot raise the limit of open files")?;
+    let translator = Translator::new(&settings, &private, env::current_exe()?, open_files)?;
     let nono = Nono::new(&settings, &private);
     let ports = if translator.needs_filter() {
         start_filter(&settings, &private, &translator, &nono)?
@@ -323,6 +333,20 @@ fn become_nono(mut settings: Settings, command: &[OsString]) -> anyhow::Result<(
     let error = nono.exec();
 
     Err(error).with_context(|| format!("cannot start {}", settings.nono.display()))
+}
+
+/// `nono` opens everything that a chat may use at once, which can be more than a program
+/// may usually open. Returns the limit before, which the guard gives to the agent: some
+/// programs cannot work with a high one.
+fn allow_more_open_files() -> rustix::io::Result<Option<u64>> {
+    let Rlimit { current, maximum } = getrlimit(Resource::Nofile);
+    let raised = Rlimit {
+        current: maximum,
+        maximum,
+    };
+    setrlimit(Resource::Nofile, raised)?;
+
+    Ok(current)
 }
 
 fn check_login() -> anyhow::Result<()> {

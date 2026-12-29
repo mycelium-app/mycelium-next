@@ -38,6 +38,7 @@ fn a_machine(role: Role, can_change_settings: bool) -> Machine {
         name: "A machine".to_owned(),
         role,
         can_change_settings,
+        vnc: false,
     }
 }
 

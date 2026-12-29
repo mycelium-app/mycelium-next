@@ -176,7 +176,7 @@ async fn main() -> Result<()> {
     });
     let socket = Socket::bind(folders.socket())?;
     let questions = chats.setup().proxy.listen()?;
-    let apps = apps::Running::start(apps, folders.data(), &chats, &network);
+    let apps = apps::Running::start(apps, &folders, &chats, &network);
     println!("Listening on {}", folders.socket().display());
 
     tokio::select! {

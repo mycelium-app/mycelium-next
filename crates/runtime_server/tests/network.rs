@@ -201,6 +201,7 @@ fn a_machine_gets_a_role_only_by_joining() {
         name: "orion".to_owned(),
         role: Role::ControlPlane,
         can_change_settings: true,
+        vnc: false,
     };
 
     let added = change(&mut client, stranger, &machine);
@@ -1205,6 +1206,38 @@ fn a_chat_whose_folder_is_gone_does_not_move() {
     );
     fs::create_dir(&folder).unwrap();
     on_atlas.ask(move_chat).unwrap();
+    wait_until(
+        || on_orion.list(BTreeSet::new()),
+        |chats| chats.contains(&chat),
+    );
+    moved(&mut on_orion, chat, &orion_id, 1);
+}
+
+#[test]
+fn a_chat_moves_although_its_group_keeps_it_from_another_control_plane_node() {
+    let (at_atlas, at_orion, at_willow) = (Folders::new(), Folders::new(), Folders::new());
+    let atlas = Server::start(&at_atlas);
+    let orion = Server::start(&at_orion);
+    let willow = Server::start(&at_willow);
+    let (mut on_atlas, mut on_orion) = (atlas.connect(), orion.connect());
+    let mut on_willow = willow.connect();
+    create_network(&mut on_atlas, "atlas");
+    let orion_id = join(&mut on_atlas, &mut on_orion, "orion", Role::ControlPlane);
+    let willow_id = join(&mut on_atlas, &mut on_willow, "willow", Role::ControlPlane);
+    wait_until(
+        || on_orion.machines(),
+        are_online(&["atlas", "orion", "willow"]),
+    );
+    let mut group = no_group(&mut on_atlas);
+    group.machines.remove(&willow_id);
+    change(&mut on_atlas, SettingId::Group(None), &group).unwrap();
+    let chat = on_atlas.start_chat();
+    prompt(&mut on_atlas, chat, "hello");
+    finished_turns(&mut on_atlas, chat, 1);
+
+    let to = Some(orion_id.clone());
+    prompt_is_taken(&mut on_atlas, &Command::MoveChat { chat, to });
+
     wait_until(
         || on_orion.list(BTreeSet::new()),
         |chats| chats.contains(&chat),

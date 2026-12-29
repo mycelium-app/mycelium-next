@@ -13,6 +13,7 @@ anyhow.workspace = true
 base64 = "0.23.1"
 blake3 = "1.8.9"
 clap = { workspace = true, features = ["env"] }
+flate2 = "1.2.0"
 futures-util.workspace = true
 runtime_access.workspace = true
 runtime_backup.workspace = true
@@ -24,9 +25,11 @@ runtime_mesh = { path = "../runtime_mesh" }
 runtime_protocol = { workspace = true, features = ["client", "signed_call"] }
 runtime_proxy = { path = "../runtime_proxy" }
 runtime_router.workspace = true
+runtime_worker_vnc = { path = "../runtime_worker_vnc" }
 rustix = { version = "1.1.7", features = ["fs", "process", "system", "time"] }
 serde.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util = { version = "0.7.20", features = ["io-util", "rt"] }
@@ -35,5 +38,7 @@ uuid.workspace = true
 [dev-dependencies]
 acp_mock.workspace = true
 iroh-relay = { version = "1.7.0", features = ["server"] }
-tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+runtime_sandbox = { path = "../runtime_sandbox" }

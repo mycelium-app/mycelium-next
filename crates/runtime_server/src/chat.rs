@@ -18,6 +18,7 @@ use runtime_harness::{
 };
 use runtime_log::{ChatState, CurrentSession, Interrupted, Log, SessionCopy};
 use runtime_protocol::{
+    app::OpenedBy,
     command::{CommandError, ErrorReason, FollowFrom},
     id::{
         ChatId, HarnessId, MachineId, Mark, Position, PromptId, RouteId, SessionId, Tag, Term,
@@ -55,6 +56,7 @@ use crate::{
     clock::now,
     copying::{Copied, keep_copies, send_session},
     copying_folders::FolderCopying,
+    desktop::{DesktopAccess, RunningDesktop, Viewer},
     files::write_private,
     folders::make_private,
     logins::{IfNotMoved, KeptLogin, place_login, prepare_placeholders},
@@ -150,11 +152,17 @@ impl Change {
     }
 }
 
-pub struct Request {
-    pub change: Change,
-    /// The machine that passed it on, which may not get it back.
-    pub from: Option<MachineId>,
-    pub answer: Answer,
+pub enum Request {
+    Desktop {
+        by: OpenedBy,
+        reply: oneshot::Sender<Result<Viewer, CommandError>>,
+    },
+    Change {
+        change: Change,
+        /// The machine that passed it on, which may not get it back.
+        from: Option<MachineId>,
+        answer: Answer,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -206,6 +214,8 @@ pub async fn run(
     let mut routing = network.routing().follow();
     let mut settings = network.follow_settings();
     let mut chat = Chat {
+        desktop: None,
+        desktop_socket: Arc::default(),
         id,
         log,
         setup,
@@ -250,6 +260,15 @@ pub async fn run(
     let mut idle: Option<(Mark, Instant)> = None;
     loop {
         chat.follow_right();
+        if let Some(desktop) = &chat.desktop {
+            let current = DesktopAccess::resolve(&chat.network, id, &chat.state);
+            if current.as_ref().ok() != Some(&desktop.access) {
+                chat.desktop = None;
+            } else {
+                desktop.worker.set_enabled(chat.network.desktop_enabled());
+            }
+        }
+
         chat.show_place().await;
         chat.advance().await;
         chat.tell_agent().await;
@@ -265,9 +284,16 @@ pub async fn run(
         let try_again_at = chat.try_again_at();
         tokio::select! {
             request = requests.recv() => {
-                let Some(Request { change, from, answer }) = request else {
-                    return;
+                let (change, from, answer) = match request {
+                    Some(Request::Change { change, from, answer }) => (change, from, answer),
+                    Some(Request::Desktop { by, reply }) => {
+                        let result = chat.open_desktop(by);
+                        let _ = reply.send(result);
+                        continue;
+                    }
+                    None => return,
                 };
+
                 let is_from_here = from.is_none() && change.is_from_person();
                 if is_from_here
                     && let Err(error) = chat.network.may_open_here(id, chat.state.group)
@@ -347,7 +373,8 @@ pub async fn run(
     }
 }
 
-async fn wait_for(moment: Option<Instant>) {
+/// Never returns without a moment.
+pub async fn wait_for(moment: Option<Instant>) {
     match moment {
         Some(moment) => sleep_until(moment).await,
         None => future::pending().await,
@@ -401,6 +428,9 @@ struct FailedMove {
 }
 
 struct Chat {
+    desktop: Option<RunningDesktop>,
+    /// Held while a desktop has its socket.
+    desktop_socket: Arc<tokio::sync::Mutex<()>>,
     id: ChatId,
     log: Arc<Log>,
     setup: Arc<Setup>,
@@ -792,8 +822,12 @@ impl Chat {
                 let problem = format!("The chat cannot hear its commands: {error:#}");
                 refusal(ErrorReason::Internal, problem)
             })?,
-            Change::EndAgent => self.end_agent_here(Turn::Ends).await?,
+            Change::EndAgent => {
+                self.desktop = None;
+                self.end_agent_here(Turn::Ends).await?;
+            }
             Change::Arrive { term, after, moved } => {
+                self.desktop = None;
                 self.copying.shutdown().await;
                 self.copied.send_replace(BTreeMap::new());
                 let id = self.id;
@@ -804,10 +838,12 @@ impl Chat {
                 self.started = None;
             }
             Change::Delete => {
+                self.desktop = None;
                 self.delete_from_network().await?;
                 self.delete().await?;
             }
             Change::Forget => {
+                self.desktop = None;
                 if let Some(recording) = self.recording.take() {
                     let _ = recording.await;
                 }
@@ -1118,6 +1154,32 @@ impl Chat {
         Ok(())
     }
 
+    fn open_desktop(&mut self, by: OpenedBy) -> Result<Viewer, CommandError> {
+        let access = DesktopAccess::resolve(&self.network, self.id, &self.state)?;
+        access.authorise(&self.network, &by)?;
+        self.desktop.take_if(|desktop| desktop.access != access);
+        let desktop = self.desktop.get_or_insert_with(|| {
+            let (network, log, setup) =
+                (self.network.clone(), self.log.clone(), self.setup.clone());
+            let socket = self.desktop_socket.clone();
+            access.clone().start_worker(network, log, setup, socket)
+        });
+        desktop.worker.set_enabled(self.network.desktop_enabled());
+        let session = desktop
+            .worker
+            .connect(by.clone())
+            .map_err(|_| refusal(ErrorReason::Unavailable, "The desktop closed. Reopen it"))?;
+
+        Ok(Viewer::Local {
+            session,
+            problem: desktop.worker.problem(),
+            access: Box::new(access),
+            network: self.network.clone(),
+            log: self.log.clone(),
+            by,
+        })
+    }
+
     /// Answers the sandboxes of commands that apps run in the chat.
     async fn hear_commands(&mut self) -> Result<()> {
         if self.commands.is_none() {
@@ -1256,6 +1318,7 @@ impl Chat {
 
         let term = self.state.newest.term;
         self.folder_copying(term).check().await?;
+        self.desktop = None;
         self.end_agent_here(Turn::GoesOn).await?;
         let was_here = self.setup.agent_folder(self.id);
         let made = blocking(move || fs::create_dir_all(was_here)).await;
@@ -2319,7 +2382,10 @@ impl Chat {
         let policy_is_late = self
             .no_policy_since
             .map(|since| since + POLICY_KNOWN_WITHIN);
-        let ahead = usage_is_back.into_iter().chain(policy_is_late).chain(moves);
+        let desktop = self.desktop.as_ref();
+        let desktop_ends = desktop.and_then(|desktop| desktop.access.ends_at(&self.network));
+        let once = [usage_is_back, policy_is_late, desktop_ends];
+        let ahead = once.into_iter().flatten().chain(moves);
         ahead.filter(|moment| *moment > Instant::now()).min()
     }
 

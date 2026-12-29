@@ -84,6 +84,7 @@ Where the build differs from the design, and problems that cost time. Kept by th
 | `rmcp` 3.17.0 | Refreshes a login again after waiting for the lock, even if another machine has just done so | It uses the newest login, so nothing is lost |
 | `gpui-kit` 1.1.0 | Its test driver cannot take pictures on Wayland | `grim` takes them |
 | `wtype` on a virtual Wayland screen | The first key after it starts is lost, and `swaymsg` clicks reach no app because the screen has no pointer | Tests of the packaged app use the keyboard and wait first |
+| `wayland-client` 0.31 | Built together with a GPUI app, it loads `libwayland-client.so` instead of speaking the protocol itself, also in programs without a window. Tests of one crate alone never see this | The package tells `runtime_sandbox` where the library is. Only the sandbox trial, which uses the package, proves a desktop |
 
 ## Known limits
 
@@ -281,6 +282,9 @@ Where the build differs from the design, and problems that cost time. Kept by th
 - **Namespaces and limits depend on the machine.** Without user namespaces, a chat can see which other programs run. Without a systemd user session, it has no limit on memory and processes. The chat says what is missing. If the check itself fails, the next start of an agent repeats it and can take up to 3 minutes longer.
 - **A machine that is too busy twice in a row** can count as one without namespaces until the server restarts. The chats say that they run without them.
 - **The policy page does not show which machine enforces what.** Only the chat does.
+- **The agent of a chat without a policy could reach the chat's desktop past a person who took it over,** because it runs as the same user without a sandbox.
+- **An agent whose policy allows containers, or a command that uses the SSH key agent,** could also get past a person who took over the desktop.
+- **The desktop of a chat with a policy** does not start on a machine without user namespaces. Each program that Runtime starts there gets one connection to the screen, so a second program from the same terminal gets no window.
 - **When a chat is asked to end,** its network filter ends at once. In its last 5 seconds the agent can still write files, but has no network.
 - **A chat's folder that is mounted on first use** may be refused the first time. Send the message again. Not tried.
 - **The check of a chat's folders** compares what was opened, not the folder under it where it is mounted. To misuse that, a chat would have to rename a folder above Runtime's files, which no policy opens. This is from the code.

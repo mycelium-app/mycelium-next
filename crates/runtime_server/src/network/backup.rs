@@ -183,6 +183,7 @@ async fn prepare(
         name: from.name,
         role: Role::ControlPlane,
         can_change_settings: true,
+        vnc: false,
     })?;
     let key = LedgerKey::from_bytes(from.key);
     let started = Ledger::start_over(me.clone(), machine, key, &from.ledger, path).await;

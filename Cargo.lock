@@ -8557,6 +8557,8 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.26",
  "tokio",
+ "wayland-client",
+ "wayland-protocols",
 ]
 
 [[package]]
@@ -8569,6 +8571,7 @@ dependencies = [
  "base64 0.23.1",
  "blake3",
  "clap",
+ "flate2",
  "futures-util",
  "iroh-relay",
  "runtime_access",
@@ -8581,6 +8584,8 @@ dependencies = [
  "runtime_protocol",
  "runtime_proxy",
  "runtime_router",
+ "runtime_sandbox",
+ "runtime_worker_vnc",
  "rustix",
  "serde",
  "serde_json",
@@ -8589,6 +8594,15 @@ dependencies = [
  "tokio",
  "tokio-util",
  "uuid",
+]
+
+[[package]]
+name = "runtime_worker_vnc"
+version = "0.3.0"
+dependencies = [
+ "runtime_protocol",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

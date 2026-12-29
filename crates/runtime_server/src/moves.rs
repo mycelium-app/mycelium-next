@@ -152,6 +152,10 @@ impl Chats {
             let Ok(holding) = holding else {
                 continue;
             };
+            if holding.log.newest().is_none() {
+                continue;
+            }
+
             has_source = true;
             if let Some(at) = holding.folder {
                 folders.insert(at, node.clone());

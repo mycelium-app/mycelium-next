@@ -75,9 +75,11 @@ let
   librariesOf = root: {
     cargoVendorDir = craneLib.vendorCargoDeps { cargoLock = root + "/Cargo.lock"; };
     postConfigure = ''
-      ln -s "$cargoVendorDir" "$NIX_BUILD_TOP/libraries"
-      substituteInPlace "$CARGO_HOME/config.toml" \
-        --replace-fail "$cargoVendorDir" "$NIX_BUILD_TOP/libraries"
+      if [ "$NIX_BUILD_TOP" = /build ]; then
+        ln -s "$cargoVendorDir" "$NIX_BUILD_TOP/libraries"
+        substituteInPlace "$CARGO_HOME/config.toml" \
+          --replace-fail "$cargoVendorDir" "$NIX_BUILD_TOP/libraries"
+      fi
     '';
   };
   dependencies = callPackage ./dependencies.nix { inherit craneLib; };
@@ -167,6 +169,9 @@ craneLib.buildPackage (
           ]
         } \
         --suffix PATH : ${lib.makeBinPath (agents ++ [ openssh ])}
+    '';
+    postFixup = ''
+      patchelf --add-rpath ${lib.makeLibraryPath [ wayland ]} $out/bin/runtime_sandbox
     '';
 
     meta = {

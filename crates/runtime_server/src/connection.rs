@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeSet, HashMap},
-    io,
+    io, mem,
     sync::Arc,
     time::Duration,
 };
@@ -20,7 +20,10 @@ use runtime_protocol::{
 };
 use serde::Deserialize;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
+    io::{
+        AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt,
+        BufReader,
+    },
     sync::{
         Mutex,
         mpsc::{self, error::TrySendError},
@@ -29,12 +32,14 @@ use tokio::{
     task::{JoinHandle, JoinSet},
     time::timeout,
 };
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     channels::Channels,
     chat::{Change, LARGEST_PROMPT},
     chats::Chats,
     clock,
+    desktop::Viewer,
     follow_network::FollowingNetwork,
     harness_settings::list_harness_settings,
     network::{FollowingStore, FoundNetwork, Network, Query},
@@ -59,8 +64,9 @@ pub async fn serve(
         None => "a client".to_owned(),
     };
     let (to_client, messages) = mpsc::channel(MESSAGES_WAITING_FOR_CLIENT);
+    let mut from_client = BufReader::new(read);
     let connection = Connection {
-        from_client: BufReader::new(read),
+        from_client: &mut from_client,
         channels: Channels::new(to_client.clone(), network.clone(), app.clone()),
         to_client,
         app,
@@ -75,28 +81,45 @@ pub async fn serve(
         signing_in: None,
         starting: HashMap::new(),
         answers: JoinSet::new(),
+        lasting: CancellationToken::new(),
     };
     let result = tokio::try_join!(connection.run(), write_messages(write, messages));
+    let result = match result {
+        Ok((Some(OpenedDesktop { viewer, owner }), write)) => {
+            let served = owner.run_until_cancelled(viewer.serve(from_client, write));
+            served.await.unwrap_or(Ok(()))
+        }
+        Ok((None, _)) => Ok(()),
+        Err(error) => Err(error),
+    };
     if let Err(error) = result {
         eprintln!("Closed the connection of {name}: {error}");
     }
 }
 
-async fn write_messages(
-    mut write: impl AsyncWrite + Unpin,
+/// Gives `write` back once nothing more is to be sent.
+async fn write_messages<W: AsyncWrite + Unpin>(
+    mut write: W,
     mut messages: mpsc::Receiver<FromServer>,
-) -> io::Result<()> {
+) -> io::Result<W> {
     while let Some(message) = messages.recv().await {
         let mut line = serde_json::to_vec(&message)?;
         line.push(b'\n');
         write.write_all(&line).await?;
     }
 
-    Ok(())
+    Ok(write)
+}
+
+/// What the rest of a connection is for, once its first request opened a desktop.
+struct OpenedDesktop {
+    viewer: Viewer,
+    /// The desktop closes when this is cancelled.
+    owner: CancellationToken,
 }
 
 struct Connection<R> {
-    from_client: BufReader<R>,
+    from_client: R,
     to_client: mpsc::Sender<FromServer>,
     /// Set if the client is this app's server.
     app: Option<AppId>,
@@ -117,6 +140,8 @@ struct Connection<R> {
     starting: HashMap<ChatId, JoinHandle<()>>,
     /// What takes a while to answer.
     answers: JoinSet<()>,
+    /// Cancelled when the connection closes. Desktops that it got tickets for close then.
+    lasting: CancellationToken,
 }
 
 struct SignInTask {
@@ -142,10 +167,10 @@ struct AnyRequestId {
     id: u64,
 }
 
-impl<R: AsyncRead + Unpin> Connection<R> {
-    async fn run(mut self) -> io::Result<()> {
+impl<R: AsyncBufRead + Unpin> Connection<R> {
+    async fn run(mut self) -> io::Result<Option<OpenedDesktop>> {
         if !self.greet().await? {
-            return Ok(());
+            return Ok(None);
         }
 
         if let Some(app) = self.app.clone() {
@@ -159,7 +184,7 @@ impl<R: AsyncRead + Unpin> Connection<R> {
                 .send(FromServer::App(app::Event::Started(started.clone())))
                 .await
             {
-                return Ok(());
+                return Ok(None);
             }
 
             let telling = tell_network(self.network.clone(), started, self.to_client.clone());
@@ -173,11 +198,28 @@ impl<R: AsyncRead + Unpin> Connection<R> {
             self.answers.spawn(self.channels.clone().accept(arriving));
         }
 
+        let mut may_become_desktop = self.app.is_none();
         while let Some(line) = self.next_line().await? {
+            let is_for_desktop = mem::take(&mut may_become_desktop);
             while self.answers.try_join_next().is_some() {}
             self.starting.retain(|_, starting| !starting.is_finished());
 
             let (id, result) = match serde_json::from_str(&line) {
+                Ok(FromClient::Request {
+                    id,
+                    command:
+                        Command::App(
+                            command @ (app::Command::OpenDesktop { .. }
+                            | app::Command::AttachDesktop { .. }),
+                        ),
+                }) if is_for_desktop => match self.open_desktop(command).await {
+                    Ok(desktop) => {
+                        let result = Ok(Reply::Done);
+                        let is_sent = self.send(FromServer::Answer { id, result }).await;
+                        return Ok(is_sent.then_some(desktop));
+                    }
+                    Err(error) => (id, Some(Err(error))),
+                },
                 Ok(FromClient::Request { id, command }) => (id, self.carry_out(id, command).await),
                 Ok(FromClient::Hello { .. }) => return Err(protocol_error("a second hello")),
                 Err(error) => {
@@ -188,11 +230,24 @@ impl<R: AsyncRead + Unpin> Connection<R> {
             if let Some(result) = result
                 && !self.send(FromServer::Answer { id, result }).await
             {
-                return Ok(());
+                return Ok(None);
             }
         }
 
-        Ok(())
+        Ok(None)
+    }
+
+    async fn open_desktop(&self, command: app::Command) -> Result<OpenedDesktop, CommandError> {
+        let (chat, owner, is_server) = match command {
+            app::Command::AttachDesktop { ticket } => {
+                let (chat, owner) = self.chats.desktop_tickets().redeem(&ticket)?;
+                (chat, owner, true)
+            }
+            app::Command::OpenDesktop { chat } => (chat, CancellationToken::new(), false),
+            _ => return Err(no_desktop_here()),
+        };
+        let viewer = self.chats.open_desktop(chat, is_server).await?;
+        Ok(OpenedDesktop { viewer, owner })
     }
 
     /// `None` once the client is gone, also in the middle of a line.
@@ -473,7 +528,8 @@ impl<R: AsyncRead + Unpin> Connection<R> {
         command: app::Command,
     ) -> Option<Result<Reply, CommandError>> {
         use app::Command::{
-            CloseChannel, Follow, List, OpenChannel, PrepareTerminal, Read, Send, Unfollow, Write,
+            AttachDesktop, CloseChannel, Follow, List, OpenChannel, OpenDesktop, PrepareTerminal,
+            Read, Send, Unfollow, Write,
         };
 
         match (command, self.app.clone()) {
@@ -484,6 +540,14 @@ impl<R: AsyncRead + Unpin> Connection<R> {
             }
             (Send { channel, message }, _) => Some(self.channels.send(channel, message).await),
             (CloseChannel { channel }, _) => Some(self.channels.close(channel).await),
+            (OpenDesktop { chat }, Some(app)) => {
+                let ticket = self
+                    .chats
+                    .desktop_tickets()
+                    .issue(&app, chat, &self.lasting);
+                Some(ticket.map(|ticket| Reply::App(app::Reply::DesktopTicket { ticket })))
+            }
+            (OpenDesktop { .. } | AttachDesktop { .. }, _) => Some(Err(no_desktop_here())),
             (_, None) => Some(Err(refusal(
                 ErrorReason::NotAllowed,
                 "Only the server of an app can ask for this",
@@ -713,6 +777,7 @@ impl<R: AsyncRead + Unpin> Connection<R> {
 
 impl<R> Drop for Connection<R> {
     fn drop(&mut self) {
+        self.lasting.cancel();
         let chats = self.following.values();
         let others = self.following_list.iter().chain(&self.following_network);
         let sign_in = self.signing_in.iter().map(|sign_in| &sign_in.task);
@@ -865,6 +930,13 @@ fn nobody_waits() -> CommandError {
     refusal(
         ErrorReason::Conflict,
         "The other machine is no longer waiting. Start again with a new code",
+    )
+}
+
+fn no_desktop_here() -> CommandError {
+    refusal(
+        ErrorReason::InvalidRequest,
+        "A desktop needs a connection of its own. Ask for it in the first request of a new one",
     )
 }
 

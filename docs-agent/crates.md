@@ -6,16 +6,16 @@ Rust, prefixed `runtime_`. Agreed: the prefix, a minimal keeper, SSH and VNC as 
 
 | Crate | Job | Depends on |
 |---|---|---|
-| `runtime_server` | Runs on every machine. Its role, control plane or worker, decides which parts are active. Passes messages between the libraries | All libraries, `proxy` for its messages, and `sandbox` |
+| `runtime_server` | Runs on every machine. Its role, control plane or worker, decides which parts are active. Passes messages between the libraries | All libraries, `proxy` for its messages, `sandbox` and `runtime_worker_vnc` |
 | `runtime_arbiter` | Votes and stores the encrypted ledger, on a small server of its own | `ledger`, `mesh`, `protocol` |
 | `runtime_keeper` | Starts one process, holds its input and output, journals them, allows reconnecting | None of ours |
-| `runtime_sandbox` | Used only when a group has a policy. Wraps an agent's command and limits what it can reach | None of ours |
+| `runtime_sandbox` | Applies group policies to agent commands and isolates each chat desktop | None of ours |
 | `runtime_proxy` | Runs beside the agent. Passes provider requests to a control plane node, which adds the key | `protocol` |
 | `runtime_connect` | The local command that Zed and other apps start | `protocol` |
 | `runtime_app` | Optional. Small desktop app for configuration, built with GPUI | `protocol`, `ui_appearance`, `runtime_client` |
 | `runtime_mcp` | Optional. MCP access and auditing | `protocol` |
 | `runtime_worker_ssh` | Optional. SSH | `protocol` |
-| `runtime_worker_vnc` | Optional. VNC | `protocol` |
+| `runtime_worker_vnc` | Optional. Shares a chat desktop and controls who can send input | `protocol` |
 
 ## Tests and apps
 

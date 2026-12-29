@@ -7,7 +7,10 @@ use std::{
     ffi::OsString,
     fs::{self, File, OpenOptions},
     io::{self, Write},
-    os::{fd::OwnedFd, unix::process::CommandExt},
+    os::{
+        fd::{AsRawFd, OwnedFd},
+        unix::{net::UnixStream, process::CommandExt},
+    },
     path::{Path, PathBuf},
     process::Command,
 };
@@ -18,7 +21,8 @@ use landlock::{
 };
 use rustix::{
     fs::{CWD, FileType, Mode, OFlags, ResolveFlags, fstat, openat2},
-    process::{fchdir, umask},
+    io::{FdFlags, fcntl_setfd},
+    process::{Resource, Rlimit, fchdir, getrlimit, setrlimit, umask},
 };
 use seccompiler::{
     BpfProgram, SeccompAction, SeccompCmpArgLen::Dword, SeccompCmpOp, SeccompCondition,
@@ -58,8 +62,12 @@ pub struct Guard {
     pub read: Vec<PathBuf>,
     pub change: Vec<PathBuf>,
     pub no_unix_sockets: bool,
+    /// How many files the program may open until it asks for more. `None` is no limit.
+    pub open_files: Option<u64>,
     /// Gets a byte once `nono` has done its part. Closed to the program.
     pub started: Option<PathBuf>,
+    /// The chat's desktop. The program gets a connection, because it cannot make one.
+    pub display: Option<PathBuf>,
 }
 
 impl Guard {
@@ -78,12 +86,20 @@ impl Guard {
             fchdir(opened)?;
         }
 
+        let screen = self.display.as_ref().map(UnixStream::connect);
+        // The desktop can have ended by now, and the program then starts without one.
+        let screen = screen.and_then(Result::ok);
         self.close_the_rest().context("cannot close the machine")?;
         if self.no_unix_sockets {
             refuse_unix_sockets().context("cannot close the machine's sockets")?;
         }
 
         keep_descriptors_from_the_program().context("cannot close what is open")?;
+        let open_files = Rlimit {
+            current: self.open_files,
+            ..getrlimit(Resource::Nofile)
+        };
+        setrlimit(Resource::Nofile, open_files).context("cannot limit the open files")?;
 
         let (program, arguments) = command.split_first().context("there is no command")?;
         let mut command = Command::new(program);
@@ -95,6 +111,12 @@ impl Guard {
         let given = given::variables();
         given::keep_from(&mut command);
         command.envs(&given);
+        if let (Some(display), Some(screen)) = (&self.display, &screen) {
+            fcntl_setfd(screen, FdFlags::empty())?;
+            command
+                .env("WAYLAND_DISPLAY", display)
+                .env("WAYLAND_SOCKET", screen.as_raw_fd().to_string());
+        }
 
         if let Some(call) = call {
             let call: Call = serde_json::from_slice(&fs::read(call)?)?;

@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     id::{AppId, ChatId, GroupId, MachineId},
+    mcp::Secret,
     raw::RawJson,
     settings::Rule,
 };
@@ -26,6 +27,14 @@ pub struct Manifest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Command {
+    /// A window switches streams after Done. Workspaces receives a ticket on its existing connection.
+    OpenDesktop {
+        chat: ChatId,
+    },
+    /// Redeems a single-use ticket on a new connection to the same server.
+    AttachDesktop {
+        ticket: Secret,
+    },
     /// Answered by [`Reply::Record`].
     Read {
         address: Address,
@@ -79,6 +88,9 @@ pub enum Command {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Reply {
+    DesktopTicket {
+        ticket: Secret,
+    },
     Record(Option<Record>),
     Records {
         records: Vec<Record>,

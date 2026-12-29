@@ -67,6 +67,25 @@ sudo apparmor_parser -r /etc/apparmor.d/mycelium-bwrap
 
 Any program of yours can then use this `bubblewrap` too. This has not been tried yet.
 
+Check it after Mycelium Runtime has restarted: `sudo aa-status | grep mycelium-bwrap` shows the name, and a chat with a policy no longer says that it can see other programs. To undo it:
+
+```sh
+sudo apparmor_parser -R /etc/apparmor.d/mycelium-bwrap
+sudo rm /etc/apparmor.d/mycelium-bwrap
+```
+
+The setting covers only `bubblewrap` from the Nix store, in any version, so an update does not need it again. Do not turn off `kernel.apparmor_restrict_unprivileged_userns` instead: that allows user namespaces for every program.
+
+Without it, the desktop of a chat with a policy does not start on this machine.
+
+### Desktops
+
+A chat's desktop needs Sway 1.9 or later and WayVNC 0.9 or later on the path of Mycelium Runtime. They do not come with it. Ubuntu 24.04 packages WayVNC 0.7.2, which is too old, so there take both from Nix and restart Mycelium Runtime:
+
+```sh
+nix --extra-experimental-features 'nix-command flakes' profile install nixpkgs#sway nixpkgs#wayvnc
+```
+
 ## Work on it
 
 Install [mise](https://mise.jdx.dev) on Linux, then:

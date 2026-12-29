@@ -33,6 +33,8 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+/// Where a server of a test would find the desktop of the person at its machine.
+pub const DISPLAY_OF_MACHINE: &str = "wayland-of-machine";
 const ANSWER_DEADLINE: Duration = Duration::from_secs(20);
 pub const DATA_OF_TEST: &str = "DATA_OF_TEST";
 /// Runs an agent as `runtime_sandbox` would, and enforces nothing.
@@ -358,6 +360,7 @@ impl Folders {
             command
                 .env_clear()
                 .env("HOME", self.root.path())
+                .env("WAYLAND_DISPLAY", DISPLAY_OF_MACHINE)
                 .env("PATH", env::join_paths(path).unwrap());
         }
 
@@ -442,7 +445,19 @@ pub struct Server {
 
 impl Server {
     pub fn start(folders: &Folders) -> Self {
-        let mut process = folders.command().stdout(Stdio::piped()).spawn().unwrap();
+        Self::run(folders, folders.command())
+    }
+
+    /// Also returns the file with what the server writes to its log.
+    pub fn start_with_log(folders: &Folders) -> (Self, PathBuf) {
+        let log = folders.home().join("server.log");
+        let mut command = folders.command();
+        command.stderr(fs::File::create(&log).unwrap());
+        (Self::run(folders, command), log)
+    }
+
+    fn run(folders: &Folders, mut command: Command) -> Self {
+        let mut process = command.stdout(Stdio::piped()).spawn().unwrap();
         let mut first_line = String::new();
         BufReader::new(process.stdout.take().unwrap())
             .read_line(&mut first_line)
@@ -573,16 +588,20 @@ impl Client {
     /// Starts a chat with `acp_mock`, in a folder of its own.
     /// A chat that names its agent, so that it needs no route.
     pub fn start_chat(&mut self) -> ChatId {
-        self.start_chat_with(Some(mock_agent()))
+        self.start_chat_with(ChatId::generate(), Some(mock_agent()))
+    }
+
+    /// The same for a chat whose ID is already chosen.
+    pub fn start_chat_as(&mut self, chat: ChatId) {
+        self.start_chat_with(chat, Some(mock_agent()));
     }
 
     /// A chat that uses the default route of No Group.
     pub fn start_chat_on_route(&mut self) -> ChatId {
-        self.start_chat_with(None)
+        self.start_chat_with(ChatId::generate(), None)
     }
 
-    fn start_chat_with(&mut self, agent: Option<AgentChoice>) -> ChatId {
-        let chat = ChatId::generate();
+    fn start_chat_with(&mut self, chat: ChatId, agent: Option<AgentChoice>) -> ChatId {
         self.ask(Request::StartChat(StartChat {
             chat,
             group: None,

@@ -105,19 +105,23 @@ impl Setup {
         folder: &ChatFolder,
         policy: &ChatPolicy,
     ) -> Option<String> {
+        if let Some(problem) = self.unenforceable_policy(policy).await {
+            return Some(problem);
+        }
+
+        let problem = self.unusable_folder(chat, folder, policy).await;
+        problem.map(not_enforced)
+    }
+
+    /// Why this machine enforces the policy for no chat, whichever folders it opens. It
+    /// names no path.
+    pub async fn unenforceable_policy(&self, policy: &ChatPolicy) -> Option<String> {
         let mut problem = self.sandbox.obstacle().await.map(str::to_owned);
         if problem.is_none() {
             problem = self.sandbox.refused_limits(policy).await;
         }
 
-        if problem.is_none() {
-            problem = self.unusable_folder(chat, folder, policy).await;
-        }
-
-        let problem = problem?;
-        Some(format!(
-            "This chat's policy cannot be enforced here. {problem}"
-        ))
+        problem.map(not_enforced)
     }
 
     /// Why a sandbox must not open one of the folders that people gave the chat. An
@@ -327,6 +331,10 @@ impl Setup {
     pub fn pass_file(&self, chat: ChatId) -> PathBuf {
         self.agent_folder(chat).join("pass")
     }
+}
+
+fn not_enforced(problem: String) -> String {
+    format!("This chat's policy cannot be enforced here. {problem}")
 }
 
 /// An agent can change the file that names it, so this only looks at what is there.

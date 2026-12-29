@@ -198,6 +198,7 @@ fn groups_that_no_control_plane_node_may_have_are_named(cx: &mut TestAppContext)
         name: "willow".to_owned(),
         role: Role::Worker,
         can_change_settings: false,
+        vnc: false,
     };
     let experiments = Group {
         name: "Experiments".to_owned(),

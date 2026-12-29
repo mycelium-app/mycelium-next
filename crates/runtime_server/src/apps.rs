@@ -12,7 +12,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, ensure};
-use runtime_protocol::{app::Manifest, id::AppId};
+use runtime_protocol::{app::Manifest, client::RUNTIME_FOLDER_VARIABLE, id::AppId};
 use rustix::process::{Pid, Signal, kill_process, kill_process_group};
 use tokio::{
     process::Command,
@@ -22,7 +22,11 @@ use tokio::{
 };
 
 use crate::{
-    blocking::blocking, chats::Chats, connection, folders::make_private, network::Network,
+    blocking::blocking,
+    chats::Chats,
+    connection,
+    folders::{Folders, make_private},
+    network::Network,
 };
 
 const FIRST_PAUSE: Duration = Duration::from_secs(1);
@@ -89,10 +93,10 @@ pub struct Running {
 }
 
 impl Running {
-    /// Each app gets a folder of its own in `data_folder`.
+    /// Each app gets a folder of its own among the data.
     pub fn start(
         installed: Installed,
-        data_folder: &Path,
+        folders: &Folders,
         chats: &Chats,
         network: &Network,
     ) -> Self {
@@ -103,7 +107,8 @@ impl Running {
         let mut servers = JoinSet::new();
         for (app, manifest) in installed.0 {
             let server = AppServer {
-                folder: data_folder.join("apps").join(app.as_str()),
+                folder: folders.data().join("apps").join(app.as_str()),
+                runtime_folder: folders.runtime().to_owned(),
                 app,
                 program: manifest.server,
                 chats: chats.clone(),
@@ -130,6 +135,7 @@ struct AppServer {
     app: AppId,
     program: String,
     folder: PathBuf,
+    runtime_folder: PathBuf,
     chats: Chats,
     network: Network,
     is_stopping: watch::Receiver<bool>,
@@ -180,6 +186,7 @@ impl AppServer {
         let mut server = Command::new(&self.program)
             .current_dir(&self.folder)
             .env("MYCELIUM_APP_DATA_DIR", &self.folder)
+            .env(RUNTIME_FOLDER_VARIABLE, &self.runtime_folder)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(output.await?)

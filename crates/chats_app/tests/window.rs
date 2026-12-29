@@ -1550,6 +1550,7 @@ fn describe_workshop(screen: &mut Screen) {
             name: known.name.clone(),
             role: MachineRole::Worker,
             can_change_settings: true,
+            vnc: false,
         };
         let id = SettingId::Machine(known.machine.clone());
         runtime.settings.push((id, RawJson::of(&machine).unwrap()));

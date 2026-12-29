@@ -520,6 +520,7 @@ pub fn machine(name: &str, is_this_machine: bool, role: Role) -> (MachineSummary
         name: name.to_owned(),
         role,
         can_change_settings: true,
+        vnc: false,
     };
     let setting = (SettingId::Machine(id), RawJson::of(&setting).unwrap());
     (summary, setting)

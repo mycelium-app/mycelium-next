@@ -4,7 +4,7 @@ mod server;
 
 use std::{
     collections::BTreeSet,
-    fs::{self, DirBuilder, OpenOptions, Permissions},
+    fs::{self, DirBuilder, File, OpenOptions, Permissions},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::{Command as Program, Stdio},
@@ -1447,6 +1447,39 @@ fn a_person_can_sign_in_anew_while_the_earlier_login_cannot_be_moved() {
     let transcript = client.follow_until(chat, |it| ended_turns(it) == 1);
     assert_eq!(transcript.spoken(), "codex-sandboxed:1;");
     allow_changes(&earlier, true);
+}
+
+#[test]
+fn a_sign_in_shares_no_sandbox_with_whoever_looks_after_the_login() {
+    let folders = Folders::new().with_sandbox();
+    folders.install("codex-acp", &agent_with_logins());
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    create_network(&mut client, "atlas");
+    let account = route_through(&mut client, &["codex"])[0];
+    client.ask(Command::ListHarnesses).unwrap();
+    let name = sandboxed_login(account);
+    let sandboxes = folders.runtime().join("sandbox");
+    let settings = sandboxes.join(&name).join("settings.json");
+    let looks_after = File::open(folders.data().join(format!("logins/{name}.lock"))).unwrap();
+    looks_after.lock().unwrap();
+    fs::remove_file(&settings).unwrap();
+
+    let signs_in = Command::StartSignIn(codex_login_in_sandbox(account));
+    client.ask(signs_in).unwrap();
+    wait_until_signed_in(&mut client);
+
+    assert!(!settings.exists());
+    looks_after.unlock().unwrap();
+    client.ask(Command::ListHarnesses).unwrap();
+    assert!(settings.exists());
+    let of_sign_ins = || {
+        let sandboxes = fs::read_dir(&sandboxes).unwrap();
+        let names = sandboxes.map(|it| it.unwrap().file_name().into_string().unwrap());
+        names.filter(|name| name.starts_with("sign-in-")).count()
+    };
+    wait_until(of_sign_ins, |left| *left == 0);
 }
 
 /// The database of an OpenCode with the made-up key `made-up-key` for Mistral, compressed.

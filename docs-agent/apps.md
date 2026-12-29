@@ -33,6 +33,7 @@ Runtime then runs the server:
 
 - On every control plane node and worker, and on a machine without a network. Not on an arbiter or a viewer.
 - Without arguments. `MYCELIUM_APP_DATA_DIR` names a folder only for this app on this machine, closed to other users. It is not copied or backed up.
+- With `MYCELIUM_RUNTIME_RUNTIME_DIR` naming the folder this Runtime uses, so that `runtime_folder()` finds it from the server too.
 - With standard input and output as its connection. Standard error goes to `server.log` in that folder. A server prints nothing else to standard output.
 - Again when it ends: after 1 second, then twice as long each time, up to 60 seconds. A run of 60 seconds starts the count again.
 - Until Runtime stops. It closes the input and sends SIGTERM, and SIGKILL after 10 seconds. It then ends every process that the server left running.

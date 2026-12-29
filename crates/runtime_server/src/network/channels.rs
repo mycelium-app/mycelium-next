@@ -292,6 +292,18 @@ impl Place {
         }
     }
 
+    pub(super) fn check_channel_role(&self, from: &MachineId, is_server: bool) -> Answer<()> {
+        let role = self.settings_of(from).map(|machine| machine.role);
+        match role {
+            Some(Role::ControlPlane | Role::Worker) => Ok(()),
+            Some(Role::Viewer) if !is_server => Ok(()),
+            _ => Err(refusal(
+                ErrorReason::NotAllowed,
+                "A machine in this role runs no servers of apps",
+            )),
+        }
+    }
+
     pub(super) async fn accept_channel(
         &self,
         from: MachineId,
@@ -299,19 +311,9 @@ impl Place {
         mut stream: Stream,
     ) -> Result<()> {
         let OpenChannel { app, is_server } = question;
-        let role = self.settings_of(&from).map(|machine| machine.role);
-        let is_allowed = match role {
-            Some(Role::ControlPlane | Role::Worker) => true,
-            Some(Role::Viewer) => !is_server,
-            Some(Role::Arbiter) | None => false,
-        };
-        let server = if is_allowed {
-            self.servers.server(&app).await
-        } else {
-            Err(refusal(
-                ErrorReason::NotAllowed,
-                "A machine in this role runs no servers of apps",
-            ))
+        let server = match self.check_channel_role(&from, is_server) {
+            Ok(()) => self.servers.server(&app).await,
+            Err(error) => Err(error),
         };
         let answer = serde_json::to_vec(&server.as_ref().map(drop))?;
         write_message(&mut stream.send, &answer).await?;

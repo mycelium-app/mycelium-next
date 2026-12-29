@@ -14,6 +14,8 @@ mod connection;
 pub mod copies;
 mod copying;
 mod copying_folders;
+mod desktop;
+mod desktop_relay;
 mod files;
 pub mod folders;
 mod follow;
