@@ -6,9 +6,11 @@
 //!
 //! [`Update`]: memory_protocol::message::Update
 
+pub mod connect;
 mod fence;
 pub mod index;
 mod ranking;
+pub mod script;
 pub mod server;
 pub mod store;
 pub mod tools;
@@ -20,8 +22,8 @@ use memory_protocol::{
 };
 use runtime_protocol::id::Timestamp;
 
-/// Deletes for good what was forgotten or tidied too long ago, and questions about
-/// what was forgotten.
+/// Deletes for good what was forgotten or tidied too long ago, questions about
+/// what was forgotten, and apps that nobody answered in time.
 pub fn expire(everything: &Everything, now: Timestamp) -> Update {
     let memories = everything.memories.iter();
     let memories = memories.filter(|(_, memory)| {
@@ -37,10 +39,13 @@ pub fn expire(everything: &Everything, now: Timestamp) -> Update {
     let tidied = everything.tidied.iter();
     let tidied =
         tidied.filter(|(_, tidied)| tidied.at.0.saturating_add(KEPT_AFTER_FORGETTING_MS) <= now.0);
+    let apps = everything.apps.iter();
+    let apps = apps.filter(|(_, app)| app.allowed.is_none() && !app.is_waiting(now));
     Update {
         memories: memories.map(|(id, _)| (*id, None)).collect(),
         questions: questions.map(|(id, _)| (*id, None)).collect(),
         tidied: tidied.map(|(id, _)| (*id, None)).collect(),
-        ..Update::default()
+        apps: apps.map(|(key, _)| (key.clone(), None)).collect(),
+        access: None,
     }
 }

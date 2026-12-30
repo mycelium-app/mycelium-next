@@ -12,12 +12,15 @@ anyhow.workspace = true
 jiff.workspace = true
 memory_protocol = { path = "../memory_protocol" }
 runtime_client = { path = "../runtime_client" }
-runtime_protocol.workspace = true
+runtime_protocol = { workspace = true, features = ["client"] }
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.11.3"
 thiserror.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
 runtime_client = { path = "../runtime_client", features = ["testing"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

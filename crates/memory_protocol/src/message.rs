@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
 
-use runtime_protocol::id::GroupId;
+use runtime_protocol::id::{GroupId, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     access::{Access, Level},
+    connected::{AppKey, ConnectedApp},
     memory::{Filed, Learned, Memory, MemoryId, Place, Question, QuestionId, Tidied, TidiedId},
 };
 
@@ -16,6 +17,8 @@ use crate::{
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FromWindow {
+    /// The first message of a window on its channel.
+    Open,
     Ask {
         /// The window chooses it, and never uses it again on this channel.
         id: u64,
@@ -93,6 +96,14 @@ pub enum Request {
         place: Place,
         level: Level,
     },
+    /// Allows an app that asks, or denies it.
+    AnswerApp {
+        app: AppKey,
+        is_allowed: bool,
+    },
+    DisconnectApp {
+        app: AppKey,
+    },
 }
 
 impl Request {
@@ -110,7 +121,11 @@ impl Request {
                 let group = group.map(Place::Group);
                 group.into_iter().chain([*place]).collect()
             }
-            Self::Forget { .. } | Self::BringBack { .. } | Self::Answer { .. } => Vec::new(),
+            Self::Forget { .. }
+            | Self::BringBack { .. }
+            | Self::Answer { .. }
+            | Self::AnswerApp { .. }
+            | Self::DisconnectApp { .. } => Vec::new(),
         }
     }
 }
@@ -133,6 +148,9 @@ pub struct Imported {
     pub text: String,
     pub filed: Filed,
     pub learned: Learned,
+    /// When the other app last changed it, if it says so.
+    #[serde(default)]
+    pub updated: Option<Timestamp>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -169,6 +187,8 @@ pub struct Everything {
     pub questions: BTreeMap<QuestionId, Question>,
     pub tidied: BTreeMap<TidiedId, Tidied>,
     pub access: Access,
+    #[serde(default)]
+    pub apps: BTreeMap<AppKey, ConnectedApp>,
 }
 
 /// What is different now, all at once.
@@ -180,6 +200,8 @@ pub struct Update {
     pub questions: BTreeMap<QuestionId, Option<Question>>,
     pub tidied: BTreeMap<TidiedId, Option<Tidied>>,
     pub access: Option<Access>,
+    #[serde(default)]
+    pub apps: BTreeMap<AppKey, Option<ConnectedApp>>,
 }
 
 impl Update {
@@ -193,6 +215,7 @@ impl Everything {
         replace(&mut self.memories, update.memories);
         replace(&mut self.questions, update.questions);
         replace(&mut self.tidied, update.tidied);
+        replace(&mut self.apps, update.apps);
         if let Some(access) = update.access {
             self.access = access;
         }

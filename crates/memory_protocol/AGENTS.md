@@ -6,3 +6,5 @@
 - A chat is stored by its ID only. Its title is Runtime's, and the app asks for it there.
 - Names that agents give (subjects, headings, reasons) are text from an agent. They are shown as text, and never as something Mycelium says itself.
 - `person::update` is here so that the window shows a change at once, by the same rules by which the server then saves it.
+- `connected` and `contract` are what an app outside Runtime, such as Mycelium, and the server say to each other.
+- There is one rule for an import, for the window and for apps: a memory is known by the ID it had there or by its own, also when it is forgotten. A newer and different text replaces the one here, unless it is forgotten.

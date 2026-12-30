@@ -75,6 +75,9 @@ pub struct Memory {
     /// The ID it had in the app that it was imported from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub imported: Option<MemoryId>,
+    /// When that app last changed the text. `None` if it was rewritten here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imported_text_from: Option<Timestamp>,
 }
 
 impl Memory {

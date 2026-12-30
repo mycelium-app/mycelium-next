@@ -57,6 +57,8 @@ impl Memories {
             Heard::Opened => {
                 self.problem = None;
                 self.arriving = Some(Everything::default());
+                self.channel
+                    .update(cx, |channel, cx| channel.send(&FromWindow::Open, cx));
             }
             Heard::Unreachable(reason) => self.problem = Some(reason),
             Heard::Said(ToWindow::Update(update)) => {

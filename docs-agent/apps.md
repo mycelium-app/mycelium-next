@@ -13,7 +13,7 @@ Runtime never depends on an app. Everything here works for any app, and none of 
 | `<app>_app` | The window, on the machine where the person is |
 
 - The window connects to Runtime with `runtime_client`, as every client does. It shows chats, sends prompts and answers approvals with the ordinary commands.
-- The window reaches its own server, on this or another machine, through Runtime. An app opens no port and no socket.
+- The window reaches its own server, on this or another machine, through Runtime. An app opens no port and no socket of its own.
 - The wire types are in `runtime_protocol::app`. A server uses them through `runtime_client::app`.
 
 ## Starting a server
@@ -33,7 +33,8 @@ An installed app has one file, `crates/<app>_server/app.json`:
 Runtime then runs the server:
 
 - On every control plane node and worker, and on a machine without a network. Not on an arbiter or a viewer.
-- Without arguments. `MYCELIUM_APP_DATA_DIR` names a folder only for this app on this machine, closed to other users. It is not copied or backed up.
+- Without arguments. The same program may have other arguments for people and programs, such as `memory_server connect`, which talks to Runtime as a client at its socket.
+- `MYCELIUM_APP_DATA_DIR` names a folder only for this app on this machine, closed to other users. It is not copied or backed up.
 - With `MYCELIUM_RUNTIME_RUNTIME_DIR` naming the folder this Runtime uses, so that `runtime_folder()` finds it from the server too.
 - With standard input and output as its connection. Standard error goes to `server.log` in that folder. A server prints nothing else to standard output.
 - Again when it ends: after 1 second, then twice as long each time, up to 60 seconds. A run of 60 seconds starts the count again.

@@ -1,11 +1,11 @@
 //! What the person does in the app. The server saves it, and the window shows it
 //! before that.
 
-use std::collections::BTreeSet;
-
 use runtime_protocol::id::Timestamp;
 
 use crate::{
+    connected::ConnectedApp,
+    contract::Outcome,
     draft::{Draft, New, Problem},
     memory::{Ask, By, MemoryId, Question},
     message::{Answer, Everything, Request, Update},
@@ -26,15 +26,14 @@ pub fn update(
                     text,
                     filed,
                     said_by_person: false,
+                    learned_at: now,
                 })?;
             }
         }
         Request::Import { memories } => {
-            let known = everything.memories.values();
-            let mut known: BTreeSet<MemoryId> = known.filter_map(|known| known.imported).collect();
             for memory in memories {
-                if known.insert(memory.original) {
-                    draft.take_over(memory)?;
+                if let Outcome::Refused { message } = draft.import(memory) {
+                    return Err(Problem(message));
                 }
             }
         }
@@ -79,6 +78,37 @@ pub fn update(
             let access = (access != everything.access).then_some(access);
             return Ok(Update {
                 access,
+                ..Update::default()
+            });
+        }
+        Request::AnswerApp {
+            app,
+            is_allowed: true,
+        } => {
+            let known = everything.apps.get(&app);
+            if known.is_some_and(|known| known.allowed.is_some()) {
+                return Ok(Update::default());
+            }
+
+            let waiting = known.filter(|known| known.is_waiting(now));
+            let waiting = waiting.ok_or("It no longer waits for an answer. Connect it again")?;
+            let allowed = ConnectedApp {
+                allowed: Some(now),
+                ..waiting.clone()
+            };
+            return Ok(Update {
+                apps: [(app, Some(allowed))].into(),
+                ..Update::default()
+            });
+        }
+        Request::AnswerApp {
+            app,
+            is_allowed: false,
+        }
+        | Request::DisconnectApp { app } => {
+            let removed = everything.apps.contains_key(&app).then_some((app, None));
+            return Ok(Update {
+                apps: removed.into_iter().collect(),
                 ..Update::default()
             });
         }

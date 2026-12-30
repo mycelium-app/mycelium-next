@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use runtime_protocol::id::{ChatId, Timestamp};
 
 use crate::{
+    contract::Outcome,
     memory::{
         Ask, By, Change, Changed, Checked, Filed, Forgotten, Learned, Memory, MemoryId, Place,
         Question, QuestionId, Tidied, TidiedId, Tidying, Used, UsedIn,
@@ -16,6 +17,9 @@ const LONGEST_TEXT: usize = 4000;
 const LONGEST_NAME: usize = 80;
 /// In bytes. A record of the store holds 64 KiB, also of text that JSON escapes.
 const LONGEST_HISTORY: usize = 20_000;
+/// Where an imported memory is listed until somebody sorts it.
+const IMPORTED_HEADING: &str = "Not sorted yet";
+const NO_PROJECT: &str = "From Mycelium";
 
 /// Why something was not done, and what to do instead.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -34,6 +38,7 @@ pub struct New {
     pub text: String,
     pub filed: Filed,
     pub said_by_person: bool,
+    pub learned_at: Timestamp,
 }
 
 /// Changes that somebody makes together. Later ones see the earlier ones.
@@ -68,15 +73,51 @@ impl<'a> Draft<'a> {
 
     pub fn add(&mut self, new: New) -> Result<(), Problem> {
         let learned = Learned {
-            at: self.now,
+            at: new.learned_at,
             by: self.by,
             said_by_person: new.said_by_person,
         };
         self.create(new.id, &new.text, new.filed, learned, None)
     }
 
+    /// Takes over a memory of another app, or the newer text of one that was
+    /// taken over before.
+    pub fn import(&mut self, imported: Imported) -> Outcome {
+        let drafted = self.update.memories.values().flatten();
+        let saved = self.everything.memories.values();
+        let found = known(drafted.chain(saved), imported.original);
+        let found = found.map(|found| found.id);
+        let found = found.and_then(|id| self.memory(id)).cloned();
+        let replaced = match found {
+            Some(mut found) if !is_replaced(&found, &imported.text, imported.updated) => {
+                if found.forgotten.is_none() && is_newer(&found, imported.updated) {
+                    found.imported_text_from = imported.updated;
+                    self.put(found);
+                }
+
+                return Outcome::Known;
+            }
+            found => found.map(|found| found.id),
+        };
+        let (id, updated) = (replaced.unwrap_or(imported.id), imported.updated);
+        let (done, outcome) = match replaced {
+            Some(id) => (self.change_text(id, &imported.text), Outcome::Replaced),
+            None => (self.take_over(imported), Outcome::Added),
+        };
+        if let Err(Problem(message)) = done {
+            return Outcome::Refused { message };
+        }
+
+        if let Some(mut memory) = self.memory(id).cloned() {
+            memory.imported_text_from = updated;
+            self.put(memory);
+        }
+
+        outcome
+    }
+
     /// Adds a memory that keeps when it was learned, and by whom.
-    pub fn take_over(&mut self, imported: Imported) -> Result<(), Problem> {
+    fn take_over(&mut self, imported: Imported) -> Result<(), Problem> {
         let original = Some(imported.original);
         let Imported {
             id,
@@ -316,6 +357,7 @@ impl<'a> Draft<'a> {
             changes: Vec::new(),
             forgotten: None,
             imported,
+            imported_text_from: None,
         };
         self.put(memory);
         Ok(())
@@ -326,6 +368,7 @@ impl<'a> Draft<'a> {
         if let Some(mut memory) = memory.filter(|memory| memory.text != text) {
             let before = std::mem::replace(&mut memory.text, text);
             memory.checked = None;
+            memory.imported_text_from = None;
             self.note(&mut memory, change(before));
             self.put(memory);
             self.settle(|ask| ask.memories().contains(&id));
@@ -402,6 +445,38 @@ fn spelling<'a>(
 ) -> Option<String> {
     let known = known.find(|known| known.place == place && same(&known.subject, subject));
     known.map(|known| known.subject.clone())
+}
+
+/// The memory that was taken over from `original`, or that has that ID. One that
+/// is not forgotten counts before one that is.
+pub fn known<'a>(
+    memories: impl Iterator<Item = &'a Memory>,
+    original: MemoryId,
+) -> Option<&'a Memory> {
+    let known =
+        memories.filter(|memory| memory.imported == Some(original) || memory.id == original);
+    known.min_by_key(|memory| memory.forgotten.is_some())
+}
+
+/// Whether an import replaces the text of a memory that is known.
+pub fn is_replaced(known: &Memory, text: &str, updated: Option<Timestamp>) -> bool {
+    let is_other = checked_text(text).map_or(true, |text| text != known.text);
+    known.forgotten.is_none() && is_newer(known, updated) && is_other
+}
+
+fn is_newer(known: &Memory, updated: Option<Timestamp>) -> bool {
+    let text_from = known.imported_text_from.unwrap_or(known.text_from());
+    updated.is_some_and(|updated| updated > text_from)
+}
+
+/// The subject and heading of a memory of another app.
+pub fn imported_filed(place: Place, project: Option<&str>) -> Filed {
+    let subject = project.and_then(|project| checked_name(project, "").ok());
+    Filed {
+        place,
+        subject: subject.unwrap_or_else(|| NO_PROJECT.to_owned()),
+        heading: IMPORTED_HEADING.to_owned(),
+    }
 }
 
 pub fn same(one: &str, other: &str) -> bool {

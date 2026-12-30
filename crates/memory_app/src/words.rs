@@ -1,6 +1,6 @@
 //! What the window says about a memory.
 
-use jiff::{Timestamp as Moment, ZonedDateTime, civil::Date};
+use jiff::{Timestamp as Moment, ZonedDateTime, civil::Date, tz::TimeZone};
 use memory_protocol::memory::{By, Changed, Filed, Memory, Place, Tidied, Tidying};
 use runtime_protocol::id::{ChatId, Timestamp};
 use ui_appearance::times;
@@ -229,6 +229,16 @@ pub fn last_tidied<'a>(
     let name = on_day(tidied.first()?.at, now);
     tidied.retain(|tidied| date(tidied.at, now) == Some(day));
     Some((name, tidied))
+}
+
+/// "since 15:20 UTC on 30 December".
+pub fn since(at: Timestamp, now: &ZonedDateTime) -> String {
+    let now = now.with_time_zone(TimeZone::UTC);
+    format!(
+        "since {} UTC on {}",
+        clock(at, &now),
+        times::day(at.0, &now)
+    )
 }
 
 /// "02:04", for a place that names the time zone.

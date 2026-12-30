@@ -6,9 +6,9 @@ use runtime_protocol::id::GroupId;
 use ui_appearance::{no_group_tile, palette, text};
 
 use crate::{
-    widgets::{list_heading, select, small, tile},
+    widgets::{list_heading, quiet, select, small, tile},
     window::{Layout, MemoriesWindow},
-    words::Names,
+    words::{self, Names},
 };
 
 const LEVELS: [(&str, Level); 4] = [
@@ -48,7 +48,8 @@ impl MemoriesWindow {
                     .min_h_0()
                     .overflow_y_scroll()
                     .pb(SIDE)
-                    .child(content),
+                    .child(content)
+                    .children(self.connected_apps(cx)),
             )
             .into_any_element()
     }
@@ -122,6 +123,53 @@ impl MemoriesWindow {
                 .children(choices)
         });
         div().v_flex().px(SIDE).children(lists).into_any_element()
+    }
+
+    /// Those that a person allowed, if there are any.
+    fn connected_apps(&self, cx: &Context<Self>) -> Option<Div> {
+        let apps = self.memories.read(cx).allowed_apps();
+        if apps.is_empty() {
+            return None;
+        }
+
+        let now = self.now();
+        let rows = apps.into_iter().filter_map(|(key, app)| {
+            let since = words::since(app.allowed?, &now);
+            let line = format!("{}, {since}", app.address);
+            let about = div()
+                .id(ElementId::Name(format!("connected-{key}").into()))
+                .test_support()
+                .role(Role::ListItem)
+                .aria_label(format!("{}, {line}", app.name))
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .child(app.name.clone())
+                .child(small(line, cx));
+            let id = ElementId::Name(format!("disconnect-{key}").into());
+            let app_key = key.clone();
+            let disconnect = quiet(id, "Disconnect", cx)
+                .flex_none()
+                .accessibility_label(format!("Disconnect {}", app.name))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let app = app_key.clone();
+                    this.ask(Request::DisconnectApp { app }, cx);
+                }));
+            Some(
+                div()
+                    .h_flex()
+                    .gap(px(16.))
+                    .px(SIDE)
+                    .py_2()
+                    .child(about)
+                    .child(disconnect),
+            )
+        });
+        let heading = list_heading("Connected apps", cx)
+            .px(SIDE)
+            .pt_3()
+            .pb(px(6.));
+        Some(div().v_flex().child(heading).children(rows))
     }
 
     fn memories_of(&self, place: Place, cx: &App) -> String {

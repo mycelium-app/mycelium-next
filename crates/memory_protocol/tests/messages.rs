@@ -28,6 +28,7 @@ fn memory(text: &str) -> Memory {
         changes: Vec::new(),
         forgotten: None,
         imported: None,
+        imported_text_from: None,
     }
 }
 

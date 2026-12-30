@@ -11,7 +11,7 @@ use memory_protocol::{
     memory::Place,
     message::{Everything, Request},
 };
-use memory_server::view::{View, visible};
+use memory_server::view::{Copies, View, copies, rules, visible};
 use serde_json::json;
 use support::World;
 
@@ -87,4 +87,88 @@ fn many_memories_arrive_in_parts_that_runtime_takes() {
 
     assert!(parts > 1);
     assert_eq!(window, world.everything);
+}
+
+#[test]
+fn rules_say_what_the_access_says_for_every_group_place_and_level() {
+    let mut world = World::new();
+    let (work, home) = (world.work, world.home);
+    let places = [Place::EveryGroup, Place::Group(work), Place::Group(home)];
+    let groups = [Some(work), Some(home), None];
+    let levels = [
+        Level::NoAccess,
+        Level::AskFirst,
+        Level::Read,
+        Level::ReadAndAdd,
+    ];
+    for level in levels {
+        for group in groups {
+            for place in places {
+                world.set_access(group, place, level);
+                let access = &world.everything.access;
+
+                let here = BTreeSet::from(places);
+                let rules = rules(Some(access), &world.groups, &here);
+
+                for rule in &rules.agents {
+                    for place in places {
+                        let level = access.level(rule.group, place);
+                        assert_eq!(rule.read.contains(&place), level >= Level::Read);
+                        assert_eq!(rule.ask.contains(&place), level == Level::AskFirst);
+                        assert_eq!(rule.add.contains(&place), level == Level::ReadAndAdd);
+                    }
+                }
+
+                assert_eq!(rules.agents.len(), groups.len());
+            }
+        }
+    }
+}
+
+#[test]
+fn an_app_gets_nothing_of_a_group_that_the_machine_may_not_use() {
+    let mut world = World::new();
+    let (work, home) = (world.work, world.home);
+    world.add(Place::Group(home), "Water the beans.");
+    let here = BTreeSet::from([Place::EveryGroup, Place::Group(work)]);
+
+    let rules = rules(Some(&world.everything.access), &world.groups, &here);
+    let copies = copies(&world.everything, &here);
+
+    assert!(copies.is_empty());
+    let hidden = Place::Group(home);
+    for rule in rules.agents {
+        let mut all = rule.read.iter().chain(&rule.ask).chain(&rule.add);
+        assert!(all.all(|place| *place != hidden));
+    }
+}
+
+#[test]
+fn an_app_is_sent_nothing_for_a_change_that_its_copy_does_not_show() {
+    let mut world = World::new();
+    let work = world.work;
+    world.add(Place::Group(work), "The port is 4100.");
+    let here = BTreeSet::from([Place::EveryGroup, Place::Group(work)]);
+    let mut sent = Copies::default();
+    let next = |sent: &mut Copies, world: &World| {
+        let rules = rules(Some(&world.everything.access), &world.groups, &here);
+        sent.next(rules, &copies(&world.everything, &here))
+    };
+    while next(&mut sent, &world).is_some() {}
+
+    world.call(Some(work), "recall", json!({ "query": "port" }));
+
+    assert_eq!(next(&mut sent, &world), None);
+}
+
+#[test]
+fn without_knowing_the_access_no_group_may_do_anything() {
+    let world = World::new();
+    let here = BTreeSet::from([Place::EveryGroup, Place::Group(world.work)]);
+
+    let rules = rules(None, &world.groups, &here);
+
+    for rule in rules.agents {
+        assert!(rule.read.is_empty() && rule.ask.is_empty() && rule.add.is_empty());
+    }
 }

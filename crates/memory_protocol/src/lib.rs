@@ -2,6 +2,8 @@
 //! what a person can do with them, and the messages between the two.
 
 pub mod access;
+pub mod connected;
+pub mod contract;
 pub mod draft;
 pub mod memory;
 pub mod message;

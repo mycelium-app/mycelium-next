@@ -1,9 +1,6 @@
 //! The dialog that takes memories over from Mycelium.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    rc::Rc,
-};
+use std::{collections::BTreeMap, rc::Rc};
 
 use gpui_kit::{
     component::{
@@ -14,11 +11,12 @@ use gpui_kit::{
     *,
 };
 use memory_protocol::{
-    draft::{checked_name, checked_text, same},
-    memory::{By, Filed, Learned, MemoryId, Place},
+    contract::FromMycelium,
+    draft::{checked_text, is_replaced, known, same},
+    memory::Place,
     message::{Imported, Request},
 };
-use runtime_protocol::id::{ChatId, Timestamp};
+use runtime_protocol::id::Timestamp;
 use tokio::sync::mpsc;
 use ui_appearance::{palette, row, text};
 
@@ -33,8 +31,6 @@ use crate::{
 /// Signs in at an address, for a computer with this name.
 pub type ReadMycelium = Rc<dyn Fn(String, String) -> mpsc::UnboundedReceiver<Step>>;
 
-const HEADING: &str = "Not sorted yet";
-const NO_PROJECT: &str = "From Mycelium";
 /// In one request, which has to fit a message of 1 MiB.
 const MOST_MEMORIES: usize = 100;
 const MOST_BYTES: usize = 200 * 1024;
@@ -349,14 +345,15 @@ fn status(id: impl Into<ElementId>, text: impl Into<SharedString>, cx: &App) -> 
         .into_any_element()
 }
 
-/// What is not here yet, by who may read it in Mycelium.
+/// What is not here yet or has a newer text, by who may read it in Mycelium.
 fn choose(read: Read, memories: &Memories) -> Stage {
-    let known = memories.everything().memories.values();
-    let known: BTreeSet<MemoryId> = known.filter_map(|known| known.imported).collect();
+    let here = &memories.everything().memories;
     let mut too_long = 0;
     let mut sources: BTreeMap<Readers, Vec<Exported>> = BTreeMap::new();
     for memory in read.memories {
-        if known.contains(&memory.id) {
+        let found = known(here.values(), memory.id);
+        let updated = Some(timestamp(memory.updated_at));
+        if found.is_some_and(|found| !is_replaced(found, &memory.text, updated)) {
             continue;
         }
 
@@ -418,28 +415,21 @@ fn same_group(group: &ExportedGroup, memories: &Memories) -> Option<Place> {
     by_id.or_else(by_name).map(|(id, _)| Place::Group(*id))
 }
 
-/// The chat of an agent that Mycelium no longer knows gets an ID that belongs to
-/// none, and so reads as one that is gone.
 fn take_over(memory: &Exported, place: Place) -> Imported {
-    let project = memory.project.as_deref();
-    let subject = project.and_then(|project| checked_name(project, "").ok());
-    let chat = memory.author.chat_id.unwrap_or_else(ChatId::generate);
-    let at = memory.created_at.as_millisecond();
-    Imported {
-        id: MemoryId::generate(),
+    let memory = FromMycelium {
         original: memory.id,
         text: memory.text.clone(),
-        filed: Filed {
-            place,
-            subject: subject.unwrap_or_else(|| NO_PROJECT.to_owned()),
-            heading: HEADING.to_owned(),
-        },
-        learned: Learned {
-            at: Timestamp(at.try_into().unwrap_or_default()),
-            by: By::Agent(chat),
-            said_by_person: false,
-        },
-    }
+        place,
+        project: memory.project.clone(),
+        chat: memory.author.chat_id,
+        created_at: timestamp(memory.created_at),
+        updated_at: timestamp(memory.updated_at),
+    };
+    memory.into()
+}
+
+fn timestamp(time: jiff::Timestamp) -> Timestamp {
+    Timestamp(time.as_millisecond().try_into().unwrap_or_default())
 }
 
 fn requests(imported: impl Iterator<Item = Imported>) -> Vec<Request> {

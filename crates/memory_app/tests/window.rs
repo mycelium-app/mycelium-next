@@ -22,6 +22,7 @@ use memory_app::{
 };
 use memory_protocol::{
     access::Level,
+    connected::{AppKey, ConnectedApp},
     memory::{
         Ask, By, Change, Changed, Checked, Filed, Forgotten, Learned, Memory, MemoryId, Place,
         Question, QuestionId, Side, Tidied, TidiedId, Tidying, Used, UsedIn,
@@ -85,6 +86,7 @@ fn memory(text: &str, place: Place, subject: &str, heading: &str, learned: &str)
         changes: Vec::new(),
         forgotten: None,
         imported: None,
+        imported_text_from: None,
     }
 }
 
@@ -769,7 +771,7 @@ fn a_question_is_answered_with_one_button(cx: &mut TestAppContext) {
         memories: BTreeMap::from([(old.id, Some(old))]),
         questions: BTreeMap::from([(asked, Some(question))]),
         tidied: BTreeMap::from([(tidied.id, Some(tidied))]),
-        access: None,
+        ..Update::default()
     };
     screen.send(ToWindow::Update(update), cx);
     screen.click("To check, 1", cx);
@@ -911,6 +913,7 @@ fn exported(text: &str, group: Option<(GroupId, &str)>, project: Option<&str>) -
         project: project.map(str::to_owned),
         author: Author { chat_id: None },
         created_at: "2026-11-02T09:00:00Z".parse().unwrap(),
+        updated_at: "2026-11-02T09:00:00Z".parse().unwrap(),
     }
 }
 
@@ -1126,4 +1129,102 @@ fn a_window_without_memories_says_why(cx: &mut TestAppContext) {
         "Nothing can be saved until the network can be reached again. What you see may be old",
         cx
     ));
+}
+
+const ASKS: &str = "Allow Mycelium to use your memories?";
+
+/// An app, and the update that brings it.
+fn connected(address: &str, asked: &str, allowed: Option<&str>) -> (AppKey, Update) {
+    let key: AppKey = "0a".repeat(32).parse().unwrap();
+    let app = ConnectedApp {
+        name: "Mycelium".to_owned(),
+        address: address.to_owned(),
+        asked: at(asked),
+        allowed: allowed.map(at),
+    };
+    let update = Update {
+        apps: [(key.clone(), Some(app))].into(),
+        ..Update::default()
+    };
+    (key, update)
+}
+
+/// One that still waits, whatever the clock says.
+fn asking(address: &str) -> (AppKey, Update) {
+    connected(address, "2100-01-01T00:00:00Z", None)
+}
+
+fn allowed_app(address: &str) -> (AppKey, Update) {
+    let since = "2026-12-30T15:20:00Z";
+    connected(address, since, Some(since))
+}
+
+#[gpui_kit::test]
+fn an_app_that_asks_is_counted_and_answered_with_one_button(cx: &mut TestAppContext) {
+    for (button, is_allowed) in [("Allow", true), ("Deny", false)] {
+        let mut screen = Screen::full(1280., cx);
+        let (app, update) = asking("mycelium.example.com");
+        screen.send(ToWindow::Update(update), cx);
+        screen.click("To check, 1", cx);
+        assert!(screen.sees(ASKS, cx));
+
+        screen.click(button, cx);
+
+        let (_, request) = screen.asked(cx);
+        assert_eq!(request, Request::AnswerApp { app, is_allowed });
+        assert!(!screen.sees(ASKS, cx), "{button}");
+        assert!(!screen.sees("To check, 1", cx), "{button}");
+    }
+}
+
+#[gpui_kit::test]
+fn an_allowed_app_is_listed_under_access_and_disconnected(cx: &mut TestAppContext) {
+    let mut screen = Screen::full(1280., cx);
+    screen.click("Access", cx);
+    assert!(!screen.sees("Connected apps", cx));
+    let (app, update) = allowed_app("mycelium.example.com");
+    screen.send(ToWindow::Update(update), cx);
+    let line = "Mycelium, mycelium.example.com, since 15:20 UTC on 30 December";
+    assert!(screen.sees(line, cx));
+
+    screen.click("Disconnect Mycelium", cx);
+
+    let (_, request) = screen.asked(cx);
+    assert_eq!(request, Request::DisconnectApp { app });
+    assert!(!screen.sees("Connected apps", cx));
+}
+
+#[gpui_kit::test]
+fn import_is_not_offered_while_an_app_is_connected(cx: &mut TestAppContext) {
+    let (_, update) = allowed_app("mycelium.example.com");
+    let mut full = Screen::full(1280., cx);
+    full.send(ToWindow::Update(update.clone()), cx);
+    full.click("New", cx);
+    assert!(full.sees("New memory", cx));
+    assert!(!full.sees("Import from Mycelium", cx));
+
+    let mut empty = Screen::new(1280., cx);
+    empty.connect(cx);
+    empty.send(ToWindow::Update(update), cx);
+    empty.send(ToWindow::Store(Store::InReach), cx);
+    assert!(empty.sees("New memory", cx));
+    assert!(!empty.sees("Import from Mycelium", cx));
+}
+
+#[gpui_kit::test]
+fn a_very_long_address_leaves_the_buttons_in_a_narrow_window(cx: &mut TestAppContext) {
+    let address = "a".repeat(200);
+    let mut screen = Screen::full(360., cx);
+    let (_, update) = asking(&address);
+    screen.send(ToWindow::Update(update), cx);
+    screen.click("To check, 1", cx);
+    assert!(screen.sees("Deny", cx));
+    screen.assert_fits(360., "the question of an app", cx);
+
+    let (_, update) = allowed_app(&address);
+    screen.send(ToWindow::Update(update), cx);
+    screen.click("Back to all memories", cx);
+    screen.click("Access", cx);
+    assert!(screen.sees("Disconnect Mycelium", cx));
+    screen.assert_fits(360., "the connected apps", cx);
 }

@@ -2,6 +2,7 @@
 
 use gpui_kit::{component::StyledExt, *};
 use memory_protocol::{
+    connected::{AppKey, ConnectedApp},
     memory::{Ask, Memory, Question, Tidying},
     message::{Answer, Request},
 };
@@ -28,7 +29,11 @@ impl MemoriesWindow {
             let card = self.card(question, cx)?;
             Some(self.show_card(question, card, cx))
         });
-        let cards: Vec<_> = cards.collect();
+        let apps = self.memories.read(cx).waiting_apps(self.time());
+        let apps = apps
+            .into_iter()
+            .map(|(key, app)| self.app_card(key, app, cx));
+        let cards: Vec<_> = apps.chain(cards).collect();
         let nothing = cards.is_empty().then(|| nothing("Nothing to check", cx));
         let tidied = self.tidied(cx);
         div()
@@ -106,6 +111,47 @@ impl MemoriesWindow {
         })
     }
 
+    fn app_card(&self, key: &AppKey, app: &ConnectedApp, cx: &Context<Self>) -> AnyElement {
+        const WHAT_IT_MAY: &str = "Its agents can read and add memories, within the access of their group. It keeps a copy of every memory that this computer may use.";
+        let about = div()
+            .id("asking")
+            .test_support()
+            .role(Role::Paragraph)
+            .aria_label(format!("{} {WHAT_IT_MAY}", app.address))
+            .v_flex()
+            .min_w_0()
+            .overflow_hidden()
+            .px_3()
+            .py(px(9.))
+            .rounded(px(8.))
+            .bg(palette(cx).code)
+            .child(app.address.clone())
+            .child(small(WHAT_IT_MAY, cx));
+        let answers = [("allow", "Allow", true), ("deny", "Deny", false)];
+        let answers = answers.map(|(id, name, is_allowed)| {
+            let button = ElementId::Name(format!("{key}-{id}").into());
+            let button = match is_allowed {
+                true => main_button(button, name, cx),
+                false => quiet(button, name, cx),
+            };
+            let app = key.clone();
+            button
+                .max_w_full()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let app = app.clone();
+                    this.ask(Request::AnswerApp { app, is_allowed }, cx);
+                }))
+        });
+        let title = format!("Allow {} to use your memories?", app.name);
+        framed(
+            ElementId::Name(format!("app-{key}").into()),
+            title.into(),
+            [about],
+            answers,
+            cx,
+        )
+    }
+
     fn show_card(&self, question: &Question, card: Card<'_>, cx: &Context<Self>) -> AnyElement {
         let colours = *palette(cx);
         let id = question.id;
@@ -139,42 +185,13 @@ impl MemoriesWindow {
                     this.ask(Request::Answer { question, answer }, cx);
                 }))
         });
-        let title = SharedString::from(card.title);
-        div()
-            .id(ElementId::Name(format!("question-{id}").into()))
-            .role(Role::Group)
-            .aria_label(title.clone())
-            .v_flex()
-            .flex_none()
-            .gap_2()
-            .mx(px(24.))
-            .mb_3()
-            .px_4()
-            .py(px(14.))
-            .rounded(px(12.))
-            .bg(colours.raised)
-            .child(
-                div()
-                    .id("question")
-                    .test_support()
-                    .role(Role::Heading)
-                    .aria_level(2)
-                    .aria_label(title.clone())
-                    .text_size(text(px(14.), cx))
-                    .font_semibold()
-                    .child(title),
-            )
-            .children(options)
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .justify_end()
-                    .gap_2()
-                    .pt_1()
-                    .children(answers),
-            )
-            .into_any_element()
+        framed(
+            ElementId::Name(format!("question-{id}").into()),
+            card.title.into(),
+            options,
+            answers,
+            cx,
+        )
     }
 
     /// What was tidied on the last day on which anything was.
@@ -223,4 +240,49 @@ impl MemoriesWindow {
                 .children(rows),
         )
     }
+}
+
+/// A card with a question for the person, and the answers to it.
+fn framed(
+    id: ElementId,
+    title: SharedString,
+    about: impl IntoIterator<Item = impl IntoElement>,
+    answers: impl IntoIterator<Item = impl IntoElement>,
+    cx: &App,
+) -> AnyElement {
+    div()
+        .id(id)
+        .role(Role::Group)
+        .aria_label(title.clone())
+        .v_flex()
+        .flex_none()
+        .gap_2()
+        .mx(px(24.))
+        .mb_3()
+        .px_4()
+        .py(px(14.))
+        .rounded(px(12.))
+        .bg(palette(cx).raised)
+        .child(
+            div()
+                .id("question")
+                .test_support()
+                .role(Role::Heading)
+                .aria_level(2)
+                .aria_label(title.clone())
+                .text_size(text(px(14.), cx))
+                .font_semibold()
+                .child(title),
+        )
+        .children(about)
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .justify_end()
+                .gap_2()
+                .pt_1()
+                .children(answers),
+        )
+        .into_any_element()
 }

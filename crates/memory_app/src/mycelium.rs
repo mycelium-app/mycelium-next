@@ -55,6 +55,7 @@ pub struct Exported {
     pub project: Option<String>,
     pub author: Author,
     pub created_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize)]

@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use memory_protocol::{
     access::Access,
+    connected::{AppKey, ConnectedApp},
     memory::{Memory, Place, Question, Tidied},
     message::{Everything, Update},
 };
@@ -25,6 +26,7 @@ const MEMORIES: &str = "memories";
 const QUESTIONS: &str = "questions";
 const TIDIED: &str = "tidied";
 const ACCESS: &str = "access";
+const APPS: &str = "apps";
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -64,6 +66,7 @@ enum Item {
     Question(Question),
     Tidied(Tidied),
     Access(Access),
+    App(AppKey, ConnectedApp),
 }
 
 impl Store {
@@ -136,6 +139,9 @@ impl Store {
                 self.everything.tidied.insert(tidied.id, tidied);
             }
             Some(Item::Access(access)) => self.everything.access = access,
+            Some(Item::App(key, app)) => {
+                self.everything.apps.insert(key, app);
+            }
             None => self.remove(address)?,
         }
 
@@ -208,6 +214,15 @@ impl Store {
             let before = everything.tidied.get(id).map(|tidied| tidied.place);
             let after = tidied.as_ref().map(|tidied| (tidied.place, tidied));
             together.push(self.changes(&format!("{TIDIED}/{id}"), before, after)?);
+        }
+
+        for (key, app) in &update.apps {
+            let before = everything
+                .apps
+                .contains_key(key)
+                .then_some(Place::EveryGroup);
+            let after = app.as_ref().map(|app| (Place::EveryGroup, app));
+            together.push(self.changes(&format!("{APPS}/{key}"), before, after)?);
         }
 
         if let Some(access) = &update.access {
@@ -313,6 +328,11 @@ impl Store {
                     }
                 }
             }
+            APPS if place == Place::EveryGroup => {
+                if let Ok(key) = id.parse() {
+                    everything.apps.remove(&key);
+                }
+            }
             _ => {}
         }
 
@@ -345,6 +365,11 @@ fn read(record: &Record) -> Option<Item> {
             let tidied: Tidied = value.read().ok()?;
             let is_here = tidied.place == place && tidied.id.to_string() == id;
             is_here.then_some(Item::Tidied(tidied))
+        }
+        APPS if place == Place::EveryGroup => {
+            let key = id.parse().ok()?;
+            let app = value.read().ok()?;
+            Some(Item::App(key, app))
         }
         _ => None,
     }

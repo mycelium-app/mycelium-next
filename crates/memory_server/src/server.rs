@@ -5,9 +5,11 @@ use std::{
 };
 
 use memory_protocol::{
-    draft::Problem,
-    memory::Place,
-    message::{FromWindow, Refused, Reply, Request, Store as Reach, ToWindow, Update},
+    connected::{ANSWER_WITHIN_MS, AppKey, ConnectedApp},
+    contract::{AppAnswer, AppRequest, CONTRACT, FromApp, Outcome, ToApp},
+    draft::{Draft, Problem, one_line},
+    memory::{By, Place},
+    message::{Everything, FromWindow, Refused, Reply, Request, Store as Reach, ToWindow, Update},
     person,
 };
 use runtime_client::app::{
@@ -17,19 +19,22 @@ use runtime_protocol::{
     app::{self, Change, ChannelId, Event, OpenedBy},
     command::{Command, ErrorReason, FromServer},
     id::{GroupId, MachineId, Timestamp},
+    mcp::Secret,
     raw::RawJson,
     settings::{Group, SettingId},
 };
+use serde::Serialize;
+use sha2::{Digest, Sha256};
 use tokio::{
     sync::{Notify, mpsc, watch},
-    time::{MissedTickBehavior, interval, sleep, timeout},
+    time::{Instant, MissedTickBehavior, interval, sleep, sleep_until, timeout},
 };
 
 use crate::{
     expire,
     store::{Store, StoreError},
     tools::{self, Called, Groups, KnownGroup},
-    view::{View, visible},
+    view::{self, Copies, View, visible},
 };
 
 const RETRY: Duration = Duration::from_secs(2);
@@ -38,12 +43,21 @@ const PATIENCE: Duration = Duration::from_secs(20);
 const EXPIRE_EVERY: Duration = Duration::from_hours(1);
 /// How often to work something out again when another machine was faster.
 const ATTEMPTS: usize = 5;
+/// A window of Mycelium Runtime v0.3.0 waits for the server to speak first.
+const SILENT_WINDOW: Duration = Duration::from_secs(2);
+/// How many apps can wait for an answer at once.
+const MOST_WAITING: usize = 5;
+const LONGEST_APP_NAME: usize = 40;
+const LONGEST_ADDRESS: usize = 200;
 
-/// Serves agents and windows until Runtime closes the connection.
+/// Serves agents, windows and connected apps until Runtime closes the
+/// connection. `ready` is called once Runtime has said that it started.
 pub async fn run(
     runtime: Runtime,
     mut messages: mpsc::UnboundedReceiver<FromServer>,
+    ready: impl FnOnce(),
 ) -> Result<(), StoreError> {
+    let mut ready = Some(ready);
     let server = Arc::new(Server {
         runtime,
         memories: Mutex::new(Memories {
@@ -95,7 +109,11 @@ pub async fn run(
                     });
                 }
 
+                let is_started = matches!(event, Event::Started(_));
                 server.take(event, &mut windows)?;
+                if is_started && let Some(ready) = ready.take() {
+                    ready();
+                }
             }
             () = async { following.as_mut().expect("it is checked").await },
                 if following.is_some() =>
@@ -162,7 +180,7 @@ impl Memories {
     }
 }
 
-/// The messages of each window's channel.
+/// The messages of each channel of a window or a connected app.
 type Windows = BTreeMap<ChannelId, mpsc::UnboundedSender<RawJson>>;
 
 impl Server {
@@ -186,8 +204,9 @@ impl Server {
             Event::ChannelOpened { channel, by } => match by {
                 OpenedBy::Window(machine) => {
                     let (messages, received) = mpsc::unbounded_channel();
+                    windows.retain(|_, messages| !messages.is_closed());
                     windows.insert(channel, messages);
-                    tokio::spawn(self.clone().serve_window(channel, machine, received));
+                    tokio::spawn(self.clone().serve_channel(channel, machine, received));
                 }
                 OpenedBy::Mcp => {
                     let server = self.clone();
@@ -198,10 +217,7 @@ impl Server {
                 }
                 OpenedBy::Server(_) => {
                     let server = self.clone();
-                    tokio::spawn(async move {
-                        let close = app::Command::CloseChannel { channel };
-                        let _ = server.runtime.request(Command::App(close)).await;
-                    });
+                    tokio::spawn(async move { server.close(channel).await });
                 }
             },
             Event::Message { channel, message } => {
@@ -272,7 +288,9 @@ impl Server {
 
     async fn expire(self: Arc<Self>) {
         let expired = self.save(|store, _| Ok(((), expire(store.everything(), now()))));
-        if let Err(Failed::Problem(Problem(message))) = expired.await {
+        if let Err(Failed::Problem(Problem(message)) | Failed::Unavailable(Problem(message))) =
+            expired.await
+        {
             eprintln!("Old memories were not deleted yet: {message}");
         }
     }
@@ -287,13 +305,12 @@ impl Server {
         for _ in 0..ATTEMPTS {
             let (network, answer, writes) = {
                 let memories = self.memories();
-                let (store, groups) = memories.read()?;
+                let (store, groups) = memories.read().map_err(Failed::Unavailable)?;
                 let (answer, update) = decide(store, groups)?;
                 if !store.has_room_for(&update) {
-                    return Err(Problem::from(
+                    return Err(Failed::Unavailable(Problem::from(
                         "There is no room for more memories. Those that are forgotten make room after 30 days",
-                    )
-                    .into());
+                    )));
                 }
 
                 (memories.network, answer, store.writes(&update)?)
@@ -303,7 +320,9 @@ impl Server {
             }
         }
 
-        Err(Problem::from("Others changed the same memories at the same time. Try again").into())
+        Err(Failed::Unavailable(Problem::from(
+            "Others changed the same memories at the same time. Try again",
+        )))
     }
 
     /// Answers whether nothing had changed in the meantime.
@@ -312,7 +331,7 @@ impl Server {
             "This computer moved to another network, so not everything was saved. Try again";
         for changes in writes {
             if self.memories().network != network {
-                return Err(Problem::from(MOVED).into());
+                return Err(Failed::Unavailable(Problem::from(MOVED)));
             }
 
             match self.runtime.write(changes.clone()).await {
@@ -320,7 +339,7 @@ impl Server {
                     {
                         let mut memories = self.memories();
                         if memories.network != network {
-                            return Err(Problem::from(MOVED).into());
+                            return Err(Failed::Unavailable(Problem::from(MOVED)));
                         }
 
                         memories.store.written(changes, version)?;
@@ -351,6 +370,312 @@ impl Server {
 
         self.changed.send_replace(());
         Ok(())
+    }
+
+    /// The first message says whether a window or a connected app is at the other
+    /// end. `messages` ends when the channel closes.
+    async fn serve_channel(
+        self: Arc<Self>,
+        channel: ChannelId,
+        machine: Option<MachineId>,
+        mut messages: mpsc::UnboundedReceiver<RawJson>,
+    ) {
+        let Ok(first) = timeout(SILENT_WINDOW, messages.recv()).await else {
+            return self.serve_window(channel, machine, messages).await;
+        };
+        let Some(first) = first else {
+            return;
+        };
+        if matches!(first.read(), Ok(FromWindow::Open)) {
+            return self.serve_window(channel, machine, messages).await;
+        }
+
+        let Ok(FromApp::Connect {
+            contract,
+            app,
+            address,
+            token,
+            ask,
+        }) = first.read()
+        else {
+            return self.close(channel).await;
+        };
+        let key = match self.admit(contract, &app, &address, &token, ask).await {
+            Ok(key) => key,
+            Err(refusal) => return self.end(channel, &refusal).await,
+        };
+        if self.wait_for_answer(channel, &key, &mut messages).await {
+            self.serve_app(channel, machine.as_ref(), &key, messages)
+                .await;
+        }
+    }
+
+    /// The key of an app that may use the memories or waits for a person. A new
+    /// one that wants to is saved as waiting.
+    async fn admit(
+        &self,
+        contract: u32,
+        name: &str,
+        address: &str,
+        token: &Secret,
+        ask: bool,
+    ) -> Result<AppKey, Box<ToApp>> {
+        if contract != CONTRACT {
+            return Err(ToApp::OtherContract { contract: CONTRACT }.into());
+        }
+
+        self.wait_until_read().await;
+        let reach = self.memories().reach();
+        match reach {
+            Some(Reach::InReach | Reach::OutOfReach) => {}
+            Some(Reach::NoNetwork) => return Err(ToApp::NoNetwork.into()),
+            None => {
+                let message = "The memories are still being read. Try again".to_owned();
+                return Err(ToApp::Refused { message }.into());
+            }
+        }
+
+        let hash: [u8; 32] = Sha256::digest(token.expose()).into();
+        let key = AppKey::from(hash);
+        let is_known = |known: &ConnectedApp| known.allowed.is_some() || known.is_waiting(now());
+        let known = self.memories().store.everything().apps.get(&key).cloned();
+        if known.as_ref().is_some_and(is_known) {
+            return Ok(key);
+        }
+
+        if !ask {
+            return Err(ToApp::NotConnected.into());
+        }
+
+        let (name, address) = (one_line(name), one_line(address));
+        let fits = |text: &str, longest: usize| !text.is_empty() && text.chars().count() <= longest;
+        if !fits(&name, LONGEST_APP_NAME) || !fits(&address, LONGEST_ADDRESS) {
+            let message = format!(
+                "Give a name of 1 to {LONGEST_APP_NAME} characters and an address of 1 to {LONGEST_ADDRESS}"
+            );
+            return Err(ToApp::Refused { message }.into());
+        }
+
+        let saved = self.save(|store, _| {
+            let apps = &store.everything().apps;
+            if apps.get(&key).is_some_and(is_known) {
+                return Ok(((), Update::default()));
+            }
+
+            let now = now();
+            let waiting = apps.values().filter(|app| app.is_waiting(now)).count();
+            if waiting >= MOST_WAITING {
+                return Err(Problem::from(
+                    "Too many apps wait for an answer. Answer them in Memories, then connect again",
+                )
+                .into());
+            }
+
+            let app = ConnectedApp {
+                name: name.clone(),
+                address: address.clone(),
+                asked: now,
+                allowed: None,
+            };
+            let update = Update {
+                apps: [(key.clone(), Some(app))].into(),
+                ..Update::default()
+            };
+            Ok(((), update))
+        });
+        let saved = saved.await;
+        match saved {
+            Ok(()) => Ok(key),
+            Err(Failed::Problem(Problem(message)) | Failed::Unavailable(Problem(message))) => {
+                Err(ToApp::Refused { message }.into())
+            }
+            Err(Failed::AskFirst) => unreachable!("only agents are asked about"),
+        }
+    }
+
+    /// Returns once a person has allowed the app. `false` if there is nothing more
+    /// to serve.
+    async fn wait_for_answer(
+        &self,
+        channel: ChannelId,
+        key: &AppKey,
+        messages: &mut mpsc::UnboundedReceiver<RawJson>,
+    ) -> bool {
+        let mut changed = self.changed.subscribe();
+        let mut deadline: Option<Instant> = None;
+        let mut is_told = false;
+        loop {
+            changed.mark_unchanged();
+            let (reach, app) = {
+                let memories = self.memories();
+                let app = memories.store.everything().apps.get(key).cloned();
+                (memories.reach(), app)
+            };
+            if let Some(reach) = reach {
+                let refusal = match app {
+                    _ if reach == Reach::NoNetwork => Some(ToApp::NoNetwork),
+                    Some(app) if app.allowed.is_some() => return true,
+                    Some(app) if app.is_waiting(now()) => {
+                        let until = app.asked.0.saturating_add(ANSWER_WITHIN_MS);
+                        let left = Duration::from_millis(until.saturating_sub(now().0));
+                        deadline.get_or_insert_with(|| Instant::now() + left);
+                        None
+                    }
+                    Some(_) => Some(ToApp::Expired),
+                    None if deadline.is_some_and(|deadline| deadline <= Instant::now()) => {
+                        Some(ToApp::Expired)
+                    }
+                    None => Some(ToApp::Denied),
+                };
+                if let Some(refusal) = refusal {
+                    self.end(channel, &refusal).await;
+                    return false;
+                }
+            }
+
+            if !is_told {
+                is_told = true;
+                if !self.send(channel, &ToApp::Waiting).await {
+                    return false;
+                }
+            }
+
+            tokio::select! {
+                message = messages.recv() => {
+                    let Some(message) = message else {
+                        return false;
+                    };
+                    if is_of_window(&message) {
+                        self.close(channel).await;
+                        return false;
+                    }
+
+                    if let Ok(FromApp::Ask { id, request }) = message.read() {
+                        let is_disconnect = request == AppRequest::Disconnect;
+                        let answer = if is_disconnect {
+                            self.answer_app(key, request, &BTreeSet::new()).await
+                        } else {
+                            let message = "Nobody has allowed this app yet".to_owned();
+                            AppAnswer::Refused { message }
+                        };
+                        let is_done = answer == AppAnswer::Done;
+                        let answer = ToApp::Answer { id, answer };
+                        if is_done {
+                            self.end(channel, &answer).await;
+                            return false;
+                        }
+
+                        if !self.send(channel, &answer).await {
+                            return false;
+                        }
+                    }
+                }
+                _ = changed.changed() => {}
+                () = sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => {
+                    self.end(channel, &ToApp::Expired).await;
+                    return false;
+                }
+            }
+        }
+    }
+
+    /// Sends an app all that it may keep, then what changes, for as long as it may.
+    async fn serve_app(
+        &self,
+        channel: ChannelId,
+        machine: Option<&MachineId>,
+        key: &AppKey,
+        mut messages: mpsc::UnboundedReceiver<RawJson>,
+    ) {
+        if !self.send(channel, &ToApp::Connected).await {
+            return;
+        }
+
+        let mut changed = self.changed.subscribe();
+        let mut groups_changed = self.groups_changed.subscribe();
+        let mut places = self.places_for(machine).await;
+        let mut copies = Copies::default();
+        let mut is_applied = true;
+        let mut is_complete = false;
+        let mut told = None;
+        let mut answers: VecDeque<ToApp> = VecDeque::new();
+        loop {
+            changed.mark_unchanged();
+            loop {
+                let (refusal, is_read, is_in_reach, next) = {
+                    let memories = self.memories();
+                    let reach = memories.reach();
+                    let refusal = match reach {
+                        Some(Reach::NoNetwork) => Some(ToApp::NoNetwork),
+                        Some(_) if !may_use(memories.store.everything(), key) => {
+                            Some(ToApp::NotConnected)
+                        }
+                        _ => None,
+                    };
+                    let known = memories.read().ok();
+                    let is_read = known.is_some();
+                    let known = known.filter(|_| refusal.is_none() && is_applied);
+                    let next = known.and_then(|(store, groups)| {
+                        let everything = store.everything();
+                        let access = store.knows_access().then_some(&everything.access);
+                        let rules = view::rules(access, groups, &places);
+                        copies.next(rules, &view::copies(everything, &places))
+                    });
+                    (refusal, is_read, reach == Some(Reach::InReach), next)
+                };
+                if let Some(refusal) = refusal {
+                    return self.end(channel, &refusal).await;
+                }
+
+                if !is_read || !is_applied {
+                    break;
+                }
+
+                let message = if let Some(message) = next {
+                    is_applied = !matches!(message, ToApp::Update { .. });
+                    message
+                } else if !is_complete {
+                    is_complete = true;
+                    ToApp::Complete
+                } else if told != Some(is_in_reach) {
+                    told = Some(is_in_reach);
+                    ToApp::InReach(is_in_reach)
+                } else if let Some(answer) = answers.pop_front() {
+                    answer
+                } else {
+                    break;
+                };
+                if !self.send(channel, &message).await {
+                    return;
+                }
+            }
+
+            tokio::select! {
+                message = messages.recv() => {
+                    let Some(message) = message else {
+                        return;
+                    };
+                    match message.read() {
+                        Ok(FromApp::Applied) => is_applied = true,
+                        Ok(FromApp::Ask { id, request }) => {
+                            let is_disconnect = request == AppRequest::Disconnect;
+                            let answer = self.answer_app(key, request, &places).await;
+                            let is_done = is_disconnect && answer == AppAnswer::Done;
+                            let answer = ToApp::Answer { id, answer };
+                            if is_done {
+                                return self.end(channel, &answer).await;
+                            }
+
+                            answers.push_back(answer);
+                        }
+                        _ if is_of_window(&message) => return self.close(channel).await,
+                        _ => eprintln!("A connected app sent something unreadable"),
+                    }
+                }
+                _ = changed.changed() => {}
+                _ = groups_changed.changed() => places = self.places_for(machine).await,
+            }
+        }
     }
 
     /// `messages` ends when the channel closes.
@@ -399,10 +724,14 @@ impl Server {
                         return;
                     };
                     match message.read() {
+                        Ok(FromWindow::Open) => {}
                         Ok(FromWindow::Applied) => is_applied = true,
                         Ok(FromWindow::Ask { id, request }) => {
                             let reply = self.answer(&request, &places).await;
                             answers.push_back(ToWindow::Answer { id, reply });
+                        }
+                        Err(_) if message.read::<FromApp>().is_ok() => {
+                            return self.close(channel).await;
                         }
                         Err(error) => eprintln!("A window sent something unreadable: {error}"),
                     }
@@ -431,12 +760,23 @@ impl Server {
         places
     }
 
-    async fn send(&self, channel: ChannelId, message: &ToWindow) -> bool {
+    async fn send(&self, channel: ChannelId, message: &impl Serialize) -> bool {
         let Ok(message) = RawJson::of(message) else {
             return false;
         };
         let send = app::Command::Send { channel, message };
         self.runtime.request(Command::App(send)).await.is_ok()
+    }
+
+    /// Sends the last message of a channel and closes it.
+    async fn end(&self, channel: ChannelId, message: &ToApp) {
+        self.send(channel, message).await;
+        self.close(channel).await;
+    }
+
+    async fn close(&self, channel: ChannelId) {
+        let close = app::Command::CloseChannel { channel };
+        let _ = self.runtime.request(Command::App(close)).await;
     }
 
     async fn answer(&self, request: &Request, places: &BTreeSet<Place>) -> Reply {
@@ -454,17 +794,119 @@ impl Server {
         });
         match saved.await {
             Ok(()) => Reply::Done,
-            Err(Failed::Problem(Problem(message))) => Reply::Refused(Refused { message }),
+            Err(Failed::Problem(Problem(message)) | Failed::Unavailable(Problem(message))) => {
+                Reply::Refused(Refused { message })
+            }
             Err(Failed::AskFirst) => unreachable!("only agents are asked about"),
         }
     }
+
+    /// Whether the app may still save is part of what is decided, so that a
+    /// request never gets ahead of a disconnect on this machine.
+    async fn answer_app(
+        &self,
+        key: &AppKey,
+        request: AppRequest,
+        places: &BTreeSet<Place>,
+    ) -> AppAnswer {
+        self.wait_until_read().await;
+        let saved = self.save(|store, groups| {
+            let everything = store.everything();
+            match &request {
+                AppRequest::Remember(remember) => {
+                    check_app(store, key)?;
+                    let index = store.index();
+                    let saved = tools::remember_from_app(
+                        everything,
+                        index,
+                        groups,
+                        places,
+                        remember,
+                        now(),
+                    )?;
+                    Ok(saved)
+                }
+                AppRequest::Import { memories } => {
+                    check_app(store, key)?;
+                    let everything = visible(everything, places);
+                    let mut draft = Draft::new(&everything, now(), By::Person);
+                    let outcomes = memories.iter().map(|memory| {
+                        if !places.contains(&memory.place) {
+                            let message = "This computer may not use that group".to_owned();
+                            return Outcome::Refused { message };
+                        }
+
+                        draft.import(memory.clone().into())
+                    });
+                    let outcomes = outcomes.collect();
+                    Ok((AppAnswer::Imported(outcomes), draft.finish()))
+                }
+                AppRequest::Used {
+                    chat,
+                    group,
+                    memories,
+                } => {
+                    check_app(store, key)?;
+                    let update =
+                        tools::used_by_app(everything, places, *group, *chat, memories, now());
+                    Ok((AppAnswer::Done, update))
+                }
+                AppRequest::Disconnect => {
+                    let app = key.clone();
+                    let request = Request::DisconnectApp { app };
+                    let update = person::update(everything, request, now())?;
+                    Ok((AppAnswer::Done, update))
+                }
+            }
+        });
+        match saved.await {
+            Ok(answer) => answer,
+            Err(Failed::AskFirst) => AppAnswer::AskFirst,
+            Err(Failed::Problem(Problem(message))) => AppAnswer::Refused { message },
+            Err(Failed::Unavailable(Problem(message))) => AppAnswer::Unavailable { message },
+        }
+    }
+}
+
+fn may_use(everything: &Everything, key: &AppKey) -> bool {
+    let app = everything.apps.get(key);
+    app.is_some_and(|app| app.allowed.is_some())
+}
+
+/// Without knowing who may read what, nothing is answered.
+fn check_access(store: &Store) -> Result<(), Failed> {
+    if store.knows_access() {
+        return Ok(());
+    }
+
+    Err(Failed::Unavailable(Problem::from(
+        "This machine has an older version of Memories, which cannot tell who may read what. Update Mycelium there",
+    )))
+}
+
+/// Whether the app may save now.
+fn check_app(store: &Store, key: &AppKey) -> Result<(), Failed> {
+    check_access(store)?;
+    if may_use(store.everything(), key) {
+        return Ok(());
+    }
+
+    Err(Problem::from("This app is no longer connected").into())
+}
+
+/// Whether it is a message that only a window sends.
+fn is_of_window(message: &RawJson) -> bool {
+    message.read::<FromApp>().is_err() && message.read::<FromWindow>().is_ok()
 }
 
 /// Why something was not saved.
 enum Failed {
     /// Only for what an agent does.
     AskFirst,
+    /// Something is wrong with what was asked.
     Problem(Problem),
+    /// It cannot be saved for now.
+    Unavailable(Problem),
 }
 
 impl From<Problem> for Failed {
@@ -475,13 +917,13 @@ impl From<Problem> for Failed {
 
 impl From<StoreError> for Failed {
     fn from(error: StoreError) -> Self {
-        Self::Problem(Problem(format!("Nothing was saved, because {error}")))
+        Self::Unavailable(Problem(format!("Nothing was saved, because {error}")))
     }
 }
 
 impl From<RequestError> for Failed {
     fn from(error: RequestError) -> Self {
-        Self::Problem(Problem(error.to_string()))
+        Self::Unavailable(Problem(error.to_string()))
     }
 }
 
@@ -498,7 +940,9 @@ impl From<Failed> for ToolError {
     fn from(failed: Failed) -> Self {
         match failed {
             Failed::AskFirst => Self::AskFirst,
-            Failed::Problem(Problem(message)) => Self::Failed(message),
+            Failed::Problem(Problem(message)) | Failed::Unavailable(Problem(message)) => {
+                Self::Failed(message)
+            }
         }
     }
 }
@@ -521,11 +965,7 @@ impl Tools for ForAgents {
             server.wait_until_read().await;
             let changes_memories = tools::changes_memories(&tool);
             let decide = move |store: &Store, groups: &Groups| {
-                if !store.knows_access() {
-                    return Err(Failed::from(Problem::from(
-                        "This machine has an older version of Memories, which cannot tell who may read what. Update Mycelium there",
-                    )));
-                }
+                check_access(store)?;
 
                 let (everything, index) = (store.everything(), store.index());
                 let called =

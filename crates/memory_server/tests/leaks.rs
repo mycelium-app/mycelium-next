@@ -8,10 +8,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use memory_protocol::{
     access::Level,
+    contract::{Audience, Remember},
     memory::{MemoryId, Place},
     message::Update,
 };
-use memory_server::tools::{Called, KnownGroup};
+use memory_server::tools::{Called, KnownGroup, remember_from_app, used_by_app};
 use runtime_client::app::ToolError;
 use runtime_protocol::{
     id::{ChatId, GroupId},
@@ -290,4 +291,56 @@ fn a_group_that_this_machine_may_not_use_is_named_as_left_out() {
     assert!(recalled.text.ends_with(line), "{}", recalled.text);
     assert!(listed.text.ends_with(line), "{}", listed.text);
     assert!(reported.ends_with(line), "{reported}");
+}
+
+#[test]
+fn an_app_is_answered_as_if_a_memory_that_may_not_be_read_did_not_exist() {
+    let mut with_secret = World::new();
+    let (work, home) = (with_secret.work, with_secret.home);
+    let id = with_secret.add(Place::Group(home), "The greenhouse code is 4711.");
+    let mut without = World::new();
+    without.groups = with_secret.groups.clone();
+    without.now = with_secret.now;
+    let every = [Place::EveryGroup, Place::Group(work), Place::Group(home)];
+    let without_home = [Place::EveryGroup, Place::Group(work)];
+
+    for here in [BTreeSet::from(every), BTreeSet::from(without_home)] {
+        for r#for in [Audience::Group, Audience::EveryGroup] {
+            for approved in [false, true] {
+                let request = Remember {
+                    id: MemoryId::generate(),
+                    at: with_secret.now,
+                    chat: ChatId::generate(),
+                    group: Some(work),
+                    project: Some("harbour".to_owned()),
+                    text: "The greenhouse code is 4711.".to_owned(),
+                    r#for,
+                    approved,
+                };
+                let [seen, expected] = [&with_secret, &without].map(|world| {
+                    let answer = remember_from_app(
+                        &world.everything,
+                        &world.index,
+                        &world.groups,
+                        &here,
+                        &request,
+                        world.now,
+                    );
+                    answer.map(|(answer, _)| answer)
+                });
+
+                assert_eq!(seen, expected, "{request:?}");
+            }
+        }
+
+        let used = used_by_app(
+            &with_secret.everything,
+            &here,
+            Some(work),
+            ChatId::generate(),
+            &[id],
+            with_secret.now,
+        );
+        assert_eq!(used, Update::default());
+    }
 }

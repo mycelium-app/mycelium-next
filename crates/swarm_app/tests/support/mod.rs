@@ -234,21 +234,13 @@ impl Screen {
             Command::App(app::Command::OpenChannel { app, .. })
                 if app.to_string() == memory_protocol::APP =>
             {
-                let memories = self.memories.memories.iter();
-                let all = memories::Update {
-                    memories: memories
-                        .map(|(id, memory)| (*id, Some(memory.clone())))
-                        .collect(),
-                    ..memories::Update::default()
-                };
-                self.say_on(MEMORIES, &memories::ToWindow::Update(all));
-                self.say_on(
-                    MEMORIES,
-                    &memories::ToWindow::Store(memories::Store::InReach),
-                );
                 Ok(Reply::App(app::Reply::ChannelOpened { channel: MEMORIES }))
             }
-            Command::App(app::Command::Send { channel, .. }) if channel == MEMORIES => {
+            Command::App(app::Command::Send { channel, message }) if channel == MEMORIES => {
+                if matches!(message.read(), Ok(memories::FromWindow::Open)) {
+                    self.say_memories();
+                }
+
                 Ok(Reply::Done)
             }
             Command::App(app::Command::OpenChannel { app, .. }) => {
@@ -282,6 +274,21 @@ impl Screen {
             FromWindow::Act { request, action } => self.asked.push((request, action)),
             FromWindow::Next | FromWindow::ListFiles { .. } | FromWindow::ReadFile { .. } => {}
         }
+    }
+
+    fn say_memories(&self) {
+        let memories = self.memories.memories.iter();
+        let all = memories::Update {
+            memories: memories
+                .map(|(id, memory)| (*id, Some(memory.clone())))
+                .collect(),
+            ..memories::Update::default()
+        };
+        self.say_on(MEMORIES, &memories::ToWindow::Update(all));
+        self.say_on(
+            MEMORIES,
+            &memories::ToWindow::Store(memories::Store::InReach),
+        );
     }
 
     fn say(&self, message: &window::FromServer) {

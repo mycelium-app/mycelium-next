@@ -413,6 +413,7 @@ fn add_memory(screen: &mut Screen, text: &str, by: By, used: Option<ChatId>) -> 
         changes: Vec::new(),
         forgotten: None,
         imported: None,
+        imported_text_from: None,
     };
     screen.memories.memories.insert(id, memory);
     id

@@ -53,7 +53,7 @@ impl Network {
 
     fn start(&self, machine: &MachineId) {
         let (runtime, messages) = self.runtime.start_server(&self.app, machine);
-        tokio::spawn(async move { server::run(runtime, messages).await.unwrap() });
+        tokio::spawn(async move { server::run(runtime, messages, || {}).await.unwrap() });
     }
 
     async fn call(
@@ -94,12 +94,14 @@ impl Window {
         let command::Reply::App(app::Reply::ChannelOpened { channel }) = opened else {
             panic!("{opened:?}");
         };
-        Self {
+        let window = Self {
             runtime,
             messages,
             channel,
             everything: Everything::default(),
-        }
+        };
+        window.send(FromWindow::Open).await;
+        window
     }
 
     async fn send(&self, message: FromWindow) {

@@ -8,6 +8,7 @@ use std::{
 use gpui_kit::{Context, EventEmitter, Task};
 use memory_protocol::{
     APP,
+    connected::{AppKey, ConnectedApp},
     memory::{Memory, MemoryId, Place, Question},
     message::{Everything, FromWindow, Reply, Request, Store, ToWindow},
     person,
@@ -190,6 +191,24 @@ impl Memories {
         questions
     }
 
+    /// Apps that a person can still answer, the one that asked first first.
+    pub fn waiting_apps(&self, now: Timestamp) -> Vec<(&AppKey, &ConnectedApp)> {
+        let apps = self.shown.apps.iter();
+        let apps = apps.filter(|(_, app)| app.is_waiting(now));
+        let mut apps: Vec<_> = apps.collect();
+        apps.sort_by_key(|(_, app)| app.asked);
+        apps
+    }
+
+    /// Apps that may use the memories, by name.
+    pub fn allowed_apps(&self) -> Vec<(&AppKey, &ConnectedApp)> {
+        let apps = self.shown.apps.iter();
+        let apps = apps.filter(|(_, app)| app.allowed.is_some());
+        let mut apps: Vec<_> = apps.collect();
+        apps.sort_by_key(|(_, app)| app.name.to_lowercase());
+        apps
+    }
+
     /// `None` also if it was forgotten.
     pub fn memory(&self, id: MemoryId) -> Option<&Memory> {
         let memory = self.shown.memories.get(&id)?;
@@ -324,6 +343,7 @@ impl Memories {
                 match opened {
                     Ok(command::Reply::App(app::Reply::ChannelOpened { channel })) => {
                         this.channel = Some(channel);
+                        this.send(&FromWindow::Open);
                         this.unreachable = None;
                         this.arriving = Some(Everything::default());
                         for event in std::mem::take(&mut this.early) {

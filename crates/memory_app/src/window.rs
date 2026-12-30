@@ -31,7 +31,7 @@ use memory_protocol::{
     message::{Request, Store},
 };
 use runtime_client::Remedy;
-use runtime_protocol::id::ChatId;
+use runtime_protocol::id::{ChatId, Timestamp};
 use ui_appearance::{Sizes, palette, row, text};
 
 use crate::{
@@ -148,7 +148,9 @@ impl MemoriesWindow {
                 cx.background_executor().timer(MINUTE).await;
                 let today = clock().date();
                 let updated = this.update(cx, |this, cx| {
-                    if this.today != today {
+                    let apps = &this.memories.read(cx).everything().apps;
+                    let is_asked = apps.values().any(|app| app.allowed.is_none());
+                    if this.today != today || is_asked {
                         this.today = today;
                         cx.notify();
                     }
@@ -180,6 +182,12 @@ impl MemoriesWindow {
 
     pub fn now(&self) -> ZonedDateTime {
         (self.now)()
+    }
+
+    /// As [`Self::now`], as the memories keep it.
+    pub(crate) fn time(&self) -> Timestamp {
+        let at = self.now().timestamp().as_millisecond();
+        Timestamp(u64::try_from(at).unwrap_or_default())
     }
 
     /// The page that is shown. A subject that is gone, or that has another name
@@ -303,6 +311,13 @@ impl MemoriesWindow {
             Request::RenameSubject { .. } => "The subject was not changed",
             Request::Answer { .. } => "The answer was not saved",
             Request::SetAccess { .. } => "Access was not changed",
+            Request::AnswerApp {
+                is_allowed: true, ..
+            } => "The app was not allowed",
+            Request::AnswerApp {
+                is_allowed: false, ..
+            } => "The app was not denied",
+            Request::DisconnectApp { .. } => "The app was not disconnected",
         };
         let again = refused.again;
         let questions = &self.memories.read(cx).everything().questions;
@@ -378,7 +393,7 @@ impl MemoriesWindow {
             }
         }
 
-        let to_check = memories.questions().len();
+        let to_check = memories.questions().len() + memories.waiting_apps(self.time()).len();
         let foot = [
             (Page::ToCheck, "To check", icons::CHECK, Some(to_check)),
             (Page::Access, "Access", icons::KEY, None),
@@ -560,6 +575,7 @@ impl MemoriesWindow {
 
     fn new_menu(&self, alone: bool, cx: &Context<Self>) -> impl IntoElement + use<> {
         let view = cx.entity();
+        let can_import = self.memories.read(cx).allowed_apps().is_empty();
         let anchor = if alone {
             Anchor::TopRight
         } else {
@@ -580,7 +596,11 @@ impl MemoriesWindow {
                 let import = PopupMenuItem::new("Import from Mycelium")
                     .icon(icon(icons::IMPORT))
                     .on_click(act(Self::import));
-                menu.min_w(px(220.)).item(new).item(import)
+                let menu = menu.min_w(px(220.)).item(new);
+                match can_import {
+                    true => menu.item(import),
+                    false => menu,
+                }
             },
         )
     }
@@ -605,10 +625,16 @@ impl MemoriesWindow {
     }
 
     fn empty(&self, layout: Layout, cx: &Context<Self>) -> AnyElement {
-        let import = main_button("import", "Import from Mycelium", cx)
-            .on_click(cx.listener(|this, _, window, cx| this.import(window, cx)));
-        let new = quiet("first-memory", "New memory", cx)
-            .on_click(cx.listener(|this, _, window, cx| this.new_memory(window, cx)));
+        let can_import = self.memories.read(cx).allowed_apps().is_empty();
+        let import = can_import.then(|| {
+            main_button("import", "Import from Mycelium", cx)
+                .on_click(cx.listener(|this, _, window, cx| this.import(window, cx)))
+        });
+        let new = match can_import {
+            true => quiet("first-memory", "New memory", cx),
+            false => main_button("first-memory", "New memory", cx),
+        };
+        let new = new.on_click(cx.listener(|this, _, window, cx| this.new_memory(window, cx)));
         self.message(
             "Nothing remembered yet",
             "Agents save what they learn here while they work.",
@@ -621,7 +647,7 @@ impl MemoriesWindow {
                 .flex_wrap()
                 .justify_center()
                 .gap_2()
-                .child(import)
+                .children(import)
                 .child(new),
         )
         .into_any_element()

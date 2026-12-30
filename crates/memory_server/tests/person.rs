@@ -114,6 +114,7 @@ fn an_import_keeps_who_learned_it_and_a_second_one_changes_nothing() {
         text: text.to_owned(),
         filed: filed(place, "harbour", "Not sorted yet"),
         learned,
+        updated: None,
     });
     let [edited, forgotten] = [imported[0].id, imported[1].id];
     let import = Request::Import {
@@ -161,6 +162,7 @@ fn subjects_that_differ_only_in_case_become_one_in_an_import() {
         text: format!("Written down in {subject}."),
         filed: filed(place, subject, "Testing"),
         learned,
+        updated: None,
     });
     let memories = imported.to_vec();
 
