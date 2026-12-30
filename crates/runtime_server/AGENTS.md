@@ -127,6 +127,15 @@ Depends on: all libraries.
   chats, which cannot run, until the network's folder is complete. A restore that was cut
   off leaves the machine in no network, and can be repeated.
 - A chat goes on after a restore only if its folder was in the backup. Others can be read.
+- `import.rs` imports chats in the background, one import at a time, and `mycelium.rs` reads
+  them from Mycelium as its `docs/CHATS-EXPORT.md` says. That login can only read chats. It
+  is only in memory, goes to no address but the one the person entered, and ends in
+  Mycelium with the import. `import.json` in the data folder holds IDs, titles and counts,
+  so that a restart can say how far an import came.
+- Copies of an agent's sessions are in `import` in the data folder. An import removes its
+  own, and the server removes what is left there when it starts.
+- A group that an import makes allows what a group that a person has just made does, but is
+  on this machine. With no machine it could not have the chats.
 - `copies.rs` copies a chat's folder with the `git` program. It only reads the
   folder's own Git data and never runs a command that data configures.
 
@@ -148,6 +157,8 @@ Depends on: all libraries.
   program beside this one. Without the program, chats have no tools.
 - nono: `--nono` or `MYCELIUM_RUNTIME_NONO`. Without it, the one in `PATH`.
 - restic: `--restic` or `MYCELIUM_RUNTIME_RESTIC`. Without it, the one in `PATH`.
+- Sway and WayVNC: the first ones in the folders of `MYCELIUM_RUNTIME_DESKTOP_PATH`,
+  then in `PATH`. The package names its own there, so agents do not get them.
 - Agent for a chat that names none: `--default-harness` or
   `MYCELIUM_RUNTIME_DEFAULT_HARNESS`.
 - Both folders must be closed to other users.
@@ -163,6 +174,19 @@ Depends on: all libraries.
   the mesh, and `channels.rs` holds the open ones of a connection. The machine that is
   asked says itself which one asks. A channel that fills up its room is closed, because
   waiting would hold up everything else on that connection.
+- `search.rs` keeps the text of this machine's chats in `search.db`, and is the only one
+  that adds to it. It adds what is new when a prompt joins or leaves the queue, a title
+  changes or no turn is running, never for each piece that an agent says. An index that
+  fails is logged and holds up no chat. The group of a chat is the ledger's.
+- `own_tools.rs` is Runtime's own MCP server, with the ID of an app called `runtime`,
+  which no installed app can have. It is signed for and has rules like the server of an
+  app. Its `search_chats` looks only at the groups whose `readers` list the calling
+  chat's group, on the control plane node that answers. Its own group is no exception, and
+  neither is the chat itself: No Group lists nobody until a person adds it.
+  Nothing is asked of other machines.
+- While this machine is in another network, a person's search finds the chats of the one it
+  left only if they were in No Group: the other groups are unknown there. An agent never
+  finds any of them, because each find is checked against the group in the ledger.
 - `runtime_mcp` reaches the server of each installed app of its node over such a channel,
   as an MCP server with a fixed ID that is not among the settings. An app that is
   installed gives every group tools, because some are allowed from the start.

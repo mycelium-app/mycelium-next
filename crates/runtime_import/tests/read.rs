@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use runtime_import::{Conversation, Error, ImportedChat, images, read};
 use runtime_protocol::{
     id::{Position, Tag, Term, Timestamp},
+    import::{FILES, PICTURES, QUEUED_MESSAGES, TOOL_OUTPUTS, UNKNOWN_QUEUE},
     log::{ChatFolder, Entry, Event, TurnOutcome},
 };
 use serde_json::{Value, json};
@@ -32,6 +33,7 @@ fn conversation(changes: Value) -> Conversation {
         "created_at": "2026-12-01T08:00:00Z",
         "updated_at": "2026-12-01T09:00:00Z",
         "archived_at": null,
+        "queued_messages": 0,
     });
     for (name, value) in changes.as_object().unwrap() {
         conversation[name] = value.clone();
@@ -256,6 +258,50 @@ fn tool_calls_and_plans_are_kept_and_the_rest_is_counted() {
 }
 
 #[test]
+fn outputs_that_mycelium_may_have_cut_and_queued_messages_are_counted() {
+    let call = |id: &str, kind: &str| {
+        let update = json!({ "sessionUpdate": "tool_call", "toolCallId": id, "kind": kind });
+        ("acp_update", json!({ "update": update }))
+    };
+    let done = |id: &str, text: &str| {
+        let content = json!([{ "type": "content", "content": { "type": "text", "text": text } }]);
+        let update = json!({
+            "sessionUpdate": "tool_call_update", "toolCallId": id, "status": "completed",
+            "content": content,
+        });
+        ("acp_update", json!({ "update": update }))
+    };
+
+    let chat = import(
+        json!({ "queued_messages": 2 }),
+        &[
+            asked("Look"),
+            call("1", "read"),
+            done("1", "First line"),
+            call("2", "search"),
+            done("2", ""),
+            call("3", "execute"),
+            done("3", "Whole output"),
+            call("4", "fetch"),
+            done("4", "First line"),
+            turn_end("end_turn"),
+        ],
+    );
+
+    let counted = [(QUEUED_MESSAGES, 2), (TOOL_OUTPUTS, 2)];
+    let counted = counted.map(|(kind, count)| (kind.to_owned(), count));
+    assert_eq!(chat.left_out, BTreeMap::from(counted));
+}
+
+#[test]
+fn a_mycelium_that_does_not_count_its_queue_is_not_taken_to_have_none() {
+    let chat = import(json!({ "queued_messages": null }), &[asked("Look")]);
+
+    let unknown = BTreeMap::from([(UNKNOWN_QUEUE.to_owned(), 1)]);
+    assert_eq!(chat.left_out, unknown);
+}
+
+#[test]
 fn an_image_is_kept_and_other_files_are_named() {
     let given = events(&[
         (
@@ -279,13 +325,19 @@ fn an_image_is_kept_and_other_files_are_named() {
     let image = json!({ "type": "image", "mimeType": "image/png", "data": "AQID" });
     let missing = link(MAP, "map.png", "image/png", 3);
 
-    for (files, expected) in [
-        (BTreeMap::from([(MAP.to_owned(), vec![1, 2, 3])]), image),
-        (BTreeMap::new(), missing),
+    for (files, expected, lost) in [
+        (
+            BTreeMap::from([(MAP.to_owned(), vec![1, 2, 3])]),
+            image,
+            None,
+        ),
+        (BTreeMap::new(), missing, Some(&1)),
     ] {
         let chat = read(&conversation(json!({})), &given, &files, BTreeSet::new()).unwrap();
 
         assert_eq!(prompts(&chat), [json!([expected, notes, text])]);
+        assert_eq!(chat.left_out.get(PICTURES), lost);
+        assert_eq!(chat.left_out.get(FILES), Some(&1));
     }
 }
 

@@ -18,6 +18,8 @@ pub struct Conversation {
     pub(crate) agent_active: bool,
     pub(crate) created_at: Timestamp,
     pub(crate) archived_at: Option<Timestamp>,
+    /// How many messages still wait to be sent to the agent. An older Mycelium does not say.
+    pub(crate) queued_messages: Option<usize>,
 }
 
 impl Conversation {

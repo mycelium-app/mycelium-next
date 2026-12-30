@@ -22,6 +22,7 @@ use tokio::{process::Command, task, time::timeout};
 use crate::{
     harness::{Harness, ProgramMissing},
     needs::{own_folder, variable},
+    private_folder::private_folder,
     process_group::ProcessGroup,
     redact::without_secrets,
     setup::{self, make_places, use_places},
@@ -210,7 +211,7 @@ impl SessionFiles {
     /// home and its own data, and loads no settings and plugins from the person's home
     /// and the chat's folder.
     async fn opencode(&self, folder: &Path) -> Result<OpenCode, SessionFilesError> {
-        let home = tempfile::tempdir()?;
+        let home = private_folder().tempdir()?;
         let environment = if self.wrapper.is_empty() {
             self.bare_environment(home.path())?
         } else {

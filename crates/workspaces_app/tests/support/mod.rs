@@ -8,13 +8,14 @@ use std::{
 
 use artefacts_client::{Artefact, Comment, Page, Sharing, Target, Version};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext, ElementId, Pixels, TestAppContext, Window,
+    AnyWindowHandle, App, AppContext, Decorations, ElementId, Pixels, TestAppContext, Tiling,
+    Window,
     base::Root,
     px, size,
     test::{TestQueryExt, TestWindowExt},
 };
 use jiff::{Timestamp as Moment, tz::TimeZone};
-use runtime_client::{Answer, Connection, Request as ToRuntime, Update};
+use runtime_client::{Answer, Connection, Request as ToRuntime, Update, desktop::Served};
 use runtime_protocol::{
     app::{self, ChannelId},
     command::{ChatSummary, Command, FromServer, MachineSummary, Reply as RuntimeReply},
@@ -195,6 +196,8 @@ pub struct World {
     pub asked: Vec<(Option<MachineId>, Request)>,
     /// What it asked of Runtime besides.
     pub commands: Vec<Command>,
+    /// The desktops that the window opened, oldest first.
+    pub desktops: Vec<Served>,
     /// Kept, because a dropped one looks like a lost connection.
     unanswered: Vec<oneshot::Sender<Answer>>,
     channels: Vec<Option<MachineId>>,
@@ -226,6 +229,7 @@ impl World {
             is_silent: false,
             asked: Vec::new(),
             commands: Vec::new(),
+            desktops: Vec::new(),
             unanswered: Vec::new(),
             channels: Vec::new(),
             requests,
@@ -267,8 +271,10 @@ impl World {
             let Ok(request) = self.requests.try_recv() else {
                 return;
             };
-            if let ToRuntime::Command { command, answer } = request {
-                self.answer(command, answer);
+            match request {
+                ToRuntime::Command { command, answer } => self.answer(command, answer),
+                ToRuntime::Desktop(served) => self.desktops.push(served),
+                _ => {}
             }
         }
     }
@@ -318,7 +324,7 @@ impl World {
             Request::StartAssistant { assistant, .. } => match &self.refuses {
                 Some(reason) => Err(reason.clone()),
                 None => {
-                    let chat = assistant.chat();
+                    let chat = assistant.first_chat();
                     self.starts.push(chat);
                     Ok(Reply::Started { chat })
                 }
@@ -431,6 +437,16 @@ impl World {
 
     pub fn sees(&mut self, label: &str, cx: &mut TestAppContext) -> bool {
         self.act(cx, |window, _| !window.find_all_by_label(label).is_empty())
+    }
+
+    /// The window draws its own buttons to close it and so on. Returns where they begin.
+    pub fn draw_window_buttons(&mut self, cx: &mut TestAppContext) -> Pixels {
+        let tiling = Tiling::tiled();
+        let decorations = Decorations::Client { tiling };
+        cx.simulate_window_decorations_change(self.window.unwrap(), decorations);
+        self.act(cx, |window, _| {
+            window.find_by_label("Minimize").bounds().left()
+        })
     }
 
     /// Which of these are not there, or not whole inside the window.

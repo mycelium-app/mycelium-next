@@ -27,6 +27,7 @@ use crate::{
     connection,
     folders::{Folders, make_private},
     network::Network,
+    own_tools,
 };
 
 const FIRST_PAUSE: Duration = Duration::from_secs(1);
@@ -80,6 +81,7 @@ fn read_manifest(file: &Path, programs: &Path) -> Result<Manifest> {
         is_usable,
         "the name {name:?} is not 1 to {LONGEST_NAME} lower-case letters, digits and _, beginning with a letter"
     );
+    ensure!(name != own_tools::ID, "the name {name:?} is Runtime's own");
     let server = programs.join(&manifest.server);
     let server = server.into_os_string().into_string();
     manifest.server = server.map_err(|_| anyhow!("the server's path is not UTF-8"))?;
@@ -102,7 +104,10 @@ impl Running {
     ) -> Self {
         let names = installed.0.iter();
         let names = names.map(|(app, manifest)| (app.clone(), manifest.name.clone()));
-        network.set_installed_apps(names.collect());
+        let own = (own_tools::id(), own_tools::NAME.to_owned());
+        let own_calls = network.register_server(own_tools::id());
+        tokio::spawn(own_tools::serve(chats.clone(), own_calls));
+        network.set_installed_apps(names.chain([own]).collect());
         let is_stopping = watch::Sender::new(false);
         let mut servers = JoinSet::new();
         for (app, manifest) in installed.0 {

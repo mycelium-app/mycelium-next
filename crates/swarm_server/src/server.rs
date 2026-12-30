@@ -674,7 +674,13 @@ fn chat_of(id: AgentId, agent: &Agent, group: Option<GroupId>) -> StartChat {
 
 /// The chat was deleted, or another machine has one with its ID.
 fn is_taken(error: &RequestError) -> bool {
-    matches!(error, RequestError::Refused(error) if error.reason == ErrorReason::Conflict)
+    let RequestError::Refused(error) = error else {
+        return false;
+    };
+    matches!(
+        error.reason,
+        ErrorReason::ChatDeleted | ErrorReason::Conflict
+    )
 }
 
 fn may_work_later(error: &RequestError) -> bool {

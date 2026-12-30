@@ -303,17 +303,11 @@ impl<R: AsyncBufRead + Unpin> Connection<R> {
                 self.starting.insert(chat, starting);
                 return None;
             }
-            Command::Import {
-                conversation,
-                events,
-                images,
-            } => {
-                let chats = self.chats.clone();
-                return self.answer_later(id, async move {
-                    chats.import(conversation, events, images).await
-                });
-            }
             Command::ListChats { tags } => self.chats.list(tags).await,
+            Command::SearchChats { text, limit } => {
+                let chats = self.chats.clone();
+                return self.answer_later(id, async move { chats.search_here(text, limit).await });
+            }
             Command::FollowChats { tags } => return self.follow_list(id, tags).await,
             Command::ListHarnesses => {
                 let chats = self.chats.clone();
@@ -453,6 +447,10 @@ impl<R: AsyncBufRead + Unpin> Connection<R> {
             Command::Backup(request) => {
                 let chats = self.chats.clone();
                 return self.answer_later(id, async move { chats.backup(request).await });
+            }
+            Command::ImportChats(request) => {
+                let chats = self.chats.clone();
+                return self.answer_later(id, async move { chats.import(request).await });
             }
             Command::SetTags { chat, tags } => {
                 return self.change(id, chat, Change::SetTags(tags)).await;
@@ -850,6 +848,7 @@ fn may_app_ask(command: &Command) -> bool {
             start.place == PlaceChoice::default() && start.limits == LimitChoices::default()
         }
         Command::ListChats { .. }
+        | Command::SearchChats { .. }
         | Command::FollowChats { .. }
         | Command::ListHarnesses
         | Command::ListMachines
@@ -870,8 +869,7 @@ fn may_app_ask(command: &Command) -> bool {
         | Command::SetOption { .. }
         | Command::Follow { .. }
         | Command::Unfollow { .. } => true,
-        Command::Import { .. }
-        | Command::CreateNetwork { .. }
+        Command::CreateNetwork { .. }
         | Command::LeaveNetwork
         | Command::Invite
         | Command::ConfirmMachine { .. }
@@ -891,6 +889,7 @@ fn may_app_ask(command: &Command) -> bool {
         | Command::ListMcpServers
         | Command::Mcp(_)
         | Command::Backup(_)
+        | Command::ImportChats(_)
         | Command::SetLimits { .. }
         | Command::SetPlace { .. }
         | Command::AnswerAgent { .. } => false,

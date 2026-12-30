@@ -21,12 +21,13 @@ use swarm_protocol::{
 use ui_appearance::{palette, text};
 use ui_chat::{
     chats::NewPlace,
+    menus::{entry as menu_entry, ticked, with_submenu},
     view::{ChatView, Host},
 };
 
 use crate::{
     icons::{self, icon},
-    parts::{MENU, agent_entry, confirm, entry, heading, open_app},
+    parts::{agent_entry, confirm, entry, heading, open_app},
     shown::{Page, Shown},
     swarm::Swarm,
     words::{clock, day_and_time, day_name},
@@ -350,55 +351,57 @@ pub fn agent_menu(
     let name = kept.value.name.clone();
     let mover = swarm.clone();
     let (deleter, list) = (swarm.clone(), shown.clone());
-    menu.item(
-        PopupMenuItem::new("Run a round now")
-            .icon(icon(icons::RUN_NOW))
-            .on_click(act(Action::RunNow {
-                agent,
-                id: WakeUpId::generate(),
-            })),
-    )
-    .item(pause)
-    .submenu_with_icon(
+    let menu = menu
+        .item(
+            PopupMenuItem::new("Run a round now")
+                .icon(icon(icons::RUN_NOW))
+                .on_click(act(Action::RunNow {
+                    agent,
+                    id: WakeUpId::generate(),
+                })),
+        )
+        .item(pause);
+    let menu = with_submenu(
+        menu,
         Some(icon(icons::MOVE_ROUTE)),
         "Move to another route",
+        None,
         window,
         cx,
-        move |menu, _, _| {
-            routes.iter().fold(menu.max_w(MENU), |menu, (route, name)| {
+        move |menu, window, _| {
+            routes.iter().fold(menu, |menu, (route, name)| {
                 let mut duty = duty.clone();
                 duty.route = Some(*route);
                 let swarm = mover.clone();
+                let item = menu_entry(name.clone(), name.clone());
                 menu.item(
-                    PopupMenuItem::new(name.clone())
-                        .checked(Some(*route) == chosen)
-                        .on_click(move |_, _, cx| {
-                            let action = Action::ChangeDuty {
-                                agent,
-                                duty: Box::new(duty.clone()),
-                                group,
-                                chat: ChatId::generate(),
-                            };
-                            swarm.update(cx, |swarm, cx| swarm.act(action, cx));
-                        }),
+                    ticked(item, Some(*route) == chosen, window).on_click(move |_, _, cx| {
+                        let action = Action::ChangeDuty {
+                            agent,
+                            duty: Box::new(duty.clone()),
+                            group,
+                            chat: ChatId::generate(),
+                        };
+                        swarm.update(cx, |swarm, cx| swarm.act(action, cx));
+                    }),
                 )
             })
         },
-    )
-    .separator()
-    .item(
-        PopupMenuItem::new(stop)
-            .danger()
-            .icon(icon(icons::CLOSE))
-            .on_click(act(Action::Stop { agent })),
-    )
-    .item(
-        PopupMenuItem::new("Delete")
-            .danger()
-            .icon(icon(icons::DELETE))
-            .on_click(move |_, window, cx| {
-                let (swarm, shown) = (deleter.clone(), list.clone());
-                confirm(
+    );
+    menu.separator()
+        .item(
+            PopupMenuItem::new(stop)
+                .danger()
+                .icon(icon(icons::CLOSE))
+                .on_click(act(Action::Stop { agent })),
+        )
+        .item(
+            PopupMenuItem::new("Delete")
+                .danger()
+                .icon(icon(icons::DELETE))
+                .on_click(move |_, window, cx| {
+                    let (swarm, shown) = (deleter.clone(), list.clone());
+                    confirm(
                     format!("Delete “{name}”?"),
                     "Its conversations are deleted with it, from all your machines. Agents that \
                      it started stay. This cannot be undone."
@@ -411,8 +414,8 @@ pub fn agent_menu(
                         shown.update(cx, |shown, cx| shown.go(Page::Map, cx));
                     },
                 );
-            }),
-    )
+                }),
+        )
 }
 
 /// Shows a chat in Mycelium Chats.

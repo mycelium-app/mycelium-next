@@ -22,6 +22,7 @@
       packages.x86_64-linux = {
         default = pkgs.callPackage ./nix/package.nix {
           craneLib = crane.mkLib pkgs;
+          built = self.lastModified;
           inherit (nixpkgs-stable.legacyPackages.x86_64-linux) opencode;
         };
       };

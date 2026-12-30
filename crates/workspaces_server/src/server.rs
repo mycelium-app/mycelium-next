@@ -30,7 +30,7 @@ use crate::{
     problem::Problem,
     store::{Records, json, place_of},
     tools::AgentTools,
-    window::Window,
+    window::{Window, folder_of},
 };
 
 /// How much of a chat is read to find what its agent answered last.
@@ -38,6 +38,9 @@ const NEWEST_ENTRIES: u32 = 2_000;
 
 /// Shorter than an agent waits for its tool.
 const LONGEST_ANSWER: Duration = Duration::from_secs(40);
+
+/// How long a window waits for a chat that this server has not heard of yet.
+const LONGEST_UNKNOWN: Duration = Duration::from_secs(10);
 
 /// How long work that failed is left before it is tried again.
 pub const LONGEST_WAIT: Duration = Duration::from_secs(30);
@@ -261,6 +264,9 @@ impl Server {
             for chat in chats {
                 state.chats.insert(chat.chat, chat);
             }
+
+            drop(state);
+            self.rules.send_replace(());
         }
 
         if let Err(problem) = network {
@@ -412,6 +418,14 @@ impl Server {
         self.state().chats.get(&chat).cloned()
     }
 
+    /// Returns once it is known whether the folder of the chat is on this machine, or
+    /// when that takes too long.
+    pub async fn learn_folder(&self, chat: ChatId) {
+        let mut changes = self.rules.subscribe();
+        let known = changes.wait_for(|()| self.state().knows_folder(chat));
+        drop(timeout(LONGEST_UNKNOWN, known).await);
+    }
+
     pub async fn command(&self, command: Command) -> Result<Reply, Problem> {
         let reply = self.runtime.request(command).await?;
         Ok(reply)
@@ -529,6 +543,17 @@ impl Server {
 }
 
 impl State {
+    fn knows_folder(&self, chat: ChatId) -> bool {
+        let Some(summary) = self.chats.get(&chat) else {
+            return self.gone.contains(&chat);
+        };
+        if summary.machine == self.machine {
+            return folder_of(summary).is_some();
+        }
+
+        summary.machine.is_some()
+    }
+
     fn tell_followers(&self, group: Option<GroupId>, message: &ToWindow, runtime: &Runtime) {
         for (channel, window) in &self.windows {
             if window.sees(group) {

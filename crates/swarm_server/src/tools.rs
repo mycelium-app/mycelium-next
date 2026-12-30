@@ -55,7 +55,11 @@ impl Tools for SwarmTools {
         Box::pin(async move {
             let text = self.answer(&caller, &tool, &arguments).await;
             let text = text.map_err(|Refusal(message)| ToolError::Failed(message))?;
-            Ok(ToolOutput { text, note: None })
+            Ok(ToolOutput {
+                text,
+                image: None,
+                note: None,
+            })
         })
     }
 }

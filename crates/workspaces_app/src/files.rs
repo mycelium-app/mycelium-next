@@ -240,7 +240,7 @@ impl Files {
 
     fn preview(&self, shown: &Shown, cx: &mut Context<Self>) -> Div {
         let name = folder_name(&shown.path).to_owned();
-        let local = self.reach.local_folder(self.chat, cx);
+        let local = self.reach.chats.read(cx).local_folder(self.chat);
         let open = local.map(|folder| folder.join(&shown.path)).map(|file| {
             quiet("open-file", "Open", cx)
                 .accessibility_label(format!("Open {name}"))

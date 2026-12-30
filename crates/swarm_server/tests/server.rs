@@ -307,9 +307,15 @@ fn answer(
                 .summaries
                 .get(&start.chat)
                 .is_some_and(|known| known.machine.as_ref() != Some(machine));
-            if is_elsewhere || chats.deleted.contains(&start.chat) {
+            let is_deleted = chats.deleted.contains(&start.chat);
+            if is_elsewhere || is_deleted {
+                let reason = if is_deleted {
+                    ErrorReason::ChatDeleted
+                } else {
+                    ErrorReason::Conflict
+                };
                 let message = "Start the chat with a new ID".to_owned();
-                return Err(refusal(ErrorReason::Conflict, message));
+                return Err(refusal(reason, message));
             }
 
             let summary = ChatSummary {

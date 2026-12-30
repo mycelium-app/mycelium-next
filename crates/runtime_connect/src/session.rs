@@ -1093,9 +1093,10 @@ pub fn is_uncertain(error: &CommandError) -> bool {
 pub fn refusal(error: CommandError) -> Failure {
     let code = match error.reason {
         ErrorReason::ChatNotFound => SESSION_NOT_FOUND,
-        ErrorReason::InvalidRequest | ErrorReason::Conflict | ErrorReason::TooLarge => {
-            INVALID_PARAMS
-        }
+        ErrorReason::InvalidRequest
+        | ErrorReason::ChatDeleted
+        | ErrorReason::Conflict
+        | ErrorReason::TooLarge => INVALID_PARAMS,
 
         ErrorReason::NotAllowed
         | ErrorReason::Changed

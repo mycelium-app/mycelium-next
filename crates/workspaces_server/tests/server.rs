@@ -9,6 +9,7 @@ use std::{os::unix::fs::symlink, time::Duration};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use runtime_client::app::testing::group;
 use runtime_protocol::{
+    command::ChatSummary,
     id::{ChatId, PromptId, Tag, Timestamp},
     log::{ChatFolder, Status, TurnOutcome},
     raw::RawJson,
@@ -144,6 +145,96 @@ async fn git_and_files_work_in_the_folder_of_the_chat() {
 }
 
 #[tokio::test]
+async fn what_is_asked_before_the_server_hears_of_the_chat_is_answered() {
+    let world = World::new();
+    let folder = Folder::repository();
+    let summary = world.unheard_chat(folder.path());
+    let chat = summary.chat;
+    let mut window = world.window().await;
+    let request = git::Request::Read;
+    let read = window.send(Request::Git { chat, request }).await;
+    let request = files::Request::List {
+        path: String::new(),
+    };
+    let list = window.send(Request::Files { chat, request }).await;
+    let branches = window.send(Request::Branches { chats: vec![chat] }).await;
+    window.ask(Request::Follow).await.unwrap();
+    world.add(summary);
+
+    let reply = window.answer_to(read).await.unwrap();
+    assert!(matches!(
+        reply,
+        Reply::Git(git::Reply::State(State::Repository(_)))
+    ));
+    let reply = window.answer_to(list).await.unwrap();
+    assert!(matches!(reply, Reply::Files(files::Reply::Entries(_))));
+    let reply = window.answer_to(branches).await.unwrap();
+    assert_eq!(reply, Reply::Branches(vec![(chat, "main".to_owned())]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn files_are_read_once_the_place_of_the_chat_is_known() {
+    let world = World::new();
+    let folder = Folder::empty();
+    let known = world.unheard_chat(folder.path());
+    let chat = known.chat;
+    let without_folder = ChatSummary {
+        folder: ChatFolder::Throwaway,
+        path: None,
+        ..known.clone()
+    };
+    let without_machine = ChatSummary {
+        machine: None,
+        ..known.clone()
+    };
+    let mut window = world.window().await;
+    for summary in [without_folder, without_machine] {
+        world.add(summary);
+        let request = files::Request::List {
+            path: String::new(),
+        };
+        let list = window.send(Request::Files { chat, request }).await;
+        window.ask(Request::Follow).await.unwrap();
+        world.add(known.clone());
+
+        let reply = window.answer_to(list).await.unwrap();
+        assert_eq!(reply, Reply::Files(files::Reply::Entries(Vec::new())));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_chat_that_never_comes_has_no_folder() {
+    let world = World::new();
+    let mut window = world.window().await;
+    let request = files::Request::List {
+        path: String::new(),
+    };
+    let chat = ChatId::generate();
+    let problem = window.ask(Request::Files { chat, request }).await;
+    assert_eq!(
+        problem.unwrap_err(),
+        "This workspace has no folder on this machine"
+    );
+}
+
+#[tokio::test]
+async fn a_window_hears_when_the_folder_that_it_watches_is_known() {
+    let world = World::new();
+    let folder = Folder::empty();
+    let summary = world.unheard_chat(folder.path());
+    let chat = summary.chat;
+    let mut window = world.window().await;
+    let watch = Request::Watch { chat: Some(chat) };
+    window.ask(watch).await.unwrap();
+    window.ask(Request::Follow).await.unwrap();
+    world.add(summary);
+
+    let is_changed =
+        |message: &ToWindow| matches!(message, ToWindow::FolderChanged { chat: of } if *of == chat);
+    while !is_changed(&window.next().await) {}
+}
+
+#[tokio::test]
 async fn a_file_outside_the_folder_cannot_be_read_through_a_link() {
     let world = World::new();
     let outside = Folder::empty();
@@ -255,6 +346,50 @@ async fn a_terminal_runs_a_shell_in_the_folder_and_ends_with_it() {
 }
 
 #[tokio::test]
+async fn a_terminal_waits_for_its_chat_and_holds_nothing_else_up() {
+    let world = World::new();
+    let folder = Folder::empty();
+    let summary = world.unheard_chat(folder.path());
+    let mut window = world.window().await;
+    let open = Request::OpenTerminal {
+        chat: summary.chat,
+        size: Size {
+            rows: 24,
+            columns: 80,
+        },
+    };
+    let opened = window.send(open).await;
+    window.ask(Request::Follow).await.unwrap();
+    world.add(summary);
+
+    let reply = window.answer_to(opened).await.unwrap();
+    assert!(matches!(reply, Reply::Terminal(_)));
+}
+
+#[tokio::test]
+async fn a_terminal_ends_when_the_limits_of_its_chat_change() {
+    let world = World::new();
+    let folder = Folder::empty();
+    let chat = world.add_chat(folder.path());
+    let mut window = world.window().await;
+    let size = Size {
+        rows: 24,
+        columns: 80,
+    };
+    let open = Request::OpenTerminal { chat, size };
+    let Reply::Terminal(terminal) = window.ask(open).await.unwrap() else {
+        panic!("no terminal");
+    };
+    world.change_limits(chat);
+    loop {
+        if let ToWindow::TerminalEnded { terminal: ended } = window.next().await {
+            assert_eq!(ended, terminal);
+            break;
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_terminal_waits_until_the_window_has_shown_its_output() {
     let world = World::new();
     let folder = Folder::empty();
@@ -305,7 +440,7 @@ async fn an_assistant_gets_one_chat_with_its_instructions_and_secrets() {
         assistant,
     };
     let reply = window.ask(start).await.unwrap();
-    let chat = assistant.chat();
+    let chat = assistant.first_chat();
     assert_eq!(reply, Reply::Started { chat });
     assert!(world.prompts().is_empty());
     for _ in 0..2 {
@@ -389,6 +524,182 @@ async fn assistant_with_chat(world: &World, window: &mut world::Window) -> (Assi
         panic!("no chat");
     };
     (assistant, chat)
+}
+
+async fn write_to(
+    world: &World,
+    window: &mut world::Window,
+    assistant: AssistantId,
+) -> Result<ChatId, String> {
+    let write = Request::WriteToAssistant {
+        group: world.group,
+        assistant,
+        prompt: PromptId::generate(),
+        content: hello(),
+    };
+    match window.ask(write).await? {
+        Reply::Started { chat } => Ok(chat),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_assistant_whose_chat_was_deleted_answers_in_another_one() {
+    let world = World::new();
+    let mut window = world.window().await;
+    let (assistant, first) = assistant_with_chat(&world, &mut window).await;
+    world.delete_chat(first);
+
+    let second = write_to(&world, &mut window, assistant).await.unwrap();
+    assert_ne!(second, first);
+    let rename = What::SaveAssistant {
+        assistant,
+        look: look("Harbour captain"),
+    };
+    window.change(rename).await.unwrap();
+    world.start_server(&world.atlas);
+    let mut window = world.window().await;
+    let again = write_to(&world, &mut window, assistant).await;
+    assert_eq!(again, Ok(second));
+    assert_eq!(world.started().len(), 2);
+
+    world.delete_chat(second);
+    world.start_server(&world.atlas);
+    let mut window = world.window().await;
+    let third = write_to(&world, &mut window, assistant).await.unwrap();
+    assert!(![first, second].contains(&third));
+    let chats: Vec<_> = world.prompts().into_iter().map(|(chat, _)| chat).collect();
+    assert_eq!(chats, [first, second, second, third]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_deleted_assistant_leaves_no_chat_behind_that_replaced_its_first_one() {
+    let world = World::new();
+    let mut window = world.window().await;
+    let (assistant, first) = assistant_with_chat(&world, &mut window).await;
+    world.delete_chat(first);
+    let second = write_to(&world, &mut window, assistant).await.unwrap();
+
+    let delete = What::DeleteAssistant { assistant };
+    window.change(delete).await.unwrap();
+    assert!(!world.has_chat(second));
+    write_to(&world, &mut window, assistant).await.unwrap_err();
+    assert_eq!(world.started().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_message_reaches_an_assistant_before_its_server_hears_that_the_chat_was_deleted() {
+    let world = World::new();
+    let mut window = world.window().await;
+    let (assistant, first) = assistant_with_chat(&world, &mut window).await;
+    world.delete_chat_unheard(first);
+
+    let second = write_to(&world, &mut window, assistant).await.unwrap();
+    assert_ne!(second, first);
+    assert_eq!(world.prompts()[1].0, second);
+    assert_eq!(world.prompts().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_workflow_goes_on_for_an_assistant_whose_chat_was_deleted() {
+    let world = World::new();
+    let mut window = world.window().await;
+    window.ask(Request::Follow).await.unwrap();
+    let (assistant, first) = assistant_with_chat(&world, &mut window).await;
+    let steps = json!({ "title": "Release harbour 2.4", "steps": [
+        { "key": "ok", "title": "Approve the notes" },
+    ] });
+    let proposed = world.call(first, "propose_workflow", steps).await.unwrap();
+    let workflow: WorkflowId = proposed
+        .split_whitespace()
+        .find_map(|word| word.trim_end_matches('.').parse().ok())
+        .unwrap();
+    let key = Key::Workflow(workflow);
+    window.item(&key, |_| true).await;
+    window
+        .change(What::StartWorkflow { workflow })
+        .await
+        .unwrap();
+    set_goal(&mut window, first, GoalLimits::default()).await;
+    world.delete_chat(first);
+
+    let second = write_to(&world, &mut window, assistant).await.unwrap();
+    let is_asking = |item: &Item| {
+        matches!(item, Item::Workflow(workflow)
+            if workflow.proposed_by == second
+                && matches!(workflow.steps[0].state, StepState::Running { .. }))
+    };
+    window.item(&key, is_asking).await;
+    let approve = What::ApproveStep {
+        workflow,
+        step: "ok".to_owned(),
+    };
+    window.change(approve).await.unwrap();
+    let is_told = |(chat, text): &(ChatId, String)| {
+        *chat == second && text.contains("Release harbour 2.4") && text.contains("has ended")
+    };
+    let waiting = async {
+        while !world.prompts().iter().any(is_told) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(MINUTE, waiting).await.unwrap();
+
+    let mut later = world.window().await;
+    later.ask(Request::Follow).await.unwrap();
+    let records = later.everything().await;
+    let is_old_goal = |message: &ToWindow| matches!(message, ToWindow::Item { key, .. } if *key == Key::Goal(first));
+    assert!(!records.iter().any(is_old_goal));
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_machines_give_an_assistant_the_same_new_chat() {
+    let world = World::new();
+    let orion = world.runtime.add_machine("orion", Role::ControlPlane);
+    let both = group("Work", [&world.atlas, &orion]);
+    world.runtime.set_group(world.group, both);
+    world.start_server(&orion);
+    let mut here = world.window().await;
+    let mut there = world.window_on(&orion, &orion).await;
+    let (assistant, first) = assistant_with_chat(&world, &mut here).await;
+    world.delete_chat(first);
+
+    let (one, other) = tokio::join!(
+        write_to(&world, &mut here, assistant),
+        write_to(&world, &mut there, assistant),
+    );
+    assert_ne!(one, Ok(first));
+    assert!(one.is_ok());
+    assert_eq!(one, other);
+    assert_eq!(world.started().len(), 2);
+    assert_eq!(world.prompts().len(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_schedule_goes_on_in_another_chat_once_the_first_one_was_deleted() {
+    let world = World::new();
+    let mut window = world.window().await;
+    let (assistant, first) = assistant_with_chat(&world, &mut window).await;
+    let schedule = What::SaveSchedule {
+        assistant,
+        schedule: ScheduleId::generate(),
+        to: Schedule {
+            name: "Morning check".to_owned(),
+            message: "Check the release".to_owned(),
+            repeats: Repeats::Daily,
+            minute: 8 * 60 + 30,
+            since: Timestamp(START),
+        },
+    };
+    window.change(schedule).await.unwrap();
+    world.delete_chat(first);
+    world.start_server(&world.atlas);
+
+    advance(31 * MINUTE).await;
+    let prompts = world.prompts_after(2).await;
+    assert_ne!(prompts[1].0, first);
+    assert!(prompts[1].1.ends_with("Check the release"));
+    assert!(world.has_chat(prompts[1].0));
 }
 
 #[tokio::test(start_paused = true)]

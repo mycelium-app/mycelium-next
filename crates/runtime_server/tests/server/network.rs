@@ -8,11 +8,14 @@ use std::{
 
 use runtime_protocol::{
     command::{Command, CommandError, ErrorReason, FromServer, MachineSummary, Reply, StartChat},
-    id::{ChatId, MachineId, PromptId},
+    id::{AccountId, ChatId, GroupId, HarnessId, MachineId, ModelId, PromptId, RouteId},
     log::{ChatFolder, Event, MoveReason},
     mcp::ServerStatus,
     raw::RawJson,
-    settings::{Group, Machine, Role, SettingId},
+    search::Found,
+    settings::{
+        Account, AccountKind, Group, Machine, Role, Route, RouteChoice, RouteStep, SettingId,
+    },
 };
 use serde::Serialize;
 
@@ -299,6 +302,56 @@ pub fn start_in(folder: &Path) -> StartChat {
         place: Default::default(),
         inputs: Default::default(),
         agent: Some(mock_agent()),
+    }
+}
+
+/// A route to an account of the agent that the tests have.
+pub fn route(client: &mut Client) -> RouteId {
+    let harness = HarnessId::new("mock");
+    let account = AccountId::generate();
+    let settings = Account {
+        name: "Everyday".to_owned(),
+        kind: AccountKind::Subscription {
+            harness: harness.clone(),
+        },
+    };
+    change(client, SettingId::Account(account), &settings).unwrap();
+    let id = RouteId::generate();
+    let route = Route {
+        name: "Everyday".to_owned(),
+        steps: vec![RouteStep {
+            choices: vec![RouteChoice {
+                harness,
+                model: ModelId::new("large"),
+                account,
+                effort: None,
+            }],
+        }],
+    };
+    change(client, SettingId::Route(id), &route).unwrap();
+    id
+}
+
+/// Starts a chat without a folder in this group.
+pub fn start_in_group(client: &mut Client, group: Option<GroupId>) -> ChatId {
+    let start = StartChat {
+        group,
+        folder: ChatFolder::Throwaway,
+        ..start_in(Path::new("/"))
+    };
+    let chat = start.chat;
+    client.ask(Command::StartChat(start)).unwrap();
+    chat
+}
+
+pub fn found(client: &mut Client, text: &str) -> Vec<Found> {
+    let search = Command::SearchChats {
+        text: text.to_owned(),
+        limit: 10,
+    };
+    match client.ask(search).unwrap() {
+        Reply::Found(found) => found,
+        reply => panic!("expected finds, got {reply:?}"),
     }
 }
 

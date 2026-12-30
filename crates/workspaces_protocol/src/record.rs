@@ -7,7 +7,7 @@ use runtime_protocol::{
     id::{ChatId, GroupId, HarnessId, MachineId, PromptId, RouteId, Timestamp},
     raw::RawJson,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use uuid::Uuid;
 
 macro_rules! ids {
@@ -43,9 +43,9 @@ macro_rules! ids {
 ids!(AssistantId, ScheduleId, WorkflowId);
 
 impl AssistantId {
-    /// The one chat of the assistant, the same on every machine and also before it
-    /// was started.
-    pub fn chat(self) -> ChatId {
+    /// The chat of the assistant until that was deleted, the same on every machine and
+    /// also before it was started. See [`Assistant::chat`].
+    pub fn first_chat(self) -> ChatId {
         let chat = self.to_string().parse();
         chat.expect("the ID of an assistant is always a UUID")
     }
@@ -119,7 +119,7 @@ impl Key {
     }
 
     /// Whether it is kept about this assistant or its chat.
-    pub fn is_of_assistant(&self, assistant: AssistantId) -> bool {
+    pub fn is_of_assistant(&self, assistant: AssistantId, its_chat: ChatId) -> bool {
         match self {
             Self::Assistant(of)
             | Self::Instructions(of)
@@ -130,7 +130,7 @@ impl Key {
             | Self::Todos(chat)
             | Self::Goal(chat)
             | Self::Flag(chat)
-            | Self::Walkthrough(chat) => *chat == assistant.chat(),
+            | Self::Walkthrough(chat) => *chat == its_chat,
             Self::Run(..) | Self::Workflow(_) | Self::Artefacts(_) => false,
         }
     }
@@ -324,6 +324,7 @@ pub struct WalkthroughChange {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct Assistant {
     pub name: String,
     /// One of the icons and colours that groups have.
@@ -333,6 +334,53 @@ pub struct Assistant {
     /// `None` lets Runtime choose.
     pub machine: Option<MachineId>,
     pub created_at: Timestamp,
+    /// Once the chat it had before was deleted.
+    #[serde(skip)]
+    pub new_chat: Option<ChatId>,
+}
+
+impl Assistant {
+    /// Its one chat, also before that was started.
+    pub fn chat(&self, id: AssistantId) -> ChatId {
+        self.new_chat.unwrap_or_else(|| id.first_chat())
+    }
+}
+
+/// How an assistant is saved. A version that knows only the first form cannot read the
+/// other one, so it never uses or saves an assistant without its new chat.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum SavedAssistant {
+    WithNewChat {
+        #[serde(with = "Assistant")]
+        assistant: Assistant,
+        chat: ChatId,
+    },
+    WithFirstChat(#[serde(with = "Assistant")] Assistant),
+}
+
+impl Serialize for Assistant {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let assistant = self.clone();
+        let saved = match self.new_chat {
+            Some(chat) => SavedAssistant::WithNewChat { assistant, chat },
+            None => SavedAssistant::WithFirstChat(assistant),
+        };
+        saved.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Assistant {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let saved = SavedAssistant::deserialize(deserializer)?;
+        Ok(match saved {
+            SavedAssistant::WithNewChat { assistant, chat } => Self {
+                new_chat: Some(chat),
+                ..assistant
+            },
+            SavedAssistant::WithFirstChat(assistant) => assistant,
+        })
+    }
 }
 
 /// The environment of an assistant, by name. Runtime gives it to the agent.

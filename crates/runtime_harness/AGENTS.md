@@ -98,3 +98,10 @@ Depends on: `runtime_keeper` (client half) and `runtime_protocol`.
   in those folders, so no link in them is followed. OpenCode is run for its part
   without the settings and plugins of the home and the chat's folder. Version 2
   can still load some from its own data, so do not use it for a chat with a policy.
+- `stored_sessions` reads what a person's own agents keep, for an import. No login, model
+  or setting of the person is used, and their files stay as they are. Claude Code 0.120.1
+  reads them in place. Codex 2.18.0 writes logs and plugins beside its sessions when it
+  only starts, and Vibe 3.2.9 and OpenCode 2.3.0 open a session to read it, so these three
+  get a copy. OpenCode 2 keeps its logins in the same database, so they are deleted from
+  the copy before OpenCode starts. After an update of an agent, run the four tests in
+  `tests/providers.rs` whose names end in `sessions_are_read_without_a_change`.

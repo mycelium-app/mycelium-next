@@ -35,6 +35,11 @@ actions!(chats_app, [NewChat]);
 /// The tag of every chat of this app.
 pub const TAG: &str = "chat";
 const NARROW: Pixels = px(640.);
+/// What the title of a chat keeps beside the model in a narrow window.
+const TITLE_ROOM: Pixels = px(90.);
+/// The model is left out of a narrow window if it would get less.
+const LEAST_MODEL_ROOM: Pixels = px(40.);
+const MOST_MODEL_ROOM: Pixels = px(96.);
 const MINUTE: Duration = Duration::from_secs(60);
 const LIST_WIDTH: Pixels = px(244.);
 const MYCELIUM: &[u8] = include_bytes!("../icons/mycelium.svg");
@@ -348,19 +353,61 @@ impl ChatsWindow {
     fn top_bar(&self, narrow: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let chats = self.chats.read(cx);
         let current = chats.current();
-        let runs_on = self.view.read(cx).runs_on(cx);
         let summary = current.and_then(|chat| chats.summary(chat));
         let archived = summary.and_then(|summary| chats.archived(summary));
+        let runs_on = self.view.read(cx).runs_on(cx);
+        let runs_on = runs_on.and_then(|(route, model)| {
+            let name = match &model {
+                Some(model) => format!("{route}, {model}"),
+                None => route,
+            };
+            let shown = if narrow {
+                model.filter(|_| archived != Some(true))?
+            } else {
+                name.clone()
+            };
+            Some((SharedString::from(name), shown))
+        });
         let title = current.map(|chat| self.view.read(cx).title(chat, cx));
+        let folder = current.and_then(|chat| chats.local_folder(chat));
         let view = self.view.clone();
         let colours = *palette(cx);
+        let title = div().flex_1().min_w_0().children(title.map(|title| {
+            div()
+                .id("title")
+                .test_support()
+                .role(Role::Heading)
+                .aria_level(1)
+                .aria_label(title.clone())
+                .truncate()
+                .text_size(text(px(16.), cx))
+                .font_semibold()
+                .child(title)
+        }));
+        let runs_on = runs_on.map(|(name, shown)| {
+            div()
+                .id("runs-on")
+                .test_support()
+                .role(Role::Label)
+                .aria_label(name)
+                .h_flex()
+                .gap(px(6.))
+                .min_w_0()
+                .text_size(text(px(13.), cx))
+                .text_color(colours.muted)
+                .when(!narrow, |this| {
+                    this.child(rows::icon(rows::ROUTE).size(px(15.)))
+                })
+                .child(div().min_w_0().truncate().child(shown))
+        });
         let bar = div()
             .h_flex()
             .absolute()
             .top_0()
             .left_0()
             .size_full()
-            .gap_2()
+            .min_w_0()
+            .when(!narrow, Styled::gap_2)
             .when(narrow, |this| {
                 this.child(
                     Button::new("show-list")
@@ -374,34 +421,30 @@ impl ChatsWindow {
                         })),
                 )
             })
-            .child(div().flex_1().min_w_0().children(title.map(|title| {
-                div()
-                    .id("title")
-                    .test_support()
-                    .role(Role::Heading)
-                    .aria_level(1)
-                    .aria_label(title.clone())
-                    .truncate()
-                    .text_size(text(px(16.), cx))
-                    .font_semibold()
-                    .child(title)
-            })))
-            .when_some(runs_on.map(SharedString::from), |this, runs_on| {
-                this.child(
+            .map(|this| {
+                if !narrow {
+                    let runs_on = runs_on.map(|runs_on| runs_on.max_w(relative(0.45)));
+                    return this.child(title).children(runs_on);
+                }
+
+                let title_and_model = container_query(move |room, _, _| {
+                    let (before_title, before_model, after_model) = (px(6.), px(8.), px(4.));
+                    let gaps = before_title + before_model + after_model;
+                    let left = room.width - TITLE_ROOM - gaps;
+                    let model = runs_on.filter(|_| left >= LEAST_MODEL_ROOM).map(|model| {
+                        model
+                            .flex_none()
+                            .max_w(left.min(MOST_MODEL_ROOM))
+                            .ml(before_model)
+                            .mr(after_model)
+                    });
                     div()
-                        .id("runs-on")
-                        .test_support()
-                        .role(Role::Label)
-                        .aria_label(runs_on.clone())
                         .h_flex()
-                        .gap(px(6.))
-                        .min_w_0()
-                        .max_w(relative(0.45))
-                        .text_size(text(px(13.), cx))
-                        .text_color(colours.muted)
-                        .child(rows::icon(rows::ROUTE).size(px(15.)))
-                        .child(div().min_w_0().truncate().child(runs_on)),
-                )
+                        .size_full()
+                        .child(title.ml(before_title))
+                        .children(model)
+                });
+                this.child(title_and_model.flex_1().min_w_0())
             })
             .when_some(current.filter(|_| archived == Some(true)), |this, chat| {
                 this.child(
@@ -419,6 +462,16 @@ impl ChatsWindow {
                         })),
                 )
             })
+            .when_some(folder, |this, folder| {
+                this.child(
+                    Button::new("open-folder")
+                        .ghost()
+                        .icon(rows::icon(rows::FOLDER))
+                        .accessibility_label("Open folder")
+                        .tooltip("Open folder")
+                        .on_click(move |_, _, cx| cx.open_with_system(&folder)),
+                )
+            })
             .when_some(current, |this, chat| {
                 this.child(
                     Button::new("chat-menu")
@@ -432,7 +485,7 @@ impl ChatsWindow {
             });
         TitleBar::new()
             .h(px(54.))
-            .pl(if narrow { px(12.) } else { px(28.) })
+            .pl(if narrow { px(8.) } else { px(28.) })
             .border_b_0()
             .bg(colours.background)
             .child(div().relative().flex_1().h_full().child(bar))

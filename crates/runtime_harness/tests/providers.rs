@@ -1,6 +1,9 @@
 //! What the real agents ask of a provider that Runtime gives them. The provider
 //! is a stand-in on this machine, so no login or account is used:
 //! `env -i HOME=/tmp/empty PATH="$PATH" cargo test -p runtime_harness --test providers -- --ignored`.
+//! `PATH` has to lead to `claude`, `claude-agent-acp`, `codex`, `codex-acp`, `opencode`,
+//! `vibe` and `vibe-acp`. The four tests of an import are run with
+//! `… --test providers sessions_are_read_without_a_change -- --ignored`.
 #![cfg(unix)]
 #![allow(clippy::unwrap_used)]
 
@@ -12,6 +15,7 @@ use std::{
     os::unix::fs::symlink,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::SystemTime,
 };
 
 use common::{Log, close, in_sandbox, is_ready, is_turn_end, keeper, plain, program, text};
@@ -21,6 +25,7 @@ use runtime_harness::{
     session_files::SessionFiles,
     settings::list,
     spec::{ChangedOption, Key, Moved, Provider, Spec, Start},
+    stored_sessions::{StoredSessions, has_sessions},
 };
 use runtime_protocol::{
     id::{ChatId, ModelId, PromptId, SessionId},
@@ -28,6 +33,7 @@ use runtime_protocol::{
     raw::RawJson,
     settings::ApiFormat,
 };
+use rusqlite::Connection;
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -455,6 +461,128 @@ async fn runs_in_a_sandbox(harness: Harness, format: ApiFormat) {
     assert!(knows(&asked, "Name a bird") && knows(&asked, "Name a fish"));
 }
 
+/// One turn, and then the session is read as an import does it, when the chat's folder
+/// is gone. A made-up login lies beside the sessions.
+async fn is_read_without_a_change(harness: Harness, format: ApiFormat, logins: &[&str]) {
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let root = tempfile::tempdir().unwrap();
+    let (folder, home) = (root.path().join("work"), root.path().join("home"));
+    let copies = root.path().join("copies");
+    for folder in [&folder, &home, &copies] {
+        fs::create_dir(folder).unwrap();
+    }
+    let agents = Agents::new(keeper(), root.path().join("chats"));
+    let spec = Spec {
+        program: Some(in_own_home(harness)),
+        provider: Some(Provider {
+            format,
+            address: stand_in(asked.clone()).await,
+            key: Key(PASS.to_owned()),
+        }),
+        web_search: false,
+        model: Some(ModelId::new(MODEL)),
+        ..plain(harness, &folder)
+    };
+    let session = turn(&agents, ChatId::generate(), spec, "Name a bird").await;
+    for login in logins {
+        fs::write(home.join(login), "made-up-login").unwrap();
+    }
+    fs::remove_dir_all(&folder).unwrap();
+    asked.lock().unwrap().clear();
+    let before = files_below(&home);
+    let environment = BTreeMap::from([
+        ("HOME".into(), home.clone().into()),
+        ("PATH".into(), std::env::var_os("PATH").unwrap()),
+    ]);
+
+    assert!(has_sessions(harness, &environment));
+    let opened = StoredSessions::open(harness, None, &environment, &copies).await;
+    let mut sessions = opened.unwrap();
+    let [listed] = sessions.sessions() else {
+        panic!("expected one session, not {:?}", sessions.sessions());
+    };
+    assert_eq!(listed.id, session);
+    assert_eq!(Path::new(&listed.folder), folder);
+    let first = sessions.read(&session).await.unwrap();
+    let again = sessions.read(&session).await.unwrap();
+
+    let text = |kind: &str| -> String {
+        let updates = first.iter().filter(|it| it["sessionUpdate"] == kind);
+        let texts = updates.filter_map(|it| it["content"]["text"].as_str());
+        texts.collect()
+    };
+    assert!(text("user_message_chunk").contains("Name a bird"));
+    assert!(text("agent_message_chunk").contains(WORD));
+    let said = |updates: &[Value]| -> Vec<Value> {
+        let is_said = |it: &&Value| it["content"]["text"].is_string();
+        updates.iter().filter(is_said).cloned().collect()
+    };
+    assert_eq!(said(&first), said(&again));
+    for (_, content) in files_below(&copies).values() {
+        let has_login = content.windows(13).any(|it| it == b"made-up-login");
+        assert!(!has_login);
+    }
+    drop(sessions);
+    assert_eq!(fs::read_dir(&copies).unwrap().count(), 0);
+    assert!(asked.lock().unwrap().is_empty());
+    let after = files_below(&home);
+    let is_changed = |path: &&PathBuf| before.get(*path) != after.get(*path);
+    let changed: Vec<_> = before
+        .keys()
+        .chain(after.keys())
+        .filter(is_changed)
+        .collect();
+    assert!(changed.is_empty(), "{changed:?}");
+    if harness != Harness::Codex {
+        return;
+    }
+
+    let is_state = |path: &&PathBuf| {
+        let name = path.file_name().unwrap().to_string_lossy();
+        name.starts_with("state_")
+    };
+    for path in before.keys().filter(is_state) {
+        if path.extension().is_some_and(|it| it == "sqlite") {
+            let database = Connection::open(path).unwrap();
+            database
+                .execute_batch(
+                    "delete from threads;
+                     update backfill_state set status = 'running', last_watermark = null,
+                     updated_at = unixepoch();",
+                )
+                .unwrap();
+        }
+    }
+
+    let opened = StoredSessions::open(harness, None, &environment, &copies).await;
+    assert_eq!(opened.unwrap().sessions().len(), 1);
+
+    for path in files_below(&home).keys().filter(is_state) {
+        fs::remove_file(path).unwrap();
+    }
+
+    let opened = StoredSessions::open(harness, None, &environment, &copies).await;
+    let mut sessions = opened.unwrap();
+    assert_eq!(sessions.sessions().len(), 1);
+    assert!(!sessions.read(&session).await.unwrap().is_empty());
+}
+
+fn files_below(folder: &Path) -> BTreeMap<PathBuf, (SystemTime, Vec<u8>)> {
+    let mut files = BTreeMap::new();
+    for file in fs::read_dir(folder).unwrap() {
+        let file = file.unwrap();
+        let (path, kind) = (file.path(), file.file_type().unwrap());
+        if kind.is_dir() {
+            files.extend(files_below(&path));
+        } else if kind.is_file() {
+            let changed = file.metadata().unwrap().modified().unwrap();
+            files.insert(path.clone(), (changed, fs::read(path).unwrap()));
+        }
+    }
+
+    files
+}
+
 /// The names of the tools that the agent told the chat's model about, and all it said.
 fn told(asked: &Mutex<Vec<Asked>>) -> (BTreeSet<String>, String) {
     let mut asked = asked.lock().unwrap().clone();
@@ -803,4 +931,32 @@ async fn opencode_obeys_its_settings() {
 async fn vibe_obeys_its_settings() {
     let off = ["ask_user_question", "web_fetch"];
     obeys_its_settings(Harness::Vibe, ApiFormat::OpenaiChatCompletions, &off).await;
+}
+
+#[tokio::test]
+#[ignore = "starts the real agent"]
+async fn claude_sessions_are_read_without_a_change() {
+    let logins = [".claude/.credentials.json"];
+    is_read_without_a_change(Harness::ClaudeCode, ApiFormat::AnthropicMessages, &logins).await;
+}
+
+#[tokio::test]
+#[ignore = "starts the real agent"]
+async fn codex_sessions_are_read_without_a_change() {
+    let logins = [".codex/auth.json"];
+    is_read_without_a_change(Harness::Codex, ApiFormat::OpenaiResponses, &logins).await;
+}
+
+#[tokio::test]
+#[ignore = "starts the real agent"]
+async fn opencode_sessions_are_read_without_a_change() {
+    let logins = [".local/share/opencode/auth.json"];
+    is_read_without_a_change(Harness::OpenCode, ApiFormat::OpenaiChatCompletions, &logins).await;
+}
+
+#[tokio::test]
+#[ignore = "starts the real agent"]
+async fn vibe_sessions_are_read_without_a_change() {
+    let logins = [".vibe/.env", ".vibe/oidc_tokens.json"];
+    is_read_without_a_change(Harness::Vibe, ApiFormat::OpenaiChatCompletions, &logins).await;
 }

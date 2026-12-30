@@ -17,12 +17,15 @@ use ui_appearance::palette;
 
 use crate::{
     limits::{self, Choice},
+    menus,
     network::Sandbox,
     rows,
     view::{ChatView, two_part_item},
 };
 
 const ANY_MACHINE: &str = "Any machine";
+const MACHINE: &str = "Machine";
+const SANDBOX: &str = "Sandbox";
 
 /// What a person can choose for a chat, or for new ones, besides its route. Each
 /// is a line in the route menu until it is changed, and then a control beside it.
@@ -53,10 +56,16 @@ impl Setup {
         if self.machines.is_some() && self.machine.is_none() {
             let (setup, view) = (self.clone(), view.clone());
             let icon = Some(rows::icon(rows::MACHINE));
-            let label = format!("Machine: {ANY_MACHINE}");
-            menu = menu.submenu_with_icon(icon, label, window, cx, move |menu, _, _| {
-                setup.machine_items(menu, &view)
-            });
+            let any = Some(ANY_MACHINE);
+            menu = menus::with_submenu(
+                menu,
+                icon,
+                MACHINE,
+                any,
+                window,
+                cx,
+                move |menu, window, _| setup.machine_items(menu, &view, window),
+            );
         }
 
         let Some(sandbox) = &self.sandbox else {
@@ -66,10 +75,16 @@ impl Setup {
         if !sandbox.is_changed() {
             let (setup, view) = (self.clone(), view.clone());
             let icon = Some(rows::icon(rows::SANDBOX));
-            let label = format!("Sandbox: {}", sandbox.name());
-            menu = menu.submenu_with_icon(icon, label, window, cx, move |menu, window, cx| {
-                setup.sandbox_items(menu, &view, window, cx)
-            });
+            let name = sandbox.name();
+            menu = menus::with_submenu(
+                menu,
+                icon,
+                SANDBOX,
+                Some(&name),
+                window,
+                cx,
+                move |menu, window, cx| setup.sandbox_items(menu, &view, window, cx),
+            );
         }
 
         match limits::web_search(&sandbox.limits, &sandbox.choices) {
@@ -99,8 +114,8 @@ impl Setup {
             let machine = control("machine", rows::MACHINE, name)
                 .accessibility_label(format!("Machine: {name}"))
                 .dropdown_caret(true)
-                .dropdown_menu_with_anchor(anchor, move |menu, _, _| {
-                    setup.machine_items(menu, &view)
+                .dropdown_menu_with_anchor(anchor, move |menu, window, _| {
+                    setup.machine_items(menu, &view, window)
                 });
             controls.push(machine.into_any_element());
         }
@@ -138,23 +153,31 @@ impl Setup {
         controls
     }
 
-    fn machine_items(&self, menu: PopupMenu, view: &Entity<ChatView>) -> PopupMenu {
+    fn machine_items(
+        &self,
+        menu: PopupMenu,
+        view: &Entity<ChatView>,
+        window: &Window,
+    ) -> PopupMenu {
         let choose = |item: PopupMenuItem, machine: Option<MachineId>| {
             let is_chosen = self.place.machine == machine;
             let policy = self.place.policy;
-            item.checked(is_chosen)
+            menus::ticked(item, is_chosen, window)
                 .on_click(self.choose_place(PlaceChoice { machine, policy }, view))
         };
-        let any = choose(PopupMenuItem::new(ANY_MACHINE), None);
+        let any = choose(
+            menus::entry(ANY_MACHINE, menus::label_in(MACHINE, ANY_MACHINE, window)),
+            None,
+        );
         let machines = self.machines.iter().flatten();
         machines.fold(menu.item(any), |menu, machine| {
             let name = &machine.name;
             let item = if !machine.is_online {
-                two_part_item(name, "Offline", true)
+                two_part_item(MACHINE, name, "Offline", true, window)
             } else if machine.is_this_machine {
-                two_part_item(name, "This computer", false)
+                two_part_item(MACHINE, name, "This computer", false, window)
             } else {
-                PopupMenuItem::new(name.clone())
+                menus::entry(name.clone(), menus::label_in(MACHINE, name, window))
             };
             menu.item(choose(item, Some(machine.machine.clone())))
         })
@@ -175,15 +198,16 @@ impl Setup {
         let menu = policies.fold(menu, |menu, (index, (name, policy))| {
             let is_of_group = index == 0;
             let item = if is_of_group {
-                two_part_item(name, &format!("{}’s policy", self.group), false)
+                let detail = format!("{}’s policy", self.group);
+                two_part_item(SANDBOX, name, &detail, false, window)
             } else {
-                PopupMenuItem::new(name.clone())
+                menus::entry(name.clone(), menus::label_in(SANDBOX, name, window))
             };
             let place = PlaceChoice {
                 machine: self.place.machine.clone(),
                 policy: (!is_of_group).then_some(*policy),
             };
-            let item = item.checked(sandbox.used == *policy);
+            let item = menus::ticked(item, sandbox.used == *policy, window);
             menu.item(item.on_click(self.choose_place(place, view)))
         });
         let choices = limits::others(&sandbox.limits, &sandbox.choices);
@@ -197,16 +221,25 @@ impl Setup {
                 return menu.item(self.switch(&choice, view));
             }
 
-            let label = format!("{}: {}", choice.name, choice.values[choice.used].name);
+            let used = choice.values[choice.used].name.clone();
             let (setup, view) = (self.clone(), view.clone());
-            menu.submenu(label, window, cx, move |menu, _, _| {
-                let values = choice.values.iter().enumerate();
-                values.fold(menu, |menu, (index, value)| {
-                    let item = PopupMenuItem::new(value.name.clone());
-                    let item = item.checked(index == choice.used);
-                    menu.item(item.on_click(setup.choose_limits(&value.limits, &view)))
-                })
-            })
+            menus::with_submenu(
+                menu,
+                None,
+                choice.name,
+                Some(&used),
+                window,
+                cx,
+                move |menu, window, _| {
+                    let values = choice.values.iter().enumerate();
+                    values.fold(menu, |menu, (index, value)| {
+                        let label = menus::label_in(choice.name, &value.name, window);
+                        let item = menus::entry(value.name.clone(), label);
+                        let item = menus::ticked(item, index == choice.used, window);
+                        menu.item(item.on_click(setup.choose_limits(&value.limits, &view)))
+                    })
+                },
+            )
         })
     }
 

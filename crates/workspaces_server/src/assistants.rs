@@ -3,8 +3,8 @@
 use std::collections::BTreeSet;
 
 use runtime_protocol::{
-    app::AgentInputs,
-    command::{Command, StartChat},
+    app::{AgentInputs, Change},
+    command::{Command, ErrorReason, StartChat},
     id::{ChatId, GroupId, PromptId, Tag},
     log::ChatFolder,
 };
@@ -12,40 +12,150 @@ use serde_json::json as value;
 use workspaces_protocol::{
     ASSISTANT_TAG, TAG,
     message::AssistantLook,
-    record::{Assistant, AssistantId, Environment, Key, Secret, secret_name_problem},
+    record::{
+        Assistant, AssistantId, Environment, Key, Secret, Workflow, WorkflowId, Workspace,
+        secret_name_problem,
+    },
 };
 
-use crate::{problem::Problem, server::Server, store::json};
+use crate::{
+    problem::Problem,
+    server::Server,
+    store::{expects, json},
+};
 
 impl Server {
-    /// The chat of an assistant, which is started if it has none.
+    /// The chat of an assistant, which is started if it has none. If that was deleted, the
+    /// assistant gets another one. An assistant that is deleted meanwhile keeps none.
     pub async fn chat_of(
         &self,
         group: Option<GroupId>,
         id: AssistantId,
         assistant: &Assistant,
     ) -> Result<ChatId, Problem> {
-        let chat = id.chat();
-        if self.chat(chat).is_some() {
-            return Ok(chat);
+        let mut assistant = assistant.clone();
+        loop {
+            let chat = assistant.chat(id);
+            if self.chat(chat).is_some() {
+                return Ok(chat);
+            }
+
+            let started = self.command(Command::StartChat(StartChat {
+                chat,
+                group,
+                folder: ChatFolder::Throwaway,
+                tags: BTreeSet::from([Tag::new(TAG), Tag::new(ASSISTANT_TAG)]),
+                route: assistant.route,
+                agent: None,
+                limits: Default::default(),
+                place: Default::default(),
+                inputs: AgentInputs {
+                    instructions: Some(Key::Instructions(id).address(group)),
+                    environment: Some(Key::Environment(id).address(group)),
+                },
+            }));
+            match started.await {
+                Ok(_) => {
+                    let key = Key::Assistant(id);
+                    let record = self.read_record::<Assistant>(group, &key);
+                    let now = record.await;
+                    if now.as_ref().is_ok_and(|now| now.chat(id) == chat) {
+                        return Ok(chat);
+                    }
+
+                    if matches!(now, Ok(_) | Err(Problem::Gone)) {
+                        self.command(Command::DeleteChat { chat }).await?;
+                    }
+
+                    assistant = now?;
+                }
+                Err(problem) if problem.is_refusal(ErrorReason::ChatDeleted) => {
+                    self.replace_chat(group, id, chat).await?;
+                    assistant = self.read_record(group, &Key::Assistant(id)).await?;
+                    let new = assistant.chat(id);
+                    if let Err(problem) = self.hand_on_work(group, chat, new).await {
+                        eprintln!("The work of the deleted chat {chat} stays with it: {problem}");
+                    }
+                }
+                Err(problem) if problem.is_refusal(ErrorReason::Conflict) => {
+                    return Ok(chat);
+                }
+                Err(problem) => return Err(problem),
+            }
+        }
+    }
+
+    /// Gives an assistant another chat, unless somebody else has done so already.
+    async fn replace_chat(
+        &self,
+        group: Option<GroupId>,
+        id: AssistantId,
+        deleted: ChatId,
+    ) -> Result<(), Problem> {
+        let new_chat = Some(ChatId::generate());
+        self.update(group, &Key::Assistant(id), |old: Option<Assistant>| {
+            let old = old.ok_or(Problem::Gone)?;
+            if old.chat(id) != deleted {
+                return Ok(Some(old));
+            }
+
+            Ok(Some(Assistant { new_chat, ..old }))
+        })
+        .await
+    }
+
+    /// Gives what the agent of a deleted chat started to its new chat, and removes what
+    /// was only about the deleted one.
+    async fn hand_on_work(
+        &self,
+        group: Option<GroupId>,
+        deleted: ChatId,
+        new: ChatId,
+    ) -> Result<(), Problem> {
+        let (workflows, workspaces) = {
+            let state = self.state();
+            let records = state.records.iter().filter(|((of, _), _)| *of == group);
+            let mut workflows: Vec<WorkflowId> = Vec::new();
+            let mut workspaces: Vec<Key> = Vec::new();
+            for ((_, key), value) in records {
+                match key {
+                    Key::Workflow(id) => {
+                        let workflow = value.read::<Workflow>();
+                        if workflow.is_ok_and(|workflow| workflow.proposed_by == deleted) {
+                            workflows.push(*id);
+                        }
+                    }
+                    Key::Workspace(_) => {
+                        let workspace = value.read::<Workspace>();
+                        if workspace.is_ok_and(|it| it.started_by == Some(deleted)) {
+                            workspaces.push(key.clone());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            (workflows, workspaces)
+        };
+        for id in workflows {
+            self.change_workflow(group, id, |workflow| {
+                workflow.proposed_by = new;
+                Ok(())
+            })
+            .await?;
         }
 
-        self.command(Command::StartChat(StartChat {
-            chat,
-            group,
-            folder: ChatFolder::Throwaway,
-            tags: BTreeSet::from([Tag::new(TAG), Tag::new(ASSISTANT_TAG)]),
-            route: assistant.route,
-            agent: None,
-            limits: Default::default(),
-            place: Default::default(),
-            inputs: AgentInputs {
-                instructions: Some(Key::Instructions(id).address(group)),
-                environment: Some(Key::Environment(id).address(group)),
-            },
-        }))
-        .await?;
-        Ok(chat)
+        for key in workspaces {
+            self.update(group, &key, |workspace: Option<Workspace>| {
+                Ok(workspace.map(|workspace| Workspace {
+                    started_by: Some(new),
+                    ..workspace
+                }))
+            })
+            .await?;
+        }
+
+        self.remove(group, &Key::of_chat(deleted)).await
     }
 
     pub async fn save_assistant(
@@ -60,6 +170,7 @@ impl Server {
 
         let now = self.now();
         self.update(group, &Key::Assistant(id), |old: Option<Assistant>| {
+            let new_chat = old.as_ref().and_then(|old| old.new_chat);
             Ok(Some(Assistant {
                 name: look.name.trim().to_owned(),
                 icon: look.icon.clone(),
@@ -67,6 +178,7 @@ impl Server {
                 route: look.route,
                 machine: look.machine.clone(),
                 created_at: old.map_or(now, |old| old.created_at),
+                new_chat,
             }))
         })
         .await
@@ -77,19 +189,36 @@ impl Server {
         group: Option<GroupId>,
         id: AssistantId,
     ) -> Result<(), Problem> {
-        let keys: Vec<Key> = {
-            let state = self.state();
-            let keys = state.records.iter().map(|((_, key), _)| key);
-            keys.filter(|key| key.is_of_assistant(id))
-                .cloned()
-                .collect()
-        };
-        let chat = id.chat();
-        if self.chat(chat).is_some() {
+        loop {
+            let place = Key::Assistant(id).address(group);
+            let record = self.runtime.read(place.clone()).await?;
+            let chat = match &record {
+                Some(record) => {
+                    let assistant: Assistant = record.value.read().map_err(|_| Problem::Newer)?;
+                    assistant.chat(id)
+                }
+                None => id.first_chat(),
+            };
             self.command(Command::DeleteChat { chat }).await?;
+            let keys: Vec<Key> = {
+                let state = self.state();
+                let keys = state.records.iter().map(|((_, key), _)| key);
+                let others = keys.filter(|key| {
+                    key.is_of_assistant(id, chat) && !matches!(key, Key::Assistant(_))
+                });
+                others.cloned().collect()
+            };
+            self.remove(group, &keys).await?;
+            let removed = self.write(vec![Change {
+                address: place,
+                value: None,
+                expects: expects(record.as_ref()),
+            }]);
+            match removed.await {
+                Err(problem) if problem.is_change() => {}
+                result => return result,
+            }
         }
-
-        self.remove(group, &keys).await
     }
 
     pub async fn save_secret(
@@ -182,9 +311,12 @@ impl Server {
     /// The assistant whose chat this is.
     pub fn assistant_of(&self, group: Option<GroupId>, chat: ChatId) -> Option<AssistantId> {
         let state = self.state();
-        state.records.iter().find_map(|((of, key), _)| match key {
-            Key::Assistant(id) if *of == group && id.chat() == chat => Some(*id),
-            _ => None,
+        state.records.iter().find_map(|((of, key), value)| {
+            let Key::Assistant(id) = key else {
+                return None;
+            };
+            let assistant: Assistant = value.read().ok()?;
+            (*of == group && assistant.chat(*id) == chat).then_some(*id)
         })
     }
 }

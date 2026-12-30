@@ -28,7 +28,7 @@ use runtime_mesh::{
 use runtime_protocol::{
     account::{Login, ModelList, OfferedModel},
     command::{CommandError, ErrorReason, MachineSummary, RelayStatus, SecretChange},
-    id::{AccountId, AppId, ChatId, GroupId, MachineId, RouteId, Term, Timestamp},
+    id::{AccountId, AppId, ChatId, GroupId, MachineId, McpServerId, RouteId, Term, Timestamp},
     log::{AgentChoice, ChatFolder},
     mcp::McpSecrets,
     raw::RawJson,
@@ -679,14 +679,17 @@ impl Network {
         Ok(self.place()?.rules())
     }
 
-    /// Whether the group may use a tool of any MCP server, or an app is installed: some of
-    /// its tools are allowed until a person says otherwise.
+    /// Whether the group may use a tool of any MCP server. Some of an app, and of Runtime
+    /// itself, are allowed until a person says otherwise.
     pub fn has_tools(&self, group: Option<GroupId>) -> bool {
-        let has_apps = !self.0.servers.installed().borrow().is_empty();
+        let apps = self.0.servers.installed();
+        let apps = apps.borrow();
         self.group(group).is_some_and(|group| {
             let of_tools = group.tools.values().flat_map(BTreeMap::values);
             let mut rules = of_tools.chain(group.server_rules.values());
-            has_apps || rules.any(|rule| *rule != Rule::Deny)
+            let mut apps = apps.keys().map(McpServerId::of_app);
+            rules.any(|rule| *rule != Rule::Deny)
+                || apps.any(|app| group.server_rules.get(&app) != Some(&Rule::Deny))
         })
     }
 
@@ -1068,6 +1071,15 @@ impl Network {
         recorded.or_else(|| is_here().then(|| place.mesh.machine().clone()))
     }
 
+    /// The group that the control plane has for a chat, as far as this machine knows. A log
+    /// only says what the machine that wrote it claims.
+    pub fn recorded_group(&self, chat: ChatId) -> Option<Option<GroupId>> {
+        let place = self.place().ok()?;
+        let facts = place.facts().ok();
+        let recorded = facts.and_then(|facts| Some(facts.chats.get(&chat)?.group));
+        recorded.or_else(|| Some(place.rights.owned_chat(chat)?.kind?.group))
+    }
+
     pub fn out_of_reach(&self) -> &OutOfReach {
         &self.0.out_of_reach
     }
@@ -1193,6 +1205,26 @@ impl Network {
         }
 
         self.may_open(group, &machine)
+    }
+
+    /// The groups whose chats a person on this machine may read. `None` in no network, where
+    /// it is every one.
+    pub fn groups_open_here(&self) -> Option<BTreeSet<Option<GroupId>>> {
+        Some(self.place().ok()?.open_groups())
+    }
+
+    /// Those that let the agent of `chat` read their chats, too. Its own group is one of them
+    /// only if it lists itself. Only a control plane node knows.
+    pub fn groups_open_to(&self, chat: ChatId) -> Answer<BTreeSet<Option<GroupId>>> {
+        let place = self.place()?;
+        let facts = place.facts()?;
+        let caller = owned_chat(&facts, chat, Term::FIRST)?;
+        let rules = rules(&facts.settings);
+        let access = rules.identify(&caller.owner, &caller, caller.term);
+        let access = access.map_err(not_allowed)?;
+        let mut groups = place.open_groups();
+        groups.retain(|group| access.may_read_group(*group).is_ok());
+        Ok(groups)
     }
 
     /// Has the machine that runs the chat make a change, and returns its answer.
@@ -1790,6 +1822,18 @@ impl Place {
     fn rules(&self) -> Rules {
         let told = self.told.borrow();
         rules(told.settings.iter().map(|(id, value)| (id, value)))
+    }
+
+    fn open_groups(&self) -> BTreeSet<Option<GroupId>> {
+        let (rules, me) = (self.rules(), self.mesh.machine());
+        let told = self.told.borrow();
+        let groups = told.settings.iter().filter_map(|(id, _)| match id {
+            SettingId::Group(group) => Some(*group),
+            _ => None,
+        });
+        groups
+            .filter(|group| rules.may_open(*group, me).is_ok())
+            .collect()
     }
 
     fn control_plane(&self) -> Vec<MachineId> {

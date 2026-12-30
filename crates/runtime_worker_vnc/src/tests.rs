@@ -453,6 +453,13 @@ fn probe_returns_launch_paths_and_only_names_missing_executables() {
     let programs = search().unwrap();
     assert_eq!(programs.sway, sway);
     assert_eq!(programs.wayvnc, wayvnc);
+
+    let earlier = tempfile::tempdir().unwrap();
+    let first = earlier.path().join("sway");
+    symlink(std::env::current_exe().unwrap(), &first).unwrap();
+    let both = [earlier.path().to_owned(), folder.path().to_owned()];
+    let programs = Programs::in_path(&both).unwrap();
+    assert_eq!((programs.sway, programs.wayvnc), (first, wayvnc));
 }
 
 #[tokio::test(start_paused = true)]

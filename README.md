@@ -78,14 +78,6 @@ The setting covers only `bubblewrap` from the Nix store, in any version, so an u
 
 Without it, the desktop of a chat with a policy does not start on this machine.
 
-### Desktops
-
-A chat's desktop needs Sway 1.9 or later and WayVNC 0.9 or later on the path of Mycelium Runtime. They do not come with it. Ubuntu 24.04 packages WayVNC 0.7.2, which is too old, so there take both from Nix and restart Mycelium Runtime:
-
-```sh
-nix --extra-experimental-features 'nix-command flakes' profile install nixpkgs#sway nixpkgs#wayvnc
-```
-
 ## Work on it
 
 Install [mise](https://mise.jdx.dev) on Linux, then:

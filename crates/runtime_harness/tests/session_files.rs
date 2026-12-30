@@ -290,6 +290,7 @@ async fn a_name_from_elsewhere_cannot_reach_another_file() {
 const OPENCODE: &str = r#"
 [ "$1" = --version ] && exec cat version
 echo "$* home=$HOME data=$XDG_DATA_HOME" >> asked
+[ -d "$HOME" ] && ls -ld "$HOME" >> homes
 session="$XDG_DATA_HOME/session"
 case "$*" in
     *delete*)
@@ -356,6 +357,9 @@ async fn both_versions_of_opencode_replace_the_session() {
             "{asked}"
         );
         assert!(!asked.contains(&format!("home={} ", home.path().display())));
+        let homes = fs::read_to_string(folder.join("homes")).unwrap();
+        let is_private = |home: &str| home.starts_with("drwx------");
+        assert!(homes.lines().all(is_private), "{homes}");
     }
 }
 

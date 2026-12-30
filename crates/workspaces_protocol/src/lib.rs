@@ -4,6 +4,7 @@
 pub mod artefacts;
 pub mod files;
 pub mod git;
+pub mod keysyms;
 pub mod message;
 pub mod record;
 

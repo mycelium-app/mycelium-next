@@ -19,7 +19,7 @@ use runtime_protocol::{
     id::{ChatId, GroupId, MachineId},
 };
 use ui_appearance::{palette, text};
-use ui_chat::{chats::Action, rows};
+use ui_chat::{chats::Action, menus::with_submenu, rows};
 use workspaces_protocol::message::What;
 
 use crate::{
@@ -37,13 +37,14 @@ use crate::{
 };
 
 /// The page is wide enough for more than the name.
-const FITS_DETAILS: Pixels = px(760.);
+pub const FITS_DETAILS: Pixels = px(760.);
 
 impl WorkspacesWindow {
     pub(crate) fn workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         match &self.main {
             Some(Main::Changes(page)) => return page.clone().into_any_element(),
             Some(Main::Walkthrough(page)) => return page.clone().into_any_element(),
+            Some(Main::Desktop { shown, .. }) => return self.desktop_page(shown, window, cx),
             None => {}
         }
 
@@ -77,7 +78,7 @@ impl WorkspacesWindow {
         let panel = shows_panel.then(|| {
             div()
                 .flex_none()
-                .w(self.side.read(cx).width())
+                .w(self.side.read(cx).width(window, cx))
                 .h_full()
                 .child(self.side.clone())
         });
@@ -101,7 +102,21 @@ impl WorkspacesWindow {
             return bar;
         };
 
-        let colours = *palette(cx);
+        let fits = window.viewport_size().width >= FITS_DETAILS;
+        let menu = self.workspace_menu(&entry, cx);
+        let details = fits.then(|| self.details(&entry, cx));
+        bar.child(title(entry.name, px(16.), cx).flex_shrink_1())
+            .children(details)
+            .child(div().flex_1())
+            .when(can_show_panel, |this| this.child(Self::show_panel(cx)))
+            .child(
+                picture_button("workspace-menu", icons::MORE, "More for this workspace")
+                    .dropdown_menu_with_anchor(Anchor::TopRight, menu),
+            )
+    }
+
+    /// The branch of a workspace, and the machine it is on.
+    pub(crate) fn details(&self, entry: &Entry, cx: &App) -> Div {
         let detail = |id: &'static str, picture: Icon, text_: String| {
             div()
                 .id(id)
@@ -116,31 +131,18 @@ impl WorkspacesWindow {
         };
         let branch = self.branches.read(cx).of(entry.chat).map(str::to_owned);
         let branch = branch.map(|branch| detail("branch", icon(icons::BRANCH), branch));
-        let machine = self.machine(&entry, cx).map(|(picture, name)| {
+        let machine = self.machine(entry, cx).map(|(picture, name)| {
             let picture = icon(picture).text_color(machine_colour(&name));
             detail("machine", picture, name)
         });
-        let fits = window.viewport_size().width >= FITS_DETAILS;
-        let menu = self.workspace_menu(&entry, cx);
-        bar.child(title(entry.name, px(16.), cx).flex_shrink_1())
-            .when(fits, |this| {
-                this.child(
-                    div()
-                        .h_flex()
-                        .min_w_0()
-                        .gap(px(14.))
-                        .text_size(text(px(13.), cx))
-                        .text_color(colours.muted)
-                        .children(branch)
-                        .children(machine),
-                )
-            })
-            .child(div().flex_1())
-            .when(can_show_panel, |this| this.child(Self::show_panel(cx)))
-            .child(
-                picture_button("workspace-menu", icons::MORE, "More for this workspace")
-                    .dropdown_menu_with_anchor(Anchor::TopRight, menu),
-            )
+        div()
+            .h_flex()
+            .min_w_0()
+            .gap(px(14.))
+            .text_size(text(px(13.), cx))
+            .text_color(palette(cx).muted)
+            .children(branch)
+            .children(machine)
     }
 
     pub(crate) fn show_panel(cx: &mut Context<Self>) -> Button {
@@ -173,7 +175,7 @@ impl WorkspacesWindow {
     {
         let (chat, group, archived) = (entry.chat, entry.group, entry.archived);
         let name = entry.name.clone();
-        let folder = self.reach.local_folder(chat, cx);
+        let folder = self.chats.read(cx).local_folder(chat);
         let goal = self.servers.read(cx).records().goal(group, chat).cloned();
         let machines = self.other_machines(entry, cx);
         let servers = self.servers.clone();
@@ -211,9 +213,11 @@ impl WorkspacesWindow {
             } else {
                 let (machines, window_) = (machines.clone(), this.clone());
                 let picture = Some(icon(icons::MOVE));
-                menu.submenu_with_icon(
+                with_submenu(
+                    menu,
                     picture,
                     "Move to another machine",
+                    None,
                     window,
                     cx,
                     move |menu, _, _| {
@@ -352,7 +356,7 @@ fn open_in_editor(
                 .map(|editor| (editor.name, Rc::new(open_in(editor, folder))))
                 .collect();
             let picture = Some(icon(icons::OPEN_IN));
-            menu.submenu_with_icon(picture, NAME, window, cx, move |menu, _, _| {
+            with_submenu(menu, picture, NAME, None, window, cx, move |menu, _, _| {
                 let items = several.iter().map(|(name, open)| {
                     let open = open.clone();
                     PopupMenuItem::new(*name).on_click(move |_, window, cx| open(window, cx))

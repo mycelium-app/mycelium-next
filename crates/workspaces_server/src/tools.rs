@@ -24,7 +24,12 @@ use workspaces_protocol::{
 };
 
 use crate::{
-    assistants::check_name, problem::Problem, server::Server, window::folder_of, workflows::shorten,
+    assistants::check_name,
+    desktop::{self, LONGEST_TEXT, LONGEST_WAIT, MOST_ACTIONS},
+    problem::Problem,
+    server::Server,
+    window::folder_of,
+    workflows::shorten,
 };
 
 const MOST_TODOS: usize = 100;
@@ -255,6 +260,65 @@ fn tools() -> Vec<Tool> {
             ),
         ),
         (
+            "open_on_desktop",
+            "Open a program on the desktop",
+            "Opens a program with windows on this chat's own desktop, which a person can watch \
+             and take over. It starts the desktop if none runs, and answers with a picture of it. \
+             Only programs opened like this show there, and what a program leaves running in the \
+             background ends with it.",
+            Kind::Start,
+            object(
+                json!({
+                    "command": { "type": "array", "minItems": 1, "items": { "type": "string" },
+                        "description": "The program and its arguments, without a shell" },
+                }),
+                &["command"],
+            ),
+        ),
+        (
+            "look_at_desktop",
+            "Look at the desktop",
+            "A picture of this chat's desktop, with its size.",
+            Kind::Read,
+            nothing(),
+        ),
+        (
+            "use_desktop",
+            "Use the desktop",
+            "Uses the mouse and the keyboard of this chat's desktop, one action after the other, \
+             and answers with a picture of what it shows then. Positions are in pixels of the \
+             desktop, from its top left. click takes x, y, and optionally button and times. move \
+             takes x and y. drag takes x, y, to_x and to_y. scroll takes x, y and down. type \
+             takes text, key takes keys, and wait takes seconds.",
+            Kind::Own,
+            object(
+                json!({ "actions": { "type": "array", "minItems": 1, "maxItems": MOST_ACTIONS,
+                    "items": object(
+                        json!({
+                            "do": { "type": "string",
+                                "enum": ["click", "move", "drag", "scroll", "type", "key", "wait"] },
+                            "x": { "type": "integer", "minimum": 0 },
+                            "y": { "type": "integer", "minimum": 0 },
+                            "to_x": { "type": "integer", "minimum": 0 },
+                            "to_y": { "type": "integer", "minimum": 0 },
+                            "button": { "type": "string", "enum": ["left", "middle", "right"] },
+                            "times": { "type": "integer", "minimum": 1, "maximum": 3 },
+                            "down": { "type": "integer", "minimum": -100, "maximum": 100,
+                                "description": "Turns of the wheel. Below 0 scrolls up" },
+                            "text": { "type": "string", "maxLength": LONGEST_TEXT },
+                            "keys": text(
+                                "Such as enter, ctrl+s or ctrl+shift+t. Also escape, tab, space, \
+                                 backspace, delete, insert, home, end, pageup, pagedown, up, \
+                                 down, left, right, menu, plus, f1 to f12, alt and super",
+                            ),
+                            "seconds": { "type": "integer", "minimum": 0, "maximum": LONGEST_WAIT },
+                        }),
+                        &["do"],
+                    ) } }),
+                &["actions"],
+            ),
+        ),
+        (
             "list_schedules",
             "List schedules",
             "The schedules of this assistant.",
@@ -403,6 +467,13 @@ impl AgentTools {
             "read_workspace" => self.read_workspace(caller, read(arguments)?).await,
             "start_workspace" => self.start_workspace(caller, read(arguments)?).await,
             "send_to_workspace" => self.send_to_workspace(caller, read(arguments)?).await,
+            "open_on_desktop" => {
+                desktop::open_program(&self.server, caller.chat, read(arguments)?).await
+            }
+            "look_at_desktop" => desktop::look(&self.server, caller.chat).await,
+            "use_desktop" => {
+                desktop::use_desktop(&self.server, caller.chat, read(arguments)?).await
+            }
             "list_schedules" => self.list_schedules(caller),
             "add_schedule" => self.add_schedule(caller, read(arguments)?).await,
             "remove_own_schedule" => self.remove_schedule(caller, read(arguments)?).await,
@@ -838,6 +909,7 @@ fn read<T: DeserializeOwned>(arguments: &RawJson) -> Result<T, Problem> {
 fn say(text: impl Into<String>) -> Result<ToolOutput, Problem> {
     Ok(ToolOutput {
         text: text.into(),
+        image: None,
         note: None,
     })
 }

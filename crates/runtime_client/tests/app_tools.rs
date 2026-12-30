@@ -16,6 +16,8 @@ use runtime_protocol::{
 use serde_json::json;
 use tokio::sync::mpsc::UnboundedReceiver;
 
+const PICTURE: &[u8] = b"a picture";
+
 /// Offers one tool that does what its argument `do` says.
 struct Example;
 
@@ -43,10 +45,12 @@ impl Tools for Example {
                 Some("ask") if !caller.approved => Err(ToolError::AskFirst),
                 Some("say too much") => Ok(ToolOutput {
                     text: "m".repeat(1 << 20),
+                    image: None,
                     note: None,
                 }),
                 _ => Ok(ToolOutput {
                     text: format!("{tool} for {} in {:?}", caller.chat, caller.group),
+                    image: Some(PICTURE.to_vec()),
                     note: Some("Started Release captain".to_owned()),
                 }),
             }
@@ -99,6 +103,7 @@ async fn a_tool_learns_which_chat_and_group_called_it() {
             .unwrap();
 
         assert_eq!(output.text, expected);
+        assert_eq!(output.image.as_deref(), Some(PICTURE));
         assert_eq!(output.note.as_deref(), Some("Started Release captain"));
     }
 }

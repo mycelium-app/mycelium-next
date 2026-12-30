@@ -718,7 +718,13 @@ fn a_removed_login_leaves_the_sessions() {
     let path = folders.hidden.join("opencode/opencode.db");
     let database = rusqlite::Connection::open(&path).unwrap();
     database
-        .execute_batch("CREATE TABLE session (id text)")
+        .execute_batch(
+            "CREATE TABLE session (id text);
+             CREATE TABLE account (id text PRIMARY KEY, access_token text);
+             CREATE TABLE account_state (account text REFERENCES account (id));
+             INSERT INTO account VALUES ('sam', 'made-up-secret');
+             INSERT INTO account_state VALUES ('sam');",
+        )
         .unwrap();
     drop(database);
 
@@ -732,6 +738,9 @@ fn a_removed_login_leaves_the_sessions() {
     }
 
     assert!(folders.hidden.join("session").exists());
+    let content = fs::read(&path).unwrap();
+    let mut parts = content.windows(SECRET.len());
+    assert!(!parts.any(|part| part == SECRET.as_bytes()));
     let database = rusqlite::Connection::open(path).unwrap();
     assert!(database.table_exists(None, "session").unwrap());
 }

@@ -29,6 +29,7 @@ use runtime_protocol::{
     },
     harness::HarnessSettingList,
     id::{AccountId, HarnessId, MachineId, ModelId, Timestamp},
+    import,
     mcp::{self, CallFilter, GroupFilter, RecordedCall, Secret, ServerStatus},
     raw::RawJson,
     settings::{
@@ -59,6 +60,7 @@ pub struct Runtime {
     pub mcp_servers: Vec<ServerStatus>,
     pub calls: Vec<RecordedCall>,
     pub backup: backup::Status,
+    pub import: import::Status,
 }
 
 impl Runtime {
@@ -109,6 +111,7 @@ impl Runtime {
                 Reply::Mcp(mcp::Reply::Calls(self.calls_that_match(filter)))
             }
             Command::Backup(backup::Request::Read) => Reply::Backup(self.backup.clone()),
+            Command::ImportChats(import::Request::Read) => Reply::ChatImport(self.import.clone()),
             _ => return None,
         })
     }
@@ -173,6 +176,7 @@ impl Screen {
                 mcp_servers: Vec::new(),
                 calls: Vec::new(),
                 backup: backup::Status::default(),
+                import: import::Status::default(),
             },
             window: window.into(),
             folder,
@@ -219,7 +223,9 @@ impl Screen {
                     self.browser = Some(answer);
                     continue;
                 }
-                Request::StartRuntime | Request::RestartRuntime => panic!("not a command"),
+                Request::StartRuntime | Request::RestartRuntime | Request::Desktop(_) => {
+                    panic!("not a command")
+                }
             };
             match self.runtime.answer(&command) {
                 Some(reply) => drop(answer.send(Ok(reply))),

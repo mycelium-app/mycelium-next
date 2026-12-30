@@ -16,11 +16,11 @@ use runtime_protocol::{
     },
     id::{AppId, ChatId, GroupId, MachineId, Mark, Position, PromptId, Tag, Term, Timestamp},
     log::{
-        AcpMessage, AcpSide, ChatFolder, Entry, Event, PromptAccepted, Status, TurnEnded,
-        TurnOutcome,
+        AcpMessage, AcpSide, ChatFolder, Entry, Event, LimitsChanged, PromptAccepted, Status,
+        TurnEnded, TurnOutcome,
     },
     raw::RawJson,
-    settings::{PlaceChoice, Role},
+    settings::{LimitChoices, PlaceChoice, Role},
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -43,6 +43,7 @@ struct Chats {
     logs: BTreeMap<ChatId, Vec<Entry>>,
     started: Vec<Command>,
     prompts: Vec<(ChatId, PromptId, String)>,
+    deleted: BTreeSet<ChatId>,
 }
 
 /// A network with one group, the server on `atlas`, and a window there.
@@ -55,6 +56,11 @@ pub struct World {
 }
 
 impl Chats {
+    fn delete(&mut self, chat: ChatId) {
+        self.summaries.remove(&chat);
+        self.deleted.insert(chat);
+    }
+
     fn log(&mut self, chat: ChatId, event: Event, at: Timestamp) -> Entry {
         let log = self.logs.entry(chat).or_default();
         let entry = Entry {
@@ -101,28 +107,34 @@ impl World {
 
     /// A chat of the group, in a folder of `atlas`.
     pub fn add_chat(&self, folder: &Path) -> ChatId {
+        let summary = self.unheard_chat(folder);
+        let chat = summary.chat;
+        self.add(summary);
+        chat
+    }
+
+    /// As `add_chat`, before the server hears of the chat through `add`.
+    pub fn unheard_chat(&self, folder: &Path) -> ChatSummary {
         let chat = ChatId::generate();
+        self.runtime.set_folder(chat, &self.atlas, folder);
         let folder = folder.to_string_lossy().into_owned();
-        self.add(ChatSummary {
+        ChatSummary {
             chat,
             title: Some("Retry failed webhooks".to_owned()),
             group: self.group,
             machine: Some(self.atlas.clone()),
             place: PlaceChoice::default(),
             folder: ChatFolder::Chosen(folder.clone()),
-            path: Some(folder.clone()),
+            path: Some(folder),
             agent: None,
             tags: BTreeSet::from([Tag::new(TAG)]),
             status: Status::Idle,
             last_active: Timestamp(START),
             archived: false,
-        });
-        self.runtime
-            .set_folder(chat, &self.atlas, Path::new(&folder));
-        chat
+        }
     }
 
-    fn add(&self, chat: ChatSummary) {
+    pub fn add(&self, chat: ChatSummary) {
         let mut chats = self.chats.lock().unwrap();
         chats.summaries.insert(chat.chat, chat.clone());
         drop(chats);
@@ -131,6 +143,17 @@ impl World {
 
     fn tell(&self, message: FromServer) {
         self.runtime.send(&AppId::new(APP), &self.atlas, message);
+    }
+
+    /// A person deletes the chat, and the server has not heard of it yet.
+    pub fn delete_chat_unheard(&self, chat: ChatId) {
+        self.chats.lock().unwrap().delete(chat);
+    }
+
+    /// A person deletes the chat in a window.
+    pub fn delete_chat(&self, chat: ChatId) {
+        self.delete_chat_unheard(chat);
+        self.tell(FromServer::ChatGone { chat });
     }
 
     pub fn set_status(&self, chat: ChatId, status: Status) {
@@ -163,6 +186,12 @@ impl World {
         self.set_status(chat, Status::Idle);
     }
 
+    /// A person changes what the chat may do.
+    pub fn change_limits(&self, chat: ChatId) {
+        let limits = LimitChoices::default();
+        self.log(chat, LimitsChanged { limits });
+    }
+
     fn log(&self, chat: ChatId, event: impl Into<Event>) {
         let at = now_since(self.begun);
         let entry = self.chats.lock().unwrap().log(chat, event.into(), at);
@@ -190,6 +219,10 @@ impl World {
         };
         timeout(LONG, waiting).await.expect("another message");
         self.prompts()
+    }
+
+    pub fn has_chat(&self, chat: ChatId) -> bool {
+        self.chats.lock().unwrap().summaries.contains_key(&chat)
     }
 
     pub fn started(&self) -> Vec<StartChat> {
@@ -227,6 +260,16 @@ impl World {
     }
 
     pub async fn call(&self, chat: ChatId, tool: &str, arguments: Value) -> Result<String, String> {
+        let output = self.output(chat, tool, arguments).await?;
+        Ok(output.text)
+    }
+
+    pub async fn output(
+        &self,
+        chat: ChatId,
+        tool: &str,
+        arguments: Value,
+    ) -> Result<ToolOutput, String> {
         let caller = Caller {
             chat,
             group: self.group,
@@ -238,7 +281,7 @@ impl World {
             .runtime
             .call_tool(&app, &self.atlas, caller, tool, arguments);
         match output.await {
-            Ok(ToolOutput { text, .. }) => Ok(text),
+            Ok(output) => Ok(output),
             Err(ToolError::Failed(text)) => Err(text),
             Err(ToolError::AskFirst) => Err("ask first".to_owned()),
         }
@@ -263,8 +306,22 @@ fn answer(
             Ok(Answer::Chats(chats.summaries.values().cloned().collect()))
         }
         Command::StartChat(start) => {
-            if chats.summaries.contains_key(&start.chat) {
-                return Ok(Answer::Done);
+            if chats.deleted.contains(&start.chat) {
+                return Err(CommandError {
+                    reason: ErrorReason::ChatDeleted,
+                    message: "A deleted chat had this ID".to_owned(),
+                });
+            }
+
+            if let Some(known) = chats.summaries.get(&start.chat) {
+                if known.machine.as_ref() == Some(machine) {
+                    return Ok(Answer::Done);
+                }
+
+                return Err(CommandError {
+                    reason: ErrorReason::Conflict,
+                    message: "Another machine has a chat with this ID".to_owned(),
+                });
             }
 
             chats.started.push(command.clone());
@@ -300,6 +357,13 @@ fn answer(
                 return Ok(Answer::Done);
             }
 
+            if !chats.summaries.contains_key(chat) {
+                return Err(CommandError {
+                    reason: ErrorReason::ChatNotFound,
+                    message: "This chat does not exist, or was deleted".to_owned(),
+                });
+            }
+
             let content: Value = content.read().unwrap();
             let text = content[0]["text"].as_str().unwrap().to_owned();
             chats.prompts.push((*chat, *prompt, text));
@@ -333,7 +397,7 @@ fn answer(
             Ok(Answer::Following { newest, status })
         }
         Command::DeleteChat { chat } => {
-            chats.summaries.remove(chat);
+            chats.delete(*chat);
             drop(chats);
             let gone = FromServer::ChatGone { chat: *chat };
             runtime.send(&AppId::new(APP), machine, gone);
@@ -358,16 +422,31 @@ pub struct Window {
 
 impl Window {
     pub async fn ask(&mut self, request: Request) -> Result<Reply, String> {
+        let id = self.send(request).await;
+        self.answer_to(id).await
+    }
+
+    /// Returns what `answer_to` needs.
+    pub async fn send(&mut self, request: Request) -> u64 {
         self.last += 1;
         let id = self.last;
         let message = RawJson::of(&FromWindow { id, request }).unwrap();
         let channel = self.channel;
         let send = Command::App(app::Command::Send { channel, message });
         self.runtime.request(send).await.unwrap();
+        id
+    }
+
+    pub async fn answer_to(&mut self, id: u64) -> Result<Reply, String> {
+        let mut looked_at = Vec::new();
         loop {
-            match self.receive().await {
-                ToWindow::Answer { id: of, result } if of == id => return result,
-                other => self.seen.push(other),
+            match self.next().await {
+                ToWindow::Answer { id: of, result } if of == id => {
+                    looked_at.append(&mut self.seen);
+                    self.seen = looked_at;
+                    return result;
+                }
+                other => looked_at.push(other),
             }
         }
     }

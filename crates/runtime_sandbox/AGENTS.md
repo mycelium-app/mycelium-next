@@ -203,6 +203,9 @@ It needs Sway 1.9 and WayVNC 0.9 or later, and the error says why a desktop did 
   ended shows as exit code 128 and the signal's number.
 - Without `bubblewrap`, an agent sees which other programs run, and can change the
   times and permissions of the person's files that it only reads.
+- A command with a rule always sees which other programs run, with their arguments and
+  the numbers of their open files. What those files are, and the files themselves, stay
+  closed to it.
 - An agent cannot use WebSockets at the site of an account in `harness.logins`: `nono`
   refuses them there.
 - Linux only. A Mac refuses to start with a policy.

@@ -4,14 +4,16 @@ mod support;
 
 use gpui_kit::{Pixels, TestAppContext, px};
 use runtime_protocol::{
+    app::ChannelId,
     command::{ChatSummary, Command, FromServer},
     id::{ChatId, Tag, Timestamp},
     log::{ChatFolder, Status},
 };
 use support::{NOW, World, workspace};
+use ui_appearance::TextSize;
 use workspaces_protocol::{
     ASSISTANT_TAG,
-    message::{SecretValue, What},
+    message::{SecretValue, ToWindow, What},
     record::{
         Assistant, AssistantId, Item, Key, Repeats, Schedule, ScheduleId, Secret, Step, StepState,
         Work, Workflow, WorkflowId, WorkflowState, Workspace,
@@ -29,13 +31,14 @@ fn assistant(name: &str) -> Assistant {
         route: None,
         machine: None,
         created_at: Timestamp(NOW - 2 * HOUR),
+        new_chat: None,
     }
 }
 
 /// The chat of the assistant, once it has started.
 fn chat_of(id: AssistantId, status: Status) -> ChatSummary {
     let mut chat = workspace("Release captain", "/", status, 5);
-    chat.chat = id.chat();
+    chat.chat = id.first_chat();
     chat.folder = ChatFolder::Throwaway;
     chat.tags.insert(Tag::new(ASSISTANT_TAG));
     chat
@@ -107,7 +110,7 @@ fn a_new_assistant_is_saved_and_opened_with_its_instructions(cx: &mut TestAppCon
     assert_eq!(look.name, "Librarian");
     assert_eq!(text, "Keep the documentation up to date.");
     assert!(world.sees("More for Librarian", cx));
-    assert_eq!(world.starts, [assistant.chat()]);
+    assert_eq!(world.starts, [assistant.first_chat()]);
 
     world.click("Show all assistants", cx);
     world.click("New assistant", cx);
@@ -122,7 +125,7 @@ fn a_message_to_an_assistant_that_was_never_used_is_sent_once_its_chat_starts(
     world.list.clear();
     world.open(WIDE, cx);
     world.click("Release captain, 2h", cx);
-    assert_eq!(world.starts, [id.chat()]);
+    assert_eq!(world.starts, [id.first_chat()]);
     world.type_text("Get harbour ready", cx);
     world.press("enter", cx);
     let is_sent = |command: &Command| matches!(command, Command::SendPrompt { .. });
@@ -132,6 +135,94 @@ fn a_message_to_an_assistant_that_was_never_used_is_sent_once_its_chat_starts(
     world.settle(cx);
     assert!(world.commands.iter().any(is_sent));
     assert_eq!(world.starts.len(), 1);
+}
+
+#[gpui_kit::test]
+fn what_is_written_to_an_assistant_goes_along_to_its_new_chat(cx: &mut TestAppContext) {
+    let (mut world, id) = world(Vec::new());
+    world.list.clear();
+    world.open(WIDE, cx);
+    world.click("Release captain, 2h", cx);
+    world.type_text("Get harbour ready", cx);
+    world.press("enter", cx);
+    world.type_text("And tell Alex", cx);
+
+    let new_chat = ChatId::generate();
+    let known = Assistant {
+        new_chat: Some(new_chat),
+        ..assistant("Release captain")
+    };
+    let item = ToWindow::Item {
+        group: None,
+        key: Key::Assistant(id),
+        item: Item::Assistant(known),
+    };
+    world.say(ChannelId(1), &item);
+    world.settle(cx);
+    let mut started = chat_of(id, Status::Idle);
+    started.chat = new_chat;
+    world.receive(FromServer::ChatChanged(started));
+    world.settle(cx);
+
+    let sent = world.commands.iter().filter_map(|command| match command {
+        Command::SendPrompt { chat, .. } => Some(*chat),
+        _ => None,
+    });
+    assert_eq!(sent.collect::<Vec<_>>(), [new_chat]);
+    assert!(world.sees("More for Release captain", cx));
+
+    world.press("enter", cx);
+    let last = world
+        .commands
+        .iter()
+        .rev()
+        .find_map(|command| match command {
+            Command::SendPrompt { chat, content, .. } => Some((*chat, content.as_str())),
+            _ => None,
+        });
+    let (chat, content) = last.unwrap();
+    assert_eq!(chat, new_chat);
+    assert!(content.contains("And tell Alex"));
+}
+
+#[gpui_kit::test]
+fn what_is_not_sent_yet_stays_when_the_open_chat_of_an_assistant_is_replaced(
+    cx: &mut TestAppContext,
+) {
+    let (mut world, id) = world(Vec::new());
+    open(&mut world, cx);
+    world.type_text("And tell Alex", cx);
+    let gone = FromServer::ChatGone {
+        chat: id.first_chat(),
+    };
+    world.receive(gone);
+    world.settle(cx);
+
+    let new_chat = ChatId::generate();
+    let known = Assistant {
+        new_chat: Some(new_chat),
+        ..assistant("Release captain")
+    };
+    let item = ToWindow::Item {
+        group: None,
+        key: Key::Assistant(id),
+        item: Item::Assistant(known),
+    };
+    world.say(ChannelId(1), &item);
+    let mut started = chat_of(id, Status::Idle);
+    started.chat = new_chat;
+    world.receive(FromServer::ChatChanged(started));
+    world.settle(cx);
+    world.click("Release captain, 5m", cx);
+    world.press("enter", cx);
+
+    let sent = world.commands.iter().find_map(|command| match command {
+        Command::SendPrompt { chat, content, .. } => Some((*chat, content.as_str())),
+        _ => None,
+    });
+    let (chat, content) = sent.unwrap();
+    assert_eq!(chat, new_chat);
+    assert!(content.contains("And tell Alex"));
 }
 
 #[gpui_kit::test]
@@ -207,7 +298,7 @@ fn a_secret_that_an_assistant_asked_for_is_typed_in_its_chat(cx: &mut TestAppCon
 fn a_proposed_workflow_is_started_from_the_chat(cx: &mut TestAppContext) {
     let (mut world, id) = world(Vec::new());
     let steps = vec![step("notes", "Approve", Work::Approval, StepState::Waiting)];
-    let (workflow, item) = workflow(id.chat(), WorkflowState::Proposed, steps);
+    let (workflow, item) = workflow(id.first_chat(), WorkflowState::Proposed, steps);
     world.records.push((None, Key::Workflow(workflow), item));
     world.open(WIDE, cx);
     world.click("Release captain, Needs input", cx);
@@ -226,7 +317,7 @@ fn a_step_that_waits_for_the_person_is_approved_beside_the_chat(cx: &mut TestApp
         since: Timestamp(NOW),
     };
     let steps = vec![step("approve", "Approve the notes", Work::Approval, asking)];
-    let (workflow, item) = workflow(id.chat(), WorkflowState::Running, steps);
+    let (workflow, item) = workflow(id.first_chat(), WorkflowState::Running, steps);
     world.records.push((None, Key::Workflow(workflow), item));
     world.open(WIDE, cx);
     world.click("Release captain, Needs input", cx);
@@ -246,7 +337,7 @@ fn a_workspace_that_the_assistant_started_opens_from_its_work(cx: &mut TestAppCo
     let chat = started.chat;
     world.list.push(started);
     let kept = Workspace {
-        started_by: Some(id.chat()),
+        started_by: Some(id.first_chat()),
         ..Workspace::default()
     };
     let kept = (None, Key::Workspace(chat), Item::Workspace(kept));
@@ -289,6 +380,24 @@ fn a_deleted_assistant_leaves_the_window(cx: &mut TestAppContext) {
     assert_eq!(whats(&world), [What::DeleteAssistant { assistant: id }]);
     assert!(world.sees("New assistant", cx));
     assert!(!world.sees("More for Release captain", cx));
+}
+
+#[gpui_kit::test]
+fn every_part_of_an_assistant_fits_beside_the_buttons_of_the_window(cx: &mut TestAppContext) {
+    let (mut world, _) = world(Vec::new());
+    open(&mut world, cx);
+    let larger = TextSize::ExtraLarge;
+    cx.update(|cx| ui_appearance::change(cx, |chosen| chosen.text_size = larger));
+    let end = world.draw_window_buttons(cx);
+    let parts = [
+        "Work",
+        "Schedules",
+        "Files",
+        "Secrets",
+        "Instructions",
+        "Close side panel",
+    ];
+    assert_eq!(world.cut_off(&parts, end, cx), [""; 0]);
 }
 
 #[gpui_kit::test]

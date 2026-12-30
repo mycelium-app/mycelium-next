@@ -3,7 +3,7 @@
 //! Every enum here is externally tagged, because the messages carry
 //! [`RawJson`].
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
@@ -15,9 +15,11 @@ use crate::{
         AccountId, ChatId, GroupId, HarnessId, MachineId, Mark, McpServerId, ModelId, Position,
         PromptId, RouteId, Tag, Timestamp,
     },
+    import,
     log::{AgentChoice, ChatFolder, Entry, Status},
     mcp::{self, McpSecrets, Secret, ServerStatus},
     raw::RawJson,
+    search::Found,
     settings::{self, AccountKind, LimitChoices, PlaceChoice, Role, SettingId},
 };
 
@@ -87,14 +89,15 @@ pub enum FromServer {
 )]
 pub enum Command {
     StartChat(StartChat),
-    Import {
-        conversation: RawJson,
-        events: Vec<RawJson>,
-        images: BTreeMap<String, String>,
-    },
     /// Chats that have all of `tags`, most recently active first.
     ListChats {
         tags: BTreeSet<Tag>,
+    },
+    /// Chats with a title or message that has every word of `text`, or a word that begins
+    /// with it. Newest first, at most `limit` finds.
+    SearchChats {
+        text: String,
+        limit: u32,
     },
     /// Answers as `list_chats` does, and then reports each change to a chat
     /// that has all of `tags`. It replaces the list followed before.
@@ -198,6 +201,8 @@ pub enum Command {
     Mcp(mcp::Request),
     /// Sets up backup, or restores from one.
     Backup(backup::Request),
+    /// Imports chats from Mycelium, or from the agents on this machine.
+    ImportChats(import::Request),
     /// The store of an app, and the channels between its windows and servers.
     App(app::Command),
     /// Changes one of the options in [`SessionReady::setup`], to a value in the
@@ -351,10 +356,8 @@ pub enum FollowFrom {
 pub enum Reply {
     Done,
     Chats(Vec<ChatSummary>),
-    Imported {
-        chat: ChatId,
-        left_out: BTreeMap<String, usize>,
-    },
+    /// Answers `search_chats`.
+    Found(Vec<Found>),
     /// Answers `follow`. History ends at `newest`.
     Following {
         newest: Option<Mark>,
@@ -384,6 +387,8 @@ pub enum Reply {
     Mcp(mcp::Reply),
     Backup(backup::Status),
     Snapshots(Vec<backup::Snapshot>),
+    ChatImport(import::Status),
+    ChatsToImport(Vec<import::Collection>),
     /// Answers `app`.
     App(app::Reply),
 }
@@ -521,6 +526,8 @@ pub struct CommandError {
 #[serde(rename_all = "snake_case")]
 pub enum ErrorReason {
     ChatNotFound,
+    /// The chat with this ID was deleted, and not every machine has removed it yet.
+    ChatDeleted,
     /// The ID is already used for something else.
     Conflict,
     NotAllowed,

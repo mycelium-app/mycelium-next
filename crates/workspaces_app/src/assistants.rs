@@ -44,7 +44,7 @@ struct Row {
 
 impl Row {
     fn chat(&self) -> ChatId {
-        self.assistant.chat()
+        self.known.chat(self.assistant)
     }
 
     fn label(&self, group: Option<&str>, age: &str) -> String {
@@ -63,7 +63,7 @@ impl WorkspacesWindow {
         let mut rows: Vec<Row> = assistants
             .filter(|(group, ..)| self.is_listed(*group))
             .map(|(group, id, known)| {
-                let chat = id.chat();
+                let chat = known.chat(id);
                 let summary = chats.summary(chat);
                 let entry = summary.map(|summary| listing::entry(summary, chats, records));
                 let stage = match &entry {
@@ -282,7 +282,10 @@ impl WorkspacesWindow {
         cx.subscribe_in(&form, window, |this, _, Left(made): &Left, window, cx| {
             this.new_assistant = None;
             match made {
-                Some(assistant) => this.open(assistant.chat(), window, cx),
+                Some(assistant) => {
+                    let chat = this.servers.read(cx).records().chat_of(*assistant);
+                    this.open(chat, window, cx);
+                }
                 None => this.show_page(Page::Assistants, cx),
             }
         })
@@ -351,7 +354,7 @@ impl WorkspacesWindow {
         cx: &mut Context<Self>,
     ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static + use<>
     {
-        let chat = id.chat();
+        let chat = known.chat(id);
         let has_started = self.chats.read(cx).summary(chat).is_some();
         let goal = self.servers.read(cx).records().goal(group, chat).cloned();
         let (chats, servers) = (self.chats.clone(), self.servers.clone());

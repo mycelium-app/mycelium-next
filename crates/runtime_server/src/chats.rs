@@ -6,7 +6,6 @@ use std::{
     time::Duration,
 };
 
-use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::future::join_all;
 use runtime_access::ChatPolicy;
 use runtime_harness::{
@@ -14,7 +13,8 @@ use runtime_harness::{
     inspect::inspect,
     spec::{Spec, Start},
 };
-use runtime_import::{Conversation, ImportedChat};
+use runtime_import::ImportedChat;
+use runtime_index::Among;
 use runtime_log::{Batch, ChatState, Held, HeldSession, Log, Run};
 use runtime_protocol::{
     account::Login,
@@ -26,7 +26,6 @@ use runtime_protocol::{
     harness::{HarnessSettings, MainSettings},
     id::{AccountId, AppId, ChatId, GroupId, HarnessId, MachineId, Position, Tag, Term},
     log::{ChatCreated, ChatFolder, Entry, Event, InputsGiven, PlaceChanged},
-    raw::RawJson,
     settings::{self, PlaceChoice},
 };
 use runtime_proxy::messages::Provider;
@@ -47,6 +46,7 @@ use crate::{
     desktop::{Tickets, Viewer},
     folders::make_private,
     follow::Following,
+    import::Imports,
     list::{FollowingList, list},
     logins::{HeldLogin, IfNotMoved, LoginUse, PreparedLogin, place_login, turn},
     moves::{Fetch, LOOK_FOR_STRANDED_CHATS_EVERY, path_text},
@@ -56,6 +56,7 @@ use crate::{
     providers::Served,
     refusal::{refusal, refused},
     rights::Right,
+    search::Search,
     setup::Setup,
     spending::UsedKeys,
 };
@@ -66,6 +67,7 @@ const DESKTOPS_PER_MACHINE: usize = 16;
 const INSPECT_EVERY: Duration = Duration::from_secs(10 * 60);
 const LOOK_AT_KEYS_EVERY: Duration = Duration::from_secs(5);
 
+type Answer<T> = Result<T, CommandError>;
 type CopyLock = Arc<tokio::sync::Mutex<()>>;
 
 /// Every chat on this machine. Each has one task, which alone changes it.
@@ -77,6 +79,7 @@ struct Shared {
     setup: Arc<Setup>,
     network: Network,
     changes: Changes,
+    search: Search,
     tickets: Tickets,
     desktops_elsewhere: Mutex<HashMap<MachineId, Arc<Semaphore>>>,
     tasks: Mutex<HashMap<ChatId, mpsc::Sender<Request>>>,
@@ -85,6 +88,7 @@ struct Shared {
     inspecting: tokio::sync::Mutex<()>,
     served: Served,
     backups: Backups,
+    imports: Imports,
     used_keys: UsedKeys,
 }
 
@@ -126,11 +130,17 @@ impl Chats {
             runtime_log::Result::Ok((log, unfinished))
         })
         .await?;
+        let data_folder = setup.data_folder.clone();
+        let imports = blocking(move || Imports::open(&data_folder)).await;
+        let (log, changes) = (Arc::new(log), Changes::new());
+        let index = setup.index_file();
+        let search = Search::begin(index, log.clone(), network.clone(), &changes).await;
         let chats = Self(Arc::new(Shared {
-            log: Arc::new(log),
+            log,
             setup: Arc::new(setup),
             network,
-            changes: Changes::new(),
+            changes,
+            search,
             tickets: Tickets::default(),
             desktops_elsewhere: Mutex::default(),
             tasks: Mutex::default(),
@@ -138,6 +148,7 @@ impl Chats {
             inspecting: tokio::sync::Mutex::default(),
             served: Served::default(),
             backups: Backups::default(),
+            imports,
             used_keys: UsedKeys::default(),
         }));
         let out_of_reach = unfinished.iter().filter(|(_, has_agent)| *has_agent);
@@ -189,8 +200,16 @@ impl Chats {
         &self.0.backups
     }
 
+    pub(crate) fn imports(&self) -> &Imports {
+        &self.0.imports
+    }
+
     pub fn changes(&self) -> &Changes {
         &self.0.changes
+    }
+
+    pub fn search(&self) -> &Search {
+        &self.0.search
     }
 
     pub fn used_keys(&self) -> &UsedKeys {
@@ -558,7 +577,9 @@ impl Chats {
             ChatFolder::Throwaway => ChatFolder::Throwaway,
         };
         if !is_known {
-            self.record_new(start.chat, start.group, &folder, start.place.clone())
+            let what_to_do = ". Start the chat with a new one";
+            let place = start.place.clone();
+            self.record_new(start.chat, start.group, &folder, place, what_to_do)
                 .await?;
         }
 
@@ -591,47 +612,43 @@ impl Chats {
         Ok(Reply::Done)
     }
 
-    /// Saves a chat of Mycelium under the ID and in the group it had there.
-    pub async fn import(
-        &self,
-        conversation: RawJson,
-        events: Vec<RawJson>,
-        images: BTreeMap<String, String>,
-    ) -> Result<Reply, CommandError> {
-        let read = blocking(move || read_import(&conversation, &events, images));
-        let ImportedChat {
-            chat,
-            group,
-            entries,
-            left_out,
-        } = read.await?;
-        let lock = self.copy_lock(chat, CopyOf::Log);
-        let _growing = lock.lock().await;
-        let _gaining = self.network().gain_chat().await;
-        self.network().may_host_here(group)?;
+    /// Whether a chat that is here already begins with these entries. `None` if it is not
+    /// here.
+    pub(crate) async fn has_same(&self, chat: ChatId, entries: &[Entry]) -> Answer<Option<bool>> {
         let log = self.log();
         let existing = blocking(move || match log.state(chat) {
             Err(runtime_log::Error::ChatNotFound(_)) => Ok(None),
             Err(error) => Err(error),
             Ok(_) => read_entries(&log, chat, FollowFrom::Start).map(Some),
         });
-        if let Some(existing) = existing.await.map_err(refused)? {
-            return if existing.starts_with(&entries) {
-                Ok(Reply::Imported { chat, left_out })
-            } else {
-                Err(refusal(
-                    ErrorReason::Conflict,
-                    "This chat is here already, and is not the same as the one to import. Nothing was changed",
-                ))
-            };
+        let existing = existing.await.map_err(refused)?;
+        Ok(existing.map(|existing| existing.starts_with(entries)))
+    }
+
+    /// Saves a chat from elsewhere under its ID and in its group. Returns whether it is
+    /// here now: another chat with this ID stays as it is.
+    pub(crate) async fn save_imported(&self, imported: ImportedChat) -> Answer<bool> {
+        let ImportedChat {
+            chat,
+            group,
+            entries,
+            ..
+        } = imported;
+        let lock = self.copy_lock(chat, CopyOf::Log);
+        let _growing = lock.lock().await;
+        let _gaining = self.network().gain_chat().await;
+        if let Some(is_same) = self.has_same(chat, &entries).await? {
+            return Ok(is_same);
         }
 
+        self.network().may_host_here(group)?;
+        self.search().forget(chat).await;
         let first = entries.first().map(Entry::read);
         let folder = match first {
             Some(Ok(Some(Event::ChatCreated(created)))) => created.folder,
             _ => ChatFolder::Throwaway,
         };
-        self.record_new(chat, group, &folder, PlaceChoice::default())
+        self.record_new(chat, group, &folder, PlaceChoice::default(), "")
             .await?;
         let run = Run {
             term: Term::FIRST,
@@ -647,7 +664,7 @@ impl Chats {
         saved.await.map_err(refused)?;
         self.0.changes.publish(chat);
         self.task(chat);
-        Ok(Reply::Imported { chat, left_out })
+        Ok(true)
     }
 
     /// Has the control plane name this machine as the owner of a chat that its log does
@@ -658,6 +675,7 @@ impl Chats {
         group: Option<GroupId>,
         folder: &ChatFolder,
         place: PlaceChoice,
+        what_to_do: &str,
     ) -> Result<(), CommandError> {
         let network = self.network();
         if network.machine().is_none() {
@@ -667,8 +685,8 @@ impl Chats {
         let change = ChatChange::create(group, folder, place);
         if network.change_chat(chat, change).await? == ChatChanged::IsDeleted {
             return Err(refusal(
-                ErrorReason::Conflict,
-                "A deleted chat had this ID. Start the chat with a new one",
+                ErrorReason::ChatDeleted,
+                format!("A deleted chat had this ID{what_to_do}"),
             ));
         }
 
@@ -678,7 +696,7 @@ impl Chats {
             } => Ok(()),
             _ => Err(refusal(
                 ErrorReason::Conflict,
-                "Another machine has a chat with this ID. Start the chat with a new one",
+                format!("Another machine has a chat with this ID{what_to_do}"),
             )),
         }
     }
@@ -727,6 +745,17 @@ impl Chats {
         let (log, network) = (self.0.log.clone(), self.network());
         let chats = list(log, network, tags).await.map_err(refused)?;
         Ok(Reply::Chats(chats))
+    }
+
+    /// Looks only at the chats that a person may open on this machine.
+    pub async fn search_here(&self, text: String, limit: u32) -> Result<Reply, CommandError> {
+        let network = self.network().clone();
+        let groups = network.groups_open_here();
+        let among = groups.map_or(Among::EveryGroup, Among::Groups);
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        let is_open = move |chat, group| network.may_open_here(chat, group).is_ok();
+        let found = self.search().find(text, among, limit, is_open).await?;
+        Ok(Reply::Found(found.into_iter().map(|it| it.found).collect()))
     }
 
     /// In a network the control plane decides, for the person at this machine. The chat's
@@ -1081,32 +1110,6 @@ impl Chats {
     fn lock(&self) -> MutexGuard<'_, HashMap<ChatId, mpsc::Sender<Request>>> {
         self.0.tasks.lock().unwrap_or_else(PoisonError::into_inner)
     }
-}
-
-fn read_import(
-    conversation: &RawJson,
-    events: &[RawJson],
-    images: BTreeMap<String, String>,
-) -> Result<ImportedChat, CommandError> {
-    let invalid = |problem: String| {
-        let detail = format!("This chat cannot be imported: {problem}");
-        refusal(ErrorReason::InvalidRequest, detail)
-    };
-    let conversation: Conversation = conversation
-        .read()
-        .map_err(|error| invalid(error.to_string()))?;
-    let events: Vec<runtime_import::Event> = events
-        .iter()
-        .map(RawJson::read)
-        .collect::<Result<_, _>>()
-        .map_err(|error| invalid(error.to_string()))?;
-    let images: BTreeMap<String, Vec<u8>> = images
-        .into_iter()
-        .map(|(digest, image)| Ok((digest, STANDARD.decode(image)?)))
-        .collect::<Result<_, base64::DecodeError>>()
-        .map_err(|error| invalid(format!("an image is not base64: {error}")))?;
-    let read = runtime_import::read(&conversation, &events, &images, BTreeSet::new());
-    read.map_err(|error| invalid(error.to_string()))
 }
 
 /// Brings the chats into the network once this machine is in one, and deletes

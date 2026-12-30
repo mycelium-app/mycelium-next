@@ -24,6 +24,9 @@ use tokio::{
 
 use runtime_protocol::desktop::{Command, Frame, Input, State};
 
+/// Folders to find `sway` and `wayvnc` in before those of `PATH`, which agents get too.
+const DESKTOP_PATH: &str = "MYCELIUM_RUNTIME_DESKTOP_PATH";
+
 #[derive(Debug)]
 pub struct Programs {
     pub sway: PathBuf,
@@ -32,8 +35,9 @@ pub struct Programs {
 
 impl Programs {
     pub fn discover() -> Result<Self, Vec<String>> {
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        let directories = std::env::split_paths(&path).collect::<Vec<_>>();
+        let paths = [DESKTOP_PATH, "PATH"].map(|name| std::env::var_os(name).unwrap_or_default());
+        let directories = paths.iter().flat_map(std::env::split_paths);
+        let directories = directories.collect::<Vec<_>>();
 
         Self::in_path(&directories)
     }

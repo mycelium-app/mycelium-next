@@ -3,8 +3,10 @@
 
 pub mod app;
 pub mod browser;
+pub mod desktop;
 
 use std::{
+    cmp::Ordering,
     env,
     fs::{self, DirBuilder, File},
     future::Future,
@@ -13,12 +15,14 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     thread,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use runtime_protocol::{
+    app as protocol_app,
     client::{Client, ConnectError, RequestError},
     command::{Command, FromServer, Reply, VERSION},
+    id::ChatId,
     mcp::Secret,
 };
 use rustix::process::{Pid, Signal, kill_process, test_kill_process};
@@ -29,8 +33,11 @@ use tokio::{
     time::{Instant, sleep_until},
 };
 
+use desktop::Desktop;
+
 pub const SERVER: &str = "runtime_server";
 const SERVER_LOG: &str = "runtime_server.log";
+const BUILT: &str = "../share/mycelium-runtime/built";
 const RETRY: Duration = Duration::from_millis(500);
 const SLOW_START: Duration = Duration::from_secs(10);
 const SLOW_STOP: Duration = Duration::from_secs(10);
@@ -50,13 +57,15 @@ pub enum Request {
     /// Requests for a connection of their own, which closes when nobody can make
     /// any more.
     Apart(mpsc::UnboundedReceiver<Request>),
+    /// Opens the desktop of a chat on a connection of its own.
+    Desktop(desktop::Served),
     /// Answers with the whole address, once the browser comes back from a
     /// sign-in page to [`browser::RETURN_ADDRESS`]. Ends with its receiver.
     AwaitBrowser {
         answer: oneshot::Sender<Secret>,
     },
     StartRuntime,
-    /// Stops a server of another version, and starts this app's own.
+    /// Stops a server older than this app's own, and starts that one.
     RestartRuntime,
 }
 
@@ -68,7 +77,8 @@ pub enum Request {
 )]
 pub enum Update {
     Connected,
-    /// The server that answered is not the one of this app, but can be used.
+    /// The server that answered is older than the one of this app, but can be
+    /// used.
     OtherServer(Lost),
     /// Runtime is being started or replaced.
     Connecting,
@@ -115,6 +125,13 @@ impl Connection {
         let (connection, requests) = Self::new();
         let _ = self.0.send(Request::Apart(requests));
         connection
+    }
+
+    /// Opens the desktop of a chat, for a person.
+    pub fn desktop(&self, chat: ChatId) -> Desktop {
+        let (desktop, served) = Desktop::new(chat);
+        let _ = self.0.send(Request::Desktop(served));
+        desktop
     }
 
     /// The address the browser comes back to. `None` if the connection is gone.
@@ -178,7 +195,7 @@ async fn keep_connected(
                 .map_or(Update::Connecting, Update::Disconnected),
             Some(Ok((client, messages))) => {
                 server.answered();
-                let other = server.other_than_own(socket).await;
+                let other = server.older_than_own(socket).await;
                 let _ = updates.send(Update::Connected);
                 if let Some((_, reason)) = &other {
                     let _ = updates.send(Update::OtherServer(Lost {
@@ -253,6 +270,11 @@ async fn serve(
                 Some(Request::Apart(requests)) => {
                     tokio::spawn(serve_apart(socket.to_owned(), requests));
                 }
+                Some(Request::Desktop(served)) => {
+                    let socket = socket.to_owned();
+                    let command = protocol_app::Command::OpenDesktop { chat: served.chat };
+                    tokio::spawn(async move { desktop::serve(&socket, command, served).await });
+                }
                 Some(Request::AwaitBrowser { answer }) => {
                     tokio::spawn(browser::answer(answer));
                 }
@@ -294,7 +316,7 @@ async fn wait(requests: &mut mpsc::UnboundedReceiver<Request>, server: &mut Serv
                 Some(Request::Command { answer, .. }) => {
                     let _ = answer.send(Err(RequestError::Disconnected));
                 }
-                Some(Request::Apart(_)) => {}
+                Some(Request::Apart(_) | Request::Desktop(_)) => {}
                 Some(Request::AwaitBrowser { answer }) => {
                     tokio::spawn(browser::answer(answer));
                 }
@@ -353,18 +375,35 @@ impl Server {
         self.start_failure = None;
     }
 
-    /// The process of the server that answered, and what to say about it, unless
-    /// it runs this app's own program.
-    async fn other_than_own(&mut self, socket: &Path) -> Option<(i32, String)> {
+    /// The process of the server that answered, and what to say about it, if this
+    /// app's own is newer.
+    async fn older_than_own(&mut self, socket: &Path) -> Option<(i32, String)> {
         let failure = self.stop_failure.take();
         let server = UnixStream::connect(socket).await.ok()?;
         let process = server.peer_cred().ok()?.pid()?;
-        if runs(process, &self.program)? {
-            return None;
+        match compare(process, &self.program)? {
+            Ordering::Less => {}
+            Ordering::Equal => return None,
+            Ordering::Greater => {
+                self.start_like(process);
+                return None;
+            }
         }
 
         let other = || "Mycelium Runtime is running a different version from this app".to_owned();
         Some((process, failure.unwrap_or_else(other)))
+    }
+
+    /// From now on starts the program that this newer server runs, so that this
+    /// app never puts an older one in its place.
+    fn start_like(&mut self, process: i32) {
+        let newer = executable(process)
+            .zip(self.program.file_name())
+            .map(|(running, name)| running.with_file_name(name))
+            .filter(|program| program.exists());
+        if let Some(newer) = newer {
+            self.program = newer;
+        }
     }
 
     /// Whether a server that was asked to stop is still there.
@@ -408,12 +447,16 @@ impl Server {
             {
                 None
             }
-            ConnectError::DifferentVersion { server, .. } => {
+            ConnectError::DifferentVersion { server, process } => {
                 self.wanted = false;
                 self.replaced = false;
                 self.start_failure = None;
                 if server > VERSION {
-                    let reason = "Mycelium Runtime is running a newer version. Update this app";
+                    if let Some(process) = process {
+                        self.start_like(process);
+                    }
+
+                    let reason = "Mycelium Runtime is running a newer version. Close this app and open it again";
                     return Some(Lost {
                         reason: reason.to_owned(),
                         remedy: None,
@@ -527,16 +570,40 @@ impl Server {
     }
 }
 
-/// Whether the process runs the program in this file, and not another copy or
-/// what the file held before. `None` if that cannot be told.
-fn runs(process: i32, program: &Path) -> Option<bool> {
+/// Whether the process runs an older or a newer build than the program in this
+/// file. A build whose file is gone or replaced counts as older. `None` if that
+/// cannot be told.
+fn compare(process: i32, program: &Path) -> Option<Ordering> {
     if !program.is_absolute() {
         return None;
     }
 
-    let running = fs::read_link(format!("/proc/{process}/exe")).ok()?;
+    let running = executable(process)?;
     let own = program.canonicalize().ok()?;
-    Some(running.parent() == own.parent() && running.exists())
+    if !running.exists() {
+        return Some(Ordering::Less);
+    }
+
+    if running.parent() == own.parent() {
+        return Some(Ordering::Equal);
+    }
+
+    Some(built(&running)?.cmp(&built(&own)?))
+}
+
+fn executable(process: i32) -> Option<PathBuf> {
+    fs::read_link(format!("/proc/{process}/exe")).ok()
+}
+
+/// The time its package names, in seconds since 1970, or else that of the file:
+/// all files of a Nix package have the same time.
+fn built(program: &Path) -> Option<SystemTime> {
+    let named = fs::read_to_string(program.with_file_name(BUILT)).ok();
+    let named = named.and_then(|seconds| seconds.trim().parse().ok());
+    match named {
+        Some(seconds) => SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(seconds)),
+        None => fs::metadata(program).ok()?.modified().ok(),
+    }
 }
 
 /// What a server that could not start said last.

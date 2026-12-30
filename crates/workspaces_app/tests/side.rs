@@ -14,6 +14,7 @@ use runtime_protocol::{
     settings::GroupPolicy,
 };
 use support::{NOW, World, workspace};
+use ui_appearance::TextSize;
 use workspaces_protocol::{
     files::Entry,
     git::{
@@ -635,6 +636,50 @@ fn a_terminal_goes_when_its_shell_ends(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn every_part_of_a_workspace_fits_beside_the_buttons_of_the_window(cx: &mut TestAppContext) {
+    let working = workspace("Retry failed webhooks", "/code/harbour", Status::Idle, 5);
+    let chat = working.chat;
+    let mut world = World::new(vec![working]);
+    world.open(WIDE, cx);
+    world.open_workspace(chat, cx);
+    let parts = [
+        "Git",
+        "Files",
+        "Terminal",
+        "Artefacts",
+        "Desktop",
+        "Close side panel",
+    ];
+    assert_eq!(world.cut_off(&parts, WIDE, cx), [""; 0]);
+
+    for size in [TextSize::Default, TextSize::ExtraLarge] {
+        cx.update(|cx| ui_appearance::change(cx, |chosen| chosen.text_size = size));
+        let end = world.draw_window_buttons(cx);
+        assert_eq!(world.cut_off(&parts, end, cx), [""; 0], "{size:?}");
+    }
+}
+
+#[gpui_kit::test]
+fn the_parts_become_a_list_where_the_buttons_of_the_window_take_their_room(
+    cx: &mut TestAppContext,
+) {
+    const NARROW: Pixels = px(500.);
+    let working = workspace("Retry failed webhooks", "/code/harbour", Status::Idle, 5);
+    let chat = working.chat;
+    let mut world = World::new(vec![working]);
+    world.open(NARROW, cx);
+    world.click("Show sidebar", cx);
+    world.open_workspace(chat, cx);
+    world.click("Show side panel", cx);
+    let parts = ["Git", "Desktop", "Close side panel"];
+    assert_eq!(world.cut_off(&parts, NARROW, cx), [""; 0]);
+
+    let end = world.draw_window_buttons(cx);
+    let list = ["Part: Git", "Close side panel"];
+    assert_eq!(world.cut_off(&list, end, cx), [""; 0]);
+}
+
+#[gpui_kit::test]
 fn a_narrow_window_cuts_off_no_control_of_a_workspace(cx: &mut TestAppContext) {
     const NARROW: Pixels = px(360.);
     let title = "Retry failed webhooks with a growing delay and tell the owner";
@@ -650,7 +695,7 @@ fn a_narrow_window_cuts_off_no_control_of_a_workspace(cx: &mut TestAppContext) {
     assert_eq!(world.cut_off(&header, NARROW, cx), [""; 0]);
 
     world.click("Show side panel", cx);
-    let panel = ["Artefacts", "Changes", "Stack", "Close side panel", "Push"];
+    let panel = ["Part: Git", "Changes", "Stack", "Close side panel", "Push"];
     assert_eq!(world.cut_off(&panel, NARROW, cx), [""; 0]);
 
     world.click("View diff", cx);

@@ -28,6 +28,7 @@ runtime_access = { path = "crates/runtime_access" }
 runtime_backup = { path = "crates/runtime_backup" }
 runtime_harness = { path = "crates/runtime_harness" }
 runtime_import = { path = "crates/runtime_import" }
+runtime_index = { path = "crates/runtime_index" }
 runtime_keeper = { path = "crates/runtime_keeper" }
 runtime_log = { path = "crates/runtime_log" }
 runtime_protocol = { path = "crates/runtime_protocol" }

@@ -47,7 +47,7 @@ pub enum ToWindow {
     },
     /// Whether changes to the records still arrive, and can be made.
     InReach(bool),
-    /// Files in the folder of a watched chat changed.
+    /// Files in the folder of a watched chat changed, or only now it is known where it is.
     FolderChanged {
         chat: ChatId,
     },
@@ -140,6 +140,12 @@ pub enum Request {
     /// Only from a server, for a tool that an agent called there. Starts a
     /// workspace in a folder of this machine, answered by [`Reply::Started`].
     StartWorkspace(StartWorkspace),
+    /// Only from a server, for a tool that the agent of the chat called there. Starts a
+    /// program on the desktop of the chat, which runs on this machine.
+    RunOnDesktop {
+        chat: ChatId,
+        command: Vec<String>,
+    },
 }
 
 /// Bytes of a terminal's output that the window has not shown yet.

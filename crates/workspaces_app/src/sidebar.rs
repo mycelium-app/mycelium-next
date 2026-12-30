@@ -21,6 +21,7 @@ use crate::{
     window::{Page, WorkspacesWindow},
 };
 
+pub const RAIL_WIDTH: Pixels = px(52.);
 const WIDTH: Pixels = px(330.);
 
 impl WorkspacesWindow {
@@ -71,7 +72,7 @@ impl WorkspacesWindow {
             .flex_none()
             .items_center()
             .gap(px(6.))
-            .w(px(52.))
+            .w(RAIL_WIDTH)
             .h_full()
             .py(px(6.))
             .bg(rail_colour(cx))

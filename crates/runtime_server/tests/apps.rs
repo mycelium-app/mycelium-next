@@ -968,3 +968,40 @@ fn an_agent_that_cannot_start_is_tried_once_while_a_question_of_a_command_waits(
     answer(&mut window, chat, asked(&transcript)[2].0, "allow_once");
     assert!(was_decided(command));
 }
+
+#[test]
+fn no_app_takes_the_name_of_runtimes_own_tools() {
+    let folders = Folders::new();
+    let folder = folders.install_app("runtime", &asks([]));
+
+    let (server, log) = Server::start_with_log(&folders);
+    let _client = server.connect();
+
+    let log = fs::read_to_string(log).unwrap();
+    assert!(log.contains("is Runtime's own"), "{log}");
+    assert!(!folder.exists());
+}
+
+#[test]
+fn a_window_cannot_speak_to_runtimes_own_tools() {
+    let folders = Folders::new();
+    let server = Server::start(&folders);
+    let mut window = server.connect();
+    window.wait_at_most(WITHIN);
+    let open = Command::App(app::Command::OpenChannel {
+        app: AppId::new("runtime"),
+        machine: None,
+    });
+    let opened = window.ask(open).unwrap();
+    let Reply::App(app::Reply::ChannelOpened { channel }) = opened else {
+        panic!("{opened:?} is not a channel");
+    };
+
+    let closed = loop {
+        if let FromServer::App(Event::ChannelClosed { channel, .. }) = window.next_message() {
+            break channel;
+        }
+    };
+
+    assert_eq!(closed, channel);
+}

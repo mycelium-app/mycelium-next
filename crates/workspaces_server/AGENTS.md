@@ -2,7 +2,7 @@
 
 - **Owns:** what Workspaces does without a window: its records, Git, files and
   terminals of chats, assistants, schedules, goals, workflows, and the tools of
-  agents.
+  agents, also those for the chat's desktop.
 - **Refuses:** showing anything, and running an agent itself.
 - **May use:** `workspaces_protocol`, `artefacts_client`, `runtime_protocol` and
   `runtime_client`.

@@ -52,6 +52,7 @@ impl Desk {
     fn schedules(&self, assistant: AssistantId, cx: &App) -> Option<AnyElement> {
         let colours = *palette(cx);
         let records = self.servers.read(cx).records();
+        let chat = records.chat_of(assistant);
         let mut schedules: Vec<_> = records.schedules(assistant).collect();
         schedules.sort_by_key(|(_, schedule)| schedule.name.to_lowercase());
         let buttons = schedules.into_iter().map(|(id, schedule)| {
@@ -67,7 +68,7 @@ impl Desk {
                 .label(schedule.name.clone())
                 .on_click(move |_, _, cx| {
                     let message = message.as_str().into();
-                    chats.update(cx, |chats, cx| chats.send(assistant.chat(), message, cx));
+                    chats.update(cx, |chats, cx| chats.send(chat, message, cx));
                 })
         });
         let buttons: Vec<_> = buttons.collect();

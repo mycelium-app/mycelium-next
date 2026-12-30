@@ -263,7 +263,7 @@ impl Server {
         self.send_text(chat, PromptId::generate(), &text).await
     }
 
-    async fn change_workflow(
+    pub async fn change_workflow(
         &self,
         group: Option<GroupId>,
         id: WorkflowId,

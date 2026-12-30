@@ -1,7 +1,6 @@
 #![allow(clippy::unwrap_used)]
 
 use runtime_protocol::{
-    command::Command,
     id::McpServerId,
     mcp::{FromMcp, HttpServer, Instructions, Secret, Signing},
 };
@@ -45,12 +44,4 @@ fn an_empty_snapshot_clears_instructions_without_disconnecting() {
     let received: FromMcp = serde_json::from_slice(&bytes).unwrap();
 
     assert_eq!(received, snapshot);
-}
-
-#[test]
-fn import_keeps_the_original_chat_id_and_event_payload() {
-    let request = r#"{"import":{"conversation":{"id":"086074f5-8358-4510-9b91-4cf7e94b603e"},"events":[{"payload": { "text": "hello" }}],"images":{}}}"#;
-    let command: Command = serde_json::from_str(request).unwrap();
-
-    assert_eq!(serde_json::to_string(&command).unwrap(), request);
 }

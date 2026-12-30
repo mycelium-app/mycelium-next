@@ -1,5 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
+use std::collections::BTreeMap;
+
 use runtime_protocol::{
     app::Scope,
     id::{ChatId, GroupId, MachineId, Timestamp},
@@ -8,7 +10,7 @@ use runtime_protocol::{
 use workspaces_protocol::{
     message::SecretValue,
     record::{
-        AssistantId, Item, Key, ScheduleId, Step, StepState, Work, Workflow, WorkflowId,
+        Assistant, AssistantId, Item, Key, ScheduleId, Step, StepState, Work, Workflow, WorkflowId,
         WorkflowState,
     },
 };
@@ -63,6 +65,32 @@ fn a_window_gets_no_secret_values() {
     }
 
     assert!(!format!("{:?}", SecretValue("hidden".to_owned())).contains("hidden"));
+}
+
+#[test]
+fn an_assistant_changes_its_form_only_once_it_has_a_new_chat() {
+    let id = AssistantId::generate();
+    let before = r#"{"name":"Release captain","icon":"rocket","colour":"violet","route":null,"machine":"orion","created_at":5}"#;
+    let before = RawJson::parse(before.to_owned()).unwrap();
+
+    let assistant: Assistant = before.read().unwrap();
+    assert_eq!(assistant.chat(id), id.first_chat());
+    assert_eq!(RawJson::of(&assistant).unwrap(), before);
+
+    let new_chat = ChatId::generate();
+    let assistant = Assistant {
+        new_chat: Some(new_chat),
+        ..assistant
+    };
+    let saved = RawJson::of(&assistant).unwrap();
+    let read: Assistant = saved.read().unwrap();
+    assert_eq!(read, assistant);
+    assert_eq!(read.chat(id), new_chat);
+    let fields: BTreeMap<String, RawJson> = saved.read().unwrap();
+    assert!(
+        !fields.contains_key("name"),
+        "an older version cannot read it"
+    );
 }
 
 #[test]

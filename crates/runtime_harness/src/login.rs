@@ -52,6 +52,8 @@ const VIBE_TOKEN_FILE: &str = "oidc_tokens.json";
 /// Vibe reads the first if both are equally new.
 const VIBE_ENTRIES: [&str; 2] = ["cli-oidc:v1:tokens:fallback", "cli-oidc:v1:tokens"];
 const OPENCODE_PROVIDERS: [&str; 4] = ["openai", "anthropic", "mistral", "opencode"];
+/// Where OpenCode 2 keeps its logins: those of providers, and those of its own service.
+const OPENCODE_LOGINS: [&str; 4] = ["credential", "account_state", "account", "control_account"];
 const OPENCODE_FOLDER: &str = "opencode";
 /// Where OpenCode 1 kept its logins.
 const OPENCODE_OLD_FILE: &str = "opencode/auth.json";
@@ -825,7 +827,7 @@ fn opencode_old_credentials(folder: &Path) -> Result<Vec<OpenCodeCredential>, Lo
 
 /// The one that was changed last is the last. Some builds of OpenCode put their name into
 /// the file's name.
-fn opencode_databases(folder: &Path) -> Result<Vec<PathBuf>, LoginError> {
+pub(crate) fn opencode_databases(folder: &Path) -> Result<Vec<PathBuf>, LoginError> {
     let unreadable = || LoginError::Unreadable(Harness::OpenCode.name());
     let place = folder.join(OPENCODE_FOLDER);
     match found(&place)? {
@@ -894,15 +896,14 @@ fn opencode_open(file: &Path, access: OpenFlags) -> rusqlite::Result<Connection>
 fn opencode_forget(folder: &Path) -> Result<(), LoginError> {
     let forget = |file: PathBuf| -> rusqlite::Result<()> {
         let database = opencode_open(&file, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        if !database.table_exists(None, "credential")? {
-            return Ok(());
+        database.execute_batch("PRAGMA foreign_keys = OFF; PRAGMA secure_delete = ON;")?;
+        for table in OPENCODE_LOGINS {
+            if database.table_exists(None, table)? {
+                database.execute(&format!("DELETE FROM {table}"), [])?;
+            }
         }
 
-        database.execute_batch(
-            "PRAGMA secure_delete = ON;
-             DELETE FROM credential;
-             PRAGMA wal_checkpoint(TRUNCATE);",
-        )
+        database.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
     };
     let mut files = opencode_databases(folder)?.into_iter();
     let forgotten = files.try_for_each(forget);

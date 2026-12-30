@@ -4,6 +4,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use runtime_protocol::{
     app::{self, ChannelId, Kind},
     client::RequestError,
@@ -73,6 +74,8 @@ pub struct Caller {
 pub struct ToolOutput {
     /// For the agent.
     pub text: String,
+    /// A PNG for the agent. The whole answer has to stay under 1 MiB, with this as base64.
+    pub image: Option<Vec<u8>>,
     /// One line for the person, shown in the chat.
     pub note: Option<String>,
 }
@@ -227,8 +230,16 @@ fn describe(tool: &Tool) -> Value {
 fn describe_output(output: Result<ToolOutput, ToolError>) -> Value {
     let text = |text: String| json!([{ "type": "text", "text": text }]);
     match output {
-        Ok(ToolOutput { text: said, note }) => {
-            let mut result = json!({ "content": text(said) });
+        Ok(ToolOutput {
+            text: said,
+            image,
+            note,
+        }) => {
+            let mut content = vec![json!({ "type": "text", "text": said })];
+            content.extend(image.map(|image| {
+                json!({ "type": "image", "data": STANDARD.encode(image), "mimeType": "image/png" })
+            }));
+            let mut result = json!({ "content": content });
             if let Some(note) = note {
                 result["_meta"] = json!({ (NOTE_KEY): note });
             }
@@ -426,6 +437,7 @@ mod tests {
 
                 Ok(ToolOutput {
                     text: "done".to_owned(),
+                    image: None,
                     note: Some("Read 1 duty".to_owned()),
                 })
             })

@@ -67,6 +67,11 @@ impl ChatAccess<'_> {
             return Ok(());
         }
 
+        self.may_read_group(group)
+    }
+
+    /// Whether the chat may read every chat of `group`. Its own group is no exception.
+    pub fn may_read_group(&self, group: Option<GroupId>) -> Result<(), Refusal> {
         let open = self.rules.group(group)?.readers.contains(&self.group_id);
         if open {
             Ok(())

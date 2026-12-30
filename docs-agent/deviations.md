@@ -83,6 +83,7 @@ Where the build differs from the design, and problems that cost time. Kept by th
 | `rmcp` 3.17.0 | Follows proxy variables when it signs in, which bypasses our address checks | `runtime_server` starts `runtime_mcp` without them |
 | `rmcp` 3.17.0 | Refreshes a login again after waiting for the lock, even if another machine has just done so | It uses the newest login, so nothing is lost |
 | `gpui-kit` 1.1.0 | Its test driver cannot take pictures on Wayland | `grim` takes them |
+| `gpui-component` 1.1.0 | `Window::close_dialog` does not call the `on_close` of the dialog, only Escape and a click outside do | A button that closes a dialog ends what is running itself, as in the import and the sign-in to an MCP server |
 | `wtype` on a virtual Wayland screen | The first key after it starts is lost, and `swaymsg` clicks reach no app because the screen has no pointer | Tests of the packaged app use the keyboard and wait first |
 | `wayland-client` 0.31 | Built together with a GPUI app, it loads `libwayland-client.so` instead of speaking the protocol itself, also in programs without a window. Tests of one crate alone never see this | The package tells `runtime_sandbox` where the library is. Only the sandbox trial, which uses the package, proves a desktop |
 
@@ -112,6 +113,7 @@ Where the build differs from the design, and problems that cost time. Kept by th
 - **With the folder's own settings off,** Claude Code reads neither `CLAUDE.local.md` nor the files of parent folders.
 - **A relay that goes silent while in use** can show as online for some seconds.
 - **A `nono` planted in a folder that comes earlier in `PATH`** is used from the next start of the server.
+- **Which of two builds is newer** is told by the time of the commit that a package was made from (`share/mycelium-runtime/built`), and by the time of the program's file where there is no package. A window opened from a package without that file still offers to put its own older Runtime back, until it is closed.
 - **An appearance value from a newer version:** to go back to the default, pick another value first.
 - **An accent colour from a newer version** shows as Blue in an older app until you pick another.
 - **If the folder of the appearance settings is deleted** while an app is open, the app follows later changes only after a restart.
@@ -321,3 +323,21 @@ Where the build differs from the design, and problems that cost time. Kept by th
 - **A login for `gh` or `glab` that is only an environment variable** counts for another server than github.com and gitlab.com only if `GH_HOST` or `GITLAB_HOST` names that server too. Without it, Workspaces says that the program is not signed in there, because `gh` would otherwise send the token to any server.
 - **With an SSH remote, a GitLab whose website has another host name or a port of its own** counts as not signed in. Stack then shows no pull requests, or that the login is missing.
 - **In a merge request on GitLab, a line of a code block that starts with `/`** shows a backslash before it, which keeps GitLab from running the line as a command.
+- **An assistant whose chat was deleted** gets another chat when it is next used. Its record then has a form that an earlier version of Workspaces cannot read. A machine with such a version does not show the assistant and cannot message it, and does not treat it as deleted. Update Workspaces there.
+- **A search in the chats covers only the machine it is made on.** On a worker it does not find chats that only other machines hold, as the list of chats does not show them there either.
+- **A search finds text without spaces,** such as Chinese and Japanese, only by the start of each run of characters.
+- **A secret that somebody writes in a message** can be found by a search, like the rest of that message.
+- **A search shows at most three finds of one chat,** the newest first and not the best first, and an extract shows only what is near the first match.
+- **After a machine joined another network,** a person's search finds its chats from the network it left only if they were in No Group, although the list still shows them all. An agent never finds them.
+- **An agent on a worker** searches the chats of the control plane node that answers it, not those of its own machine.
+- **An import copies the sessions of Codex, OpenCode and Vibe** before it reads them, because each of them writes beside its sessions when it starts. The copy needs as much free space as the sessions, and 1 GB more. Claude Code is read in place.
+- **OpenCode keeps its logins and its sessions in one database,** so the copy for an import holds the logins for a moment, in a folder that only the person can open. They are deleted before OpenCode starts.
+- **Sessions of an older OpenCode** were tried with a made-up database only. If ours lists none although there are some, the import says that it cannot read this version.
+- **An imported chat of an agent has one time for all its messages,** the time of the session's last use, because the agents do not give the time of each.
+- **A session that went on after its import** counts as "Already here and different" when it is imported again.
+- **The result of an import names only pictures, files, queued messages and tool outputs.** Other things that are left out, such as how many tokens an answer took, are not named.
+- **A group that an import makes** is on the machine that imports. Its icon and colour are the first ones, because Mycelium's are not read.
+- **An import can replace a group** if a control plane node made it so recently that the importing machine does not know it yet.
+- **A chat whose group Mycelium does not list** shows under No Group, but is not imported.
+- **An import holds one whole chat in memory,** pictures included, and there is no limit to its size.
+- **A login for an import can live on for up to a day** in Mycelium if Runtime is killed, or if Mycelium does not answer when the login is ended.

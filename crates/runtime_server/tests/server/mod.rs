@@ -456,6 +456,12 @@ impl Server {
         (Self::run(folders, command), log)
     }
 
+    pub fn start_with_variable(folders: &Folders, name: &str, value: &str) -> Self {
+        let mut command = folders.command();
+        command.env(name, value);
+        Self::run(folders, command)
+    }
+
     fn run(folders: &Folders, mut command: Command) -> Self {
         let mut process = command.stdout(Stdio::piped()).spawn().unwrap();
         let mut first_line = String::new();

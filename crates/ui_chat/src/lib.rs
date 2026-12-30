@@ -6,6 +6,7 @@ pub mod chats;
 pub mod form;
 pub mod images;
 pub mod limits;
+pub mod menus;
 pub mod network;
 pub mod outbox;
 pub mod picture;

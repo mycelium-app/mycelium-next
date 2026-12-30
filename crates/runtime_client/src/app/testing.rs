@@ -10,6 +10,7 @@ use std::{
     time::Duration,
 };
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use runtime_protocol::{
     app::{
         self, Address, ChannelId, Event, Kind, NetworkIdentity, OpenedBy, Record, Started, Terminal,
@@ -28,6 +29,7 @@ use super::{
     Caller, Delivery, RequestError, Runtime, Shared, ToolError, ToolOutput, lock,
     tools::{ASK_FIRST_KEY, MCP_VERSION, NOTE_KEY, now},
 };
+use crate::desktop::{Desktop, Served};
 use store::{Query, Store};
 
 /// The published example of RFC 8037, so it protects nothing.
@@ -92,6 +94,7 @@ struct State {
     last_channel: u64,
     folders: BTreeMap<(MachineId, ChatId), String>,
     answerer: Option<Answerer>,
+    desktops: Option<mpsc::UnboundedSender<Served>>,
 }
 
 struct Machine {
@@ -289,6 +292,14 @@ impl PretendRuntime {
         lock(&self.0).answerer = Some(Arc::new(answer));
     }
 
+    /// The desktops that servers open from now on, for the test to play. Before that none
+    /// can be opened. Programs find the desktop of their chat until the receiver is dropped.
+    pub fn serve_desktops(&self) -> mpsc::UnboundedReceiver<Served> {
+        let (desktops, opened) = mpsc::unbounded_channel();
+        lock(&self.0).desktops = Some(desktops);
+        opened
+    }
+
     /// Sends a message to an app's server, such as a change to a chat it follows.
     pub fn send(&self, app: &AppId, machine: &MachineId, message: FromServer) {
         let state = lock(&self.0);
@@ -406,6 +417,22 @@ impl Runtime {
 }
 
 impl Link {
+    pub(super) fn desktop(&self, chat: ChatId) -> Result<Desktop, RequestError> {
+        let state = lock(&self.runtime.0);
+        if !state.connections.contains_key(&self.connection) {
+            return Err(RequestError::Disconnected);
+        }
+
+        let (desktop, served) = Desktop::new(chat);
+        let desktops = state.desktops.as_ref();
+        if desktops.is_none_or(|desktops| desktops.send(served).is_err()) {
+            let refused = refusal(ErrorReason::NotAllowed, "This chat has no desktop");
+            return Err(RequestError::Refused(refused));
+        }
+
+        Ok(desktop)
+    }
+
     pub(super) fn request(&self, command: Command) -> Result<Reply, RequestError> {
         let mut state = lock(&self.runtime.0);
         let connection = state.connections.get(&self.connection);
@@ -639,11 +666,16 @@ impl State {
         let environment = env::vars_os().filter_map(|(name, value)| {
             Some((name.into_string().ok()?, value.into_string().ok()?))
         });
+        let mut environment: BTreeMap<_, _> = environment.collect();
+        let desktops = self.desktops.as_ref();
+        if desktops.is_some_and(|desktops| !desktops.is_closed()) {
+            environment.insert("WAYLAND_DISPLAY".to_owned(), format!("/run/{chat}.wl"));
+        }
 
         Ok(Reply::App(app::Reply::Terminal(Terminal {
             program,
             arguments: command.collect(),
-            environment: environment.collect(),
+            environment,
             folder: folder.clone(),
         })))
     }
@@ -852,7 +884,9 @@ fn read_output(result: &Value) -> Result<ToolOutput, ToolError> {
         );
     }
 
-    Ok(ToolOutput { text, note })
+    let image = result["content"][1]["data"].as_str();
+    let image = image.map(|image| STANDARD.decode(image).expect("an image is base64"));
+    Ok(ToolOutput { text, image, note })
 }
 
 fn only_for_people(command: &Command) -> bool {
@@ -870,6 +904,7 @@ fn only_for_people(command: &Command) -> bool {
         | Command::CancelSignIn
         | Command::SignOut(_)
         | Command::Backup(_)
+        | Command::ImportChats(_)
         | Command::AnswerAgent { .. }
         | Command::SetPlace { .. }
         | Command::SetLimits { .. } => true,

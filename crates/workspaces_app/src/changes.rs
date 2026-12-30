@@ -197,7 +197,9 @@ impl Changes {
         let git = self.git.read(cx);
         let place = git
             .reach
-            .local_folder(git.chat, cx)
+            .chats
+            .read(cx)
+            .local_folder(git.chat)
             .map(|folder| folder.join(&path));
         let open = place.filter(|_| !self.editors.is_empty()).map(|place| {
             let button = quiet("open-in-editor", "Open in IDE", cx).icon(icon(icons::OPEN_IN));

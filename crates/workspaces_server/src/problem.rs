@@ -52,6 +52,7 @@ impl Problem {
                 ErrorReason::NotAllowed
                     | ErrorReason::InvalidRequest
                     | ErrorReason::Conflict
+                    | ErrorReason::ChatDeleted
                     | ErrorReason::ChatNotFound
                     | ErrorReason::TooLarge
             ),
@@ -62,9 +63,10 @@ impl Problem {
 
     /// The record was not what the write expected.
     pub fn is_change(&self) -> bool {
-        let Self::Runtime(RequestError::Refused(error)) = self else {
-            return false;
-        };
-        error.reason == ErrorReason::Changed
+        self.is_refusal(ErrorReason::Changed)
+    }
+
+    pub fn is_refusal(&self, reason: ErrorReason) -> bool {
+        matches!(self, Self::Runtime(RequestError::Refused(error)) if error.reason == reason)
     }
 }

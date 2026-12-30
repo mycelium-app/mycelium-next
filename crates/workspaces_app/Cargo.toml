@@ -14,6 +14,7 @@ artefacts_client = { path = "../artefacts_client" }
 base64 = "0.23.1"
 env_logger = "0.11.11"
 gpui-kit = { version = "=1.1.0", default-features = false, features = ["gpui-pre", "component", "assets", "syntect"] }
+image = { version = "0.25.10", default-features = false }
 jiff = "1.1.1"
 log = "0.4"
 runtime_client = { path = "../runtime_client" }

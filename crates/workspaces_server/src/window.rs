@@ -12,7 +12,7 @@ use runtime_protocol::{
 };
 use tokio::{
     sync::mpsc,
-    task::{JoinHandle, spawn_blocking},
+    task::{JoinHandle, JoinSet, spawn_blocking},
 };
 use uuid::Uuid;
 use workspaces_protocol::{
@@ -52,7 +52,26 @@ impl Window {
 
     /// Until the channel closes.
     pub async fn serve(mut self, mut requests: mpsc::UnboundedReceiver<FromWindow>) {
-        while let Some(FromWindow { id, request }) = requests.recv().await {
+        let mut opening = JoinSet::new();
+        loop {
+            let FromWindow { id, request } = tokio::select! {
+                asked = requests.recv() => {
+                    let Some(asked) = asked else {
+                        break;
+                    };
+                    if let Request::OpenTerminal { chat, .. } = asked.request {
+                        let server = self.server.clone();
+                        opening.spawn(async move {
+                            server.learn_folder(chat).await;
+                            asked
+                        });
+                        continue;
+                    }
+
+                    asked
+                }
+                Some(Ok(asked)) = opening.join_next() => asked,
+            };
             match &request {
                 Request::Artefacts(artefacts::Request::Read) => self.follow_artefacts(),
                 Request::Artefacts(artefacts::Request::Connect { .. }) => {
@@ -89,7 +108,8 @@ impl Window {
                 | Request::Folders { .. }
                 | Request::StartAssistant { .. }
                 | Request::WriteToAssistant { .. }
-                | Request::StartWorkspace(_) => {
+                | Request::StartWorkspace(_)
+                | Request::RunOnDesktop { .. } => {
                     let (server, by, channel) =
                         (self.server.clone(), self.by.clone(), self.channel);
                     tokio::spawn(async move {
@@ -155,9 +175,27 @@ impl Window {
                 }
 
                 if let Some(chat) = chat {
-                    let (_, folder) = chat_here(&self.server, &self.by, chat).await?;
-                    let watch = self.server.clone().watch(self.channel, chat, folder);
-                    self.watching = Some(tokio::spawn(watch));
+                    let (server, by, channel) =
+                        (self.server.clone(), self.by.clone(), self.channel);
+                    self.watching = Some(tokio::spawn(async move {
+                        let mut changes = server.rules.subscribe();
+                        let mut was_unknown = false;
+                        let folder = loop {
+                            if let Ok((_, folder)) = chat_here(&server, &by, chat).await {
+                                break folder;
+                            }
+
+                            was_unknown = true;
+                            if changes.changed().await.is_err() {
+                                return;
+                            }
+                        };
+                        if was_unknown {
+                            server.send(channel, &ToWindow::FolderChanged { chat });
+                        }
+
+                        server.watch(channel, chat, folder).await;
+                    }));
                 }
             }
             Request::OpenTerminal { chat, size } => {
@@ -188,16 +226,19 @@ fn reply(server: &Server, channel: ChannelId, id: u64, result: Result<Reply, Pro
 async fn answer_apart(server: &Server, by: &OpenedBy, request: Request) -> Result<Reply, Problem> {
     match request {
         Request::Git { chat, request } => {
+            server.learn_folder(chat).await;
             chat_here(server, by, chat).await?;
             Ok(Reply::Git(server.git(chat).answer(request).await?))
         }
         Request::Files { chat, request } => {
+            server.learn_folder(chat).await;
             let (_, folder) = chat_here(server, by, chat).await?;
             Ok(Reply::Files(read_files(folder, request).await?))
         }
         Request::Artefacts(request) => Ok(Reply::Artefacts(server.artefacts(by, request).await?)),
         Request::Branches { chats } => {
             let branches = chats.into_iter().map(async |chat| {
+                server.learn_folder(chat).await;
                 chat_here(server, by, chat).await.ok()?;
                 let branch = server.git(chat).branch().await.ok()??;
                 Some((chat, branch))
@@ -232,6 +273,12 @@ async fn answer_apart(server: &Server, by: &OpenedBy, request: Request) -> Resul
             let chat = start.chat;
             server.start_workspace(start).await?;
             Ok(Reply::Started { chat })
+        }
+        Request::RunOnDesktop { chat, command } if matches!(by, OpenedBy::Server(_)) => {
+            server.learn_folder(chat).await;
+            chat_here(server, by, chat).await?;
+            server.run_on_desktop(chat, command).await?;
+            Ok(Reply::Done)
         }
         _ => Err(Problem::NotAllowed),
     }

@@ -332,6 +332,6 @@ pub struct Tool {
 ## Not covered yet
 
 - **A desktop over VNC.** The Runtime lead builds it after the store and the internal MCP servers. It gets a stream of its own.
-- **Search in chats.** `runtime_index` offers it later.
+- **Search in chats for an app.** People get it first, through `SearchChats`.
 
 Ask the Runtime lead for anything else that is missing here. Do not work around it.

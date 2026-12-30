@@ -20,8 +20,11 @@
   restic,
   libxkbcommon,
   sqlite,
+  sway,
   vulkan-loader,
   wayland,
+  wayvnc,
+  built,
 }:
 
 let
@@ -149,6 +152,7 @@ craneLib.buildPackage (
       ${lib.concatMapStrings (app: ''
         install -D -m 444 ${app.manifest} $out/share/mycelium-runtime/apps/${app.app}.json
       '') apps}
+      echo ${toString built} > $out/share/mycelium-runtime/built
       for app in ${toString windows}; do
         wrapProgram $out/bin/$app \
           --prefix PATH : $out/bin:${lib.makeBinPath [ git ]} \
@@ -168,7 +172,13 @@ craneLib.buildPackage (
             restic
           ]
         } \
-        --suffix PATH : ${lib.makeBinPath (agents ++ [ openssh ])}
+        --suffix PATH : ${lib.makeBinPath (agents ++ [ openssh ])} \
+        --set MYCELIUM_RUNTIME_DESKTOP_PATH ${
+          lib.makeBinPath [
+            sway
+            wayvnc
+          ]
+        }
     '';
     postFixup = ''
       patchelf --add-rpath ${lib.makeLibraryPath [ wayland ]} $out/bin/runtime_sandbox

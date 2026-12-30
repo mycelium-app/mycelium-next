@@ -56,6 +56,7 @@ What they can use is in [apps](apps.md).
 |---|---|---|
 | `runtime_ledger` | Facts and secrets the control plane nodes agree on, voting, chat ownership, catching up and cleanup | `protocol` |
 | `runtime_log` | Each chat's log and session files, and syncing copies | `protocol` |
+| `runtime_index` | Finds text in the chats a machine holds, for people and for agents | `protocol` |
 | `runtime_access` | Answers "may this group do this?" from the rules in the ledger | `protocol` |
 | `runtime_router` | Picks harness, provider, account and machine together, and decides when to hand over | `protocol` |
 | `runtime_harness` | Speaks ACP to each agent, signs in to it, and maps global settings onto it. Contains everything specific to one agent | `keeper` (client half), `protocol` |
@@ -69,7 +70,7 @@ Existing libraries for each crate: [libraries.md](libraries.md).
 ## Rules
 
 - Libraries do not depend on one another, except `harness` on the keeper's client and `import` on `harness`. The server connects them.
-- `ledger` and `log` never open a connection. They say what to send, and the server sends it, so lost and delayed messages can be tested without a network.
+- `ledger`, `log` and `index` never open a connection. They say what to send, and the server sends it, so lost and delayed messages can be tested without a network.
 - `router` only receives options that `access` has already allowed.
 - `keeper` has its own small protocol, so changing `protocol` never means replacing a running keeper.
 - `iroh` is used only in `mesh`.

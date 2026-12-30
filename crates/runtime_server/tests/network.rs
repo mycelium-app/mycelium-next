@@ -549,6 +549,44 @@ fn a_chat_deleted_in_a_network_stays_deleted() {
 }
 
 #[test]
+fn the_id_of_a_deleted_chat_is_refused_while_another_machine_still_has_it() {
+    let (at_atlas, at_orion) = (Folders::new(), Folders::new());
+    let atlas = Server::start(&at_atlas);
+    let orion = Server::start(&at_orion);
+    let (mut on_atlas, mut on_orion) = (atlas.connect(), orion.connect());
+    on_atlas.wait_at_most(WITHIN);
+    on_orion.wait_at_most(WITHIN);
+    create_network(&mut on_atlas, "atlas");
+    join(&mut on_atlas, &mut on_orion, "orion", Role::Worker);
+    let machines = on_atlas.machines();
+    let atlas_id = machines.iter().find(|it| it.is_this_machine).unwrap();
+    let atlas_id = atlas_id.machine.clone();
+    let chat = on_orion.start_chat();
+    prompt(&mut on_orion, chat, "work");
+    finished_turns(&mut on_orion, chat, 1);
+    let to = Some(atlas_id.clone());
+    on_orion.ask(Command::MoveChat { chat, to }).unwrap();
+    moved(&mut on_atlas, chat, &atlas_id, 1);
+    orion.kill();
+    on_atlas.ask(Command::DeleteChat { chat }).unwrap();
+
+    let started = on_atlas.ask(Command::StartChat(StartChat {
+        chat,
+        group: None,
+        folder: ChatFolder::Throwaway,
+        tags: Default::default(),
+        route: None,
+        agent: Some(mock_agent()),
+        limits: Default::default(),
+        place: Default::default(),
+        inputs: Default::default(),
+    }));
+
+    assert_eq!(reason(started), ErrorReason::ChatDeleted);
+    assert!(on_atlas.list(Default::default()).is_empty());
+}
+
+#[test]
 fn a_machine_that_is_cut_off_stops_its_agents_and_goes_on_when_it_is_back() {
     let (at_atlas, at_orion) = (
         Folders::new(),

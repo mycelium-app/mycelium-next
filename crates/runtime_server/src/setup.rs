@@ -193,6 +193,10 @@ impl Setup {
         self.data_folder.join("chats.db")
     }
 
+    pub fn index_file(&self) -> PathBuf {
+        self.data_folder.join("search.db")
+    }
+
     pub fn throwaway_folder(&self, chat: ChatId) -> PathBuf {
         self.data_folder.join("folders").join(chat.to_string())
     }

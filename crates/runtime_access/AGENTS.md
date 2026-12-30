@@ -43,7 +43,8 @@ Depends on: `runtime_protocol`.
   sandbox then, so whoever starts the agent reads that choice from the chat itself.
 - A machine may host a group's chats, hold copies of them and open them under
   one rule: the group allows it. A viewer may open any chat and host none.
-- A chat can always read its own transcript.
+- A chat can always read its own transcript, also in a group whose chats it may not
+  read. `ChatAccess::may_read_group` answers for a group as a whole.
 - No Group without routes uses the login a harness already has on the machine, as
   a machine without a network does. Any other group without routes refuses its
   chats, so removing its last route never opens it to every login. Once No Group

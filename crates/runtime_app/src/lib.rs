@@ -12,6 +12,7 @@ pub mod first_run;
 pub mod groups;
 pub mod harnesses;
 pub mod icons;
+pub mod import;
 pub mod instance;
 mod logins;
 pub mod machines;

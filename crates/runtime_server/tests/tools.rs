@@ -3,7 +3,7 @@
 mod server;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{BufRead, BufReader, ErrorKind, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
@@ -14,14 +14,16 @@ use std::{
 
 use runtime_protocol::{
     command::{Command, CommandError, ErrorReason, Reply, SecretChange, VERSION},
-    id::{AppId, ChatId, Mark, McpServerId},
+    id::{AppId, ChatId, GroupId, Mark, McpServerId},
     log::{AcpSide, Event, Status},
     mcp::{
         self, CallFilter, McpSecrets, Outcome, RecordedCall, Request, Secret, ServerState,
         ServerStatus,
     },
     raw::RawJson,
-    settings::{Internet, LimitChoices, McpServer, McpServerKind, Role, Rule, SettingId},
+    settings::{
+        GroupPolicy, Internet, LimitChoices, McpServer, McpServerKind, Role, Rule, SettingId,
+    },
 };
 use serde_json::{Value, json};
 
@@ -29,8 +31,9 @@ use crate::server::{
     Client, Folders, Server, Transcript,
     agent::agent,
     network::{
-        WITHIN, change, create_network, finished_turns, join, machine_settings, mcp_servers, moved,
-        no_group, prompt, reason, settings, wait_for_news, wait_until,
+        WITHIN, change, create_network, finished_turns, found, join, machine_settings, mcp_servers,
+        moved, no_group, prompt, reason, route, settings, start_in_group, wait_for_news,
+        wait_until,
     },
     policy::{free_throwaway_chats, isolated, limit_throwaway_chats},
 };
@@ -389,6 +392,122 @@ fn an_agent_uses_the_tools_of_an_app_and_the_app_can_have_a_person_asked() {
     prompt(&mut client, chat, "notes_look");
     let denied = said(&mut client, chat, 3);
     assert_eq!(denied.matches("signed;").count(), 1, "{denied}");
+}
+
+/// What the agent of `chat` gets when it searches for the start of "lighthouse".
+fn agent_finds(folders: &Folders, chat: ChatId) -> String {
+    let (port, token) = port_and_token(folders, chat);
+    let params = json!({ "name": "runtime_search_chats", "arguments": { "text": "light" } });
+    let call = json!({ "jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": params });
+    answer_to(port, &format!("{token}\n{call}\n"))
+}
+
+/// Starts a chat in each group, and returns once a person finds "lighthouse" in all of them.
+fn searchable_chats<const COUNT: usize>(
+    client: &mut Client,
+    groups: [Option<GroupId>; COUNT],
+) -> [ChatId; COUNT] {
+    let chats = groups.map(|group| start_in_group(client, group));
+    for chat in chats {
+        prompt(client, chat, "lighthouse");
+        finished_turns(client, chat, 1);
+    }
+
+    let found = |client: &mut Client| -> BTreeSet<ChatId> {
+        let found = found(client, "lighthouse");
+        found.into_iter().map(|it| it.chat).collect()
+    };
+    wait_until(|| found(client), |found| *found == chats.into());
+    chats
+}
+
+#[test]
+fn an_agent_searches_only_the_chats_of_groups_that_let_its_group_read_them() {
+    let folders = folders();
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    create_network(&mut client, "atlas");
+    free_throwaway_chats(&mut client);
+    wait_until_ready(&mut client);
+    let route = route(&mut client);
+    let [harbour, quay, cellar] = [(), (), ()].map(|()| GroupId::generate());
+    for (id, name, readers) in [
+        (harbour, "Harbour", vec![harbour]),
+        (quay, "Quay", vec![quay, harbour]),
+        (cellar, "Cellar", vec![cellar]),
+    ] {
+        let mut group = no_group(&mut client);
+        group.name = name.to_owned();
+        group.routes = [route].into();
+        group.default_route = Some(route);
+        group.readers = readers.into_iter().map(Some).collect();
+        change(&mut client, SettingId::Group(Some(id)), &group).unwrap();
+    }
+
+    let chats = searchable_chats(&mut client, [harbour, quay, cellar].map(Some));
+
+    let answer = agent_finds(&folders, chats[0]);
+    let is_found = chats.map(|chat| answer.contains(&chat.to_string()));
+    assert_eq!(is_found, [true, true, false], "{answer}");
+}
+
+#[test]
+fn an_agent_in_no_group_searches_its_chats_only_once_a_person_let_no_group_read_them() {
+    let folders = folders();
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    create_network(&mut client, "atlas");
+    free_throwaway_chats(&mut client);
+    wait_until_ready(&mut client);
+    let [own, other] = searchable_chats(&mut client, [None, None]);
+
+    let before = agent_finds(&folders, own);
+    let mut group = no_group(&mut client);
+    group.readers.insert(None);
+    change(&mut client, SettingId::Group(None), &group).unwrap();
+    let after = agent_finds(&folders, own);
+
+    assert!(before.contains("No group lets this chat read"), "{before}");
+    assert!(!before.contains(&other.to_string()), "{before}");
+    assert!(after.contains(&other.to_string()), "{after}");
+}
+
+#[test]
+fn an_agent_never_searches_the_chats_of_a_network_that_its_machine_left() {
+    let [here, there] = [folders(), folders()];
+    let [atlas, orion] = [&here, &there].map(Server::start);
+    let [mut atlas, mut orion] = [&atlas, &orion].map(Server::connect);
+    create_network(&mut atlas, "atlas");
+    join(&mut atlas, &mut orion, "orion", Role::Worker);
+    free_throwaway_chats(&mut atlas);
+    wait_until(
+        || no_group(&mut orion).throwaway_policy,
+        |policy| *policy == GroupPolicy::None,
+    );
+    wait_until_ready(&mut atlas);
+    let [left] = searchable_chats(&mut orion, [None]);
+
+    orion.ask(Command::LeaveNetwork).unwrap();
+    create_network(&mut orion, "orion");
+    free_throwaway_chats(&mut orion);
+    let mut group = no_group(&mut orion);
+    group.readers.insert(None);
+    change(&mut orion, SettingId::Group(None), &group).unwrap();
+    wait_until_ready(&mut orion);
+
+    let own = orion.start_chat();
+    prompt(&mut orion, own, "lighthouse");
+    finished_turns(&mut orion, own, 1);
+
+    let answer = wait_until(
+        || agent_finds(&there, own),
+        |answer| answer.contains(&own.to_string()),
+    );
+    assert!(!answer.contains(&left.to_string()), "{answer}");
+    let by_person = found(&mut orion, "lighthouse");
+    assert!(by_person.iter().any(|it| it.chat == left), "{by_person:?}");
 }
 
 #[test]
@@ -849,6 +968,10 @@ fn a_group_that_gets_its_first_tool_has_it_from_the_next_message_on() {
     client.wait_at_most(WITHIN);
     create_network(&mut client, "atlas");
     free_throwaway_chats(&mut client);
+    let mut group = no_group(&mut client);
+    let own = McpServerId::of_app(&AppId::new("runtime"));
+    group.server_rules.insert(own, Rule::Deny);
+    change(&mut client, SettingId::Group(None), &group).unwrap();
     let post = add_server(&mut client);
     let chat = client.start_chat();
     prompt(&mut client, chat, "post__show");
@@ -1171,7 +1294,9 @@ fn whoever_follows_the_network_hears_when_an_mcp_server_becomes_ready() {
     enter_secrets(&mut followers[0], id, key()).unwrap();
     let has_state = |state| {
         move |servers: &Result<Vec<ServerStatus>, CommandError>| match servers {
-            Ok(servers) => servers.iter().any(|it| it.state == state),
+            Ok(servers) => servers
+                .iter()
+                .any(|it| it.server == id && it.state == state),
             Err(_) => false,
         }
     };

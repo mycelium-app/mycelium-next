@@ -13,7 +13,7 @@ use runtime_protocol::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::Child,
-    sync::{Semaphore, mpsc},
+    sync::{Semaphore, mpsc, watch},
 };
 use workspaces_protocol::message::{MOST_OUTPUT_WAITING, Size, TerminalId, ToWindow};
 
@@ -183,22 +183,31 @@ async fn end(mut child: Child) {
     }
 }
 
-/// What decides what a chat may do. Compared, and never read.
-type Rules = Vec<String>;
+/// What decides what a chat may do, as it was at one moment.
+pub struct Rules {
+    then: Vec<String>,
+    changes: watch::Receiver<()>,
+}
 
 impl Server {
     /// Ends once the chat may do more or less than `rules` say.
-    async fn rules_change(&self, chat: ChatId, rules: Rules) {
-        let mut changes = self.rules.subscribe();
-        while changes.changed().await.is_ok() {
-            match self.rules_of(chat).await {
-                Ok(now) if now == rules => {}
+    pub async fn rules_change(&self, chat: ChatId, mut rules: Rules) {
+        while rules.changes.changed().await.is_ok() {
+            match self.rules_now(chat).await {
+                Ok(now) if now == rules.then => {}
                 _ => return,
             }
         }
     }
 
-    async fn rules_of(&self, chat: ChatId) -> Result<Rules, Problem> {
+    pub async fn rules_of(&self, chat: ChatId) -> Result<Rules, Problem> {
+        let changes = self.rules.subscribe();
+        let then = self.rules_now(chat).await?;
+        Ok(Rules { then, changes })
+    }
+
+    /// Compared, and never read.
+    async fn rules_now(&self, chat: ChatId) -> Result<Vec<String>, Problem> {
         let limits = self.read_talk(chat, Talk::limits_changed).await?;
         let summary = self.chat(chat).ok_or(Problem::Gone)?;
         let mut rules = vec![format!("{limits:?} {:?}", summary.place)];

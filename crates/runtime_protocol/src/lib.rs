@@ -9,9 +9,11 @@ pub mod command;
 pub mod desktop;
 pub mod harness;
 pub mod id;
+pub mod import;
 pub mod log;
 pub mod mcp;
 pub mod raw;
+pub mod search;
 pub mod settings;
 #[cfg(feature = "signed_call")]
 pub mod signed_call;

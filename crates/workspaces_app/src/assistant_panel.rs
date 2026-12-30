@@ -327,8 +327,8 @@ impl AssistantPanel {
     }
 
     fn work(&self, cx: &mut Context<Self>) -> AnyElement {
-        let chat = self.assistant.chat();
         let records = self.reach.servers.read(cx).records();
+        let chat = records.chat_of(self.assistant);
         let mut ended: Vec<(WorkflowId, Workflow)> = Vec::new();
         let mut shown: Vec<(WorkflowId, Workflow)> = Vec::new();
         for (id, workflow) in records.workflows(chat) {

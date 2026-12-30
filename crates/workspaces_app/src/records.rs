@@ -212,16 +212,25 @@ impl Records {
 
     pub fn assistant_of(&self, chat: ChatId) -> Option<AssistantId> {
         let mut assistants = self.assistants();
-        let found = assistants.find(|(_, id, _)| id.chat() == chat);
+        let found = assistants.find(|(_, id, known)| known.chat(*id) == chat);
         found.map(|(_, id, _)| id)
+    }
+
+    /// The one chat of an assistant, also before it was started.
+    pub fn chat_of(&self, assistant: AssistantId) -> ChatId {
+        match self.assistant(assistant) {
+            Some((_, known)) => known.chat(assistant),
+            None => assistant.first_chat(),
+        }
     }
 
     /// Whether the server has the assistant, with every change to it.
     pub fn is_saved(&self, assistant: AssistantId) -> bool {
+        let chat = self.chat_of(assistant);
         let mut known = self.known.keys();
         let mut waiting = self.waiting.iter().flat_map(|waiting| &waiting.places);
         known.any(|(_, key)| *key == Key::Assistant(assistant))
-            && !waiting.any(|(_, key)| key.is_of_assistant(assistant))
+            && !waiting.any(|(_, key)| key.is_of_assistant(assistant, chat))
     }
 
     /// By name.
@@ -374,9 +383,9 @@ fn apply(items: &mut Items, change: &Change, at: Timestamp) {
         }
         What::SaveAssistant { assistant, look } => {
             let place = (group, Key::Assistant(*assistant));
-            let created_at = match items.get(&place) {
-                Some(Item::Assistant(old)) => old.created_at,
-                _ => at,
+            let (created_at, new_chat) = match items.get(&place) {
+                Some(Item::Assistant(old)) => (old.created_at, old.new_chat),
+                _ => (at, None),
             };
             let saved = Assistant {
                 name: look.name.clone(),
@@ -385,6 +394,7 @@ fn apply(items: &mut Items, change: &Change, at: Timestamp) {
                 route: look.route,
                 machine: look.machine.clone(),
                 created_at,
+                new_chat,
             };
             items.insert(place, Item::Assistant(saved));
         }
@@ -393,7 +403,11 @@ fn apply(items: &mut Items, change: &Change, at: Timestamp) {
             items.insert(place, Item::Instructions(text.clone()));
         }
         What::DeleteAssistant { assistant } => {
-            items.retain(|(_, key), _| !key.is_of_assistant(*assistant));
+            let chat = match items.get(&(group, Key::Assistant(*assistant))) {
+                Some(Item::Assistant(known)) => known.chat(*assistant),
+                _ => assistant.first_chat(),
+            };
+            items.retain(|(_, key), _| !key.is_of_assistant(*assistant, chat));
         }
         What::SaveSchedule {
             assistant,

@@ -148,6 +148,25 @@ fn a_window_reads_which_programs_a_desktop_lacks() {
 }
 
 #[test]
+fn a_desktop_uses_programs_that_are_named_for_it_and_not_in_path() {
+    let folders = Folders::new();
+    let packaged = Folders::new();
+    install_desktop(&packaged);
+    let programs = packaged.home().join("bin");
+    let variable = "MYCELIUM_RUNTIME_DESKTOP_PATH";
+    let server = Server::start_with_variable(&folders, variable, programs.to_str().unwrap());
+    let mut client = server.connect();
+    create_network(&mut client, "atlas");
+    let atlas = client.machines().remove(0).machine;
+    allow_desktops(&mut client, &atlas);
+    let chat = client.start_chat();
+
+    let mut desktop = opened(&server, chat);
+
+    assert_eq!(next_event(&mut desktop), shows(State::None));
+}
+
+#[test]
 fn a_desktop_of_a_chat_with_a_policy_does_not_start_where_nothing_hides_it() {
     let folders = Folders::new();
     install_desktop(&folders);

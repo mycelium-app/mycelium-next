@@ -8334,6 +8334,7 @@ dependencies = [
 name = "runtime_client"
 version = "0.3.0"
 dependencies = [
+ "base64 0.23.1",
  "runtime_client",
  "runtime_protocol",
  "rustix",
@@ -8395,6 +8396,18 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.26",
  "uuid",
+]
+
+[[package]]
+name = "runtime_index"
+version = "0.3.0"
+dependencies = [
+ "runtime_protocol",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.26",
 ]
 
 [[package]]
@@ -8574,10 +8587,13 @@ dependencies = [
  "flate2",
  "futures-util",
  "iroh-relay",
+ "jiff 1.1.1",
+ "reqwest 0.13.5",
  "runtime_access",
  "runtime_backup",
  "runtime_harness",
  "runtime_import",
+ "runtime_index",
  "runtime_ledger",
  "runtime_log",
  "runtime_mesh",
@@ -12136,6 +12152,7 @@ dependencies = [
  "artefacts_client",
  "base64 0.23.1",
  "futures-util",
+ "image",
  "jiff 1.1.1",
  "pty-process",
  "runtime_client",

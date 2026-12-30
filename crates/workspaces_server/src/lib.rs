@@ -4,6 +4,7 @@ mod answers;
 mod artefacts;
 mod assistants;
 mod change;
+mod desktop;
 mod files;
 mod folders;
 pub mod git;

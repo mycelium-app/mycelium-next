@@ -8,6 +8,7 @@ What already exists for each crate. Versions and licences are from crates.io on 
 |---|---|---|
 | `runtime_ledger` | `openraft` 0.10.2 (agreed), `rusqlite` 0.44.0 | Storage, connections, cleanup, encryption of entries |
 | `runtime_log` | `rusqlite` 0.44.0 | Copying a chat's log from its one owner |
+| `runtime_index` | `rusqlite` 0.44.0, whose bundled SQLite 3.55.0 has FTS5 | What of a log is text, and safe queries |
 | `runtime_access` | Nothing | All of it: a small table of groups against things |
 | `runtime_router` | Nothing | All of it |
 | `runtime_harness` | `agent-client-protocol` 5.10.0 | Settings and sign-in for each harness |
@@ -25,7 +26,7 @@ The Rust libraries are MIT, Apache 2.0 or both. `restic` is BSD 2-Clause.
 
 ## Ledger and log: storage
 
-**SQLite through `rusqlite`, for both.** One storage engine for two crates. It is mature, can be inspected with ordinary tools, can overwrite deleted data (`secure_delete`), which removed secrets need, and has text search for later.
+**SQLite through `rusqlite`, for all three.** One storage engine for the ledger, the log and the index. It is mature, can be inspected with ordinary tools, can overwrite deleted data (`secure_delete`), which removed secrets need, and has text search (FTS5) for the index.
 
 - `redb` 5.0.1 and `fjall` 3.1.13 are pure Rust alternatives. Neither offers anything we need that SQLite lacks.
 

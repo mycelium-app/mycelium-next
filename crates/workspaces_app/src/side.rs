@@ -6,10 +6,10 @@ use std::collections::HashMap;
 
 use artefacts_client::Target;
 use gpui_kit::{
-    component::{StyledExt, button::Button},
+    component::{ActiveTheme, StyledExt, TITLE_BAR_HEIGHT, button::Button},
     *,
 };
-use runtime_protocol::id::ChatId;
+use runtime_protocol::{desktop::Command, id::ChatId};
 use ui_appearance::{palette, row, text};
 use ui_artefacts::library::Entry;
 use ui_chat::chats::{Link, Membership};
@@ -17,22 +17,29 @@ use workspaces_protocol::message::Request;
 
 use crate::{
     assistant_panel::{AssistantPanel, OpenChat, Part},
+    desktop::{Desktop, Wish},
     files::Files,
     git::{Git, Open},
     git_panel::{empty, waiting},
+    header::show_failure,
     icons,
     reach::Reach,
     reader::{Below, Reader, artefact_line},
     servers::{On, Said, TRY_AGAIN},
     shelf::{Shelf, Status},
+    sidebar::RAIL_WIDTH,
     terminals::Terminals,
     widgets::{filled, heading, link, pick, picture_button, quiet, select, title_bar},
+    window::WorkspacesWindow,
 };
 
 const WIDTH: Pixels = px(380.);
+const DESKTOP_WIDTH: Pixels = px(420.);
 const ASSISTANT_WIDTH: Pixels = px(390.);
-/// The names of all parts of an assistant fit beside each other.
-const FITS_ASSISTANT_PARTS: Pixels = px(460.);
+const AROUND_BAR: Pixels = px(8.);
+const AROUND_TAB: Pixels = px(8.);
+const CLOSE_WIDTH: Pixels = px(24.);
+const TEXT_OF_A_BUTTON: Rems = rems(0.875);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
@@ -40,6 +47,7 @@ pub enum Tab {
     Files,
     Terminal,
     Artefacts,
+    Desktop,
     Of(Part),
 }
 
@@ -49,6 +57,7 @@ pub enum Ask {
     Open(ChatId, Open),
     OpenChat(ChatId),
     ConnectArtefacts,
+    ExpandDesktop(Entity<Desktop>),
 }
 
 pub struct Side {
@@ -64,6 +73,7 @@ pub struct Side {
     /// Its server is gone, and it was not found again yet.
     is_lost: bool,
     is_connected: bool,
+    is_seen: bool,
 }
 
 struct Bench {
@@ -77,6 +87,7 @@ enum Of {
     Workspace {
         git: Entity<Git>,
         terminals: Entity<Terminals>,
+        desktop: Entity<Desktop>,
     },
     Assistant(Entity<AssistantPanel>),
 }
@@ -111,6 +122,25 @@ impl Side {
             watching: None,
             is_lost: false,
             is_connected: false,
+            is_seen: false,
+        }
+    }
+
+    /// An assistant has another chat now. What the person changes beside it stays.
+    pub fn replace(
+        &mut self,
+        old: ChatId,
+        new: ChatId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bench) = self.benches.remove(&old) else {
+            return;
+        };
+        let files = cx.new(|cx| Files::new(self.reach.clone(), new, None, cx));
+        self.benches.insert(new, Bench { files, ..bench });
+        if self.shown == Some(old) {
+            self.show(Some(new), window, cx);
         }
     }
 
@@ -118,6 +148,7 @@ impl Side {
     pub fn show(&mut self, chat: Option<ChatId>, window: &mut Window, cx: &mut Context<Self>) {
         let is_new = self.shown != chat;
         self.shown = chat;
+        self.watch_desktop(cx);
         let has_moved = !self.is_lost && self.watch(cx);
         let Some(chat) = chat.filter(|_| is_new || has_moved) else {
             return;
@@ -156,12 +187,34 @@ impl Side {
 
         let git = cx.new(|cx| Git::new(reach.clone(), chat, window, cx));
         let files = cx.new(|cx| Files::new(reach.clone(), chat, Some(git.clone()), cx));
-        let terminals = cx.new(|cx| Terminals::new(reach, chat, cx));
+        let terminals = cx.new(|cx| Terminals::new(reach.clone(), chat, cx));
+        let desktop = cx.new(|cx| Desktop::new(reach, chat, window, cx));
+        cx.subscribe_in(&desktop, window, |_, desktop, wish: &Wish, window, cx| {
+            let (command, message) = match wish {
+                Wish::Expand => {
+                    cx.emit(Ask::ExpandDesktop(desktop.clone()));
+                    return;
+                }
+                Wish::Refused(command, message) => (*command, message.clone()),
+            };
+            let desktop = desktop.clone();
+            let again = move |_: &mut Window, cx: &mut App| {
+                desktop.update(cx, |desktop, cx| {
+                    desktop.ask(command, cx);
+                });
+            };
+            show_failure(not_done(command), message, again, window, cx);
+        })
+        .detach();
         cx.subscribe(&git, move |_, _, open: &Open, cx| {
             cx.emit(Ask::Open(chat, open.clone()));
         })
         .detach();
-        let of = Of::Workspace { git, terminals };
+        let of = Of::Workspace {
+            git,
+            terminals,
+            desktop,
+        };
         Bench {
             files,
             artefact: None,
@@ -176,6 +229,7 @@ impl Side {
     /// The shown chat is at the chosen part. It gets its first terminal when the
     /// person looks at that.
     fn follow_tab(&mut self, cx: &mut Context<Self>) {
+        self.watch_desktop(cx);
         match self.shown_bench().map(|bench| &bench.of) {
             Some(Of::Workspace { terminals, .. }) if self.tab == Tab::Terminal => {
                 terminals.clone().update(cx, Terminals::show);
@@ -186,6 +240,26 @@ impl Side {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Whether the person can see the panel, or the desktop of its chat as a page.
+    pub fn is_seen(&self) -> bool {
+        self.is_seen
+    }
+
+    pub fn set_seen(&mut self, is_seen: bool, cx: &mut Context<Self>) {
+        self.is_seen = is_seen;
+        self.watch_desktop(cx);
+    }
+
+    fn watch_desktop(&self, cx: &mut Context<Self>) {
+        for (chat, bench) in &self.benches {
+            if let Of::Workspace { desktop, .. } = &bench.of {
+                let is_shown = self.is_seen && self.shown == Some(*chat);
+                let is_watched = is_shown && self.tab == Tab::Desktop;
+                desktop.update(cx, |desktop, cx| desktop.watch(is_watched, cx));
+            }
         }
     }
 
@@ -200,11 +274,57 @@ impl Side {
         }
     }
 
-    pub fn width(&self) -> Pixels {
-        match self.shown_bench().map(|bench| &bench.of) {
+    /// Beside a chat. The names of all parts fit.
+    pub fn width(&self, window: &Window, cx: &App) -> Pixels {
+        let width = match self.shown_bench().map(|bench| &bench.of) {
             Some(Of::Assistant(_)) => ASSISTANT_WIDTH,
+            Some(Of::Workspace { .. }) if self.tab == Tab::Desktop => DESKTOP_WIDTH,
             _ => WIDTH,
+        };
+        width.max(self.parts_width(window, cx))
+    }
+
+    fn parts(&self) -> &'static [(&'static str, Tab)] {
+        const WORKSPACE: [(&str, Tab); 5] = [
+            ("Git", Tab::Git),
+            ("Files", Tab::Files),
+            ("Terminal", Tab::Terminal),
+            ("Artefacts", Tab::Artefacts),
+            ("Desktop", Tab::Desktop),
+        ];
+        const ASSISTANT: [(&str, Tab); 5] = [
+            ("Work", Tab::Of(Part::Work)),
+            ("Schedules", Tab::Of(Part::Schedules)),
+            ("Files", Tab::Files),
+            ("Secrets", Tab::Of(Part::Secrets)),
+            ("Instructions", Tab::Of(Part::Instructions)),
+        ];
+        match self.shown_bench().map(|bench| &bench.of) {
+            Some(Of::Assistant(_)) => &ASSISTANT,
+            _ => &WORKSPACE,
         }
+    }
+
+    /// What the names of all parts need beside each other, with the buttons after them.
+    fn parts_width(&self, window: &Window, cx: &App) -> Pixels {
+        let font = font(cx.theme().font_family.clone());
+        let size = TEXT_OF_A_BUTTON.to_pixels(window.rem_size());
+        let names = self.parts().iter().map(|(name, _)| {
+            let run = TextRun {
+                len: name.len(),
+                font: font.clone(),
+                color: palette(cx).text,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let name = window
+                .text_system()
+                .shape_line((*name).into(), size, &[run], None);
+            name.width.ceil() + AROUND_TAB * 2.
+        });
+        let names = names.fold(px(0.), |all, name| all + name);
+        names + CLOSE_WIDTH + AROUND_BAR * 2. + window_buttons_width(window, cx)
     }
 
     fn has_started(&self, chat: ChatId, cx: &App) -> bool {
@@ -294,8 +414,7 @@ impl Side {
         };
         filled(name, colour, colours.hover, cx)
             .h(row(px(30.), cx))
-            .px(px(8.))
-            .text_size(text(px(13.), cx))
+            .px(AROUND_TAB)
             .text_color(text_colour)
             .label(name)
             .toggled(is_shown)
@@ -304,8 +423,12 @@ impl Side {
             }))
     }
 
-    fn part_choice(&self, parts: &[(&'static str, Tab)], cx: &mut Context<Self>) -> AnyElement {
-        let shown = self.assistant_tab;
+    fn part_choice(
+        &self,
+        parts: &[(&'static str, Tab)],
+        shown: Tab,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let name = parts.iter().find(|(_, tab)| *tab == shown);
         let name = name.map_or("", |(name, _)| *name);
         let options = parts.iter().map(|(name, tab)| ((*name).into(), *tab));
@@ -467,11 +590,16 @@ impl Side {
 
     fn body(&self, bench: &Bench, cx: &mut Context<Self>) -> AnyElement {
         match &bench.of {
-            Of::Workspace { git, terminals } => match self.tab {
+            Of::Workspace {
+                git,
+                terminals,
+                desktop,
+            } => match self.tab {
                 Tab::Git | Tab::Of(_) => git.clone().into_any_element(),
                 Tab::Files => bench.files.clone().into_any_element(),
                 Tab::Terminal => terminals.clone().into_any_element(),
                 Tab::Artefacts => self.artefacts(cx),
+                Tab::Desktop => desktop.clone().into_any_element(),
             },
             Of::Assistant(panel) => {
                 let has_files = self.shown.is_some_and(|chat| self.has_started(chat, cx));
@@ -485,27 +613,27 @@ impl Side {
     }
 }
 
+fn not_done(command: Command) -> &'static str {
+    match command {
+        Command::Start => "The desktop did not start",
+        Command::Stop => "The desktop did not stop",
+        Command::Restart => "The desktop did not restart",
+        Command::TakeOver => "You could not take over",
+        Command::HandBack => "The desktop was not handed back",
+        Command::CheckAgain => "The programs were not checked",
+    }
+}
+
 impl Render for Side {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        const WORKSPACE: [(&str, Tab); 4] = [
-            ("Git", Tab::Git),
-            ("Files", Tab::Files),
-            ("Terminal", Tab::Terminal),
-            ("Artefacts", Tab::Artefacts),
-        ];
-        const ASSISTANT: [(&str, Tab); 5] = [
-            ("Work", Tab::Of(Part::Work)),
-            ("Schedules", Tab::Of(Part::Schedules)),
-            ("Files", Tab::Files),
-            ("Secrets", Tab::Of(Part::Secrets)),
-            ("Instructions", Tab::Of(Part::Instructions)),
-        ];
         let bench = self.shown_bench();
-        let fits_parts = window.viewport_size().width >= FITS_ASSISTANT_PARTS;
-        let is_assistant = bench.is_some_and(|bench| matches!(bench.of, Of::Assistant(_)));
-        let (tabs, shown) = match bench.map(|bench| &bench.of) {
-            Some(Of::Assistant(_)) => (ASSISTANT.as_slice(), self.assistant_tab),
-            _ => (WORKSPACE.as_slice(), self.tab),
+        let room = window.viewport_size().width - RAIL_WIDTH;
+        let fits_parts =
+            WorkspacesWindow::fits_panel(window) || room >= self.parts_width(window, cx);
+        let tabs = self.parts();
+        let shown = match bench.map(|bench| &bench.of) {
+            Some(Of::Assistant(_)) => self.assistant_tab,
+            _ => self.tab,
         };
         let artefact = bench.and_then(|bench| bench.artefact.clone());
         let body = match &artefact {
@@ -524,7 +652,7 @@ impl Render for Side {
                 let first = [back.into_any_element(), name.into_any_element()];
                 first.into_iter().chain(buttons).collect()
             }
-            None if is_assistant && !fits_parts => vec![self.part_choice(tabs, cx)],
+            None if !fits_parts => vec![self.part_choice(tabs, shown, cx)],
             None => {
                 let tabs = tabs.iter();
                 let tabs = tabs
@@ -545,7 +673,42 @@ impl Render for Side {
             .v_flex()
             .size_full()
             .bg(palette(cx).side)
-            .child(title_bar(top, px(8.), palette(cx).side))
+            .child(title_bar(top, AROUND_BAR, palette(cx).side))
             .child(div().flex_1().min_h_0().children(body))
     }
+}
+
+/// What a title bar gives to its own buttons, where the desktop draws none.
+fn window_buttons_width(window: &Window, cx: &App) -> Pixels {
+    let is_client = matches!(window.window_decorations(), Decorations::Client { .. });
+    if !cfg!(windows) && !(cfg!(target_os = "linux") && is_client) {
+        return px(0.);
+    }
+
+    let supported = window.window_controls();
+    let is_supported = |button: &WindowButton| match button {
+        WindowButton::Minimize => supported.minimize,
+        WindowButton::Maximize => supported.maximize,
+        WindowButton::Close => true,
+    };
+    let count = match cx.button_layout() {
+        Some(layout) => {
+            let buttons = layout.left.iter().chain(&layout.right).flatten();
+            buttons.filter(|button| is_supported(button)).count()
+        }
+        None => {
+            let buttons = [
+                WindowButton::Minimize,
+                WindowButton::Maximize,
+                WindowButton::Close,
+            ];
+            buttons.iter().filter(|button| is_supported(button)).count()
+        }
+    };
+    let inset = if cfg!(target_os = "linux") && window.is_fullscreen() {
+        px(12.)
+    } else {
+        px(0.)
+    };
+    TITLE_BAR_HEIGHT * count + inset
 }

@@ -5,6 +5,7 @@ use std::{
     collections::{BTreeSet, HashMap},
     future::ready,
     mem,
+    path::PathBuf,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -203,6 +204,12 @@ pub struct Problem {
     pub message: String,
 }
 
+/// What was written in one chat is in another one now.
+pub struct Replaced {
+    pub chat: ChatId,
+    pub new: ChatId,
+}
+
 pub struct Chats {
     connection: Connection,
     /// Only chats that have it are listed, and every new one gets it.
@@ -236,6 +243,7 @@ pub struct Chats {
 
 impl EventEmitter<Refused> for Chats {}
 impl EventEmitter<TakenBack> for Chats {}
+impl EventEmitter<Replaced> for Chats {}
 impl EventEmitter<Problem> for Chats {}
 impl EventEmitter<app::Event> for Chats {}
 
@@ -408,6 +416,21 @@ impl Chats {
         list.iter().find(|summary| summary.chat == chat)
     }
 
+    /// Where the folder of the chat is, if it is on this machine.
+    pub fn local_folder(&self, chat: ChatId) -> Option<PathBuf> {
+        let summary = self.summary(chat)?;
+        let mut machines = self.machines.iter();
+        let is_here = summary.machine.as_ref().is_none_or(|machine| {
+            machines.any(|known| known.is_this_machine && known.machine == *machine)
+        });
+        let chosen = match &summary.folder {
+            ChatFolder::Chosen(path) => Some(path),
+            ChatFolder::Throwaway => None,
+        };
+        let path = summary.path.as_ref().or(chosen)?;
+        is_here.then(|| PathBuf::from(path))
+    }
+
     /// `None` if Runtime does not have the chat yet.
     pub fn archived(&self, summary: &ChatSummary) -> Option<bool> {
         let chat = self.opened.get(&summary.chat);
@@ -492,6 +515,29 @@ impl Chats {
         for prompt in unsent {
             self.refuse(id, prompt, message.to_owned(), cx);
         }
+    }
+
+    /// Someone else starts another chat in the place of this one. What was written in it
+    /// and not sent goes along.
+    pub fn replace(&mut self, id: ChatId, new: ChatId, cx: &mut Context<Self>) {
+        let is_awaited = self.opened.get(&id).is_some_and(|chat| chat.is_awaited);
+        if is_awaited && let Some(chat) = self.opened.remove(&id) {
+            self.opened.insert(new, chat);
+            if let Some(sent) = self.sending.remove(&id) {
+                self.sending.insert(new, sent);
+            }
+        }
+
+        cx.emit(Replaced { chat: id, new });
+        if self.current == Some(id) {
+            self.open_awaited(new, cx);
+        }
+
+        if self.summary(new).is_some() {
+            self.has_started(new, cx);
+        }
+
+        cx.notify();
     }
 
     /// Follows a chat without opening it.

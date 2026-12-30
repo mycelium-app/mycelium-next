@@ -2,6 +2,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    mem,
     path::PathBuf,
     rc::Rc,
     time::Duration,
@@ -27,7 +28,10 @@ use ui_chat::{
     network::Network,
     view::{ChatView, TEXT, show_appearance},
 };
-use workspaces_protocol::message::{Change, Request, What};
+use workspaces_protocol::{
+    message::{Change, Request, What},
+    record::AssistantId,
+};
 
 use crate::{
     artefacts_page::ArtefactsPage,
@@ -36,11 +40,13 @@ use crate::{
     cards::Cards,
     changes::{Changes, Leave},
     desk::Desk,
+    desktop::Desktop,
     git::Open,
     header::show_failure,
     listing::{self, Entry, Stage},
     place::Place,
     reach::Reach,
+    screen,
     servers::{NotChanged, Servers},
     shelf::{NotDone, Shelf},
     side::{Ask, Side},
@@ -63,6 +69,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-b", ToggleSidebar, None),
     ]);
     terminal::init(cx);
+    screen::init(cx);
 }
 
 /// What the window shows beside the rail.
@@ -91,6 +98,10 @@ impl Page {
 pub(crate) enum Main {
     Changes(Entity<Changes>),
     Walkthrough(Entity<WalkthroughPage>),
+    Desktop {
+        shown: Entity<Desktop>,
+        _changes: Subscription,
+    },
 }
 
 /// A part of the window that a person shows or hides. Where it does not fit beside
@@ -139,6 +150,8 @@ pub struct WorkspacesWindow {
     /// The assistants' chats that a server was asked to start, and whether it still
     /// may do so.
     starting: HashMap<ChatId, bool>,
+    /// The chat that each assistant had last.
+    assistant_chats: HashMap<AssistantId, ChatId>,
     pub(crate) now: Rc<dyn Fn() -> ZonedDateTime>,
     pub(crate) page: Page,
     pub(crate) sidebar: Drawer,
@@ -245,6 +258,7 @@ impl WorkspacesWindow {
             Ask::Open(chat, open) => this.open_changes(*chat, open.clone(), window, cx),
             Ask::OpenChat(chat) => this.open(*chat, window, cx),
             Ask::ConnectArtefacts => this.show_page(Page::Artefacts, cx),
+            Ask::ExpandDesktop(desktop) => this.expand_desktop(desktop, window, cx),
         })
         .detach();
 
@@ -284,6 +298,7 @@ impl WorkspacesWindow {
             cards,
             new_assistant: None,
             starting: HashMap::new(),
+            assistant_chats: HashMap::new(),
             now,
             page: Page::Workspaces,
             sidebar: Drawer::default(),
@@ -303,6 +318,7 @@ impl WorkspacesWindow {
     fn follow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.see_open(window, cx);
         self.forget_deleted(cx);
+        self.follow_new_chats(window, cx);
         self.start_awaited(cx);
         self.follow_side(window, cx);
         if self.page == Page::NeedsYou {
@@ -320,7 +336,7 @@ impl WorkspacesWindow {
             let is_workspace = |summary| !listing::is_assistant(summary);
             records.assistant_of(*chat).is_some() || chats.summary(*chat).is_some_and(is_workspace)
         });
-        let assistants = records.assistants().map(|(_, id, _)| id.chat());
+        let assistants = records.assistants().map(|(_, id, known)| known.chat(id));
         let known: Option<HashSet<ChatId>> = chats.list().map(|list| {
             let started = list.map(|summary| summary.chat);
             started.chain(assistants).collect()
@@ -332,6 +348,30 @@ impl WorkspacesWindow {
 
             side.show(chat, window, cx);
         });
+    }
+
+    /// An assistant whose chat was deleted gets another one once it is used. What was
+    /// written for the old one goes along.
+    fn follow_new_chats(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let assistants = self.servers.read(cx).records().assistants();
+        let now: HashMap<AssistantId, ChatId> = assistants
+            .map(|(_, id, known)| (id, known.chat(id)))
+            .collect();
+        let before = mem::replace(&mut self.assistant_chats, now.clone());
+        let replaced = before.into_iter().filter_map(|(id, old)| {
+            let new = *now.get(&id)?;
+            (new != old).then_some((old, new))
+        });
+        for (old, new) in replaced {
+            if self.last == Some(old) {
+                self.last = Some(new);
+            }
+
+            self.side
+                .update(cx, |side, cx| side.replace(old, new, window, cx));
+            self.chats
+                .update(cx, |chats, cx| chats.replace(old, new, cx));
+        }
     }
 
     /// Has the servers start the chats of assistants that were opened. Once that
@@ -432,6 +472,39 @@ impl WorkspacesWindow {
         self.main = Some(Main::Changes(page));
         self.panel.step_back();
         cx.notify();
+    }
+
+    /// Shows the desktop in place of the chat.
+    fn expand_desktop(
+        &mut self,
+        desktop: &Entity<Desktop>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let changes = cx.observe(desktop, |_, _, cx| cx.notify());
+        let screen = desktop.read(cx).screen.clone();
+        screen.update(cx, |screen, cx| screen.focus(window, cx));
+        self.main = Some(Main::Desktop {
+            shown: desktop.clone(),
+            _changes: changes,
+        });
+        self.panel.step_back();
+        cx.notify();
+    }
+
+    /// Has the side panel know whether it is looked at. The frame that shows it is
+    /// being drawn, so it hears of it after that.
+    fn tell_side(&self, window: &Window, cx: &mut Context<Self>) {
+        let is_seen = self.page == Page::Workspaces
+            && match &self.main {
+                None => self.panel.is_shown(Self::fits_panel(window)),
+                Some(Main::Desktop { .. }) => true,
+                Some(Main::Changes(_) | Main::Walkthrough(_)) => false,
+            };
+        if self.side.read(cx).is_seen() != is_seen {
+            let side = self.side.clone();
+            cx.defer(move |cx| side.update(cx, |side, cx| side.set_seen(is_seen, cx)));
+        }
     }
 
     fn leave(&mut self, chat: ChatId, leave: &Leave, window: &mut Window, cx: &mut Context<Self>) {
@@ -697,6 +770,7 @@ fn refusal(what: &What) -> Option<&'static str> {
 
 impl Render for WorkspacesWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.tell_side(window, cx);
         let fits = Self::fits_sidebar(window);
         let shows_sidebar = self.page.has_list() && self.sidebar.is_shown(fits);
         let page = (fits || !shows_sidebar).then(|| {

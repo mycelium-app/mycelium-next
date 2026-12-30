@@ -5,7 +5,7 @@ use std::time::Duration;
 use jiff::{Timestamp as Instant, civil::Weekday, tz::TimeZone};
 use runtime_protocol::{
     app::Change,
-    command::Command,
+    command::{Command, ErrorReason},
     id::{ChatId, GroupId, MachineId, PromptId, Timestamp},
     raw::RawJson,
 };
@@ -74,7 +74,7 @@ impl Server {
             }
 
             let owner: Assistant = state.records.get(*group, &Key::Assistant(*assistant))?;
-            let is_new = !state.chats.contains_key(&assistant.chat());
+            let is_new = !state.chats.contains_key(&owner.chat(*assistant));
             let is_for_another = is_new && owner.machine.is_some_and(|other| other != machine);
             (!is_for_another).then(|| Due {
                 group: *group,
@@ -189,7 +189,7 @@ impl Server {
 
     /// The machine that has to start the chat of the assistant, if it is not this one.
     fn other_home(&self, id: AssistantId, assistant: &Assistant) -> Option<MachineId> {
-        let is_new = self.chat(id.chat()).is_none();
+        let is_new = self.chat(assistant.chat(id)).is_none();
         let machine = assistant.machine.clone().filter(|_| is_new)?;
         (Some(&machine) != self.state().machine.as_ref()).then_some(machine)
     }
@@ -215,13 +215,23 @@ impl Server {
         }
 
         let chat = self.chat_of(group, id, &assistant).await?;
-        self.command(Command::SendPrompt {
+        let sent = self.command(Command::SendPrompt {
             chat,
             prompt,
-            content,
-        })
-        .await?;
-        Ok(chat)
+            content: content.clone(),
+        });
+        match sent.await {
+            Ok(_) => Ok(chat),
+            Err(problem) if problem.is_refusal(ErrorReason::ChatNotFound) => {
+                let was_listed = self.state().chats.remove(&chat).is_some();
+                if !was_listed {
+                    return Err(problem);
+                }
+
+                Box::pin(self.write_to_assistant(group, id, prompt, content)).await
+            }
+            Err(problem) => Err(problem),
+        }
     }
 
     pub async fn read_record<T: serde::de::DeserializeOwned>(

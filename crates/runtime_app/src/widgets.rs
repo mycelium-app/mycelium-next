@@ -215,6 +215,17 @@ pub fn select(
     value: impl Into<SharedString>,
     cx: &App,
 ) -> Button {
+    select_with_picture(id, label, None, value, cx)
+}
+
+/// As [`select`], with the picture of the chosen value before it.
+pub fn select_with_picture(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    picture: Option<Icon>,
+    value: impl Into<SharedString>,
+    cx: &App,
+) -> Button {
     let colours = *palette(cx);
     let value = value.into();
     let label = label.into();
@@ -233,6 +244,7 @@ pub fn select(
                 .h_flex()
                 .w_full()
                 .gap_2()
+                .children(picture)
                 .child(div().flex_1().min_w_0().whitespace_normal().child(value))
                 .child(
                     icon(icons::DOWN)
@@ -460,6 +472,8 @@ pub enum DialogTitle {
         name: SharedString,
         machine: SharedString,
     },
+    /// Changes while the dialog is open.
+    Changing(std::rc::Rc<dyn Fn(&App) -> Div>),
 }
 
 impl From<&'static str> for DialogTitle {
@@ -482,6 +496,7 @@ impl DialogTitle {
             .font_weight(FontWeight::SEMIBOLD);
         match self {
             Self::Text(text) => title.child(text.clone()),
+            Self::Changing(draw) => title.child(draw(cx)),
             Self::Command(name) => title
                 .font_family(theme::code_font(cx))
                 .font_weight(FontWeight::NORMAL)

@@ -17,7 +17,8 @@ use runtime_protocol::{
     command::{ChatSummary, CommandError, ErrorReason, Reply},
     id::{ChatId, PromptId, Timestamp},
     log::Status,
-    settings::{Group, Rule, SettingId},
+    raw::RawJson,
+    settings::{Group, Route, Rule, SettingId},
 };
 use support::{NARROW, NOW, Screen, WIDE, chat};
 use swarm_protocol::{
@@ -562,6 +563,38 @@ fn an_agent_is_deleted_only_after_a_question(cx: &mut TestAppContext) {
     screen.click("Delete", cx);
     assert_eq!(screen.confirm(cx), Action::Delete { agent });
     assert!(screen.sees("Give an agent a duty", cx));
+}
+
+#[gpui_kit::test]
+fn an_agent_moves_only_when_a_route_is_clicked(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(NARROW, cx);
+    let name = "Everything that may take the whole night to do";
+    for (id, value) in &mut screen.settings {
+        if matches!(id, SettingId::Route(_)) {
+            let mut route: Route = value.read().unwrap();
+            route.name = name.to_owned();
+            *value = RawJson::of(&route).unwrap();
+        }
+    }
+
+    screen.start("Disk keeper", Actor::Person, None);
+    screen.connect(cx);
+    screen.click("Agents and talks", cx);
+    screen.click("Disk keeper, Waits for a message", cx);
+    for share in [0.1, 0.5, 0.9] {
+        screen.click("More for Disk keeper", cx);
+        let entry = screen.place("Move to another route", cx);
+        let x = entry.left() + entry.size.width * share;
+        let place = point(x, entry.center().y);
+        screen.act(cx, |window, cx| window.drag(place, place, cx));
+        assert!(screen.asked.is_empty(), "a click at {share} moved it");
+        screen.act(cx, |window, cx| window.press("escape", cx));
+    }
+
+    screen.click("More for Disk keeper", cx);
+    screen.click(&format!("{name}, chosen"), cx);
+    let moved = screen.confirm(cx);
+    assert!(matches!(moved, Action::ChangeDuty { duty, .. } if duty.route.is_some()));
 }
 
 #[gpui_kit::test]

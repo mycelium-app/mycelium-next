@@ -227,91 +227,11 @@ impl SignIn {
     }
 
     fn page(&self, cx: &mut Context<Self>) -> AnyElement {
-        let colours = *palette(cx);
         let Some(page) = &self.page else {
-            return div()
-                .id("starting")
-                .test_support()
-                .role(Role::Status)
-                .aria_label("Starting the sign-in")
-                .h_flex()
-                .gap_2()
-                .text_color(colours.muted)
-                .child(Spinner::new())
-                .child("Starting the sign-in")
-                .into_any_element();
+            return working("starting", "Starting the sign-in", cx).into_any_element();
         };
 
-        let address = page.address.expose().to_owned();
-        let open = address.clone();
-        let is_web = ["https://", "http://"]
-            .iter()
-            .any(|scheme| address.starts_with(scheme));
-        let step = |text: &'static str| {
-            div()
-                .text_size(theme::small_text(cx))
-                .text_color(colours.muted)
-                .child(text)
-        };
-        let to_enter = page.code.as_ref().map(|code| {
-            let code = code.expose().to_owned();
-            div()
-                .v_flex()
-                .gap(px(5.))
-                .child(step("2. Enter this code there"))
-                .child(
-                    div()
-                        .h_flex()
-                        .gap_2()
-                        .child(
-                            div()
-                                .id("code-to-enter")
-                                .test_support()
-                                .role(Role::Status)
-                                .aria_label(SharedString::from(code.clone()))
-                                .text_size(ui_appearance::text(px(20.), cx))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(code.clone()),
-                        )
-                        .child(
-                            Clipboard::new("copy-code")
-                                .accessibility_label("Copy code")
-                                .value(code),
-                        ),
-                )
-        });
-        div()
-            .v_flex()
-            .gap_4()
-            .child(
-                div()
-                    .v_flex()
-                    .gap(px(5.))
-                    .child(step("1. Open this page and approve"))
-                    .child(
-                        div()
-                            .h_flex()
-                            .gap_2()
-                            .when(is_web, |this| {
-                                this.child(
-                                    Button::new("open-page")
-                                        .primary()
-                                        .icon(icon(icons::OPEN))
-                                        .label("Open sign-in page")
-                                        .on_click(move |_, _, cx| cx.open_url(&open)),
-                                )
-                            })
-                            .child(
-                                dialog_button("copy-link", "Copy link", cx)
-                                    .icon(icon(icons::COPY))
-                                    .on_click(move |_, _, cx| {
-                                        let link = ClipboardItem::new_string(address.clone());
-                                        cx.write_to_clipboard(link);
-                                    }),
-                            ),
-                    ),
-            )
-            .children(to_enter)
+        steps(page, cx)
             .when(page.gives_code, |this| {
                 let error = self.code_error.as_ref();
                 this.child(text_field(
@@ -461,6 +381,95 @@ impl Render for SignIn {
                     ),
             )
     }
+}
+
+/// Shows that something is done that takes a moment.
+pub fn working(id: &'static str, text: &'static str, cx: &App) -> impl IntoElement + use<> {
+    div()
+        .id(id)
+        .test_support()
+        .role(Role::Status)
+        .aria_label(text)
+        .h_flex()
+        .gap_2()
+        .text_color(palette(cx).muted)
+        .child(Spinner::new())
+        .child(text)
+}
+
+/// What a person does to sign in with their browser.
+pub fn steps(page: &SignInPage, cx: &App) -> Div {
+    let colours = *palette(cx);
+    let address = page.address.expose().to_owned();
+    let open = address.clone();
+    let is_web = ["https://", "http://"]
+        .iter()
+        .any(|scheme| address.starts_with(scheme));
+    let step = |text: &'static str| {
+        div()
+            .text_size(theme::small_text(cx))
+            .text_color(colours.muted)
+            .child(text)
+    };
+    let to_enter = page.code.as_ref().map(|code| {
+        let code = code.expose().to_owned();
+        div()
+            .v_flex()
+            .gap(px(5.))
+            .child(step("2. Enter this code there"))
+            .child(
+                div()
+                    .h_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("code-to-enter")
+                            .test_support()
+                            .role(Role::Status)
+                            .aria_label(SharedString::from(code.clone()))
+                            .text_size(ui_appearance::text(px(20.), cx))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(code.clone()),
+                    )
+                    .child(
+                        Clipboard::new("copy-code")
+                            .accessibility_label("Copy code")
+                            .value(code),
+                    ),
+            )
+    });
+    div()
+        .v_flex()
+        .gap_4()
+        .child(
+            div()
+                .v_flex()
+                .gap(px(5.))
+                .child(step("1. Open this page and approve"))
+                .child(
+                    div()
+                        .h_flex()
+                        .gap_2()
+                        .when(is_web, |this| {
+                            this.child(
+                                Button::new("open-page")
+                                    .primary()
+                                    .icon(icon(icons::OPEN))
+                                    .label("Open sign-in page")
+                                    .on_click(move |_, _, cx| cx.open_url(&open)),
+                            )
+                        })
+                        .child(
+                            dialog_button("copy-link", "Copy link", cx)
+                                .icon(icon(icons::COPY))
+                                .on_click(move |_, _, cx| {
+                                    let link = ClipboardItem::new_string(address.clone());
+                                    cx.write_to_clipboard(link);
+                                }),
+                        ),
+                ),
+        )
+        .children(to_enter)
 }
 
 fn row_width(cx: &App) -> Pixels {

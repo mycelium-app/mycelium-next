@@ -62,7 +62,7 @@ pub struct Screen {
     /// Chats that Runtime lists only to those who ask for the ones of every app.
     pub others: Vec<ChatSummary>,
     machines: Vec<MachineSummary>,
-    settings: Vec<(SettingId, RawJson)>,
+    pub settings: Vec<(SettingId, RawJson)>,
     pub work: GroupId,
     /// Actions that the server has not answered.
     pub asked: Vec<(u64, Action)>,

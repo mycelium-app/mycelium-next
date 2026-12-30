@@ -380,8 +380,10 @@ fn transcripts_are_open_only_to_the_groups_they_name() {
     ];
     for (name, reader, target, allowed) in cases {
         let chat = a_chat_on("atlas", reader);
-        let answer = identify(&rules, &chat).may_read(ChatId::generate(), target);
-        assert_eq!(answer.is_ok(), allowed, "{name}");
+        let access = identify(&rules, &chat);
+        let one_chat = access.may_read(ChatId::generate(), target);
+        assert_eq!(one_chat.is_ok(), allowed, "{name}");
+        assert_eq!(access.may_read_group(target), one_chat, "{name}");
     }
 
     let chat = a_chat_on("atlas", None);

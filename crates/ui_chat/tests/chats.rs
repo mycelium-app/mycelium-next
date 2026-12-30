@@ -295,6 +295,32 @@ fn a_message_in_a_chat_that_nobody_could_start_can_be_sent_again(cx: &mut TestAp
 }
 
 #[gpui_kit::test]
+fn a_message_goes_along_when_another_chat_is_started_instead(cx: &mut TestAppContext) {
+    let (mut runtime, chats) = Runtime::new(cx);
+    let mut started = summary("Release captain");
+    started.tags = [Tag::new("chat")].into();
+    let new = started.chat;
+    runtime.connect(vec![started], cx);
+    let chat = ChatId::generate();
+    chats.update(cx, |chats, cx| {
+        chats.open_awaited(chat, cx);
+        write(chats, "Hello", cx);
+        chats.replace(chat, new, cx);
+    });
+    cx.run_until_parked();
+
+    let (follow, _follow_answer) = runtime.asked();
+    let (send, _send_answer) = runtime.asked();
+    assert!(matches!(follow, Command::Follow { chat: followed, .. } if followed == new));
+    assert!(matches!(send, Command::SendPrompt { chat: to, .. } if to == new));
+    chats.read_with(cx, |chats, _| {
+        assert_eq!(chats.current(), Some(new));
+        assert!(chats.chat(chat).is_none());
+        assert_eq!(chats.awaited().count(), 0);
+    });
+}
+
+#[gpui_kit::test]
 fn a_new_chat_takes_the_route_that_follows_its_start_at_once(cx: &mut TestAppContext) {
     let (mut runtime, chats) = Runtime::new(cx);
     runtime.connect(Vec::new(), cx);

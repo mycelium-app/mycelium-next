@@ -14,10 +14,10 @@ use std::{
 use runtime_protocol::{
     backup::{Request, Restore, Run, RunResult, Settings, Snapshot, Status, Storage},
     command::{Command, CommandError, ErrorReason, Reply, StartChat},
-    id::{AccountId, ChatId, GroupId, HarnessId, MachineId, ModelId, RouteId, Timestamp},
+    id::{ChatId, GroupId, MachineId, RouteId, Timestamp},
     log::ChatFolder,
     mcp::Secret,
-    settings::{Account, AccountKind, Group, Role, Route, RouteChoice, RouteStep, SettingId},
+    settings::{Group, Role, SettingId},
 };
 use serde_json::json;
 
@@ -26,7 +26,7 @@ use crate::server::{
     agent::{FINISHES, agent},
     network::{
         WITHIN, change, create_network, finished_turns, join, moved, no_group, prompt, reason,
-        wait_until,
+        route, wait_until,
     },
 };
 
@@ -162,33 +162,6 @@ fn start_in_group(client: &mut Client, group: GroupId) -> ChatId {
     };
     client.ask(Command::StartChat(start)).unwrap();
     chat
-}
-
-/// A route to an account of the agent that the tests have.
-fn route(client: &mut Client) -> RouteId {
-    let harness = HarnessId::new("mock");
-    let account = AccountId::generate();
-    let settings = Account {
-        name: "Everyday".to_owned(),
-        kind: AccountKind::Subscription {
-            harness: harness.clone(),
-        },
-    };
-    change(client, SettingId::Account(account), &settings).unwrap();
-    let id = RouteId::generate();
-    let route = Route {
-        name: "Everyday".to_owned(),
-        steps: vec![RouteStep {
-            choices: vec![RouteChoice {
-                harness,
-                model: ModelId::new("large"),
-                account,
-                effort: None,
-            }],
-        }],
-    };
-    change(client, SettingId::Route(id), &route).unwrap();
-    id
 }
 
 /// A group whose chats can only be on this machine.

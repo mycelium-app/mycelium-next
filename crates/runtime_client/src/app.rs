@@ -16,9 +16,9 @@ use std::{
 pub use runtime_protocol::client::{ConnectError, RequestError};
 use runtime_protocol::{
     app::{self, Address, Change, ChannelId, Event, OpenedBy, Record, Scope, Started},
-    client::Client,
+    client::{Client, runtime_folder, socket_in},
     command::{Command, CommandError, ErrorReason, FromServer, Reply},
-    id::{GroupId, MachineId},
+    id::{ChatId, GroupId, MachineId},
     raw::RawJson,
     settings::{Group, SettingId},
 };
@@ -27,6 +27,7 @@ use tokio::{
     sync::{Notify, mpsc},
 };
 
+use crate::desktop::{self, Desktop};
 use tools::AcceptedCalls;
 pub use tools::{Caller, Tool, ToolError, ToolOutput, Tools};
 
@@ -197,6 +198,27 @@ impl Runtime {
         if let Some(received) = received {
             tools::serve(self, channel, received, &tools).await;
         }
+    }
+
+    /// Opens the desktop of a chat, for its agent. The agent is at the desktop until the
+    /// result is dropped.
+    pub async fn desktop(&self, chat: ChatId) -> Result<Desktop, RequestError> {
+        #[cfg(feature = "testing")]
+        if let Link::Pretend(link) = &self.link {
+            return link.desktop(chat);
+        }
+
+        let command = app::Command::OpenDesktop { chat };
+        let app::Reply::DesktopTicket { ticket } = self.ask(command).await? else {
+            return Err(unexpected_answer());
+        };
+        let folder = runtime_folder().ok_or(RequestError::Disconnected)?;
+        let (desktop, served) = Desktop::new(chat);
+        tokio::spawn(async move {
+            let command = app::Command::AttachDesktop { ticket };
+            desktop::serve(&socket_in(&folder), command, served).await;
+        });
+        Ok(desktop)
     }
 
     async fn ask(&self, command: app::Command) -> Result<app::Reply, RequestError> {

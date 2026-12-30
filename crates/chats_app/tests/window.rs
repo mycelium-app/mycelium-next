@@ -14,8 +14,8 @@ use std::{
 
 use chats_app::window::{self, ChatsWindow};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext, ClipboardEntry, ClipboardItem, Entity, Image, ImageFormat,
-    Pixels, Role, ScrollDelta, TestAppContext, Window,
+    AnyWindowHandle, App, AppContext, ClipboardEntry, ClipboardItem, Decorations, Entity, Image,
+    ImageFormat, Pixels, Role, ScrollDelta, TestAppContext, Tiling, Window,
     base::Root,
     component::WindowExt,
     point, px, size,
@@ -1860,6 +1860,312 @@ fn a_link_to_a_deleted_chat_says_so(cx: &mut TestAppContext) {
 
     let told = screen.act(cx, |window, cx| window.notifications(cx).len());
     assert_eq!(told, 1);
+}
+
+const RUNS_ON: &str = "Everyday, deepseek-v4-1-flash-1017";
+const LONG_TITLE: &str = "Retry failed webhooks with a growing delay";
+
+/// Has Runtime say where a chat of `open_in_workshop` is.
+fn put_in_folder(screen: &Screen, chat: ChatId, machine: &str, path: Option<&str>) {
+    screen.receive(FromServer::ChatChanged(ChatSummary {
+        chat,
+        machine: Some(MachineId::new(machine)),
+        path: path.map(ToOwned::to_owned),
+        ..summary("Older")
+    }));
+}
+
+#[gpui_kit::test]
+fn the_folder_of_a_chat_opens_in_the_file_manager(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(px(1120.), cx);
+    let chat = open_in_workshop(&mut screen, cx);
+    put_in_folder(&screen, chat, "atlas-id", Some("/chats/older"));
+    let role = screen.act(cx, |window, _| window.find_by_label("Open folder").role());
+    assert_eq!(role, Some(Role::Button));
+    assert_eq!(cx.opened_path(), None);
+
+    screen.click("Open folder", cx);
+    assert_eq!(cx.opened_path(), Some(PathBuf::from("/chats/older")));
+}
+
+#[gpui_kit::test]
+fn a_folder_that_is_elsewhere_or_not_known_cannot_be_opened(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(px(1120.), cx);
+    let chat = open_in_workshop(&mut screen, cx);
+    put_in_folder(&screen, chat, "atlas-id", Some("/chats/older"));
+    assert!(screen.sees("Open folder", cx));
+
+    put_in_folder(&screen, chat, "orion-id", Some("/chats/older"));
+    assert!(!screen.sees("Open folder", cx));
+    put_in_folder(&screen, chat, "atlas-id", None);
+    assert!(!screen.sees("Open folder", cx));
+}
+
+/// The narrowest window, with a chat that has a long title that runs on `RUNS_ON`.
+fn open_narrow(archived: bool, cx: &mut TestAppContext) -> Screen {
+    let mut screen = Screen::new(px(360.), cx);
+    let tiling = Tiling::tiled();
+    cx.simulate_window_decorations_change(screen.window, Decorations::Client { tiling });
+    screen.click("Chats", cx);
+    let chat = open_in_workshop(&mut screen, cx);
+    let starting = AgentStarting {
+        machine: None,
+        account: None,
+        moved: None,
+        harness: HarnessId::new("claude"),
+        model: Some(ModelId::new("deepseek-v4-1-flash-1017")),
+        folder: "/chats/older".to_owned(),
+        sandboxed: false,
+    };
+    screen.receive(entries(chat, 3, vec![starting.into()]));
+    screen.receive(FromServer::ChatChanged(ChatSummary {
+        chat,
+        machine: Some(MachineId::new("atlas-id")),
+        path: Some("/chats/older".to_owned()),
+        archived,
+        ..summary(LONG_TITLE)
+    }));
+    screen
+}
+
+fn width_of(screen: &Screen, label: &str, cx: &mut TestAppContext) -> Pixels {
+    screen.act(cx, |window, _| {
+        window.find_by_label(label).bounds().size.width
+    })
+}
+
+/// These follow each other without an overlap, and end inside the window.
+fn assert_fits(screen: &Screen, labels: &[&str], cx: &mut TestAppContext) {
+    let mut end = px(0.);
+    for label in labels {
+        let place = screen.act(cx, |window, _| window.find_by_label(label).bounds());
+        assert!(place.size.width > px(0.), "{label} has no room");
+        assert!(place.left() >= end, "{label} is under what is before it");
+        end = place.right();
+    }
+
+    let width = screen.act(cx, |window, _| window.viewport_size().width);
+    assert!(end <= width, "the header ends at {end:?}");
+}
+
+#[gpui_kit::test]
+fn a_narrow_window_leaves_room_for_the_title_beside_a_long_model(cx: &mut TestAppContext) {
+    let screen = open_narrow(false, cx);
+    let labels = [
+        "Chats",
+        LONG_TITLE,
+        RUNS_ON,
+        "Open folder",
+        "More for this chat",
+    ];
+    let window_buttons = ["Minimize", "Maximize", "Close"];
+    assert_fits(&screen, &[&labels[..], &window_buttons].concat(), cx);
+    assert!(width_of(&screen, LONG_TITLE, cx) >= px(90.));
+
+    let close = width_of(&screen, "Close", cx);
+    let beside_only_close = size(px(360.) - close, px(720.));
+    cx.simulate_window_decorations_change(screen.window, Decorations::Server);
+    cx.simulate_window_resize(screen.window, beside_only_close);
+    assert_fits(&screen, &labels, cx);
+    assert!(width_of(&screen, LONG_TITLE, cx) >= px(90.));
+    assert!(width_of(&screen, RUNS_ON, cx) <= px(96.));
+}
+
+#[gpui_kit::test]
+fn a_model_without_room_is_left_out_for_the_title(cx: &mut TestAppContext) {
+    let screen = open_narrow(false, cx);
+    assert!(screen.sees(RUNS_ON, cx));
+
+    cx.simulate_window_resize(screen.window, size(px(350.), px(720.)));
+    assert!(!screen.sees(RUNS_ON, cx));
+    assert!(width_of(&screen, LONG_TITLE, cx) >= px(90.));
+}
+
+#[gpui_kit::test]
+fn a_narrow_window_leaves_out_the_model_of_an_archived_chat(cx: &mut TestAppContext) {
+    let screen = open_narrow(true, cx);
+    let labels = [
+        "Chats",
+        LONG_TITLE,
+        "Restore",
+        "Open folder",
+        "More for this chat",
+        "Minimize",
+        "Maximize",
+        "Close",
+    ];
+    assert_fits(&screen, &labels, cx);
+    assert!(!screen.sees(RUNS_ON, cx));
+
+    cx.simulate_window_resize(screen.window, size(px(1120.), px(720.)));
+    assert!(screen.sees(RUNS_ON, cx));
+}
+
+const LONG_ROUTE: &str = "Everything that may take the whole night to do";
+const LONG_MODEL: &str = "deepseek-v4-1-flash-1017-with-the-most-context";
+
+/// Gives a route this name, and the model Large a long one.
+fn name_long(screen: &mut Screen, route: RouteId, cx: &mut TestAppContext) {
+    for (id, value) in &mut screen.runtime.settings {
+        if *id == SettingId::Route(route) {
+            let mut named: Route = value.read().unwrap();
+            named.name = LONG_ROUTE.to_owned();
+            *value = RawJson::of(&named).unwrap();
+        }
+    }
+
+    screen.runtime.models[0].name = LONG_MODEL.to_owned();
+    change_network(screen, cx);
+}
+
+#[gpui_kit::test]
+fn a_click_on_a_route_in_the_menu_chooses_nothing_yet(cx: &mut TestAppContext) {
+    let mut screen = open_narrow(false, cx);
+    name_long(&mut screen, routes().1, cx);
+    screen.runtime.answer_all_about_network();
+    let beside = format!("{LONG_ROUTE}: {LONG_MODEL}");
+    for (width, entry) in [(360., LONG_ROUTE), (700., &beside)] {
+        cx.simulate_window_resize(screen.window, size(px(width), px(720.)));
+        for share in [0.1, 0.3, 0.5, 0.7, 0.9] {
+            screen.click("Route: Everyday", cx);
+            screen.act(cx, |window, cx| {
+                let entry = window.find_by_label(entry).bounds();
+                let end = entry.right().min(window.viewport_size().width);
+                let x = entry.left() + (end - entry.left()) * share;
+                let place = point(x, entry.center().y);
+                window.drag(place, place, cx);
+            });
+            if let Ok(request) = screen.runtime.requests.try_recv() {
+                let command = match request {
+                    Request::Command { command, .. } => Some(command),
+                    _ => None,
+                };
+                panic!("a click at {share} of {width} px asked for {command:?}");
+            }
+
+            assert!(screen.sees(entry, cx), "it closed the menu");
+            screen.act(cx, |window, cx| window.press("escape", cx));
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn the_last_route_is_chosen_from_one_list_in_a_narrow_window(cx: &mut TestAppContext) {
+    let heavy = routes().1;
+    let mut screen = open_narrow(false, cx);
+    name_long(&mut screen, heavy, cx);
+
+    let button = screen.act(cx, |window, _| {
+        window.find_by_label("Route: Everyday").bounds()
+    });
+    assert!(
+        button.top() > px(600.),
+        "the message box is not at the bottom"
+    );
+    let last = format!("{LONG_ROUTE}, {LONG_MODEL}, Claude Code");
+    choose(&screen, &["Route: Everyday", &last], cx);
+    let (command, _answer) = screen.runtime.asked();
+    let Command::SetRoute { route, agent, .. } = command else {
+        panic!("not a route");
+    };
+    let model = agent.and_then(|agent| agent.model);
+    assert_eq!((route, model), (Some(heavy), Some(ModelId::new("large"))));
+}
+
+#[gpui_kit::test]
+fn a_narrow_menu_opens_at_its_top_and_ticks_the_route_in_use(cx: &mut TestAppContext) {
+    let (_, heavy) = routes();
+    let mut screen = open_narrow(false, cx);
+    screen.click("Route: Everyday", cx);
+    assert!(screen.sees("Everyday, First available, chosen", cx));
+    screen.click("Heavy work, First available", cx);
+    let (command, _answer) = screen.runtime.asked();
+    assert!(matches!(command, Command::SetRoute { route: Some(route), .. } if route == heavy));
+
+    screen.click("Route: Heavy work", cx);
+    let labels = [
+        "Everyday, First available",
+        "Heavy work",
+        "Heavy work, First available, chosen",
+        "Machine",
+        "Machine, Any machine, chosen",
+        "Edit routes",
+    ];
+    let (menu, entries) = screen.act(cx, |window, _| {
+        let menu = window.find_all_by_role(Role::Menu)[0].bounds();
+        let entries = labels.map(|label| window.find_by_label(label).bounds());
+        (menu, entries)
+    });
+    assert!(entries[0].top() > menu.top(), "it does not open at its top");
+    assert!(entries.is_sorted_by(|one, next| one.bottom() <= next.top()));
+}
+
+#[gpui_kit::test]
+fn one_line_is_between_two_groups_of_a_narrow_menu(cx: &mut TestAppContext) {
+    let screen = open_narrow(false, cx);
+    screen.click("Route: Everyday", cx);
+    let groups = [
+        ("Everyday, Large, Claude Code", "Heavy work"),
+        ("Heavy work, Large, Claude Code", "Machine"),
+    ];
+    for (last, heading) in groups {
+        let gap = screen.act(cx, |window, _| {
+            let last = window.find_by_label(last).bounds();
+            window.find_by_label(heading).bounds().top() - last.bottom()
+        });
+        let has_one_line = gap > px(4.) && gap < px(14.);
+        assert!(has_one_line, "{gap:?} above {heading}");
+    }
+}
+
+#[gpui_kit::test]
+fn the_arrow_keys_skip_the_headings_of_a_narrow_menu(cx: &mut TestAppContext) {
+    let (_, heavy) = routes();
+    let mut screen = open_narrow(false, cx);
+    screen.click("Route: Everyday", cx);
+    let models_of_everyday = 2;
+    for _ in 0..models_of_everyday + 2 {
+        screen.act(cx, |window, cx| window.press("down", cx));
+    }
+
+    screen.act(cx, |window, cx| window.press("enter", cx));
+    let (command, _answer) = screen.runtime.asked();
+    let Command::SetRoute { route, agent, .. } = command else {
+        panic!("not a route");
+    };
+    assert_eq!((route, agent), (Some(heavy), None));
+}
+
+#[gpui_kit::test]
+fn a_menu_opens_beside_the_route_that_it_is_of(cx: &mut TestAppContext) {
+    let mut screen = open_narrow(false, cx);
+    name_long(&mut screen, routes().1, cx);
+    let entry = format!("{LONG_ROUTE}: {LONG_MODEL}");
+    for width in [640., 700., 1120.] {
+        cx.simulate_window_resize(screen.window, size(px(width), px(720.)));
+        screen.click("Route: Everyday", cx);
+        let route = screen.act(cx, |window, _| window.find_by_label(&entry).bounds());
+        screen.click(&entry, cx);
+        let item = screen.act(cx, |window, _| {
+            window.find_by_label("First available").bounds()
+        });
+        assert!(
+            !route.intersects(&item),
+            "it covers the route at {width} px"
+        );
+        screen.act(cx, |window, cx| window.press("escape", cx));
+    }
+}
+
+#[gpui_kit::test]
+fn a_long_route_leaves_room_to_attach_and_send(cx: &mut TestAppContext) {
+    let mut screen = open_narrow(false, cx);
+    name_long(&mut screen, routes().0, cx);
+    let route = format!("Route: {LONG_ROUTE}");
+    for width in [360., 1120.] {
+        cx.simulate_window_resize(screen.window, size(px(width), px(720.)));
+        assert_fits(&screen, &[&route, "Attach images", "Send"], cx);
+    }
 }
 
 /// Opens a chat that Runtime lists as archived or not.

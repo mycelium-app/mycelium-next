@@ -563,6 +563,7 @@ impl Tools for ForAgents {
 fn output(called: Called) -> ToolOutput {
     ToolOutput {
         text: called.text,
+        image: None,
         note: called.note,
     }
 }

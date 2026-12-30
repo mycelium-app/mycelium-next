@@ -20,6 +20,7 @@ const SOCKET: &str = "TEST_SERVER_SOCKET";
 const SERVER_VERSION: &str = "TEST_SERVER_VERSION";
 const OLDER: &str = "Mycelium Runtime is running an older version";
 const DIFFERENT: &str = "Mycelium Runtime is running a different version from this app";
+const NOT_RUNNING: &str = "Mycelium Runtime is not running";
 const REFUSED: &str = "Mycelium Runtime could not start. Other users can open /run/example. Run `chmod 700` on it, or choose another folder";
 
 fn socket_in(folder: &TempDir) -> PathBuf {
@@ -186,26 +187,88 @@ fn an_older_server_is_replaced_once_that_is_asked_for() {
     assert_eq!(reason_after(OLDER, &mut updates), REFUSED);
 }
 
+/// A package of Runtime from this time, whose server fails with `REFUSED`.
+fn package(folder: &TempDir, name: &str, built: u32) -> PathBuf {
+    let package = folder.path().join(name);
+    let share = package.join("share/mycelium-runtime");
+    fs::create_dir_all(&share).unwrap();
+    fs::write(share.join("built"), format!("{built}\n")).unwrap();
+    fs::create_dir(package.join("bin")).unwrap();
+    let program = package.join("bin/runtime_server");
+    let refuses = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/servers/refuses");
+    fs::copy(refuses, &program).unwrap();
+    program
+}
+
+/// Runs a server that answers, as if it came from the package of `program`.
+fn start_from(program: &Path, folder: &TempDir, version: u32) -> OtherServer {
+    let answers = program.with_file_name(".runtime_server-wrapped");
+    let mut copy = Command::new("cp");
+    copy.arg(env::current_exe().unwrap()).arg(&answers);
+    assert!(copy.status().unwrap().success());
+    OtherServer::run(Command::new(answers), folder, version)
+}
+
 #[test]
-fn a_usable_server_from_elsewhere_is_replaced_once_that_is_asked_for() {
+fn only_the_newer_of_two_windows_replaces_the_server() {
     let folder = tempfile::tempdir().unwrap();
-    let mut elsewhere = OtherServer::start(&folder, VERSION);
-    let (connection, mut updates) = open(&folder, "refuses");
+    let older = package(&folder, "older", 1_000);
+    let newer = package(&folder, "newer", 2_000);
+    let mut older_server = start_from(&older, &folder, VERSION);
+    let open = |program: &PathBuf| runtime_client::open(socket_in(&folder), program.clone());
+    let (older_window, mut told_older) = open(&older).unwrap();
+    let (newer_window, mut told_newer) = open(&newer).unwrap();
 
-    assert!(matches!(
-        updates.blocking_recv().unwrap(),
-        Update::Connected
-    ));
-    let running = updates.blocking_recv().unwrap();
+    let connected = |update| matches!(update, Some(Update::Connected));
+    assert!(connected(told_older.blocking_recv()));
+    assert!(connected(told_newer.blocking_recv()));
+    let offered = told_newer.blocking_recv().unwrap();
     assert!(
-        matches!(&running, Update::OtherServer(lost) if lost.reason == DIFFERENT && lost.remedy == Some(Remedy::Restart)),
-        "{running:?}"
+        matches!(&offered, Update::OtherServer(lost) if lost.reason == DIFFERENT && lost.remedy == Some(Remedy::Restart)),
+        "{offered:?}"
     );
-    assert!(elsewhere.0.try_wait().unwrap().is_none());
 
-    connection.restart_runtime();
-    assert_eq!(elsewhere.0.wait().unwrap().signal(), Some(15));
-    assert_eq!(lost(&mut updates).reason, REFUSED);
+    newer_window.restart_runtime();
+    assert_eq!(older_server.0.wait().unwrap().signal(), Some(15));
+    assert_eq!(lost(&mut told_newer).reason, REFUSED);
+    fs::remove_file(socket_in(&folder)).unwrap();
+    let mut newer_server = start_from(&newer, &folder, VERSION);
+    while !connected(told_older.blocking_recv()) {}
+    while !connected(told_newer.blocking_recv()) {}
+
+    for (window, mut told) in [(older_window, told_older), (newer_window, told_newer)] {
+        window.restart_runtime();
+        drop(window);
+        let next = told.blocking_recv();
+        assert!(next.is_none(), "{next:?}");
+    }
+
+    assert!(newer_server.0.try_wait().unwrap().is_none());
+}
+
+#[test]
+fn an_older_window_starts_the_newer_server_that_it_has_seen() {
+    for version in [VERSION, VERSION + 1] {
+        let folder = tempfile::tempdir().unwrap();
+        let older = package(&folder, "older", 1_000);
+        let newer = package(&folder, "newer", 2_000);
+        fs::write(
+            &older,
+            "#!/bin/sh\necho 'Error: The older one' >&2\nexit 1\n",
+        )
+        .unwrap();
+        let mut server = start_from(&newer, &folder, version);
+        let (window, mut updates) = runtime_client::open(socket_in(&folder), older).unwrap();
+        let seen = updates.blocking_recv().unwrap();
+        assert!(!matches!(seen, Update::Connecting), "{seen:?}");
+        server.0.kill().unwrap();
+        server.0.wait().unwrap();
+        while lost(&mut updates).reason != NOT_RUNNING {}
+
+        window.start_runtime();
+
+        assert_eq!(reason_after(NOT_RUNNING, &mut updates), REFUSED);
+    }
 }
 
 #[test]
@@ -264,7 +327,7 @@ fn a_server_of_another_version_is_not_replaced_when_it_stops_by_itself() {
     older.0.wait().unwrap();
 
     let reason = reason_after(OLDER, &mut updates);
-    assert_eq!(reason, "Mycelium Runtime is not running");
+    assert_eq!(reason, NOT_RUNNING);
 }
 
 #[test]
@@ -301,7 +364,8 @@ fn a_newer_server_asks_for_an_update_of_the_app() {
     let (_connection, mut updates) = open(&folder, "refuses");
 
     let newer = Lost {
-        reason: "Mycelium Runtime is running a newer version. Update this app".to_owned(),
+        reason: "Mycelium Runtime is running a newer version. Close this app and open it again"
+            .to_owned(),
         remedy: None,
     };
     assert_eq!(lost(&mut updates), newer);

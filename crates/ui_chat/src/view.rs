@@ -40,10 +40,12 @@ use ui_appearance::{
 use crate::{
     attached::Attached,
     chats::{
-        Action, Chat, ChatSetup, Chats, Link, Membership, NewPlace, Problem, Refused, TakenBack,
+        Action, Chat, ChatSetup, Chats, Link, Membership, NewPlace, Problem, Refused, Replaced,
+        TakenBack,
     },
     form::Form,
     images::{Message, Picture, pasted},
+    menus,
     network::{self, Network},
     place::Setup,
     rows::{self, Place},
@@ -197,6 +199,16 @@ impl ChatView {
         .detach();
         cx.subscribe_in(&chats, window, |this, _, taken: &TakenBack, window, cx| {
             this.keep_as_draft(Some(taken.chat), &taken.message, window, cx);
+        })
+        .detach();
+        cx.subscribe(&chats, |this, _, Replaced { chat, new }: &Replaced, _| {
+            if this.shown == Some(*chat) {
+                this.shown = Some(*new);
+            }
+
+            if let Some(draft) = this.drafts.remove(&Some(*chat)) {
+                this.drafts.insert(Some(*new), draft);
+            }
         })
         .detach();
         cx.subscribe_in(&chats, window, |_, _, problem: &Problem, window, cx| {
@@ -974,7 +986,7 @@ impl ChatView {
 
     /// The route the open chat last ran on, and the model. `None` while it has no
     /// route to go on with.
-    pub fn runs_on(&self, cx: &App) -> Option<String> {
+    pub fn runs_on(&self, cx: &App) -> Option<(String, Option<String>)> {
         let chats = self.chats.read(cx);
         let id = chats.current()?;
         let chat = chats.chat(id)?;
@@ -991,8 +1003,7 @@ impl ChatView {
             let model = agent.model.as_ref()?;
             Some(chats.model_name(&agent.harness, agent.account, model))
         });
-        let name = route.name.clone();
-        Some(model.map_or(name.clone(), |model| format!("{name}, {model}")))
+        Some((route.name.clone(), model))
     }
 
     fn messages(&self, chat: ChatId, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -1112,7 +1123,11 @@ impl ChatView {
                             .flex_wrap()
                             .gap_x(px(6.))
                             .gap_y(px(4.))
-                            .children(choices),
+                            .children(
+                                choices
+                                    .into_iter()
+                                    .map(|choice| div().min_w_0().max_w_full().child(choice)),
+                            ),
                     )
                     .child(
                         Button::new("attach")
@@ -1197,9 +1212,10 @@ impl ChatView {
             .child(
                 div()
                     .h_flex()
+                    .min_w_0()
                     .gap_2()
                     .children(shown_tile)
-                    .child(name.clone()),
+                    .child(div().truncate().child(name.clone())),
             )
             .accessibility_label(format!("Group: {name}"))
             .dropdown_caret(true)
@@ -1322,12 +1338,23 @@ impl ChatView {
             .dropdown_menu_with_anchor(anchor, move |menu, window, cx| {
                 let menu = routes.iter().fold(menu, |menu, route| {
                     let only = chosen.as_ref().filter(|(id, _)| *id == route.id);
-                    let check = only.map(|_| IconName::Check.into());
+                    let is_ticked = only.is_some() && menus::opens_beside(window);
+                    let check = is_ticked.then(|| IconName::Check.into());
                     let only = only.map(|(_, only)| only.clone());
                     let (route, view) = (route.clone(), view.clone());
-                    menu.submenu_with_icon(check, route.label(), window, cx, move |menu, _, _| {
-                        route_items(menu, chat, &route, only.as_ref(), &view)
-                    })
+                    let name = route.name.clone();
+                    let first = route.models.first().map(|first| first.name.clone());
+                    menus::with_submenu(
+                        menu,
+                        check,
+                        &name,
+                        first.as_deref(),
+                        window,
+                        cx,
+                        move |menu, window, _| {
+                            route_items(menu, chat, &route, only.as_ref(), &view, window)
+                        },
+                    )
                 });
                 let menu = menu.separator();
                 let menu = match &setup {
@@ -1687,14 +1714,6 @@ struct ModelEntry {
 }
 
 impl RouteEntry {
-    fn label(&self) -> String {
-        let first = self.models.first();
-        first.map_or_else(
-            || self.name.clone(),
-            |first| format!("{}: {}", self.name, first.name),
-        )
-    }
-
     /// Its name and what `only` limits it to. `None` if that is not in it.
     fn chosen(&self, only: Option<&AgentChoice>) -> Option<String> {
         let Some(only) = only else {
@@ -1720,48 +1739,63 @@ fn route_items(
     route: &RouteEntry,
     chosen: Option<&Option<AgentChoice>>,
     view: &Entity<ChatView>,
+    window: &Window,
 ) -> PopupMenu {
     let choose = |item: PopupMenuItem, only: Option<AgentChoice>| {
         let (view, id) = (view.clone(), route.id);
-        item.checked(chosen == Some(&only))
-            .on_click(move |_, window, cx| {
-                view.update(cx, |this, cx| {
-                    let only = only.clone();
-                    if let Some(chat) = chat {
-                        let new = RouteChanged {
-                            route: Some(id),
-                            agent: only,
-                        };
-                        this.act(Action::ChangeRoute(chat, new), window, cx);
-                        return;
-                    }
+        menus::ticked(item, chosen == Some(&only), window).on_click(move |_, window, cx| {
+            view.update(cx, |this, cx| {
+                let only = only.clone();
+                if let Some(chat) = chat {
+                    let new = RouteChanged {
+                        route: Some(id),
+                        agent: only,
+                    };
+                    this.act(Action::ChangeRoute(chat, new), window, cx);
+                    return;
+                }
 
-                    this.route = Some((id, only));
-                    this.write(window, cx);
-                    this.sync(window, cx);
-                });
-            })
+                this.route = Some((id, only));
+                this.write(window, cx);
+                this.sync(window, cx);
+            });
+        })
     };
-    let first = choose(PopupMenuItem::new("First available"), None);
+    let first = "First available";
+    let label = menus::label_in(&route.name, first, window);
+    let first = choose(menus::entry(first, label), None);
     route.models.iter().fold(menu.item(first), |menu, model| {
-        let item = two_part_item(&model.name, &model.harness, false);
+        let item = two_part_item(&route.name, &model.name, &model.harness, false, window);
         menu.item(choose(item, Some(model.only.clone())))
     })
 }
 
-/// A menu entry with a quieter part at its end, or quiet as a whole.
-pub(crate) fn two_part_item(name: &str, detail: &str, is_quiet: bool) -> PopupMenuItem {
-    let label = format!("{name}, {detail}");
+/// An entry of the menu `of` with a quieter part at its end, or quiet as a whole.
+pub(crate) fn two_part_item(
+    of: &str,
+    name: &str,
+    detail: &str,
+    is_quiet: bool,
+    window: &Window,
+) -> PopupMenuItem {
+    let label = menus::label_in(of, &format!("{name}, {detail}"), window);
     let (name, detail) = (name.to_owned(), detail.to_owned());
-    PopupMenuItem::element(move |_, cx| {
+    PopupMenuItem::element(move |window, cx| {
         let quiet = cx.theme().muted_foreground;
         div()
             .h_flex()
             .w_full()
+            .max_w(menus::room_in_entry(window))
             .gap_6()
             .when(is_quiet, |this| this.text_color(quiet))
-            .child(div().flex_1().child(name.clone()))
-            .child(div().text_color(quiet).child(detail.clone()))
+            .child(div().flex_1().min_w_0().truncate().child(name.clone()))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(quiet)
+                    .child(detail.clone()),
+            )
     })
     .accessibility_label(label)
 }

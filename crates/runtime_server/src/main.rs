@@ -186,7 +186,7 @@ async fn main() -> Result<()> {
         _ = interrupt.recv() => {}
     }
 
-    apps.stop().await;
+    tokio::join!(apps.stop(), chats.close_import());
     Ok(())
 }
 

@@ -273,7 +273,7 @@ pub fn open_edit(
     cx: &mut App,
 ) {
     let known = known.clone();
-    let has_started = chats.read(cx).summary(assistant.chat()).is_some();
+    let has_started = chats.read(cx).summary(known.chat(assistant)).is_some();
     let name = cx.new(|cx| InputState::new(window, cx).default_value(known.name));
     name.update(cx, |input, cx| input.focus(window, cx));
     let look = cx.new(|_| Look {

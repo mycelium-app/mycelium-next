@@ -1,13 +1,10 @@
 //! What every part beside a chat needs to ask about the chat's folder.
 
-use std::{path::PathBuf, rc::Rc};
+use std::rc::Rc;
 
 use gpui_kit::*;
 use jiff::ZonedDateTime;
-use runtime_protocol::{
-    id::{ChatId, Timestamp},
-    log::ChatFolder,
-};
+use runtime_protocol::id::{ChatId, Timestamp};
 use ui_appearance::{appearance, times};
 use ui_chat::{chats::Chats, view::ChatView};
 use workspaces_protocol::{files, git, message};
@@ -63,20 +60,11 @@ impl Reach {
             .update(cx, |servers, cx| servers.ask(on, request, cx))
     }
 
-    /// Where the folder of the chat is, if it is on this computer.
-    pub fn local_folder(&self, chat: ChatId, cx: &App) -> Option<PathBuf> {
-        let chats = self.chats.read(cx);
-        let summary = chats.summary(chat)?;
-        let mut machines = chats.machines().iter();
-        let is_here = summary.machine.as_ref().is_none_or(|machine| {
-            machines.any(|known| known.is_this_machine && known.machine == *machine)
-        });
-        let chosen = match &summary.folder {
-            ChatFolder::Chosen(path) => Some(path),
-            ChatFolder::Throwaway => None,
-        };
-        let path = summary.path.as_ref().or(chosen)?;
-        is_here.then(|| PathBuf::from(path))
+    pub fn is_here(&self, chat: ChatId, cx: &App) -> bool {
+        let mut machines = self.chats.read(cx).machines().iter();
+        self.machine(chat, cx).is_none_or(|machine| {
+            machines.any(|known| known.is_this_machine && known.machine == machine)
+        })
     }
 
     /// "3 hours ago", or the time, as the person chose.

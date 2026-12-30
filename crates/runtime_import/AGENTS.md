@@ -1,9 +1,11 @@
 # runtime_import
 
 Owns: turning a chat of Mycelium into the log entries it would have in Runtime,
-with the same chat ID, group ID, messages and times.
+with the same chat ID, group ID, messages and times, and the same for a session that
+an agent keeps on this machine.
 
-Refuses: reading Mycelium itself (`runtime_server` or a tool gives it the JSON),
+Refuses: reading Mycelium itself (`runtime_server` gives it the JSON), reading an
+agent's sessions (`runtime_harness`),
 saving a chat and noticing that its ID is taken (`runtime_log`), and deciding
 whether its group exists here (`runtime_server`).
 
@@ -29,4 +31,11 @@ summary, and `runtime_protocol`.
   changes of model, usage and such. It is never written as an unknown kind of entry,
   because no machine may take over a chat that has one.
 - Mycelium's events leave out the raw output of tools, and shorten the results of
-  reading, searching and fetching. Messages that still wait in its queue are not events.
+  reading, searching and fetching to one line without saying so. Every such call that had
+  text counts as a `tool_output` that is left out. Messages that still wait in its queue
+  are not events: Mycelium gives only their number, and an older one gives none. That is
+  counted as `unknown_queue`, never as an empty queue.
+- A session's chat ID is worked out from the agent and the session's ID, so importing it
+  again finds the same chat. The agents give no time for each message, so all entries
+  have the time of the session's last change. A session that went on is another chat's
+  content under the same ID, and `runtime_server` refuses it.

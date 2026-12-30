@@ -29,6 +29,7 @@ use uuid::Uuid;
 
 use crate::{
     icons::{self, icon},
+    import::Import,
     network::{Again, Link, Network, Refused},
     storage_form::{Field, Problem, StorageForm, error_of, typed},
     theme,
@@ -50,6 +51,7 @@ const HIDDEN: &str = "••••••••••••••••";
 
 pub struct BackupPage {
     network: Entity<Network>,
+    import: Entity<Import>,
     /// `None` until Runtime has said.
     status: Option<Status>,
     error: Option<SharedString>,
@@ -70,8 +72,11 @@ impl BackupPage {
             cx.notify();
         })
         .detach();
+        let import = cx.new(|_| Import::new(network.clone()));
+        cx.observe(&import, |_, _, cx| cx.notify()).detach();
         Self {
             network,
+            import,
             status: None,
             error: None,
             reading: None,
@@ -196,6 +201,8 @@ impl BackupPage {
 impl Render for BackupPage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.keep_reading(cx);
+        self.import.update(cx, |import, cx| import.keep_reading(cx));
+        let import = Import::button(&self.import, cx);
         let status = self.status.clone();
         let network = self.network.read(cx);
         let can_change = network.use_instead().is_none();
@@ -227,7 +234,11 @@ impl Render for BackupPage {
         div()
             .v_flex()
             .size_full()
-            .child(header("Backup", cx).children(actions.into_iter().flatten()))
+            .child(
+                header("Backup", cx)
+                    .children(import)
+                    .children(actions.into_iter().flatten()),
+            )
             .children(error.map(|error| {
                 div()
                     .px(px(20.))
