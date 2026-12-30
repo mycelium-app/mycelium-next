@@ -126,4 +126,4 @@ enable_metrics = false
 
 ## Licence
 
-[WTFPL](LICENSE), except the parts that have a licence of their own: the [fonts](crates/ui_appearance/fonts), the [logos](crates/runtime_app/icons/SOURCES.md) and the [list of pictures](crates/runtime_mesh/licences) from the Matrix specification.
+[WTFPL](LICENSE), except the parts that have a licence of their own: the [fonts](crates/ui_appearance/fonts), the [logos](crates/ui_appearance/icons/SOURCES.md) and the [list of pictures](crates/runtime_mesh/licences) from the Matrix specification.

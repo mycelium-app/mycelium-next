@@ -24,3 +24,7 @@ Depends on: no other runtime crate.
 - Log entries and commands ignore fields they do not know.
 - `variables` is the one list of names that an app may not give an agent. A new
   agent or a new variable that Runtime sets goes there.
+- `providers` is the one table of what is fixed about a provider of models: its hosts,
+  how it takes a key and what a person is offered. A new provider goes there.
+- `agents` is the same for agent programs: ID, name, subscription and what is lost
+  without usage data. A new agent goes there.

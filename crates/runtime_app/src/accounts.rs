@@ -16,16 +16,18 @@ use gpui_kit::{
 };
 use runtime_protocol::{
     account::{Login, LoginState, Spending},
+    agents,
     client::RequestError,
     command::{Command, ErrorReason, MachineSummary, SecretChange},
     id::{AccountId, HarnessId, Timestamp},
     mcp::Secret,
+    providers,
     settings::{Account, AccountKind, ApiFormat, SettingId},
     usage::UsageWindow,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use ui_appearance::{
-    appearance, palette,
+    agent_icon, appearance, palette, provider_icon, spoken,
     times::{absolute, has_passed, moment},
 };
 
@@ -40,7 +42,7 @@ use crate::{
     usage_words::limit_name,
     widgets::{
         self, DIALOG_WIDTH, busy, cancel, choice, dialog_button, dialog_footer, dollars, field,
-        filled, header, is_closing, more, open_dialog, problem, spoken, state, text_field,
+        filled, header, is_closing, more, open_dialog, problem, state, text_field,
     },
     window::side_width,
 };
@@ -184,11 +186,11 @@ impl AccountsPage {
         let machines = network.machines().unwrap_or_default().to_vec();
         let (picture, kind) = match &account.kind {
             AccountKind::Subscription { harness } | AccountKind::Free { harness } => (
-                icons::of_harness(harness, cx),
+                agent_icon(harness.as_str(), cx),
                 network.harness_name(harness),
             ),
             AccountKind::ApiKey { address, .. } => {
-                (icons::of_provider(address, cx), address.clone())
+                (icons::of_address(address, cx), address.clone())
             }
         };
         let name = format!("{}, {kind}", account.name);
@@ -856,61 +858,40 @@ impl Render for NameForm {
     }
 }
 
-/// The harnesses that sign in to a subscription.
-const SUBSCRIPTIONS: [(&str, &str); 3] = [
-    ("claude", "Claude Code"),
-    ("codex", "Codex"),
-    ("vibe", "Vibe"),
-];
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Provider {
-    OpenRouter,
-    SubQ,
+    Offered(&'static str, &'static providers::Offered),
     OpenaiCompatible,
     AnthropicCompatible,
 }
 
 impl Provider {
-    const ALL: [Self; 4] = [
-        Self::OpenRouter,
-        Self::SubQ,
-        Self::OpenaiCompatible,
-        Self::AnthropicCompatible,
-    ];
-
     fn name(self) -> &'static str {
         match self {
-            Self::OpenRouter => "OpenRouter",
-            Self::SubQ => "SubQ",
+            Self::Offered(_, offered) => offered.name,
             Self::OpenaiCompatible => "OpenAI-compatible",
             Self::AnthropicCompatible => "Anthropic-compatible",
         }
     }
 
     fn picture(self, cx: &App) -> Icon {
-        match self {
-            Self::SubQ => icon(icons::KEY),
-            _ => icons::of_provider(self.address().unwrap_or_default(), cx),
-        }
+        let id = match self {
+            Self::Offered(id, _) => Some(id),
+            Self::OpenaiCompatible | Self::AnthropicCompatible => None,
+        };
+        provider_icon(id, cx)
     }
 
     fn address(self) -> Option<&'static str> {
         match self {
-            Self::OpenRouter => Some("https://openrouter.ai/api/v1"),
-            Self::SubQ => Some("https://api.subq.ai/v1"),
+            Self::Offered(_, offered) => Some(offered.address),
             Self::OpenaiCompatible | Self::AnthropicCompatible => None,
         }
     }
 
     fn formats(self) -> BTreeSet<ApiFormat> {
         let formats: &[ApiFormat] = match self {
-            Self::OpenRouter => &[
-                ApiFormat::AnthropicMessages,
-                ApiFormat::OpenaiResponses,
-                ApiFormat::OpenaiChatCompletions,
-            ],
-            Self::SubQ => &[ApiFormat::OpenaiChatCompletions],
+            Self::Offered(_, offered) => offered.formats,
             Self::OpenaiCompatible => {
                 &[ApiFormat::OpenaiChatCompletions, ApiFormat::OpenaiResponses]
             }
@@ -1150,12 +1131,24 @@ impl AccountForm {
                 cx.listener(move |this, _, window, cx| this.choose(chosen.clone(), window, cx)),
             )
         };
-        let subscriptions = SUBSCRIPTIONS.map(|(id, name)| {
-            let harness = HarnessId::new(id);
-            let picture = icons::of_harness(&harness, cx);
-            button(Chosen::Subscription(harness, name), picture, name)
+        let subscribing = agents::ALL.into_iter();
+        let subscribing = subscribing.filter(|agent| agent.signs_in_to_subscription);
+        let subscriptions = subscribing.map(|agent| {
+            let harness = HarnessId::new(agent.id);
+            let picture = agent_icon(harness.as_str(), cx);
+            button(
+                Chosen::Subscription(harness, agent.name),
+                picture,
+                agent.name,
+            )
         });
-        let keys = Provider::ALL
+        let offered = providers::ALL.into_iter().filter_map(|provider| {
+            let offered = provider.offered.as_ref()?;
+            Some(Provider::Offered(provider.id, offered))
+        });
+        let others = [Provider::OpenaiCompatible, Provider::AnthropicCompatible];
+        let keys = offered.chain(others);
+        let keys = keys
             .map(|provider| button(Chosen::Key(provider), provider.picture(cx), provider.name()));
         let grid = || div().grid().grid_cols(2).gap_2();
         div()
@@ -1173,7 +1166,7 @@ impl AccountForm {
     fn details(&self, chosen: &Chosen, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let (picture, kind, action) = match chosen {
             Chosen::Subscription(harness, name) => {
-                (icons::of_harness(harness, cx), *name, "Sign in")
+                (agent_icon(harness.as_str(), cx), *name, "Sign in")
             }
             Chosen::Key(provider) => (provider.picture(cx), provider.name(), "Add account"),
         };

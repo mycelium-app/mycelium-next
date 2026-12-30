@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-use runtime_protocol::{id::HarnessId, raw::RawJson, settings::ApiFormat};
+use runtime_protocol::{agents, id::HarnessId, raw::RawJson, settings::ApiFormat};
 use thiserror::Error;
 
 use crate::conversation::is_marked_cancel;
@@ -37,10 +37,10 @@ impl Harness {
 
     pub fn id(self) -> &'static str {
         match self {
-            Self::ClaudeCode => "claude",
-            Self::Codex => "codex",
-            Self::OpenCode => "opencode",
-            Self::Vibe => "vibe",
+            Self::ClaudeCode => agents::CLAUDE_CODE.id,
+            Self::Codex => agents::CODEX.id,
+            Self::OpenCode => agents::OPENCODE.id,
+            Self::Vibe => agents::VIBE.id,
             Self::Mock => "mock",
         }
     }
@@ -52,10 +52,10 @@ impl Harness {
 
     pub fn name(self) -> &'static str {
         match self {
-            Self::ClaudeCode => "Claude Code",
-            Self::Codex => "Codex",
-            Self::OpenCode => "OpenCode",
-            Self::Vibe => "Mistral Vibe",
+            Self::ClaudeCode => agents::CLAUDE_CODE.name,
+            Self::Codex => agents::CODEX.name,
+            Self::OpenCode => agents::OPENCODE.name,
+            Self::Vibe => agents::VIBE.name,
             Self::Mock => "The pretend agent",
         }
     }

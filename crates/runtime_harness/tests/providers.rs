@@ -598,7 +598,8 @@ fn told(asked: &Mutex<Vec<Asked>>) -> (BTreeSet<String>, String) {
 }
 
 /// One turn with the usual settings, and one with everything switched off.
-async fn obeys_its_settings(harness: Harness, format: ApiFormat, off: &[&str]) {
+/// Gives what reached the model with the usual settings, and with everything off.
+async fn obeys_its_settings(harness: Harness, format: ApiFormat, off: &[&str]) -> [String; 2] {
     let root = tempfile::tempdir().unwrap();
     let folder = root.path().join("work");
     let login = root.path().join("account");
@@ -621,12 +622,12 @@ async fn obeys_its_settings(harness: Harness, format: ApiFormat, off: &[&str]) {
     };
     let agents = Agents::new(keeper(), root.path().join("chats"));
     turn(&agents, ChatId::generate(), spec.clone(), "Name a bird").await;
-    let (usual, words) = told(&asked);
+    let (usual, usual_words) = told(&asked);
     println!("{} usual: {usual:?}", harness.name());
 
     let main = list(harness, None).await.main;
     let reads_folder = main.contains("folder_instructions");
-    assert!(!reads_folder || words.contains("marmalade"));
+    assert!(!reads_folder || usual_words.contains("marmalade"));
     let switches = [
         "file_tools",
         "command_tool",
@@ -662,6 +663,7 @@ async fn obeys_its_settings(harness: Harness, format: ApiFormat, off: &[&str]) {
         words.contains("quokka"),
         main.contains("extra_instructions")
     );
+    [usual_words, words]
 }
 
 fn knows(asked: &Mutex<Vec<Asked>>, words: &str) -> bool {
@@ -907,6 +909,7 @@ async fn codex_obeys_its_settings() {
     obeys_its_settings(Harness::Codex, ApiFormat::OpenaiResponses, &off).await;
 }
 
+/// It fetches web pages with a function of its tool `execute`.
 #[tokio::test]
 #[ignore = "starts the real agent"]
 async fn opencode_obeys_its_settings() {
@@ -918,11 +921,13 @@ async fn opencode_obeys_its_settings() {
         "read",
         "shell",
         "subagent",
-        "webfetch",
         "websearch",
         "write",
     ];
-    obeys_its_settings(Harness::OpenCode, ApiFormat::OpenaiChatCompletions, &off).await;
+    let format = ApiFormat::OpenaiChatCompletions;
+    let words = obeys_its_settings(Harness::OpenCode, format, &off).await;
+    let fetches = words.map(|words| words.contains("Use `fetch` for HTTP requests"));
+    assert_eq!(fetches, [true, false]);
 }
 
 /// Vibe goes on naming its file and command tools, and refuses each use of them.

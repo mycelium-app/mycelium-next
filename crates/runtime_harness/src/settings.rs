@@ -1,6 +1,11 @@
 //! What a person can set for each agent, and what Runtime decides itself.
 
-use std::{path::Path, process::Stdio, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    process::Stdio,
+    time::Duration,
+};
 
 use runtime_protocol::{
     harness::{Compaction, HarnessSettingList, HarnessSettings, MainSettings, OwnSetting},
@@ -48,11 +53,138 @@ pub async fn list(harness: Harness, program: Option<&Path>) -> HarnessSettingLis
 }
 
 /// Refuses what [`Agents::start`](crate::agent::Agents::start) would refuse. No error
-/// repeats a value.
+/// repeats a value. What [`usable`] returns is never refused.
 pub fn check(harness: Harness, settings: &HarnessSettings) -> Result<(), SettingError> {
     let known = own_settings(harness);
     let mut own = settings.own.iter();
     own.try_for_each(|(name, value)| check_one(harness, &known, name, value))
+}
+
+/// Saved settings, as far as this version can use them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Usable {
+    /// For [`Spec::shared_settings`].
+    pub shared: MainSettings,
+    /// For [`Spec::settings`].
+    pub settings: HarnessSettings,
+    /// A sentence for a person about each harmless setting that was left out. It names the
+    /// setting and never shows its value.
+    pub left_out: Vec<String>,
+    /// A sentence for a person about each setting that may restrict the agent and that this
+    /// version cannot use. The agent must not be started if there is one.
+    pub prevents: Vec<String>,
+}
+
+/// What can be used of the saved [`HarnessSettings`] for all agents and of those for this
+/// one. It never fails: what cannot be used is in [`Usable::left_out`] or
+/// [`Usable::prevents`]. Of the shared ones, only the main settings count. This is about the
+/// settings of agents only: policies and groups never depend on it.
+pub fn usable(harness: Harness, shared: Option<&RawJson>, own: Option<&RawJson>) -> Usable {
+    let mut usable = Usable::default();
+    let (main, _, _) = usable.read_saved(harness, shared, "all agents");
+    usable.shared = main;
+    let (main, entries, marks) = usable.read_saved(harness, own, harness.name());
+    usable.settings.main = main;
+    match entries.map(|entries| entries.read::<BTreeMap<String, RawJson>>()) {
+        Some(Ok(entries)) => {
+            let known = sorted_settings(harness);
+            for (name, value) in entries {
+                match known.iter().find(|sorted| sorted.setting.name == name) {
+                    None => {
+                        let is_harmless = marks.contains(&format!("own.{name}"));
+                        usable.cannot_use(&name, harness.name(), is_harmless);
+                    }
+                    Some(sorted) if sorted.setting.set_by_runtime => {
+                        usable.left_out.push(format!(
+                            "The setting {name} for {} is left out, because Mycelium Runtime \
+                             sets it",
+                            harness.name()
+                        ));
+                    }
+                    Some(sorted) if refusal(&sorted.setting.kind, &value).is_some() => {
+                        usable.cannot_use(&name, harness.name(), sorted.harmless);
+                    }
+                    Some(_) => drop(usable.settings.own.insert(name, value)),
+                }
+            }
+        }
+        Some(Err(_)) => usable.cannot_use("own", harness.name(), false),
+        None => {}
+    }
+
+    usable
+}
+
+impl Usable {
+    /// The main settings that can be read, the agent's own ones, still unread, and the
+    /// names that are marked as harmless.
+    fn read_saved(
+        &mut self,
+        harness: Harness,
+        saved: Option<&RawJson>,
+        whom: &str,
+    ) -> (MainSettings, Option<RawJson>, BTreeSet<String>) {
+        let Some(saved) = saved else {
+            return Default::default();
+        };
+        let Ok(mut parts) = saved.read::<BTreeMap<String, RawJson>>() else {
+            self.prevents.push(format!(
+                "Update Mycelium Runtime on this machine: it cannot read the settings for {whom}"
+            ));
+            return Default::default();
+        };
+
+        let main = parts.remove("main");
+        let own = parts.remove("own");
+        let marks = parts.remove("harmless");
+        let marks: BTreeSet<String> = marks
+            .and_then(|marks| marks.read().ok())
+            .unwrap_or_default();
+        for name in parts.keys() {
+            self.cannot_use(name, whom, false);
+        }
+
+        let mut fields = Map::new();
+        match main.map(|main| main.read::<Map<String, Value>>()) {
+            Some(Ok(main)) => {
+                for (name, value) in main {
+                    let alone = Map::from_iter([(name.clone(), value.clone())]);
+                    if serde_json::from_value::<MainSettings>(Value::Object(alone)).is_ok() {
+                        fields.insert(name, value);
+                        continue;
+                    }
+
+                    let field = name.as_str();
+                    let mut all = Harness::ALL.into_iter();
+                    if !all.any(|any| main_fields(any).contains(&field)) {
+                        let is_harmless = marks.contains(&format!("main.{name}"));
+                        self.cannot_use(&name, whom, is_harmless);
+                    } else if main_fields(harness).contains(&field) {
+                        self.cannot_use(&name, whom, HARMLESS.contains(&field));
+                    }
+                }
+            }
+            Some(Err(_)) => self.cannot_use("main", whom, false),
+            None => {}
+        }
+
+        let main = serde_json::from_value(Value::Object(fields)).unwrap_or_default();
+        (main, own, marks)
+    }
+
+    fn cannot_use(&mut self, name: &str, whom: &str, is_harmless: bool) {
+        if is_harmless {
+            self.left_out.push(format!(
+                "The setting {name} for {whom} is left out, because this version of Mycelium \
+                 Runtime does not know it or its value"
+            ));
+        } else {
+            self.prevents.push(format!(
+                "Update Mycelium Runtime on this machine: it does not know the setting {name} \
+                 for {whom} or its value, and the setting may restrict the agent"
+            ));
+        }
+    }
 }
 
 fn check_one(
@@ -167,6 +299,20 @@ fn defaults() -> MainSettings {
     }
 }
 
+/// The main settings that an agent can start without. A setting restricts if it limits or
+/// turns off something that an agent may do, run, read, send, keep or spend, or holds a
+/// person's instructions. In doubt it restricts.
+const HARMLESS: [&str; 8] = [
+    "compaction",
+    "compact_at",
+    "compact_when_idle",
+    "longest_output_characters",
+    "effort",
+    "show_reasoning",
+    "reply_language",
+    "questions",
+];
+
 fn main_fields(harness: Harness) -> &'static [&'static str] {
     match harness {
         Harness::ClaudeCode => &[
@@ -273,12 +419,25 @@ fn main_fields(harness: Harness) -> &'static [&'static str] {
 
 #[derive(Default, Deserialize)]
 struct Reviewed {
-    settings: Vec<OwnSetting>,
+    settings: Vec<Sorted>,
+}
+
+#[derive(Deserialize)]
+struct Sorted {
+    #[serde(flatten)]
+    setting: OwnSetting,
+    #[serde(default)]
+    harmless: bool,
+}
+
+fn own_settings(harness: Harness) -> Vec<OwnSetting> {
+    let sorted = sorted_settings(harness).into_iter();
+    sorted.map(|sorted| sorted.setting).collect()
 }
 
 /// The settings that were read and sorted by hand, from the version that each file
 /// names. A setting that is in none of them cannot be set.
-fn own_settings(harness: Harness) -> Vec<OwnSetting> {
+fn sorted_settings(harness: Harness) -> Vec<Sorted> {
     let list = match harness {
         Harness::ClaudeCode => include_str!("settings/claude.json"),
         Harness::Codex => include_str!("settings/codex.json"),

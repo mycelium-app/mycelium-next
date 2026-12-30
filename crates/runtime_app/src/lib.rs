@@ -6,6 +6,7 @@ pub mod add_node;
 mod add_rules;
 pub mod backup;
 mod command_form;
+mod command_line_tools;
 mod command_rules;
 mod entries_form;
 pub mod first_run;

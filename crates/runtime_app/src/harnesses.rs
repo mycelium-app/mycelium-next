@@ -15,6 +15,7 @@ use gpui_kit::{
     *,
 };
 use runtime_protocol::{
+    agents,
     harness::{HarnessSettingList, HarnessSettings, MainSettings, OwnSetting, SettingKind},
     id::HarnessId,
     raw::RawJson,
@@ -22,7 +23,7 @@ use runtime_protocol::{
 };
 use serde_json::{Map, Value};
 
-use ui_appearance::palette;
+use ui_appearance::{agent_icon, palette, spoken};
 
 use crate::{
     icons::{self, icon},
@@ -32,13 +33,12 @@ use crate::{
     theme,
     widgets::{
         DIALOG_WIDTH, cancel, cell, dialog_footer, header, is_closing, list_entry, list_of,
-        open_dialog, problem, row, section, segments, select, spoken, switch, text_field,
+        open_dialog, problem, row, section, segments, select, switch, text_field,
     },
 };
 
 const HANDOVER_AT: [u32; 7] = [80, 85, 90, 95, 98, 99, 100];
 const NOT_SET: &str = "Its own setting";
-const LOST_WITHOUT_USAGE_DATA: &str = "Off also turns off some features, such as ultrareview, the advisor and skills from MCP servers";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 enum Shown {
@@ -172,7 +172,7 @@ impl HarnessesPage {
         );
         let handover = (Shown::Handover, "Handover".to_owned(), icon(icons::ROUTES));
         let harnesses = harnesses.into_iter().map(|(id, name)| {
-            let picture = icons::of_harness(&id, cx);
+            let picture = agent_icon(id.as_str(), cx);
             (Shown::One(id), name, picture)
         });
         let entries = [all].into_iter().chain(harnesses).chain([handover]);
@@ -276,9 +276,11 @@ impl HarnessesPage {
                     let name = setting.name;
                     let is_own = own.contains_key(name);
                     let value = own.get(name).or(inherited.get(name));
-                    let is_claude = harness.is_some_and(|harness| harness.as_str() == "claude");
+                    let agent = harness.and_then(agents::with_id);
                     let is_off = value == Some(&Value::Bool(false));
-                    let loses = is_claude && name == "send_usage_data" && is_off;
+                    let lost = agent
+                        .and_then(|agent| agent.lost_without_usage_data)
+                        .filter(|_| name == "send_usage_data" && is_off);
                     let harness = harness.cloned();
                     let is_shared = harness.is_none();
                     let change = Change {
@@ -320,13 +322,13 @@ impl HarnessesPage {
                         .child(cell(1.2).child(div().min_w_0().child(setting.label)))
                         .child(cell(1.3).child(control))
                         .children(follows.map(|follows| cell(1.).child(follows)));
-                    div().child(row).children(loses.then(|| {
+                    div().child(row).children(lost.map(|lost| {
                         let line = div()
                             .px(px(20.))
                             .pb_3()
                             .text_color(colours.muted)
-                            .child(LOST_WITHOUT_USAGE_DATA);
-                        spoken(line, "lost", Role::Note, LOST_WITHOUT_USAGE_DATA)
+                            .child(lost);
+                        spoken(line, "lost", Role::Note, lost)
                     }))
                 })
                 .collect();

@@ -1,13 +1,16 @@
 //! What `runtime_server` and `runtime_mcp` say to each other: one JSON value
 //! per line, over the module's standard input and output.
 
-use std::{collections::BTreeMap, fmt};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+};
 
 use serde::{Deserialize, Serialize};
 
 use crate::{
     app::{ChannelId, Kind},
-    id::{AppId, ChatId, GroupId, MachineId, McpServerId, Timestamp},
+    id::{AppId, ChatId, GroupId, MachineId, McpServerId, Tag, Timestamp},
     raw::RawJson,
     settings::Rule,
 };
@@ -158,6 +161,10 @@ pub struct ChatOpened {
     /// How long a person has to answer. It must be shorter than the time the
     /// chat's harness waits for a tool.
     pub answer_within_ms: u64,
+    /// The chat's tags. `None` if the chat's machine did not say, which is not
+    /// the same as a chat without tags.
+    #[serde(default)]
+    pub tags: Option<BTreeSet<Tag>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -45,6 +45,8 @@ pub struct Runtime {
     pub ledger: Ledger,
     pub app: PretendApp,
     pub chat: ChatOpened,
+    /// Each tool that a rule was asked for.
+    pub checked: Vec<String>,
 }
 
 /// The part of the ledger that holds one server's login.
@@ -96,7 +98,9 @@ impl Runtime {
                 group: Some(GroupId::generate()),
                 worker: MachineId::new("willow"),
                 answer_within_ms: 60_000,
+                tags: None,
             },
+            checked: Vec::new(),
         };
         runtime.send(ToMcp::Servers(servers)).await;
         runtime
@@ -151,6 +155,8 @@ impl Runtime {
                 id,
                 question: Question::CheckTools { tools, .. },
             } => {
+                self.checked
+                    .extend(tools.iter().map(|tool| tool.tool.tool.clone()));
                 let rule = |tool: &str| self.rules.get(tool).copied().unwrap_or(Rule::Deny);
                 let rules = tools.iter().map(|tool| rule(&tool.tool.tool)).collect();
                 (id, Answer::Rules(rules))

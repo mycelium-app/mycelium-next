@@ -8,16 +8,19 @@ use runtime_protocol::{
     command::{Command, ErrorReason, Reply, StartChat},
     harness::{HarnessSettings, MainSettings},
     id::{AccountId, ChatId, HarnessId},
-    log::{AgentChoice, ChatFolder},
+    log::{AgentChoice, ChatFolder, Event},
     raw::RawJson,
-    settings::{Account, AccountKind, SettingId},
+    settings::{Account, AccountKind, Role, SettingId},
 };
 use serde_json::{Value, json};
 
 use crate::server::{
-    Client, Folders, Server,
+    Client, Folders, Server, Transcript,
     agent::{FINISHES, agent},
-    network::{WITHIN, change, create_network, finished_turns, prompt, reason, wait_until},
+    network::{
+        WITHIN, change, create_network, finished_turns, join, paused, prompt, reason,
+        restart_with_stored, wait_until, wait_until_it_follows,
+    },
 };
 
 const WRITES_ITS_CONFIG: &str = r#"answer '"messageId":"m1"'
@@ -27,6 +30,25 @@ const WRITES_ITS_CONFIG: &str = r#"answer '"messageId":"m1"'
 
 fn codex() -> HarnessId {
     HarnessId::new("codex")
+}
+
+fn of_mock() -> SettingId {
+    SettingId::Harness(Some(HarnessId::new("mock")))
+}
+
+/// A server whose mock agent has this setting.
+fn start_with_stored(folders: &Folders, settings: &Value) -> (Server, Client) {
+    folders.install("acp_mock", &agent(FINISHES));
+    let server = Server::start(folders);
+    let mut client = server.connect();
+    create_network(&mut client, "atlas");
+    let server = restart_with_stored(folders, server, &mut client, &of_mock(), settings);
+    (server, client)
+}
+
+fn starts(transcript: &Transcript) -> usize {
+    let starts = transcript.pick(|event| matches!(event, Event::AgentStarting(_)).then_some(()));
+    starts.len()
 }
 
 fn chat_with_codex(client: &mut Client) -> ChatId {
@@ -83,6 +105,7 @@ fn an_agent_starts_with_the_settings_for_it_and_with_the_shared_ones() {
             ..MainSettings::default()
         },
         own: [("allow_login_shell".to_owned(), RawJson::of(&false).unwrap())].into(),
+        ..HarnessSettings::default()
     };
     change(&mut client, SettingId::Harness(None), &shared).unwrap();
     change(&mut client, SettingId::Harness(Some(codex())), &own).unwrap();
@@ -198,4 +221,70 @@ fn models_that_claude_code_leaves_out_without_usage_data_are_kept() {
     };
     change(&mut client, SettingId::Harness(Some(claude)), &sends).unwrap();
     assert_eq!(offered_with("newer"), (vec![newer], false));
+}
+
+#[test]
+fn a_chat_waits_while_a_setting_keeps_its_agent_from_starting() {
+    let folders = Folders::new();
+    let unknown = json!({ "own": { "made_up": true } });
+    let (_server, mut client) = start_with_stored(&folders, &unknown);
+    let chat = client.start_chat();
+
+    prompt(&mut client, chat, "work");
+
+    let transcript = client.follow_until(chat, |it| !it.pick(paused).is_empty());
+    let says = transcript.pick(paused).remove(0);
+    assert!(says.contains("made_up"), "{says}");
+    assert_eq!(starts(&transcript), 0);
+
+    change(&mut client, of_mock(), &json!({})).unwrap();
+
+    let transcript = finished_turns(&mut client, chat, 1);
+    assert_eq!(starts(&transcript), 1);
+}
+
+#[test]
+fn a_harmless_unknown_setting_is_left_out_and_named_once() {
+    let folders = Folders::new();
+    let harmless = json!({ "own": { "made_up": true }, "harmless": ["own.made_up"] });
+    let (server, mut client) = start_with_stored(&folders, &harmless);
+    let chat = client.start_chat();
+    prompt(&mut client, chat, "work");
+    finished_turns(&mut client, chat, 1);
+    folders.kill_agents();
+    let _server = restart_with_stored(&folders, server, &mut client, &of_mock(), &harmless);
+
+    prompt(&mut client, chat, "go on");
+
+    let transcript = finished_turns(&mut client, chat, 2);
+    assert_eq!(starts(&transcript), 2);
+    let said = transcript.pick(|event| match event {
+        Event::NotEnforced(missing) => Some(missing.detail),
+        _ => None,
+    });
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("made_up"), "{said:?}");
+}
+
+#[test]
+fn an_agent_that_runs_keeps_answering_when_a_setting_would_keep_it_from_starting() {
+    let (at_atlas, at_orion) = (Folders::new(), Folders::new());
+    at_orion.install("acp_mock", &agent(FINISHES));
+    let atlas = Server::start(&at_atlas);
+    let orion = Server::start(&at_orion);
+    let (mut on_atlas, mut on_orion) = (atlas.connect(), orion.connect());
+    create_network(&mut on_atlas, "atlas");
+    join(&mut on_atlas, &mut on_orion, "orion", Role::Worker);
+    let chat = on_orion.start_chat();
+    prompt(&mut on_orion, chat, "work");
+    finished_turns(&mut on_orion, chat, 1);
+    let unknown = json!({ "own": { "made_up": true } });
+    let _atlas = restart_with_stored(&at_atlas, atlas, &mut on_atlas, &of_mock(), &unknown);
+    let unknown = RawJson::of(&unknown).unwrap();
+    wait_until_it_follows(&mut on_orion, &of_mock(), &unknown);
+
+    prompt(&mut on_orion, chat, "go on");
+
+    let transcript = finished_turns(&mut on_orion, chat, 2);
+    assert_eq!(starts(&transcript), 1);
 }

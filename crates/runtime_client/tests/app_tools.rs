@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used)]
 
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 use runtime_client::app::{
     BoxFuture, Caller, Runtime, Tool, ToolError, ToolOutput, Tools,
@@ -29,6 +29,7 @@ impl Tools for Example {
             description: "Starts an agent.".to_owned(),
             kind: Kind::Start,
             arguments: RawJson::of(&json!({ "type": "object" })).unwrap(),
+            only_for: BTreeSet::new(),
         }]
     }
 

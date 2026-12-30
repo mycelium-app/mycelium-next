@@ -22,7 +22,7 @@ use runtime_protocol::{
     settings::{self, Machine, SettingId},
 };
 use ui_appearance::{
-    appearance, palette,
+    appearance, palette, spoken,
     times::{day, moment},
 };
 use uuid::Uuid;
@@ -35,7 +35,7 @@ use crate::{
     theme,
     widgets::{
         busy, cancel, caution, cell, dialog_button, dialog_footer, field, header, is_closing, now,
-        open_dialog, pick, problem, row, select, spoken, state, text_box, text_field,
+        open_dialog, pick, problem, row, select, state, text_box, text_field,
     },
 };
 

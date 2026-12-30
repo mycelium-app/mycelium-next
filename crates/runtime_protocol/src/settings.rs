@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
+    agents,
     app::Kind,
     id::{
         AccountId, CommandSetId, GroupId, HarnessId, MachineId, McpServerId, ModelId, PolicyId,
@@ -220,6 +221,18 @@ pub struct RouteChoice {
 pub struct Account {
     pub name: String,
     pub kind: AccountKind,
+}
+
+impl Account {
+    /// The account for the free models of OpenCode, which has the ID
+    /// [`AccountId::OPENCODE_FREE`].
+    pub fn opencode_free() -> Self {
+        let harness = HarnessId::new(agents::OPENCODE.id);
+        Self {
+            name: agents::OPENCODE.name.to_owned(),
+            kind: AccountKind::Free { harness },
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

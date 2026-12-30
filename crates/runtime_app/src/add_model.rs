@@ -20,7 +20,7 @@ use runtime_protocol::{
     settings::{Account, AccountKind, Route, RouteChoice, RouteStep, SettingId},
 };
 
-use ui_appearance::{appearance, palette, short_model_name, times::moment};
+use ui_appearance::{agent_icon, appearance, palette, short_model_name, times::moment};
 
 use crate::{
     icons::{self, icon},
@@ -338,12 +338,12 @@ impl AddModel {
             let is_shown = self.account == id;
             let (picture, kind, list) = match &account.kind {
                 AccountKind::Subscription { harness } => (
-                    icons::of_harness(harness, cx),
+                    agent_icon(harness.as_str(), cx),
                     Some(network.harness_name(harness)),
                     0,
                 ),
-                AccountKind::ApiKey { address, .. } => (icons::of_provider(address, cx), None, 1),
-                AccountKind::Free { harness } => (icons::of_harness(harness, cx), None, 2),
+                AccountKind::ApiKey { address, .. } => (icons::of_address(address, cx), None, 1),
+                AccountKind::Free { harness } => (agent_icon(harness.as_str(), cx), None, 2),
             };
             let entry = widgets::list_entry(
                 format!("models-of-{id}"),
@@ -755,7 +755,7 @@ impl RunSettings {
         let buttons = runners.into_iter().map(|(harness, name)| {
             let view = view.clone();
             let is_chosen = chosen.as_ref() == Some(&harness);
-            let picture = icons::of_harness(&harness, cx);
+            let picture = agent_icon(harness.as_str(), cx);
             let id = ElementId::Name(format!("run-in-{harness}").into());
             choice(id, picture, name, is_chosen, cx).on_click(move |_, _, cx| {
                 view.update(cx, |form, cx| {

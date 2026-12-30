@@ -10,11 +10,11 @@ use common::{keeper, plain, program};
 use runtime_harness::{
     agent::{Agents, StartError},
     harness::Harness,
-    settings::{SettingError, check, list},
+    settings::{SettingError, Usable, check, list, usable},
     spec::{ChangedOption, Start},
 };
 use runtime_protocol::{
-    harness::{Compaction, HarnessSettings, OwnSetting, SettingKind},
+    harness::{Compaction, HarnessSettings, MainSettings, OwnSetting, SettingKind},
     id::ChatId,
     raw::RawJson,
 };
@@ -167,6 +167,155 @@ async fn an_agent_does_not_start_with_a_refused_setting() {
     let agents = Agents::new(keeper(), root.path());
     let started = agents.start(ChatId::generate(), spec, None);
     assert!(matches!(started.await, Err(StartError::Setting(_))));
+}
+
+fn left_out(name: &str, whom: &str) -> String {
+    format!(
+        "The setting {name} for {whom} is left out, because this version of Mycelium Runtime \
+         does not know it or its value"
+    )
+}
+
+fn prevents(name: &str, whom: &str) -> String {
+    format!(
+        "Update Mycelium Runtime on this machine: it does not know the setting {name} for \
+         {whom} or its value, and the setting may restrict the agent"
+    )
+}
+
+#[test]
+fn a_setting_that_cannot_be_used_is_left_out_if_harmless_and_else_keeps_the_agent_off() {
+    let claude = "Claude Code";
+    let set_by_runtime = "The setting sandbox for Claude Code is left out, because Mycelium \
+                          Runtime sets it";
+    let omitted = |name| (vec![left_out(name, claude)], Vec::new());
+    let stops = |name| (Vec::new(), vec![prevents(name, claude)]);
+    for (part, name, marks, sentences) in [
+        ("main", "tidy_up", vec![], stops("tidy_up")),
+        ("main", "tidy_up", vec!["main.tidy_up"], omitted("tidy_up")),
+        ("main", "tidy_up", vec!["own.tidy_up"], stops("tidy_up")),
+        ("main", "compaction", vec![], omitted("compaction")),
+        ("main", "updates", vec!["main.updates"], stops("updates")),
+        ("main", "command_tool", vec![], stops("command_tool")),
+        ("own", "made_up", vec![], stops("made_up")),
+        ("own", "made_up", vec!["own.made_up"], omitted("made_up")),
+        ("own", "viewMode", vec![], omitted("viewMode")),
+        (
+            "own",
+            "askUserQuestionTimeout",
+            vec!["own.askUserQuestionTimeout"],
+            stops("askUserQuestionTimeout"),
+        ),
+        (
+            "own",
+            "sandbox",
+            vec![],
+            (vec![set_by_runtime.to_owned()], Vec::new()),
+        ),
+        ("", "later", vec!["later", "main.later"], stops("later")),
+        ("", "main", vec!["main.main"], stops("main")),
+        ("", "own", vec!["own.own"], stops("own")),
+    ] {
+        let mut saved = json!({
+            "main": { "reply_language": "French" },
+            "own": { "verbose": true },
+            "harmless": marks,
+        });
+        let mut expected = with_own("verbose", &json!(true));
+        expected.main.reply_language = Some("French".to_owned());
+        match (part, name) {
+            ("", "main") => expected.main = MainSettings::default(),
+            ("", "own") => expected.own.clear(),
+            _ => {}
+        }
+
+        if part.is_empty() {
+            saved[name] = json!("hunter2");
+        } else {
+            saved[part][name] = json!("hunter2");
+        }
+
+        let saved = RawJson::of(&saved).unwrap();
+        let usable = usable(Harness::ClaudeCode, None, Some(&saved));
+
+        assert_eq!((usable.left_out, usable.prevents), sentences, "{name}");
+        assert_eq!(usable.settings, expected, "{name}");
+        assert_eq!(usable.shared, MainSettings::default());
+        let read = saved.read::<HarnessSettings>();
+        let may_be_saved = read.is_ok_and(|read| check(Harness::ClaudeCode, &read).is_ok());
+        assert!(!may_be_saved, "{name}");
+    }
+}
+
+#[test]
+fn shared_settings_are_judged_for_all_agents() {
+    let shared = RawJson::of(&json!({
+        "main": { "reply_language": "French", "newer": "hunter2", "tidy_up": "hunter2" },
+        "own": { "made_up": "hunter2" },
+        "harmless": ["main.newer"],
+        "later": "hunter2",
+    }));
+
+    let usable = usable(Harness::ClaudeCode, Some(&shared.unwrap()), None);
+
+    assert_eq!(usable.left_out, [left_out("newer", "all agents")]);
+    let stopping = ["later", "tidy_up"].map(|name| prevents(name, "all agents"));
+    assert_eq!(usable.prevents, stopping);
+    assert_eq!(usable.shared.reply_language.as_deref(), Some("French"));
+    assert_eq!(usable.settings, HarnessSettings::default());
+}
+
+#[test]
+fn an_unknown_value_of_what_an_agent_cannot_do_says_nothing() {
+    let saved = RawJson::of(&json!({ "main": { "updates": "hunter2" } })).unwrap();
+
+    let usable = usable(Harness::Codex, Some(&saved), Some(&saved));
+
+    assert_eq!(usable, Usable::default());
+}
+
+#[test]
+fn marks_that_are_not_a_list_of_names_count_as_none() {
+    let saved = json!({ "main": { "tidy_up": true }, "harmless": "main.tidy_up" });
+    let saved = RawJson::of(&saved).unwrap();
+
+    let usable = usable(Harness::ClaudeCode, None, Some(&saved));
+
+    assert_eq!(usable.prevents, [prevents("tidy_up", "Claude Code")]);
+    assert!(usable.left_out.is_empty(), "{:?}", usable.left_out);
+}
+
+#[test]
+fn settings_that_this_version_knows_are_used_as_they_are() {
+    let mut settings = with_own("verbose", &json!(true));
+    settings.main.compaction = Some(Compaction::Off);
+    settings.main.reply_language = Some("French".to_owned());
+    let saved = RawJson::of(&settings).unwrap();
+    assert!(!saved.as_str().contains("harmless"));
+
+    let both = usable(Harness::ClaudeCode, Some(&saved), Some(&saved));
+
+    assert_eq!(both.shared, settings.main);
+    assert_eq!(both.settings, settings);
+    assert!(both.left_out.is_empty(), "{:?}", both.left_out);
+    assert!(both.prevents.is_empty(), "{:?}", both.prevents);
+    assert_eq!(usable(Harness::ClaudeCode, None, None), Usable::default());
+
+    settings.harmless = ["main.reply_language".to_owned()].into();
+    let marked = RawJson::of(&settings).unwrap();
+    assert_eq!(marked.read::<HarnessSettings>().unwrap(), settings);
+}
+
+#[test]
+fn settings_that_are_not_an_object_keep_the_agent_off() {
+    let saved = RawJson::of(&json!("hunter2")).unwrap();
+
+    let usable = usable(Harness::ClaudeCode, None, Some(&saved));
+
+    let sentence =
+        "Update Mycelium Runtime on this machine: it cannot read the settings for Claude Code";
+    assert_eq!(usable.prevents, [sentence]);
+    assert_eq!(usable.settings, HarnessSettings::default());
 }
 
 #[test]

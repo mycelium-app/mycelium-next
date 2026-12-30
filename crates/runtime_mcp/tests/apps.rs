@@ -10,10 +10,11 @@ use common::{
 };
 use runtime_protocol::{
     app::Kind,
-    id::{AppId, McpServerId},
+    id::{AppId, McpServerId, Tag},
     mcp::{FromMcp, Outcome, PersonAnswer, ServerState, ServerStatus, ToMcp},
     settings::Rule,
 };
+use serde_json::json;
 
 /// The app Swarm with one tool, and a chat that may use it as `rule` says.
 async fn runtime_with(tool: &str, rule: Rule) -> (Runtime, tempfile::TempDir) {
@@ -60,6 +61,68 @@ async fn an_app_offers_its_tools_with_what_they_do() {
     assert_eq!(runtime.list_tools().await, ["swarm_start_agent"]);
     let (text, is_error) = runtime.call("swarm_start_agent").await;
     assert_eq!((text.as_str(), is_error), ("start_agent ran", false));
+}
+
+#[tokio::test]
+async fn a_tool_is_offered_only_to_the_chats_that_it_is_for() {
+    for (tags, is_offered) in [
+        (Some(vec!["workspaces", "pinned"]), true),
+        (Some(vec!["pinned"]), false),
+        (Some(vec![]), false),
+        (None, true),
+    ] {
+        let folder = tempfile::tempdir().unwrap();
+        let mut runtime = Runtime::start(&folder.path().join("calls.db"), Vec::new()).await;
+        let mut tool = app_tool("show", "own");
+        tool["_meta"]["mycelium/only_for"] = json!(["workspaces"]);
+        runtime.app.tools = vec![tool];
+        runtime.rules.insert("show".to_owned(), Rule::Allow);
+        runtime.chat.tags = tags
+            .clone()
+            .map(|tags| tags.into_iter().map(Tag::new).collect());
+        runtime
+            .send(ToMcp::Servers(vec![app_server("swarm", "Swarm")]))
+            .await;
+        runtime.open_chat().await;
+        app_status(&mut runtime, |state| *state == ServerState::Ready).await;
+
+        let listed = runtime.list_tools().await;
+        let call = runtime.begin_call("swarm_show").await;
+        let response = runtime.response(call).await;
+
+        if is_offered {
+            assert_eq!(listed, ["swarm_show"], "{tags:?}");
+            assert_eq!(response["result"]["content"][0]["text"], "show ran");
+        } else {
+            assert!(listed.is_empty(), "{tags:?}");
+            assert_eq!(
+                response["error"]["message"],
+                "There is no tool named swarm_show"
+            );
+            assert!(runtime.app.calls.is_empty(), "{tags:?}");
+            assert!(runtime.checked.is_empty(), "{tags:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_tool_whose_chats_cannot_be_read_is_offered_to_none() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut runtime = Runtime::start(&folder.path().join("calls.db"), Vec::new()).await;
+    let mut unreadable = app_tool("show", "own");
+    unreadable["_meta"]["mycelium/only_for"] = json!("workspaces");
+    runtime.app.tools = vec![unreadable, app_tool("read", "read")];
+    for tool in ["show", "read"] {
+        runtime.rules.insert(tool.to_owned(), Rule::Allow);
+    }
+
+    runtime
+        .send(ToMcp::Servers(vec![app_server("swarm", "Swarm")]))
+        .await;
+    runtime.open_chat().await;
+    app_status(&mut runtime, |state| *state == ServerState::Ready).await;
+
+    assert_eq!(runtime.list_tools().await, ["swarm_read"]);
 }
 
 #[tokio::test]

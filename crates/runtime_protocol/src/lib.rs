@@ -1,6 +1,7 @@
 //! Types shared by the programs and libraries of Mycelium Runtime.
 
 pub mod account;
+pub mod agents;
 pub mod app;
 pub mod backup;
 #[cfg(all(feature = "client", unix))]
@@ -12,6 +13,7 @@ pub mod id;
 pub mod import;
 pub mod log;
 pub mod mcp;
+pub mod providers;
 pub mod raw;
 pub mod search;
 pub mod settings;

@@ -9,11 +9,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use runtime_protocol::id::ModelId;
+use runtime_protocol::{
+    id::ModelId,
+    providers::{ANTHROPIC, MISTRAL, OPENAI, OPENCODE},
+};
 
 use crate::{
     harness::Harness,
-    login::{self, ProviderLogin},
+    login::{self, ProviderLogin, read_from_opencode},
     setup::set_environment,
     spec::Spec,
 };
@@ -153,21 +156,20 @@ pub(crate) fn variable<'a>(
 }
 
 fn sites(harness: Harness, model: Option<&ModelId>) -> BTreeSet<String> {
-    let openai = ["api.openai.com", "auth.openai.com", "chatgpt.com"];
     let sites = match harness {
-        Harness::ClaudeCode => vec!["api.anthropic.com", "claude.ai", "platform.claude.com"],
-        Harness::Codex => openai.to_vec(),
+        Harness::ClaudeCode => [ANTHROPIC.sites, &["claude.ai", "platform.claude.com"]].concat(),
+        Harness::Codex => OPENAI.sites.to_vec(),
         Harness::OpenCode => {
-            let mut sites = vec!["models.dev", "opencode.ai"];
-            match model.and_then(|model| model.as_str().split('/').next()) {
-                Some("openai") => sites.extend(openai),
-                Some("anthropic") => sites.push("api.anthropic.com"),
-                Some("mistral") => sites.push("api.mistral.ai"),
-                _ => {}
+            let mut sites = vec!["models.dev"];
+            sites.extend(OPENCODE.sites);
+            let prefix = model.and_then(|model| model.as_str().split('/').next());
+            if let Some(provider) = prefix.and_then(read_from_opencode) {
+                sites.extend(provider.sites);
             }
+
             sites
         }
-        Harness::Vibe => vec!["api.mistral.ai", "auth.mistral.ai", "console.mistral.ai"],
+        Harness::Vibe => [MISTRAL.sites, &["auth.mistral.ai", "console.mistral.ai"]].concat(),
         Harness::Mock => vec![],
     };
     sites.into_iter().map(str::to_owned).collect()
@@ -176,7 +178,7 @@ fn sites(harness: Harness, model: Option<&ModelId>) -> BTreeSet<String> {
 /// What an agent asks without its login.
 fn sites_beside(harness: Harness, logins: &[ProviderLogin]) -> BTreeSet<String> {
     let sites: &[&str] = match harness {
-        Harness::OpenCode => &["models.dev", "opencode.ai"],
+        Harness::OpenCode => &["models.dev", OPENCODE.host],
         Harness::ClaudeCode | Harness::Codex | Harness::Vibe | Harness::Mock => &[],
     };
     let has_login = |site: &str| {

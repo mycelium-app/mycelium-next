@@ -52,6 +52,9 @@ Depends on: all libraries.
   only if the network has no second account of that harness.
 - `agents/<chat>/login-<harness>` names the login that the chat's newest agent used,
   because its session is kept there. A change of login takes the session along.
+- A machine does not start an agent that has a setting its version does not know and that
+  restricts it. The router tries other machines, then the chat is paused until the setting
+  is removed. An agent that runs goes on. Harmless settings are left out and named once.
 - A chat with a policy has a login of its own, `logins/<account>-sandboxed`, or
   `logins/<harness>-sandboxed` without an account, because its agent can change what
   is in it. Programs that Runtime starts on such a folder run in a sandbox too, and

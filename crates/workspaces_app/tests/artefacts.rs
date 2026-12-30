@@ -451,6 +451,19 @@ fn a_page_is_renamed_and_deleted_unless_it_is_refused(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn the_content_of_the_rename_dialog_is_a_group_named_after_it(cx: &mut TestAppContext) {
+    let (mut world, _) = with_page(WIDE, cx);
+    world.click("More for this page", cx);
+
+    world.click("Rename", cx);
+
+    world.act(cx, |window, _| {
+        let named = window.find_all_by_label("Rename");
+        assert!(named.iter().any(|it| it.role() == Some(Role::Group)));
+    });
+}
+
+#[gpui_kit::test]
 fn an_older_version_shows_and_is_restored(cx: &mut TestAppContext) {
     let (mut world, releasing) = with_page(WIDE, cx);
     let target = Target::Page(releasing.id);

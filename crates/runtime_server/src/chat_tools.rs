@@ -2,7 +2,7 @@
 //! a control plane node and back.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     fs, io,
     net::Ipv4Addr,
     path::{Path, PathBuf},
@@ -12,7 +12,7 @@ use std::{
 use agent_client_protocol::v2::schema::{McpServer, McpServerStdio};
 use anyhow::{Context, Result, ensure};
 use runtime_protocol::{
-    id::ChatId,
+    id::{ChatId, Tag},
     log::AppNoted,
     mcp::{PersonAnswer, ToolCall, ToolId},
     raw::RawJson,
@@ -139,6 +139,7 @@ pub struct ChatTools {
     pub network: Network,
     /// The chat's title, or its harness.
     pub agent: String,
+    pub tags: BTreeSet<Tag>,
     pub answer_within: Duration,
 }
 
@@ -177,6 +178,7 @@ impl ChatTools {
                     term,
                     answer_within_ms: self.answer_within.as_millis().try_into()?,
                     agent: self.agent.clone(),
+                    tags: Some(self.tags.clone()),
                 };
                 if let Ok(stream) = self.network.open_tools(open).await {
                     break stream;

@@ -3,7 +3,7 @@
 
 use std::{
     any::Any,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::PathBuf,
     process::Stdio,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -14,7 +14,7 @@ use runtime_ledger::{Facts, Ledger};
 use runtime_protocol::{
     app::{ChannelId, OpenedBy},
     command::{CommandError, ErrorReason},
-    id::{AppId, ChatId, MachineId, McpServerId, Term},
+    id::{AppId, ChatId, MachineId, McpServerId, Tag, Term},
     mcp::{
         self, Answer as ToolAnswer, AppServer, ChatOpened, CheckedTool, ConnectionId, FromMcp,
         HttpServer, InternalApp, McpSecrets, McpServer, PersonAnswer, ProgramServer, Question,
@@ -66,6 +66,8 @@ pub struct OpenTools {
     /// The chat's title, or its harness.
     #[serde(default)]
     pub agent: String,
+    #[serde(default)]
+    pub tags: Option<BTreeSet<Tag>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -963,6 +965,7 @@ impl Place {
             worker: machine.clone(),
             agent: open.agent.clone(),
             answer_within_ms: open.answer_within_ms,
+            tags: open.tags.clone(),
         };
         let connected = Connected {
             machine: machine.clone(),

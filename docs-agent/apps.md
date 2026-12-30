@@ -259,6 +259,14 @@ Each server is an MCP server. Nothing has to be registered: Runtime opens a chan
 
 Without a kind, or with an unknown one, a tool is denied. A tool that can do two of these is two tools: `stop_own_agent` and `stop_any_agent`. A person can change each of them for each group.
 
+**Only some chats.** A tool that makes sense only in some chats, such as one whose result only one app shows, names their tags:
+
+```json
+{ "name": "set_todos", "_meta": { "mycelium/kind": "own", "mycelium/only_for": ["workspaces"] } }
+```
+
+Only a chat with all of these tags is offered the tool. Without the key, every chat is. A definition where it is not a list of tags is left out. Set the tag when the chat starts: a later change counts from the agent's next start. Runtime hides the tool and no policy is involved. The server has to refuse the call itself too, because an older Runtime, or a chat's machine that did not send the tags, offers the tool to every chat.
+
 **Signed calls.** Each `tools/call` carries the signature of `docs/signed-calls.md` in the Mycelium Artefacts repository in `params._meta["mycelium/call"]`, with these values:
 
 | Claim | Value |

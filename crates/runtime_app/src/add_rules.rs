@@ -1,6 +1,6 @@
 //! Adds command rules to a policy.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use gpui_kit::{
     component::{StyledExt, WindowExt, button::Button},
@@ -8,15 +8,13 @@ use gpui_kit::{
 };
 use runtime_protocol::{
     id::{CommandSetId, PolicyId},
-    settings::{
-        CommandRule, CommandSet, FolderUse, Login, LoginSource, Policy, RequestRule, Rule, Runner,
-        SettingId, TokenLogin,
-    },
+    settings::{CommandRule, CommandSet, Policy, SettingId},
 };
 
 use crate::{
     accounts::NameForm,
     command_form::{CommandForm, Draft},
+    command_line_tools::{TOOLS, Tool, by_agent},
     icons::{self, icon},
     network::{Network, set},
     theme,
@@ -24,81 +22,6 @@ use crate::{
         DIALOG_WIDTH, cancel, choice, dialog_button, dialog_footer, field, is_closing, open_dialog,
     },
 };
-
-/// A set of rules that comes with the app, and the command to look at first.
-struct Tool {
-    name: &'static str,
-    command: &'static str,
-    commands: fn() -> BTreeMap<String, CommandRule>,
-}
-
-const TOOLS: [Tool; 2] = [
-    Tool {
-        name: "GitHub",
-        command: "gh",
-        commands: github,
-    },
-    Tool {
-        name: "Terraform",
-        command: "terraform",
-        commands: terraform,
-    },
-];
-
-fn github() -> BTreeMap<String, CommandRule> {
-    let login = TokenLogin {
-        source: LoginSource::Command(words(&["gh", "auth", "token"])),
-        variable: "GH_TOKEN".to_owned(),
-        address: "https://api.github.com".to_owned(),
-        header: "Authorization".to_owned(),
-        format: "token {}".to_owned(),
-        requests: vec![
-            requests("GET", "/**", Rule::Allow),
-            requests("POST", "/graphql", Rule::Ask),
-        ],
-        other_requests: Rule::Deny,
-    };
-    BTreeMap::from([("gh".to_owned(), by_agent(Some(Login::Token(login))))])
-}
-
-fn terraform() -> BTreeMap<String, CommandRule> {
-    let variable = "TF_TOKEN_app_terraform_io".to_owned();
-    let login = TokenLogin {
-        source: LoginSource::Variable(variable.clone()),
-        variable,
-        address: "https://app.terraform.io".to_owned(),
-        header: "Authorization".to_owned(),
-        format: "Bearer {}".to_owned(),
-        requests: vec![requests("GET", "/**", Rule::Allow)],
-        other_requests: Rule::Ask,
-    };
-    BTreeMap::from([("terraform".to_owned(), by_agent(Some(Login::Token(login))))])
-}
-
-fn words(words: &[&str]) -> Vec<String> {
-    words.iter().copied().map(str::to_owned).collect()
-}
-
-fn requests(method: &str, path: &str, rule: Rule) -> RequestRule {
-    RequestRule {
-        method: method.to_owned(),
-        path: path.to_owned(),
-        rule,
-    }
-}
-
-/// A command that the agent runs in the chat's folder, and that reaches nothing.
-fn by_agent(login: Option<Login>) -> CommandRule {
-    CommandRule {
-        program: None,
-        run_by: BTreeSet::from([Runner::Agent]),
-        chat_folder: Some(FolderUse::Change),
-        folders: BTreeMap::new(),
-        sites: BTreeSet::new(),
-        environment: BTreeSet::new(),
-        login,
-    }
-}
 
 /// Two sets with rules for the same command.
 struct Clash {

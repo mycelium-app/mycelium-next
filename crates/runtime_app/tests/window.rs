@@ -854,3 +854,19 @@ fn an_unknown_page_is_refused_with_those_there_are() {
             .contains("accounts, groups, policies, routes")
     );
 }
+
+#[gpui_kit::test]
+fn the_content_of_a_dialog_with_pictures_in_its_title_is_named_in_words(cx: &mut TestAppContext) {
+    let (_, account) = subscription("Personal");
+    let settings = [new_network(), account].concat();
+    let screen = Screen::open(Page::Accounts, settings, cx);
+
+    screen.click("Sign in on atlas", cx);
+
+    screen.act(cx, |window, _| {
+        let group = window.find_by_label("claude on atlas");
+        assert_eq!(group.role(), Some(gpui_kit::Role::Group));
+        let sandboxed = window.find_by_label("Sign in: Chats in a sandbox");
+        assert!(sandboxed.path().starts_with(group.path()));
+    });
+}

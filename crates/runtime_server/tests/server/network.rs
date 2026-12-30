@@ -6,6 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use runtime_ledger::{Ledger, LedgerKey};
 use runtime_protocol::{
     command::{Command, CommandError, ErrorReason, FromServer, MachineSummary, Reply, StartChat},
     id::{AccountId, ChatId, GroupId, HarnessId, MachineId, ModelId, PromptId, RouteId},
@@ -18,6 +19,8 @@ use runtime_protocol::{
     },
 };
 use serde::Serialize;
+use serde_json::Value;
+use tokio::{runtime::Runtime, task, time::timeout};
 
 use crate::server::{Client, Folders, Server, Transcript, mock_agent};
 
@@ -373,4 +376,57 @@ pub fn git(folder: &Path, arguments: &[&str]) -> String {
     let done = git.args(arguments).output().unwrap();
     assert!(done.status.success(), "{done:?}");
     String::from_utf8(done.stdout).unwrap().trim().to_owned()
+}
+
+/// Restarts the server of `atlas` with a setting that was stored while it was stopped,
+/// as a later version could save it, which no window of this one can. Returns once
+/// `client`, connected anew, sees the setting.
+pub fn restart_with_stored(
+    folders: &Folders,
+    server: Server,
+    client: &mut Client,
+    id: &SettingId,
+    value: &Value,
+) -> Server {
+    let machines = client.machines();
+    let atlas = machines.into_iter().find(|it| it.name == "atlas").unwrap();
+    server.stop();
+
+    let network = folders.data().join("network");
+    let place = fs::read(network.join("place.json")).unwrap();
+    let place: Value = serde_json::from_slice(&place).unwrap();
+    let key = serde_json::from_value(place["ledger_key"].clone()).unwrap();
+    let path = network.join(format!("ledger-{}.db", atlas.machine));
+    let value = RawJson::of(value).unwrap();
+    let changes = [(id.clone(), Some(value.clone()))];
+    let runtime = Runtime::new().unwrap();
+    runtime.block_on(async {
+        let key = LedgerKey::from_bytes(key);
+        let opened = Ledger::open(atlas.machine.clone(), key, &path).await;
+        let (ledger, _delivery) = opened.unwrap();
+        let stored = async {
+            while ledger
+                .change_settings(&changes, &[], |_, _| Ok(()))
+                .await
+                .is_err()
+            {
+                task::yield_now().await;
+            }
+        };
+        timeout(WITHIN, stored).await.unwrap();
+        ledger.close().await.unwrap();
+    });
+
+    let server = Server::start(folders);
+    *client = server.connect();
+    client.wait_at_most(WITHIN);
+    wait_until_it_follows(client, id, &value);
+    server
+}
+
+pub fn wait_until_it_follows(client: &mut Client, id: &SettingId, value: &RawJson) {
+    wait_until(
+        || settings(client),
+        |all| all.iter().any(|(it, kept)| it == id && kept == value),
+    );
 }

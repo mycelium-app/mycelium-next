@@ -25,6 +25,21 @@ use serde_json::{Value, json};
 
 const PATIENCE: Duration = Duration::from_secs(40);
 
+/// Whether these settings keep OpenCode from planned work and from other chats.
+pub fn is_opencode_apart(config: &str) -> bool {
+    let config: Value = serde_json::from_str(config).unwrap();
+    config
+        == json!({
+            "automations": false,
+            "permission": {
+                "opencode_api": "deny",
+                "opencode_session_interrupt": "deny",
+                "opencode_session_move": "deny",
+                "opencode_session_prompt": "deny",
+            },
+        })
+}
+
 /// What a server would have stored.
 #[derive(Default)]
 pub struct Log {

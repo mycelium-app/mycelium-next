@@ -4,6 +4,7 @@ use gpui_kit::{
     component::{ActiveTheme, StyledExt, WindowExt, button::Button},
     *,
 };
+use ui_appearance::spoken;
 
 use crate::images::Picture;
 
@@ -18,6 +19,10 @@ pub fn pictures(id: &ElementId, pictures: &[Picture], cx: &App) -> Div {
     let shown = pictures.iter().enumerate().map(|(place, picture)| {
         let opened = picture.clone();
         let (width, height) = small_size(picture);
+        let name: SharedString = match count {
+            1 => "Image".into(),
+            _ => format!("Image {} of {count}", place + 1).into(),
+        };
         let label = match count {
             1 => "Open image".to_owned(),
             _ => format!("Open image {} of {count}", place + 1),
@@ -44,7 +49,7 @@ pub fn pictures(id: &ElementId, pictures: &[Picture], cx: &App) -> Div {
                     .object_fit(ObjectFit::Contain)
                     .with_fallback(|| div().p_3().child(FAILED).into_any_element()),
             )
-            .on_click(move |_, window, cx| open(opened.clone(), window, cx))
+            .on_click(move |_, window, cx| open(opened.clone(), name.clone(), window, cx))
     });
     let shown: Vec<_> = shown.collect();
     div()
@@ -66,42 +71,38 @@ fn small_size(picture: &Picture) -> (Pixels, Pixels) {
     (px(width as f32 * scale), px(height as f32 * scale))
 }
 
-fn open(picture: Picture, window: &mut Window, cx: &mut App) {
+fn open(picture: Picture, name: SharedString, window: &mut Window, cx: &mut App) {
     window.open_dialog(cx, move |dialog, window, cx| {
         let room = window.viewport_size();
         let (width, height) = (room.width - AROUND * 2., room.height - AROUND * 3.);
+        let image = div().flex().justify_center().child(
+            img(picture.image())
+                .object_fit(ObjectFit::ScaleDown)
+                .with_fallback(|| div().child(FAILED).into_any_element())
+                .max_w_full()
+                .max_h(height),
+        );
+        let content = div()
+            .v_flex()
+            .gap_3()
+            .child(spoken(image, "full-size-image", Role::Image, name.clone()))
+            .child(
+                div().flex().justify_end().child(
+                    Button::new("close-image")
+                        .label("Close")
+                        .on_click(|_, window, cx| window.close_dialog(cx)),
+                ),
+            );
         dialog
             .w(width)
             .border_0()
             .bg(cx.theme().background)
             .close_button(false)
-            .child(
-                div()
-                    .v_flex()
-                    .gap_3()
-                    .child(
-                        div()
-                            .id("full-size")
-                            .test_support()
-                            .role(Role::Image)
-                            .aria_label("Image at full size")
-                            .flex()
-                            .justify_center()
-                            .child(
-                                img(picture.image())
-                                    .object_fit(ObjectFit::ScaleDown)
-                                    .with_fallback(|| div().child(FAILED).into_any_element())
-                                    .max_w_full()
-                                    .max_h(height),
-                            ),
-                    )
-                    .child(
-                        div().flex().justify_end().child(
-                            Button::new("close-image")
-                                .label("Close")
-                                .on_click(|_, window, cx| window.close_dialog(cx)),
-                        ),
-                    ),
-            )
+            .child(spoken(
+                content,
+                "full-size",
+                Role::Group,
+                "Image at full size",
+            ))
     });
 }

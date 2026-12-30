@@ -1,7 +1,11 @@
 #![allow(clippy::unwrap_used)]
 
+use std::collections::HashSet;
+
 use gpui_kit::{Hsla, Rgba, rgb};
-use ui_appearance::{Accent, Palette};
+use ui_appearance::{
+    AGENT_PICTURE, Accent, Palette, agent_colours, agent_picture, provider_colour,
+};
 
 fn contrast(one: Hsla, other: Hsla) -> f32 {
     let luminance = |colour: Hsla| {
@@ -153,4 +157,62 @@ fn the_edges_of_controls_can_be_seen() {
             }
         }
     }
+}
+
+const AGENTS: [&str; 4] = ["claude", "codex", "opencode", "vibe"];
+
+#[test]
+fn every_agent_and_openrouter_can_be_told_apart_from_what_is_behind_them() {
+    let mut found = Vec::new();
+
+    for dark in [true, false] {
+        for accent in Accent::ALL {
+            let colours = Palette::new(dark, *accent, None);
+            let name = format!("{}, dark {dark}", accent.label());
+            let surfaces = [
+                ("background", colours.background),
+                ("side", colours.side),
+                ("list", colours.list),
+                ("raised", colours.raised),
+                ("hover", colours.hover),
+                ("dialog", colours.dialog),
+                ("dialog_button", colours.dialog_button),
+                ("dialog_button_hover", colours.dialog_button_hover),
+                ("menu", colours.menu),
+                ("menu_hover", colours.menu_hover),
+                ("chip", colours.chip),
+                ("selected", colours.selected),
+            ];
+            let openrouter = provider_colour(Some("openrouter"), &colours).unwrap();
+            let agents = AGENTS.map(|agent| (agent, agent_colours(agent, &colours).0));
+
+            for (mark, colour) in agents.into_iter().chain([("openrouter", openrouter)]) {
+                for (under, surface) in surfaces {
+                    let contrast = contrast(colour, surface);
+                    if contrast < 3. {
+                        found.push(format!("{name}: {mark} on {under} is {contrast:.2}"));
+                    }
+                }
+            }
+
+            for agent in AGENTS {
+                let (front, behind) = agent_colours(agent, &colours);
+                let contrast = contrast(front, behind);
+                if contrast < 4.5 {
+                    found.push(format!("{name}: the name of {agent} is {contrast:.2}"));
+                }
+            }
+        }
+    }
+
+    assert!(found.is_empty(), "{found:#?}");
+}
+
+#[test]
+fn every_agent_has_a_picture_of_its_own_and_an_unknown_one_the_general_picture() {
+    let pictures: HashSet<_> = AGENTS.into_iter().map(agent_picture).collect();
+
+    assert_eq!(pictures.len(), AGENTS.len());
+    assert!(!pictures.contains(AGENT_PICTURE));
+    assert_eq!(agent_picture("atlas"), AGENT_PICTURE);
 }

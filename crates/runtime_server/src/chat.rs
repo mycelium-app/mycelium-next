@@ -59,6 +59,7 @@ use crate::{
     desktop::{DesktopAccess, RunningDesktop, Viewer},
     files::write_private,
     folders::make_private,
+    harness_settings::cannot_start,
     logins::{IfNotMoved, KeptLogin, place_login, prepare_placeholders},
     moves::{
         is_agent_elsewhere, is_session_here, is_session_sandboxed, reason_of_move, unread_move,
@@ -1254,6 +1255,7 @@ impl Chat {
                 chat: self.id,
                 network: self.network.clone(),
                 agent: self.state.title().unwrap_or(spec.harness.id()).to_owned(),
+                tags: self.state.tags.clone(),
                 answer_within,
             };
             approvals.serve_tools(port, tools);
@@ -2067,6 +2069,7 @@ impl Chat {
         let chosen = self.network.chosen_place(self.id, &self.state).ok();
         Ok(Wanted {
             started: self.last_start().await?,
+            is_running_here: self.agent.is_some(),
             is_route_new: self.is_route_new,
             not_to: self.failed_moves.keys().cloned().collect(),
             chat: self.id,
@@ -2307,6 +2310,17 @@ impl Chat {
             if self.state.has_agent() || self.is_held {
                 return Ok(());
             }
+        }
+
+        let harness = match &choice {
+            Some(choice) => choice.harness.clone(),
+            None => self.choice().harness,
+        };
+        let settings = self.network.settings().unwrap_or_default();
+        let harness = Harness::from_id(&harness);
+        if let Some(sentences) = harness.and_then(|harness| cannot_start(&settings, harness)) {
+            let detail = format!("This chat's agent cannot start here. {sentences}.");
+            return self.pause(None, detail).await;
         }
 
         match app_inputs {
@@ -2785,21 +2799,24 @@ impl Chat {
             events.extend(images_left_out(earlier_images(&entries).left_out));
         }
 
+        let mut missing = Vec::new();
         if let Some(policy) = &policy {
             let closed = self.setup.closed_git_folder(&self.state.folder, policy);
             let closed = closed.await;
             events.extend(closed.and_then(|git| git_out_of_reach(&git, &entries)));
             let refusals = self.setup.sandbox.check_machine().await;
-            let mut missing = refusals.of(policy).into_sentences();
+            missing = refusals.of(policy).into_sentences();
             if is_login_in_reach {
                 missing.push("This chat's agent can read the login of its account and could pass it on, because another agent still uses that login where an earlier version of Mycelium Runtime kept it. Each such agent stops 30 minutes after its last turn at the latest. Once the last one has stopped, the login is kept from this chat's next agent. Until then, do not open files or sites in this chat that you do not trust.".to_owned());
             }
 
-            events.extend(not_enforced(&missing, &entries));
             let routing = self.network.routing();
             routing.tell_sandbox_gaps(refusals.into_sentences());
         }
 
+        let left_out = self.network.harness_settings(harness).left_out;
+        missing.extend(left_out.into_iter().map(|sentence| format!("{sentence}.")));
+        events.extend(not_enforced(&missing, &entries));
         self.append(events, None).await?;
         drop(place);
         self.started = Some(starting);
@@ -3003,8 +3020,7 @@ impl Chat {
                 }
             }
         };
-        let settings = self.network.harness_settings(harness);
-        let (shared_settings, settings) = settings.map_err(|error| anyhow!(error.message))?;
+        let usable = self.network.harness_settings(harness);
         let has_tools = match agent {
             AgentIs::NotStarted { .. } => self.wants_tools(),
             AgentIs::Running => self.has_tools(),
@@ -3022,8 +3038,8 @@ impl Chat {
             web_search: true,
             model: choice.model,
             effort,
-            shared_settings,
-            settings,
+            shared_settings: usable.shared,
+            settings: usable.settings,
             instructions,
             environment: BTreeMap::new(),
             options: changed_options(entries),
@@ -3297,7 +3313,8 @@ fn git_out_of_reach(git: &Path, entries: &[Entry]) -> Option<Event> {
     is_new.then_some(notice)
 }
 
-/// Says what a chat's policy lacks here, unless that was the last thing said about it.
+/// Says what a chat's policy or settings lack here, unless that was the last thing said
+/// about it.
 fn not_enforced(missing: &[String], entries: &[Entry]) -> Option<Event> {
     let detail = missing.join(" ");
     let mut said = entries.iter().rev().filter_map(|entry| entry.read().ok()?);

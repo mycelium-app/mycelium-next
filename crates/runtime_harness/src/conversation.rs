@@ -14,6 +14,7 @@ use runtime_protocol::{
         AcpMessage, AcpSide, AgentExited, Event, ExitCause, MoveReason, PromptAccepted,
         PromptWithdrawn, SessionOrigin, SessionReady, TurnEnded, TurnOutcome, WithdrawnBy,
     },
+    providers,
     raw::RawJson,
     usage::{RefusalReason, UsageWindow},
 };
@@ -23,10 +24,7 @@ use serde_json::Value;
 use crate::{
     redact::without_secrets,
     settings::chosen,
-    setup::{
-        OPENCODE_PROVIDER, can_leave_provider, listed_model, prompt_instructions, session_meta,
-        system_prompt,
-    },
+    setup::{can_leave_provider, listed_model, prompt_instructions, session_meta, system_prompt},
     spec::{ChangedOption, Spec, Start},
     summary::{
         LEFT_OUT_IMAGE, NoSummary, SUMMARY_REQUEST, Summary, is_image, is_left_out_image,
@@ -1659,7 +1657,9 @@ pub(crate) fn models(spec: &Spec, options: &[schema::SessionConfigOption]) -> Ve
 /// OpenCode names the provider in front of a model, and says of a free one that it is.
 fn free_model(listed: ModelSummary) -> Option<ModelSummary> {
     let own = |text: &str| {
-        let rest = text.strip_prefix(OPENCODE_PROVIDER)?.strip_prefix('/')?;
+        let rest = text
+            .strip_prefix(providers::OPENCODE.id)?
+            .strip_prefix('/')?;
         Some(rest.to_owned())
     };
     own(listed.model.as_str())?;

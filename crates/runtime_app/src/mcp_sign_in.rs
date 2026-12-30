@@ -20,7 +20,7 @@ use runtime_protocol::{
     settings::{McpServer, McpServerKind},
 };
 
-use ui_appearance::palette;
+use ui_appearance::{palette, spoken};
 
 use crate::{
     icons::{self, icon},
@@ -28,7 +28,7 @@ use crate::{
     theme,
     widgets::{
         DIALOG_WIDTH, DialogTitle, busy, dialog_button, dialog_footer, field, is_closing,
-        open_dialog, pick, problem, select, spoken, text_field,
+        open_dialog, pick, problem, select, text_field,
     },
 };
 

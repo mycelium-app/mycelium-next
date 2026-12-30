@@ -229,6 +229,9 @@ pub enum OpenedBy {
     Mcp,
 }
 
+/// In the `_meta` of an app's tool, the tags a chat must all have to be offered it.
+pub const ONLY_FOR_KEY: &str = "mycelium/only_for";
+
 /// What a tool does, in its `_meta` under [`Kind::KEY`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

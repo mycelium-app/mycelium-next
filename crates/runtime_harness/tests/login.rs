@@ -18,7 +18,8 @@ use common::{plain, program};
 use runtime_harness::{
     harness::Harness,
     login::{
-        LoginError, current_token, ends_at, move_login, remove_login, renew, write_placeholders,
+        LoginError, ProviderLogin, current_token, ends_at, move_login, remove_login, renew,
+        write_placeholders,
     },
     spec::Spec,
 };
@@ -311,6 +312,97 @@ async fn an_opencode_chat_uses_only_the_login_of_its_model() {
     let chatgpt = current_token(spec.harness, hidden, "https://api.openai.com").unwrap();
     assert_eq!(chatgpt.secret.expose(), SECRET);
     assert_eq!(chatgpt.ends_at, Some(Timestamp(5_000)));
+}
+
+#[test]
+fn an_opencode_key_goes_to_its_provider_in_the_form_that_it_takes() {
+    let folders = Folders::new();
+    let key = |key: &str| json!({ "type": "key", "key": key });
+    write_opencode_logins(
+        &folders,
+        &[
+            ("cred_1", "openai", Some(true), 1, key(SECRET)),
+            ("cred_2", "anthropic", Some(true), 2, key(SECRET)),
+            ("cred_3", "mistral", Some(true), 3, key(SECRET)),
+            ("cred_4", "opencode", Some(true), 4, key(SECRET)),
+        ],
+    );
+    let mut spec = folders.of_the_chat(Harness::OpenCode);
+    let bearer = ("Authorization", "Bearer {}");
+
+    for (provider, address, (header, format), variable, beside) in [
+        (
+            "openai",
+            "https://api.openai.com",
+            bearer,
+            "OPENAI_API_KEY",
+            &["models.dev", "opencode.ai"][..],
+        ),
+        (
+            "anthropic",
+            "https://api.anthropic.com",
+            ("x-api-key", "{}"),
+            "ANTHROPIC_API_KEY",
+            &["models.dev", "opencode.ai"],
+        ),
+        (
+            "mistral",
+            "https://api.mistral.ai",
+            bearer,
+            "MISTRAL_API_KEY",
+            &["models.dev", "opencode.ai"],
+        ),
+        (
+            "opencode",
+            "https://opencode.ai",
+            bearer,
+            "OPENCODE_API_KEY",
+            &["models.dev"],
+        ),
+    ] {
+        spec.model = Some(ModelId::new(format!("{provider}/some-model")));
+
+        let needs = spec.needs();
+
+        let login = ProviderLogin {
+            address: address.to_owned(),
+            header,
+            format,
+            variable,
+        };
+        assert_eq!(needs.logins, [login]);
+        assert!(needs.sites.iter().eq(beside), "{:?}", needs.sites);
+    }
+}
+
+#[test]
+fn a_login_of_another_provider_in_opencodes_database_is_not_used() {
+    let folders = Folders::new();
+    let key = json!({ "type": "key", "key": SECRET });
+    let others = [
+        ("cred_1", "openrouter", Some(true), 1, key.clone()),
+        ("cred_2", "subq", Some(true), 2, key.clone()),
+    ];
+    write_opencode_logins(&folders, &others);
+    let read = ends_at(Harness::OpenCode, &folders.hidden);
+    assert!(matches!(read, Err(LoginError::NotSignedIn(_))), "{read:?}");
+
+    let [openrouter, subq] = others;
+    let openai = ("cred_3", "openai", Some(true), 3, key);
+    write_opencode_logins(&folders, &[openrouter, subq, openai]);
+    let mut spec = folders.of_the_chat(Harness::OpenCode);
+    for (model, address) in [
+        ("openrouter/some-model", "https://openrouter.ai"),
+        ("subq/some-model", "https://api.subq.ai"),
+    ] {
+        spec.model = Some(ModelId::new(model));
+        assert!(spec.needs().logins.is_empty(), "{model}");
+        let token = current_token(spec.harness, &folders.hidden, address);
+        assert!(
+            matches!(token, Err(LoginError::NotSignedIn(_))),
+            "{token:?}"
+        );
+    }
 }
 
 #[tokio::test]

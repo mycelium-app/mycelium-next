@@ -39,7 +39,7 @@ const NEWEST_ENTRIES: u32 = 2_000;
 /// Shorter than an agent waits for its tool.
 const LONGEST_ANSWER: Duration = Duration::from_secs(40);
 
-/// How long a window waits for a chat that this server has not heard of yet.
+/// How long a window or an agent waits for a chat that this server has not heard of yet.
 const LONGEST_UNKNOWN: Duration = Duration::from_secs(10);
 
 /// How long work that failed is left before it is tried again.
@@ -430,8 +430,20 @@ impl Server {
     /// Returns once it is known whether the folder of the chat is on this machine, or
     /// when that takes too long.
     pub async fn learn_folder(&self, chat: ChatId) {
+        self.learn(|state| state.knows_folder(chat)).await;
+    }
+
+    /// The chat if it is a chat of Workspaces. One that this server has not heard
+    /// of yet is waited for, but not for ever.
+    pub async fn learn_chat(&self, chat: ChatId) -> Option<ChatSummary> {
+        self.learn(|state| state.chats.contains_key(&chat) || state.gone.contains(&chat))
+            .await;
+        self.chat(chat)
+    }
+
+    async fn learn(&self, is_known: impl Fn(&State) -> bool) {
         let mut changes = self.rules.subscribe();
-        let known = changes.wait_for(|()| self.state().knows_folder(chat));
+        let known = changes.wait_for(|()| is_known(&self.state()));
         drop(timeout(LONGEST_UNKNOWN, known).await);
     }
 

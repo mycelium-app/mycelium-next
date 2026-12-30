@@ -93,7 +93,7 @@ An app marks the chats it starts, so that it can list only its own. The need is 
 
 - A chat has a set of tags, such as `chat`, `workspace` or `swarm`. The app sets them when it starts the chat, and an app can add or remove them later.
 - **Tags, not one "source" field.** A swarm agent can also be open in a workspace, and one field would force a choice.
-- Runtime stores tags and filters by them, and never acts on them. They do not affect access, routing or policies: groups do that.
+- Runtime stores tags and filters by them: chats in a list, and the tools that an app offers only to chats with a certain tag. They grant nothing and do not affect access, routing or policies: groups do that. An app refuses a call that is not for the chat by itself.
 - Their home is the chat's log. A chat from Zed has no tags unless Zed sets one.
 - An agent cannot change its own chat's tags.
 

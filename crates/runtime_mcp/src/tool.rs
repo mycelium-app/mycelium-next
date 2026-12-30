@@ -1,9 +1,9 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use rmcp::model::Tool;
 use runtime_protocol::{
-    app::Kind,
-    id::McpServerId,
+    app::{Kind, ONLY_FOR_KEY},
+    id::{McpServerId, Tag},
     mcp::{CheckedTool, McpServer, ServerKind, ToolId, ToolSummary},
 };
 use serde_json::Value;
@@ -29,6 +29,8 @@ pub struct KnownTool {
     pub exposed_name: String,
     /// What a tool of an app does, in the app's own words.
     pub kind: Option<Kind>,
+    /// The tags a chat must all have to be offered a tool of an app.
+    only_for: BTreeSet<Tag>,
     /// The server's typed name, if agents cannot tell it from the tool's.
     quoted_server: Option<String>,
     definition: Tool,
@@ -65,7 +67,12 @@ impl ReadTools {
                 let kind = definition["_meta"][Kind::KEY].clone();
                 serde_json::from_value(kind).unwrap_or(Kind::Unknown)
             });
+            let only_for = is_app.then(|| definition["_meta"][ONLY_FOR_KEY].clone());
             let result = read_definition(definition).and_then(|tool| {
+                let only_for: Option<BTreeSet<Tag>> =
+                    serde_json::from_value(only_for.unwrap_or_default())
+                        .map_err(|_| format!("its {ONLY_FOR_KEY} is not a list of tags"))?;
+
                 if is_app && !is_app_tool_name(&tool.name) {
                     return Err(format!(
                         "an app's tool is named with 1 to {LONGEST_APP_TOOL_NAME} lower-case \
@@ -81,15 +88,16 @@ impl ReadTools {
                     exposed_name(&server.id, &prefix, &tool.name)
                 };
                 if seen.insert(exposed_name.clone()) {
-                    Ok((exposed_name, tool))
+                    Ok((exposed_name, tool, only_for.unwrap_or_default()))
                 } else {
                     Err("another tool of this server has the same name".to_owned())
                 }
             });
             match result {
-                Ok((exposed_name, definition)) => read.tools.push(KnownTool {
+                Ok((exposed_name, definition, only_for)) => read.tools.push(KnownTool {
                     exposed_name,
                     kind,
+                    only_for,
                     quoted_server: quoted_server.clone(),
                     id: ToolId {
                         server: server.id,
@@ -106,6 +114,12 @@ impl ReadTools {
 }
 
 impl KnownTool {
+    /// Whether a chat with these tags is offered the tool. Every tool is, if the
+    /// chat's machine did not say its tags.
+    pub fn is_meant_for(&self, tags: Option<&BTreeSet<Tag>>) -> bool {
+        tags.is_none_or(|tags| self.only_for.is_subset(tags))
+    }
+
     pub fn for_agent(&self) -> Value {
         let mut definition = self.definition.clone();
         definition.name = self.exposed_name.clone().into();

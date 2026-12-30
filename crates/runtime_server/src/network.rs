@@ -128,6 +128,7 @@ const ASK_AGAIN: Duration = Duration::from_secs(1);
 const ANSWER_SETTINGS_WITHIN: Duration = Duration::from_secs(60);
 const PASSED_ON_WITHIN: Duration = Duration::from_secs(60);
 const WELCOME_WITHIN: Duration = Duration::from_secs(60);
+const NEW_NODE_HAS_SETTINGS_WITHIN: Duration = Duration::from_secs(30);
 
 pub type SettingChanges = Vec<(SettingId, Option<RawJson>)>;
 type Answer<T> = Result<T, CommandError>;
@@ -714,8 +715,7 @@ impl Network {
     /// that may use them.
     pub async fn report_to(&self, machine: &MachineId) {
         if let Ok(place) = self.place() {
-            let report = self.0.routing.report(place.mesh.machine_links());
-            place.report_to(machine, &report).await;
+            place.report_to(machine, &place.report()).await;
         }
     }
 
@@ -1918,18 +1918,30 @@ impl Place {
         };
         let added = (SettingId::Machine(machine.clone()), Some(json(&settings)?));
         let me = self.mesh.machine();
+        let id = SettingId::Group(None);
+        let mut news = self.ledger()?.changes();
+        let settings_arrived = async {
+            while !self.facts()?.settings.contains_key(&id) {
+                if !news.next().await {
+                    return Err(out_of_contact());
+                }
+            }
+
+            Ok(())
+        };
+        let arrived = timeout(NEW_NODE_HAS_SETTINGS_WITHIN, settings_arrived).await;
+        arrived.map_err(|_| out_of_contact())??;
         loop {
             let mut changes = vec![added.clone()];
             let mut based_on = Vec::new();
             if matches!(role, Role::ControlPlane | Role::Worker) {
                 let unreadable = || internal("No Group could not be read");
-                let id = SettingId::Group(None);
                 let facts = self.facts()?;
                 let before = facts.settings.get(&id).ok_or_else(unreadable)?;
                 let mut group: Group = before.read().map_err(|_| unreadable())?;
                 group.machines.insert(machine.clone());
                 changes.push((id.clone(), Some(json(&group)?)));
-                based_on.push((id, Some(before.clone())));
+                based_on.push((id.clone(), Some(before.clone())));
             }
 
             let changed = self
@@ -2458,7 +2470,7 @@ impl Place {
                 encode(&if self.ledger.is_some() {
                     let rules = self.rules();
                     let may_open = |group| rules.may_open(group, &from).is_ok();
-                    let own = self.routing.report(self.mesh.machine_links());
+                    let own = self.report();
                     self.routing.tell(&from, self.mesh.machine(), own, may_open)
                 } else {
                     Vec::new()
@@ -2688,14 +2700,17 @@ impl Place {
     /// about those of the others.
     async fn keep_reporting(self: Arc<Self>) {
         let mut own = self.routing.follow_own();
+        let mut settings = self.settings.subscribe();
         let mut due = interval(REPORT_EVERY);
         loop {
             tokio::select! {
                 _ = due.tick() => {}
                 _ = own.changed() => due.reset(),
+                _ = settings.changed() => due.reset(),
             }
             own.borrow_and_update();
-            let report = self.routing.report(self.mesh.machine_links());
+            settings.borrow_and_update();
+            let report = self.report();
             let me = self.mesh.machine();
             let nodes = self.control_plane().into_iter().filter(|node| node != me);
             let asked = nodes.map(|node| {
@@ -2707,6 +2722,11 @@ impl Place {
 
             sleep(REPORTS_APART).await;
         }
+    }
+
+    fn report(&self) -> Report {
+        let settings = self.told.borrow().settings.clone();
+        self.routing.report(&settings, self.mesh.machine_links())
     }
 
     /// Hears in return what a control plane node knows about the others. A worker
@@ -3264,6 +3284,18 @@ mod tests {
         let kept: Group = facts.settings[&id].read().unwrap();
         assert_eq!(kept.name, "Harbour");
         assert!(machines_of_no_group(&place).contains(&orion));
+    }
+
+    #[tokio::test]
+    async fn a_node_can_let_a_machine_in_right_after_it_joined() {
+        let nodes = super::tools::tests::atlas_and_orion(Role::ControlPlane).await;
+        let orion = nodes[1].0.place().unwrap();
+        let willow = SecretKey::generate().machine();
+
+        let let_in = orion.let_in(willow.clone(), "willow".to_owned(), Role::Worker);
+        let_in.await.unwrap();
+
+        assert!(machines_of_no_group(&orion).contains(&willow));
     }
 
     #[tokio::test]

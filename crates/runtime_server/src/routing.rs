@@ -20,7 +20,6 @@ use runtime_protocol::{
         RouteStatus, Spending,
     },
     command::{CommandError, ErrorReason, HarnessState, HarnessSummary, MachineChat, MachineLink},
-    harness::HarnessSettings,
     id::{AccountId, ChatId, GroupId, HarnessId, MachineId, ModelId, RouteId, Timestamp},
     log::{AgentChoice, AgentStarting, MoveReason},
     raw::RawJson,
@@ -42,6 +41,7 @@ use crate::{
     blocking::blocking,
     clock::{now, since_boot},
     files::write_private,
+    harness_settings::{cannot_start, usable_settings},
     network::{Network, not_allowed, out_of_contact},
     refusal::refusal,
 };
@@ -233,6 +233,9 @@ struct FoundHarness {
     accounts: BTreeMap<AccountId, FoundLogin>,
     /// Those for chats with a policy.
     sandboxed_accounts: BTreeMap<AccountId, FoundLogin>,
+    /// Why the settings keep its agent from starting on this version.
+    #[serde(default)]
+    cannot_start: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -298,16 +301,24 @@ impl Routing {
         self.0.own_changed.subscribe()
     }
 
-    /// `links` are the connections that this machine has now.
-    pub fn report(&self, links: Vec<MachineLink>) -> Report {
+    /// `settings` are those that this machine follows, and `links` the connections
+    /// that it has now.
+    pub fn report(&self, settings: &[(SettingId, RawJson)], links: Vec<MachineLink>) -> Report {
         let known = self.lock();
         let agents = known.agents.values();
-        Report {
+        let mut report = Report {
             running: agents.filter_map(|agent| agent.turn.clone()).collect(),
             about: known.about(links),
             server_changes: known.server_changes,
             ..known.own.clone()
+        };
+        drop(known);
+        for (harness, found) in &mut report.harnesses {
+            let harness = Harness::from_id(harness);
+            found.cannot_start = harness.and_then(|harness| cannot_start(settings, harness));
         }
+
+        report
     }
 
     pub fn about_this_machine(&self, links: Vec<MachineLink>) -> About {
@@ -846,6 +857,8 @@ pub struct Wanted {
     pub has_policy: bool,
     /// How its newest agent was started.
     pub started: Option<AgentStarting>,
+    /// The chat's agent runs on this machine now.
+    pub is_running_here: bool,
     /// A person chose the route after that.
     pub is_route_new: bool,
     /// Other machines that it cannot move to at the moment.
@@ -1077,12 +1090,13 @@ impl Network {
         let networks = [false, true].map(|has_policy| {
             known.network(&me, &settings, None, has_policy, |it| self.is_online(it))
         });
-        let cannot_enforce = known.cannot_enforce(&me);
+        let cannot_enforce =
+            [false, true].map(|has_policy| known.cannot_enforce(&me, &settings, has_policy, None));
         let state_for = |choice: &RouteChoice, has_policy: bool| {
             let mut machines = machines.clone();
             machines.retain(|machine| {
                 let place = (machine.clone(), choice.harness.clone());
-                !has_policy || !cannot_enforce.contains_key(&place)
+                !cannot_enforce[usize::from(has_policy)].contains_key(&place)
             });
             let router = Router {
                 network: &networks[usize::from(has_policy)],
@@ -1169,9 +1183,7 @@ impl Network {
     pub fn account_kind(&self, account: AccountId) -> Result<AccountKind, CommandError> {
         let saved = accounts_in(&self.settings()?).remove(&account);
         let is_free = account == AccountId::OPENCODE_FREE;
-        let free = is_free.then(|| AccountKind::Free {
-            harness: HarnessId::new(Harness::OpenCode.id()),
-        });
+        let free = is_free.then(|| Account::opencode_free().kind);
         saved.map(|saved| saved.kind).or(free).ok_or_else(|| {
             refusal(
                 ErrorReason::InvalidRequest,
@@ -1365,11 +1377,9 @@ impl Network {
             Some(_) => MoveReason::UsageLimit,
             None => MoveReason::Requested,
         };
-        let cannot_enforce = if wanted.has_policy {
-            known.cannot_enforce(&me)
-        } else {
-            BTreeMap::new()
-        };
+        let running = wanted.started.as_ref().filter(|_| wanted.is_running_here);
+        let running = running.map(|started| &started.harness);
+        let cannot_enforce = known.cannot_enforce(&me, &settings, wanted.has_policy, running);
         Ok(Some(Question {
             cannot_enforce,
             me,
@@ -1443,16 +1453,38 @@ impl Question {
 }
 
 impl Known {
-    /// Why a chat with a policy cannot run in some places.
-    fn cannot_enforce(&self, me: &MachineId) -> BTreeMap<(MachineId, HarnessId), String> {
+    /// Why a chat cannot run in some places: a policy that cannot be enforced there, or
+    /// settings that keep the agent from starting. Those of this machine do not count
+    /// for `running`, the agent that already runs here.
+    fn cannot_enforce(
+        &self,
+        me: &MachineId,
+        settings: &[(SettingId, RawJson)],
+        has_policy: bool,
+        running: Option<&HarnessId>,
+    ) -> BTreeMap<(MachineId, HarnessId), String> {
         let others = self.others.iter().map(|(id, heard)| (id, &heard.report));
         let reports = others.chain([(me, &self.own)]);
-        let obstacles = reports.filter_map(|(machine, report)| {
-            let reason = report.no_policies.as_ref()?;
-            let harnesses = report.harnesses.keys();
-            Some(harnesses.map(move |it| ((machine.clone(), it.clone()), reason.clone())))
-        });
-        obstacles.flatten().collect()
+        let mut obstacles = BTreeMap::new();
+        for (machine, report) in reports {
+            let no_policies = report.no_policies.as_ref().filter(|_| has_policy);
+            for (harness, found) in &report.harnesses {
+                let start = if machine != me {
+                    found.cannot_start.clone()
+                } else if running == Some(harness) {
+                    None
+                } else {
+                    let harness = Harness::from_id(harness);
+                    harness.and_then(|harness| cannot_start(settings, harness))
+                };
+                let reasons: Vec<_> = no_policies.cloned().into_iter().chain(start).collect();
+                if !reasons.is_empty() {
+                    obstacles.insert((machine.clone(), harness.clone()), reasons.join(". "));
+                }
+            }
+        }
+
+        obstacles
     }
 
     /// The network as the router needs it to place `chat`. A chat with a policy has other
@@ -1669,13 +1701,14 @@ fn may_use_own_login(accounts: &BTreeMap<AccountId, Account>, account: AccountId
 /// leaves some out while it sends no usage data.
 fn may_have_more_models(kind: &AccountKind, settings: &[(SettingId, RawJson)]) -> bool {
     let claude = HarnessId::new(Harness::ClaudeCode.id());
-    let chosen = |harness: Option<&HarnessId>| {
-        let id = SettingId::Harness(harness.cloned());
-        let (_, value) = settings.iter().find(|(it, _)| *it == id)?;
-        value.read::<HarnessSettings>().ok()?.main.send_usage_data
-    };
     let is_claude = matches!(kind, AccountKind::Subscription { harness } if *harness == claude);
-    is_claude && chosen(Some(&claude)).or_else(|| chosen(None)) != Some(true)
+    if !is_claude {
+        return false;
+    }
+
+    let usable = usable_settings(settings, Harness::ClaudeCode);
+    let own = usable.settings.main.send_usage_data;
+    own.or(usable.shared.send_usage_data) != Some(true)
 }
 
 pub fn is_started_as(started: &AgentStarting, choice: &RouteChoice) -> bool {
@@ -1718,7 +1751,7 @@ mod tests {
             about,
             ..Report::default()
         };
-        assert_eq!(routing.report(Vec::new()), knows_nothing);
+        assert_eq!(routing.report(&[], Vec::new()), knows_nothing);
         routing.record_reading(reading(AccountId::generate())).await;
         assert!(!folder.path().join("network").exists());
     }
@@ -1804,7 +1837,8 @@ mod tests {
             fields.extend(no_policies.map(|value| ("no_policies".to_owned(), value)));
             routing.hear(machine.clone(), report, Duration::ZERO);
             let known = routing.lock();
-            known.cannot_enforce(&me).into_keys().collect::<Vec<_>>()
+            let obstacles = known.cannot_enforce(&me, &[], true, None);
+            obstacles.into_keys().collect::<Vec<_>>()
         };
 
         let codex = (machine.clone(), HarnessId::new("codex"));
@@ -1815,6 +1849,41 @@ mod tests {
         assert_eq!(unable(Some("No sandbox".into())).await, [codex]);
         assert!(unable(Some(Value::Null)).await.is_empty());
         assert!(unable(None).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unknown_setting_keeps_the_agent_from_starting_on_the_machines_that_say_so() {
+        let folder = tempfile::tempdir().unwrap();
+        let routing = Routing::open(folder.path().join("usage.json")).await;
+        let [me, silent, newer] = ["atlas", "orion", "willow"].map(MachineId::new);
+        let codex = HarnessId::new("codex");
+        let installed = FoundHarness {
+            is_installed: true,
+            ..FoundHarness::default()
+        };
+        let harnesses = BTreeMap::from([(codex.clone(), installed)]);
+        routing.lock().own.harnesses = harnesses.clone();
+        let unknown = RawJson::of(&json!({ "own": { "made_up": true } })).unwrap();
+        let settings = [(SettingId::Harness(Some(codex.clone())), unknown)];
+        let without_reason = Report {
+            harnesses,
+            ..Report::default()
+        };
+        let with_reason = routing.report(&settings, Vec::new());
+        for (machine, report) in [(&silent, without_reason), (&newer, with_reason)] {
+            let report = serde_json::to_value(report).unwrap();
+            routing.hear(machine.clone(), report, Duration::ZERO);
+        }
+
+        let known = routing.lock();
+        let obstacles = known.cannot_enforce(&me, &settings, false, None);
+        let while_running = known.cannot_enforce(&me, &settings, false, Some(&codex));
+
+        let on = |machine: &MachineId| (machine.clone(), codex.clone());
+        assert!(obstacles[&on(&me)].contains("made_up"));
+        assert!(obstacles[&on(&newer)].contains("made_up"));
+        assert!(!obstacles.contains_key(&on(&silent)));
+        assert_eq!(while_running.into_keys().collect::<Vec<_>>(), [on(&newer)]);
     }
 
     #[tokio::test]

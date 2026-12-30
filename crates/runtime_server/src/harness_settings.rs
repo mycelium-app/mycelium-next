@@ -3,11 +3,11 @@
 
 use runtime_harness::{
     harness::Harness,
-    settings::{check, list},
+    settings::{Usable, check, list, usable},
 };
 use runtime_protocol::{
     command::{CommandError, ErrorReason},
-    harness::{HarnessSettingList, HarnessSettings, MainSettings},
+    harness::{HarnessSettingList, HarnessSettings},
     id::HarnessId,
     raw::RawJson,
     settings::SettingId,
@@ -16,20 +16,26 @@ use runtime_protocol::{
 use crate::{network::Network, refusal::refusal};
 
 impl Network {
-    /// Those shared by all agents, and those of this one.
-    pub fn harness_settings(
-        &self,
-        harness: Harness,
-    ) -> Result<(MainSettings, HarnessSettings), CommandError> {
-        let settings = self.settings().unwrap_or_default();
-        let read = |wanted: Option<HarnessId>| {
-            let wanted = SettingId::Harness(wanted);
-            let found = settings.iter().find(|(id, _)| *id == wanted);
-            found.map_or_else(|| Ok(HarnessSettings::default()), |(_, value)| read(value))
-        };
-        let shared = read(None)?.main;
-        Ok((shared, read(Some(HarnessId::new(harness.id())))?))
+    pub fn harness_settings(&self, harness: Harness) -> Usable {
+        usable_settings(&self.settings().unwrap_or_default(), harness)
     }
+}
+
+/// What can be used of the settings for all agents and of those for this one.
+pub fn usable_settings(settings: &[(SettingId, RawJson)], harness: Harness) -> Usable {
+    let saved = |wanted: Option<HarnessId>| {
+        let wanted = SettingId::Harness(wanted);
+        let found = settings.iter().find(|(id, _)| *id == wanted);
+        found.map(|(_, value)| value)
+    };
+    let own = saved(Some(HarnessId::new(harness.id())));
+    usable(harness, saved(None), own)
+}
+
+/// Why no agent of this kind may start with these settings.
+pub fn cannot_start(settings: &[(SettingId, RawJson)], harness: Harness) -> Option<String> {
+    let prevents = usable_settings(settings, harness).prevents;
+    (!prevents.is_empty()).then(|| prevents.join(". "))
 }
 
 /// Refuses what no agent could be started with. `None` is shared by all agents.

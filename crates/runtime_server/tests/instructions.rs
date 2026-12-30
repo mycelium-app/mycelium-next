@@ -124,6 +124,7 @@ impl Artefacts {
             HarnessSettings {
                 own: BTreeMap::new(),
                 main: serde_json::from_str(r#"{"fast_mode":true}"#).unwrap(),
+                ..HarnessSettings::default()
             },
             HarnessSettings::default(),
         ] {

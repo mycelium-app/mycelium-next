@@ -10,7 +10,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use runtime_client::app::testing::group;
 use runtime_protocol::{
     command::ChatSummary,
-    id::{AccountId, ChatId, PromptId, Tag, Timestamp},
+    id::{AccountId, AppId, ChatId, PromptId, Tag, Timestamp},
     log::{ChatFolder, Status, TurnOutcome},
     raw::RawJson,
     settings::{Percent, Role},
@@ -20,7 +20,7 @@ use serde_json::json;
 use support::Folder;
 use tokio::time::advance;
 use workspaces_protocol::{
-    ASSISTANT_TAG,
+    APP, ASSISTANT_TAG, TAG,
     files::{self, Preview},
     git::{self, State},
     message::{
@@ -1141,6 +1141,149 @@ async fn an_agent_starts_workspaces_only_where_its_group_works() {
     world.call(chat, "start_workspace", inner).await.unwrap();
     let prompts = world.prompts_after(1).await;
     assert!(prompts[0].1.starts_with("Mycelium Workspaces: the agent"));
+    assert_eq!(world.started()[0].group, world.group);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_chat_of_another_app_cannot_use_what_only_workspaces_shows() {
+    let world = World::new();
+    let chat = ChatId::generate();
+    let step = json!({ "key": "notes", "title": "Write the notes", "prompt": "Write the notes" });
+    let calls = [
+        (
+            "set_todos",
+            json!({ "todos": [{ "text": "Add the delays", "state": "open" }] }),
+        ),
+        (
+            "flag_for_person",
+            json!({ "message": "Approve the release" }),
+        ),
+        (
+            "propose_workflow",
+            json!({ "title": "Release harbour 2.4", "steps": [step] }),
+        ),
+        ("read_todos", json!({})),
+        ("get_goal", json!({})),
+        ("report_goal", json!({})),
+        ("request_secret", json!({})),
+        ("write_walkthrough", json!({})),
+        ("read_workflow", json!({})),
+        ("open_on_desktop", json!({})),
+        ("look_at_desktop", json!({})),
+        ("use_desktop", json!({})),
+        ("list_schedules", json!({})),
+        ("add_schedule", json!({})),
+        ("remove_own_schedule", json!({})),
+    ];
+
+    for (tool, arguments) in calls {
+        let result = world.call(chat, tool, arguments).await;
+        assert_eq!(
+            result.unwrap_err(),
+            "This works only in a chat of Mycelium Workspaces, because nothing else shows the \
+             result. Tell the person in your answer instead",
+            "{tool}"
+        );
+    }
+
+    let unknown = world.call(chat, "paint_the_harbour", json!({})).await;
+    assert_eq!(
+        unknown.unwrap_err(),
+        "There is no tool paint_the_harbour here"
+    );
+    let mut window = world.window().await;
+    window.ask(Request::Follow).await.unwrap();
+    let everything = window.everything().await;
+    let is_item = |message: &ToWindow| matches!(message, ToWindow::Item { .. });
+    assert!(!everything.iter().any(is_item));
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_tool_says_which_chats_are_offered_it() {
+    let world = World::new();
+    let app = AppId::new(APP);
+    let mut agent = world.runtime.open_tools(&app, &world.atlas).await;
+
+    let listed = agent.request("tools/list", json!({})).await.unwrap();
+
+    let everywhere = [
+        "list_workspaces",
+        "read_workspace",
+        "send_to_workspace",
+        "start_workspace",
+    ];
+    let of_assistants = [
+        "request_secret",
+        "list_schedules",
+        "add_schedule",
+        "remove_own_schedule",
+    ];
+    for tool in listed["tools"].as_array().unwrap() {
+        let name = tool["name"].as_str().unwrap();
+        let wanted = if everywhere.contains(&name) {
+            json!(null)
+        } else if of_assistants.contains(&name) {
+            json!([ASSISTANT_TAG, TAG])
+        } else {
+            json!([TAG])
+        };
+        assert_eq!(tool["_meta"]["mycelium/only_for"], wanted, "{name}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_tool_waits_for_a_chat_that_the_server_has_not_heard_of_yet() {
+    let world = World::new();
+    let summary = world.unheard_chat(Folder::empty().path());
+    let chat = summary.chat;
+
+    let read = world.call(chat, "read_todos", json!({}));
+    let heard = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        world.add(summary);
+    };
+    let (read, ()) = tokio::join!(read, heard);
+
+    assert_eq!(read.unwrap(), "[]");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_chat_of_another_app_reaches_the_workspaces_of_its_group() {
+    let world = World::new();
+    let folder = Folder::empty();
+    folder.write("inner/one.txt", "one");
+    let outside = Folder::empty();
+    let workspace = world.add_chat(folder.path());
+    let other = ChatId::generate();
+
+    let listed = world.call(other, "list_workspaces", json!({})).await;
+    assert!(listed.unwrap().contains(&workspace.to_string()));
+    let named = json!({ "id": workspace });
+    world.call(other, "read_workspace", named).await.unwrap();
+
+    let send = json!({ "id": workspace, "message": "The build is green" });
+    world.call(other, "send_to_workspace", send).await.unwrap();
+    let prompts = world.prompts_after(1).await;
+    assert_eq!(
+        prompts[0].1,
+        "Mycelium Workspaces: a message from the agent of the chat \"Release captain\".\n\n\
+         The build is green"
+    );
+
+    let without_folder = json!({ "message": "Fix the timer" });
+    let refused = world.call(other, "start_workspace", without_folder).await;
+    assert_eq!(
+        refused.unwrap_err(),
+        "This chat is not a workspace. Give the folder of a workspace in your group"
+    );
+    let start = |folder: String| json!({ "message": "Fix the timer", "folder": folder });
+    let elsewhere = start(outside.path().display().to_string());
+    let refused = world.call(other, "start_workspace", elsewhere).await;
+    refused.unwrap_err();
+    assert!(world.started().is_empty());
+
+    let inner = start(format!("{}/inner", folder.path().display()));
+    world.call(other, "start_workspace", inner).await.unwrap();
     assert_eq!(world.started()[0].group, world.group);
 }
 

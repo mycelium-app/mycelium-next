@@ -27,7 +27,7 @@ use runtime_protocol::{
     },
 };
 use ui_appearance::{
-    GROUP_COLOURS, GROUP_ICONS, group_symbol, no_group_symbol, palette, times::day,
+    GROUP_COLOURS, GROUP_ICONS, group_symbol, no_group_symbol, palette, spoken, times::day,
 };
 
 use crate::{
@@ -37,7 +37,7 @@ use crate::{
     theme,
     widgets::{
         DialogTitle, busy, dialog_button, dialog_footer, field, is_closing, now, open_dialog, pick,
-        problem, row, select, select_with_picture, spoken, text_field,
+        problem, row, select, select_with_picture, text_field,
     },
 };
 
@@ -418,20 +418,26 @@ impl ImportDialog {
         cx.notify();
     }
 
-    fn title(&self, dialog: &Entity<Self>, cx: &App) -> Div {
-        let text = |text: String| div().child(text);
+    fn heading(&self, cx: &App) -> String {
         match self.import.read(cx).run() {
-            Some(run) if is_running(run) => return text("Importing chats".to_owned()),
+            Some(run) if is_running(run) => "Importing chats".to_owned(),
             Some(run) => {
                 let total = chats(run.total);
-                return text(format!("{} of {total} imported", run.imported));
+                format!("{} of {total} imported", run.imported)
             }
-            None => {}
+            None => self.collection().map_or_else(
+                || "Import chats".to_owned(),
+                |collection| place_name(&collection.place),
+            ),
         }
+    }
 
-        let Some(collection) = self.collection() else {
-            return text("Import chats".to_owned());
+    fn title(&self, dialog: &Entity<Self>, cx: &App) -> Div {
+        let has_run = self.import.read(cx).run().is_some();
+        let Some(collection) = self.collection().filter(|_| !has_run) else {
+            return div().child(self.heading(cx));
         };
+
         let colours = *palette(cx);
         let dialog = dialog.clone();
         let back = Button::new("back")
@@ -754,11 +760,13 @@ impl ImportDialog {
 impl Render for ImportDialog {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let run = self.import.read(cx).run().cloned();
-        match run {
+        let content = match run {
             Some(run) if is_running(&run) => self.progress(&run, cx),
             Some(run) => self.result(&run, cx),
             None => self.choice(cx),
-        }
+        };
+
+        spoken(content, "import-dialog", Role::Group, self.heading(cx))
     }
 }
 

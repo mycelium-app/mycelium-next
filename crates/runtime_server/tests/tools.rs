@@ -13,9 +13,9 @@ use std::{
 };
 
 use runtime_protocol::{
-    command::{Command, CommandError, ErrorReason, Reply, SecretChange, VERSION},
-    id::{AppId, ChatId, GroupId, Mark, McpServerId},
-    log::{AcpSide, Event, Status},
+    command::{Command, CommandError, ErrorReason, Reply, SecretChange, StartChat, VERSION},
+    id::{AppId, ChatId, GroupId, Mark, McpServerId, Tag},
+    log::{AcpSide, ChatFolder, Event, Status},
     mcp::{
         self, CallFilter, McpSecrets, Outcome, RecordedCall, Request, Secret, ServerState,
         ServerStatus,
@@ -32,7 +32,7 @@ use crate::server::{
     agent::agent,
     network::{
         WITHIN, change, create_network, finished_turns, found, join, machine_settings, mcp_servers,
-        moved, no_group, prompt, reason, route, settings, start_in_group, wait_for_news,
+        moved, no_group, prompt, reason, route, settings, start_in, start_in_group, wait_for_news,
         wait_until,
     },
     policy::{free_throwaway_chats, isolated, limit_throwaway_chats},
@@ -392,6 +392,39 @@ fn an_agent_uses_the_tools_of_an_app_and_the_app_can_have_a_person_asked() {
     prompt(&mut client, chat, "notes_look");
     let denied = said(&mut client, chat, 3);
     assert_eq!(denied.matches("signed;").count(), 1, "{denied}");
+}
+
+#[test]
+fn an_agent_gets_a_tool_only_in_a_chat_with_its_tag() {
+    let folders = folders();
+    let script = APP.replace("VERSION", &VERSION.to_string()).replace(
+        r#""mycelium/kind":"read""#,
+        r#""mycelium/kind":"read","mycelium/only_for":["notes"]"#,
+    );
+    folders.install_app("notes", &script);
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    create_network(&mut client, "atlas");
+    free_throwaway_chats(&mut client);
+    wait_until_ready(&mut client);
+    let start = StartChat {
+        folder: ChatFolder::Throwaway,
+        tags: BTreeSet::from([Tag::new("notes")]),
+        ..start_in(Path::new("/"))
+    };
+    let tagged = start.chat;
+    client.ask(Command::StartChat(start)).unwrap();
+    let plain = client.start_chat();
+
+    prompt(&mut client, tagged, "notes_look");
+    prompt(&mut client, plain, "notes_look");
+
+    assert_eq!(said(&mut client, tagged, 1), "signed;");
+    assert_eq!(
+        said(&mut client, plain, 1),
+        "There is no tool named notes_look"
+    );
 }
 
 /// What the agent of `chat` gets when it searches for the start of "lighthouse".

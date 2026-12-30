@@ -14,16 +14,11 @@ use hyper::{
     },
 };
 use hyper_util::rt::TokioIo;
-use runtime_protocol::settings::ApiFormat;
+use runtime_protocol::{providers::KeyForm, settings::ApiFormat};
 use runtime_proxy::messages::{self, Answer, Caller, Question};
 use tokio::{io::BufReader, net::UnixStream, time::timeout};
 
-use crate::{
-    models,
-    provider::{self, API_KEY},
-    spending::Book,
-    usage::Reader,
-};
+use crate::{models, provider, spending::Book, usage::Reader};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 pub type Body = UnsyncBoxBody<Bytes, BoxError>;
@@ -250,7 +245,11 @@ fn pass(headers: &HeaderMap) -> Option<Caller> {
     let bearer = headers
         .get(AUTHORIZATION)
         .and_then(|value| value.to_str().ok()?.strip_prefix("Bearer "));
-    let key = || headers.get(API_KEY).and_then(|value| value.to_str().ok());
+    let key = || {
+        headers
+            .get(KeyForm::ApiKeyHeader.header())
+            .and_then(|value| value.to_str().ok())
+    };
 
     bearer
         .or_else(key)

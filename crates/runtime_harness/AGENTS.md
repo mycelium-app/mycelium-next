@@ -60,11 +60,25 @@ Depends on: `runtime_keeper` (client half) and `runtime_protocol`.
   Version 1 cannot be signed out without questions. After an update of an agent, run
   `the_page_to_sign_in_is_found` in `tests/real.rs`, with and without a sandbox.
 - Nothing in `sign_in` is logged, and no error repeats what an agent wrote there.
+- Saving settings is strict. `usable` tells harmless settings, which are left out, from
+  restricting ones, which keep the agent from starting. Who adds a setting decides which it
+  is (`HARMLESS`, or `harmless` in the JSON), in doubt restricting. Who adds the first
+  harmless setting after `HarnessSettings::harmless` came also has to make the saving side
+  write its name there, or older machines will not start that agent. A setting that
+  Runtime sets itself is left out, also when a newer version lets people set it. Who makes
+  such a setting available has to give it a way to stop older versions, such as a new name.
 - `settings` holds what a person can set, and `setup` turns it into each agent's own
   names. `src/settings/*.json` were read and sorted by hand, from the version that each
   names. `set_by_runtime` marks what Runtime decides, and all that would open the
   sandbox, move a login or a session, or change where model requests go. When an agent
   gets a new setting, add it only after deciding that.
+- OpenCode 2.7.0 lets a chat plan prompts and commands for later, and any OpenCode with the same
+  database runs them, under its own policy and outside of any turn. A chat can also write into
+  the session of another chat. So every start of OpenCode gets `opencode_apart_from_others`,
+  also one that only lists or exports sessions.
+- Claude Code runs what another chat of the same folder planned, and takes messages from other
+  chats. So every session of it gets `claude_apart_from_others`. The variable in it has to be
+  in the settings: one in the environment loses against the settings of the person or the folder.
 - A main setting that an agent cannot do is not in `main_fields`. After an update of an
   agent, run the `obeys_its_settings` tests in `tests/providers.rs`: they compare the
   tools and instructions that reach the model.

@@ -745,5 +745,6 @@ fn tool(
         description: description.into(),
         kind,
         arguments: RawJson::of(&arguments).expect("a schema is plain JSON"),
+        only_for: BTreeSet::new(),
     }
 }

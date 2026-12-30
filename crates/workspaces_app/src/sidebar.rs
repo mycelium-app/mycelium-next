@@ -9,8 +9,8 @@ use gpui_kit::{
     prelude::FluentBuilder,
     *,
 };
-use runtime_protocol::id::{GroupId, HarnessId};
-use ui_appearance::{group_colour, palette, row, text};
+use runtime_protocol::id::GroupId;
+use ui_appearance::{agent_picture, group_colour, palette, row, text};
 use ui_chat::network::Network;
 use workspaces_protocol::record::Key;
 
@@ -383,7 +383,7 @@ impl WorkspacesWindow {
         let signs = harness
             .zip(harness_name)
             .map(|(harness, name)| {
-                let picture = harness_picture(harness);
+                let picture = agent_picture(harness.as_str());
                 sign("harness", picture, px(15.), colours.muted, name).into_any_element()
             })
             .into_iter()
@@ -434,14 +434,6 @@ pub fn machine_colour(name: &str) -> Hsla {
     const COLOURS: [&str; 6] = ["purple", "green", "teal", "yellow", "pink", "blue"];
     let sum = name.bytes().map(usize::from).sum::<usize>();
     group_colour(COLOURS[sum % COLOURS.len()])
-}
-
-pub fn harness_picture(harness: &HarnessId) -> &'static [u8] {
-    match harness.as_str() {
-        "claude" => icons::CLAUDE,
-        "codex" => icons::CODEX,
-        _ => icons::RUN,
-    }
 }
 
 fn rail_colour(cx: &App) -> Hsla {

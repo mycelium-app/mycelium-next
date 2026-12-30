@@ -16,7 +16,7 @@ use runtime_protocol::{
 };
 
 use ui_appearance::{
-    Times, appearance, palette,
+    Times, agent_icon, appearance, palette, spoken,
     times::{absolute, date_and_time, distance},
 };
 
@@ -30,7 +30,7 @@ use crate::{
     network::{Network, subscription, without_machine},
     relays::{ConnectionOrder, confirm_remove, host, relay_state},
     theme,
-    widgets::{cell, confirm, field, header, now, row, section, spoken, state, switch},
+    widgets::{cell, confirm, field, header, now, row, section, state, switch},
     window::side_width,
 };
 
@@ -476,7 +476,7 @@ impl MachinesPage {
             let row = last_row(place + 1 == count, cx)
                 .child(
                     cell(1.1)
-                        .child(icons::of_harness(&harness, cx).size_4().flex_none())
+                        .child(agent_icon(harness.as_str(), cx).size_4().flex_none())
                         .child(div().truncate().child(harness_name)),
                 )
                 .child(cell(1.2).child(div().truncate().child(account)))
@@ -859,7 +859,7 @@ fn chat_row(
         .child(first.children(group_picture).child(words(group)))
         .child(
             second
-                .child(icons::of_harness(&chat.harness, cx).size_4().flex_none())
+                .child(agent_icon(chat.harness.as_str(), cx).size_4().flex_none())
                 .child(words(harness)),
         )
         .child(third.child(words(account)))

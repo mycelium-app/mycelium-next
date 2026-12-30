@@ -35,7 +35,7 @@ use crate::server::{
     agent::{FINISHES, agent},
     network::{
         WITHIN, are_online, change, create_network, join, machine_settings, no_group, prompt,
-        prompt_is_taken, reason, settings, wait_for_news, wait_until,
+        prompt_is_taken, reason, restart_with_stored, settings, wait_for_news, wait_until,
     },
     policy::{free_throwaway_chats, isolated, limit_throwaway_chats},
 };
@@ -937,6 +937,60 @@ fn a_chat_goes_to_the_machine_that_has_an_account_with_usage() {
         [vec![first], vec![first]],
         "orion does not try the account that atlas found empty"
     );
+}
+
+#[test]
+fn a_chat_goes_to_another_machine_if_a_setting_keeps_its_agent_from_starting_here() {
+    let (at_atlas, at_orion) = (Folders::new(), Folders::new());
+    at_atlas.install("acp_mock", &agent(FINISHES));
+    fs::remove_file(at_orion.home().join("bin/acp_mock")).unwrap();
+    at_orion.install("codex-acp", &agent(FINISHES));
+    let atlas = Server::start(&at_atlas);
+    let orion = Server::start(&at_orion);
+    let (mut on_atlas, mut on_orion) = (atlas.connect(), orion.connect());
+    create_network(&mut on_atlas, "atlas");
+    let orion_id = join(&mut on_atlas, &mut on_orion, "orion", Role::Worker);
+    let accounts = route_through(&mut on_atlas, &["mock", "codex"]);
+    let mock = SettingId::Harness(Some(HarnessId::new("mock")));
+    let unknown = json!({ "own": { "made_up": true } });
+    let _atlas = restart_with_stored(&at_atlas, atlas, &mut on_atlas, &mock, &unknown);
+    let chat = on_atlas.start_chat_on_route();
+
+    send(&mut on_atlas, chat, "work");
+
+    let transcript = on_atlas.follow_until(chat, |it| ended_turns(it) == 1);
+    let started = starts(&transcript);
+    let started: Vec<_> = started
+        .into_iter()
+        .map(|start| (start.machine, start.account))
+        .collect();
+    assert_eq!(started, [(Some(orion_id), Some(accounts[1]))]);
+}
+
+#[test]
+fn a_chat_waits_while_a_setting_keeps_every_agent_of_its_route_from_starting() {
+    let folders = Folders::new();
+    folders.install("acp_mock", &agent(FINISHES));
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    create_network(&mut client, "atlas");
+    route_through(&mut client, &["mock"]);
+    let mock = SettingId::Harness(Some(HarnessId::new("mock")));
+    let unknown = json!({ "own": { "made_up": true } });
+    let _server = restart_with_stored(&folders, server, &mut client, &mock, &unknown);
+    let chat = client.start_chat_on_route();
+
+    send(&mut client, chat, "work");
+
+    let transcript = client.follow_until(chat, |it| !pauses(it).is_empty());
+    let says = &pauses(&transcript)[0].detail;
+    assert!(says.contains("made_up"), "{says}");
+    assert_eq!(starts(&transcript), []);
+
+    change(&mut client, mock, &json!({})).unwrap();
+
+    client.follow_until(chat, |it| ended_turns(it) == 1);
 }
 
 #[test]

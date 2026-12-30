@@ -345,7 +345,7 @@ impl PretendRuntime {
         read_output(&result.map_err(ToolError::Failed)?)
     }
 
-    pub(super) async fn open_tools(&self, app: &AppId, machine: &MachineId) -> Agent {
+    pub async fn open_tools(&self, app: &AppId, machine: &MachineId) -> Agent {
         let (runtime, messages) = self.connect(ConnectionKind::Mcp, machine);
         let opened = runtime.request(Command::App(app::Command::OpenChannel {
             app: app.clone(),
@@ -756,7 +756,7 @@ impl State {
 }
 
 /// An agent's side of a channel that speaks MCP.
-pub(super) struct Agent {
+pub struct Agent {
     runtime: Runtime,
     messages: Messages,
     channel: ChannelId,
@@ -765,7 +765,7 @@ pub(super) struct Agent {
 
 impl Agent {
     /// The result, or the message of the error.
-    pub(super) async fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
+    pub async fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
         let id = self.begin(method, params).await;
         let answer = timeout(ANSWER_WITHIN, self.answer_to(id)).await;
         let answer =

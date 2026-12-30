@@ -200,6 +200,7 @@ impl Chat {
             .servers()
             .iter()
             .flat_map(|server| server.now().tools.to_vec())
+            .filter(|tool| tool.is_meant_for(self.opened.tags.as_ref()))
             .collect();
         let rules = self.rules(&tools).await;
         tools
@@ -250,6 +251,7 @@ impl Chat {
             found = self.shared.find_tool(&name);
         }
 
+        let found = found.filter(|(_, tool)| tool.is_meant_for(self.opened.tags.as_ref()));
         let Some((server, tool)) = found else {
             return Err(invalid_params(format!("There is no tool named {name}")));
         };

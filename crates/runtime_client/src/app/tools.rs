@@ -1,15 +1,15 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use runtime_protocol::{
-    app::{self, ChannelId, Kind},
+    app::{self, ChannelId, Kind, ONLY_FOR_KEY},
     client::RequestError,
     command::Command,
-    id::{ChatId, GroupId},
+    id::{ChatId, GroupId, Tag},
     raw::RawJson,
     signed_call::{self, Checked, audience_of},
 };
@@ -57,6 +57,9 @@ pub struct Tool {
     pub kind: Kind,
     /// JSON Schema of the arguments.
     pub arguments: RawJson,
+    /// Only chats with all of these tags are offered it. Empty is every chat. An
+    /// older Runtime offers it to all, so refuse the call as well.
+    pub only_for: BTreeSet<Tag>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -218,12 +221,17 @@ fn introduce(runtime: &Runtime) -> Value {
 }
 
 fn describe(tool: &Tool) -> Value {
+    let mut meta = json!({ (Kind::KEY): tool.kind });
+    if !tool.only_for.is_empty() {
+        meta[ONLY_FOR_KEY] = json!(tool.only_for);
+    }
+
     json!({
         "name": tool.name,
         "title": tool.title,
         "description": tool.description,
         "inputSchema": tool.arguments,
-        "_meta": { (Kind::KEY): tool.kind },
+        "_meta": meta,
     })
 }
 
@@ -388,7 +396,7 @@ mod tests {
     use runtime_protocol::{
         app::{self, ChannelId, Event, Kind},
         command::{Command, FromServer},
-        id::{AppId, ChatId, MachineId},
+        id::{AppId, ChatId, MachineId, Tag},
         raw::RawJson,
         settings::Role,
         signed_call::{Checked, Origin},
@@ -409,14 +417,15 @@ mod tests {
 
     impl Tools for Counting {
         fn list(&self) -> Vec<Tool> {
-            let tool = |name: &str| Tool {
+            let tool = |name: &str, tags: &[&str]| Tool {
                 name: name.to_owned(),
                 title: name.to_owned(),
                 description: name.to_owned(),
                 kind: Kind::Read,
                 arguments: RawJson::of(&json!({ "type": "object" })).unwrap(),
+                only_for: tags.iter().map(|tag| Tag::new(*tag)).collect(),
             };
-            vec![tool("read_duty"), tool("list_duties")]
+            vec![tool("read_duty", &[]), tool("list_duties", &["duties"])]
         }
 
         fn call(
@@ -590,6 +599,11 @@ mod tests {
         let listed = agent.request("tools/list", json!({})).await.unwrap();
         let meta = &listed["tools"][0]["_meta"];
         assert_eq!(*meta, json!({ "mycelium/kind": "read" }));
+        let meta = &listed["tools"][1]["_meta"];
+        assert_eq!(
+            *meta,
+            json!({ "mycelium/kind": "read", "mycelium/only_for": ["duties"] })
+        );
     }
 
     #[tokio::test]

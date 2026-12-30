@@ -2,7 +2,6 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
     rc::Rc,
 };
 
@@ -25,9 +24,10 @@ use runtime_protocol::{
     },
 };
 
-use ui_appearance::palette;
+use ui_appearance::{palette, spoken};
 
 use crate::{
+    command_line_tools,
     command_rules::host_of,
     entries_form::{EntriesForm, Keep, Words},
     icons::{self, icon},
@@ -38,8 +38,7 @@ use crate::{
     tool_rules::rule_select,
     widgets::{
         DialogTitle, all_of, cancel, code, confirm_delete, dialog_button, dialog_footer, field,
-        is_closing, numbered, open_dialog, pencil, pick, problem, select, spoken, text_box,
-        text_field,
+        is_closing, numbered, open_dialog, pencil, pick, problem, select, text_box, text_field,
     },
 };
 
@@ -600,19 +599,8 @@ impl CommandForm {
         let LoginSource::Command(line) = &token.source else {
             return None;
         };
-        let program = Path::new(line.first()?).file_name()?.to_str()?;
-        let usual_site = match program {
-            "gh" => "api.github.com",
-            "glab" => "gitlab.com",
-            _ => return None,
-        };
-        let command = format!("{program} auth login");
         let site = self.address.read(cx).value().trim().to_owned();
-        if site.is_empty() || site == usual_site {
-            return Some(command);
-        }
-
-        Some(format!("{command} --hostname {site}"))
+        command_line_tools::sign_in_command(line, &site)
     }
 
     fn change_request(&mut self, number: usize, change: impl FnOnce(&mut Request)) {

@@ -15,7 +15,7 @@ use gpui_kit::{
 };
 use jiff::{Timestamp, ZonedDateTime, tz::TimeZone};
 use runtime_protocol::id::HarnessId;
-use ui_appearance::palette;
+use ui_appearance::{agent_colours, agent_icon, palette, spoken};
 
 use crate::{
     icons::{self, icon},
@@ -377,17 +377,6 @@ pub fn segments<T: Copy + PartialEq + 'static>(
     )
 }
 
-/// Gives something that only shows text a name for screen readers.
-pub fn spoken(
-    content: Div,
-    id: impl Into<ElementId>,
-    role: Role,
-    label: impl Into<SharedString>,
-) -> ObservedElement<Stateful<Div>> {
-    let content = content.id(id).test_support();
-    content.role(role).aria_label(label.into())
-}
-
 /// How something is doing, in a word and a picture.
 pub fn state(picture: &[u8], colour: Hsla, text: impl Into<SharedString>) -> Div {
     div()
@@ -489,6 +478,15 @@ impl From<String> for DialogTitle {
 }
 
 impl DialogTitle {
+    fn name(&self) -> Option<SharedString> {
+        match self {
+            Self::Text(text) | Self::Command(text) => Some(text.clone()),
+            Self::About(words, _, name) => Some(format!("{words} {name}").into()),
+            Self::HarnessOn { name, machine, .. } => Some(format!("{name} on {machine}").into()),
+            Self::Changing(_) => None,
+        }
+    }
+
     fn show(&self, cx: &App) -> Div {
         let colours = *palette(cx);
         let title = div()
@@ -516,8 +514,8 @@ impl DialogTitle {
                 name,
                 machine,
             } => {
-                let (front, behind) = icons::harness_colours(harness, cx);
-                let picture = icons::of_harness(harness, cx);
+                let (front, behind) = agent_colours(harness.as_str(), &colours);
+                let picture = agent_icon(harness.as_str(), cx);
                 let harness = named(picture, name.clone(), front, behind, cx);
                 let (front, behind) = (colours.accent, colours.selected);
                 let picture = icon(icons::MACHINE);
@@ -582,6 +580,13 @@ pub fn open_dialog_that_resizes(
         let colours = *palette(cx);
         let submit = submit.clone();
         let on_close = on_close.clone();
+        let content = match title.name() {
+            Some(name) => {
+                let content = div().child(view.clone());
+                spoken(content, "dialog-content", Role::Group, name).into_any_element()
+            }
+            None => view.clone().into_any_element(),
+        };
         dialog
             .title(title.show(cx))
             .w(width(cx))
@@ -596,7 +601,7 @@ pub fn open_dialog_that_resizes(
                 false
             })
             .on_close(move |_, _, cx| on_close(cx))
-            .child(view.clone())
+            .child(content)
     });
 }
 

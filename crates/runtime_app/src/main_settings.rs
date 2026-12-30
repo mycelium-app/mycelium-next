@@ -1,5 +1,6 @@
 //! The settings that mean the same in every harness, in the order they are shown.
 
+use runtime_protocol::harness::EFFORTS;
 use serde_json::Value;
 
 pub struct MainSetting {
@@ -157,7 +158,7 @@ pub const SECTIONS: [(&str, &[MainSetting]); 6] = [
 ];
 
 fn efforts() -> Vec<Value> {
-    words(&["low", "medium", "high", "xhigh", "max"])
+    words(&EFFORTS)
 }
 
 fn highest_effort(value: &Value) -> String {

@@ -14,7 +14,7 @@ use gpui_kit::{
     *,
 };
 use runtime_protocol::{id::GroupId, settings::Group};
-use ui_appearance::{group_symbol, no_group_symbol, palette, row, text};
+use ui_appearance::{group_symbol, no_group_symbol, palette, row, spoken, text};
 
 use crate::{
     icons::{self, icon},
@@ -449,7 +449,10 @@ pub fn open_dialog(
                 submit(window, cx);
                 false
             })
-            .child(view.clone())
+            .child({
+                let content = div().child(view.clone());
+                spoken(content, "dialog-content", Role::Group, title.clone())
+            })
     });
 }
 

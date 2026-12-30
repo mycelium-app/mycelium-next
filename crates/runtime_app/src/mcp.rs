@@ -19,7 +19,7 @@ use runtime_protocol::{
     settings::{McpServer, McpServerKind, Role as MachineRole, Rule, SettingId},
 };
 
-use ui_appearance::{palette, times::exact};
+use ui_appearance::{palette, spoken, times::exact};
 
 use crate::{
     accounts::{NameForm, Renamed},
@@ -32,7 +32,7 @@ use crate::{
     widgets::{
         DIALOG_WIDTH, add_button, all_of, banner, cancel, confirm_delete, dialog_button,
         dialog_footer, field, header, is_closing, list_entry, list_of, list_title, more, now,
-        open_dialog, row, section, spoken, text_field,
+        open_dialog, row, section, text_field,
     },
 };
 

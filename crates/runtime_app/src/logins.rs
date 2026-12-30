@@ -13,16 +13,14 @@ use runtime_protocol::{
     command::MachineSummary,
     id::{AccountId, HarnessId},
 };
-use ui_appearance::palette;
+use ui_appearance::{palette, spoken};
 
 use crate::{
     accounts::logins_on,
     icons,
     network::Network,
     sign_in::SignIn,
-    widgets::{
-        DIALOG_WIDTH, DialogTitle, dialog_button, dialog_footer, open_dialog, spoken, state,
-    },
+    widgets::{DIALOG_WIDTH, DialogTitle, dialog_button, dialog_footer, open_dialog, state},
 };
 
 pub struct Logins {

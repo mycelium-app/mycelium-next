@@ -11,6 +11,7 @@ use reqwest::{Client, Url, redirect::Policy};
 use runtime_protocol::{
     account::{OfferedModel, Spending},
     id::{ModelId, Timestamp},
+    providers,
 };
 use runtime_proxy::messages::{KeyCheck, Provider};
 use serde_json::Value;
@@ -20,10 +21,6 @@ use crate::{
     offered::{self, Prices},
     spending::millionths,
 };
-
-pub const API_KEY: HeaderName = HeaderName::from_static("x-api-key");
-const ANTHROPIC: &str = "api.anthropic.com";
-const OPENROUTER: &str = "openrouter.ai";
 
 /// The longest list known is 2 MB.
 const LONGEST_REPLY: usize = 8 * 1024 * 1024;
@@ -101,12 +98,13 @@ pub async fn call(
     let address = address_of(provider)?;
     let whole = format!("{}{path}", address.as_str().trim_end_matches('/'));
     let whole = Url::parse(&whole).map_err(|_| CallError::Address)?;
-    let (name, value) = if address.host_str() == Some(ANTHROPIC) {
-        (API_KEY, provider.key.clone())
-    } else {
-        (AUTHORIZATION, format!("Bearer {}", provider.key))
+    let known = address.host_str().and_then(providers::with_host);
+    let form = known.map_or(providers::KeyForm::Bearer, |known| known.key);
+    let name = match form {
+        providers::KeyForm::Bearer => AUTHORIZATION,
+        providers::KeyForm::ApiKeyHeader => HeaderName::from_static(form.header()),
     };
-    let mut value = HeaderValue::from_str(&value)?;
+    let mut value = HeaderValue::from_str(&form.format().replace("{}", &provider.key))?;
     value.set_sensitive(true);
     headers.insert(name, value);
     let reply = client
@@ -156,7 +154,7 @@ pub async fn ask_about_key(
     client: &Client,
     provider: &Provider,
 ) -> Result<Option<AboutKey>, CallError> {
-    if address_of(provider)?.host_str() != Some(OPENROUTER) {
+    if address_of(provider)?.host_str() != Some(providers::OPENROUTER.host) {
         return Ok(None);
     }
 
@@ -206,7 +204,7 @@ fn limit(key: &Value) -> Option<Spending> {
 /// In millionths of a US dollar. Only OpenRouter tells, and not every key: one that is
 /// refused here can still work.
 pub async fn credits_left(client: &Client, provider: &Provider) -> Option<u64> {
-    if address_of(provider).ok()?.host_str() != Some(OPENROUTER) {
+    if address_of(provider).ok()?.host_str() != Some(providers::OPENROUTER.host) {
         return None;
     }
 
@@ -236,7 +234,7 @@ pub async fn check_key(client: &Client, provider: &Provider) -> Result<KeyCheck,
         });
     }
 
-    if address.host_str() == Some(OPENROUTER) {
+    if address.host_str() == Some(providers::OPENROUTER.host) {
         return check_openrouter_key(client, provider).await;
     }
 
@@ -308,7 +306,7 @@ async fn ask_for_models(
 ) -> Result<reqwest::Response, CallError> {
     let mut headers = HeaderMap::new();
     let mut path = "/models";
-    if address_of(provider)?.host_str() == Some(ANTHROPIC) {
+    if address_of(provider)?.host_str() == Some(providers::ANTHROPIC.host) {
         headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
         path = "/models?limit=1000";
     }
@@ -382,9 +380,13 @@ mod tests {
     use crate::spending::Book;
 
     fn openrouter(place: SocketAddr) -> (Client, Provider) {
-        let client = Client::builder().no_proxy().resolve(OPENROUTER, place);
+        resolved("openrouter.ai", "/api/v1", place)
+    }
+
+    fn resolved(host: &str, path: &str, place: SocketAddr) -> (Client, Provider) {
+        let client = Client::builder().no_proxy().resolve(host, place);
         let provider = Provider {
-            address: format!("http://{OPENROUTER}:{}/api/v1", place.port()),
+            address: format!("http://{host}:{}{path}", place.port()),
             key: "sk-0123456789-made-up".to_owned(),
         };
 
@@ -404,6 +406,43 @@ mod tests {
         stream.write_all(reply.as_bytes()).await.unwrap();
 
         String::from_utf8(head).unwrap()
+    }
+
+    #[tokio::test]
+    async fn anthropic_gets_the_key_in_its_own_header() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let place = listener.local_addr().unwrap();
+        let (client, provider) = resolved("api.anthropic.com", "/v1", place);
+        let serve = serve(&listener, "200 OK", r#"{"data":[]}"#);
+
+        let (models, head) = tokio::join!(list_models(&client, &provider), serve);
+
+        models.unwrap();
+        assert!(head.starts_with("GET /v1/models?limit=1000 HTTP/1.1"));
+        assert!(
+            head.contains("x-api-key: sk-0123456789-made-up\r\n"),
+            "{head}"
+        );
+        assert!(head.contains("anthropic-version: 2023-06-01\r\n"), "{head}");
+        assert!(!head.contains("authorization"), "{head}");
+    }
+
+    #[tokio::test]
+    async fn others_get_the_key_as_a_bearer_token_also_if_their_host_is_not_known() {
+        for host in ["openrouter.ai", "atlas.example.com"] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let (client, provider) = resolved(host, "/v1", listener.local_addr().unwrap());
+            let serve = serve(&listener, "200 OK", r#"{"data":[]}"#);
+
+            let (models, head) = tokio::join!(list_models(&client, &provider), serve);
+
+            models.unwrap();
+            assert!(
+                head.contains("authorization: Bearer sk-0123456789-made-up\r\n"),
+                "{head}"
+            );
+            assert!(!head.contains("x-api-key"), "{head}");
+        }
     }
 
     #[tokio::test]

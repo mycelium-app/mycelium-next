@@ -25,7 +25,7 @@ use crate::{
     private_folder::private_folder,
     process_group::ProcessGroup,
     redact::without_secrets,
-    setup::{self, make_places, use_places},
+    setup::{self, OPENCODE_CONFIG, make_places, opencode_apart_from_others, use_places},
 };
 
 const PROGRAM_TIME: Duration = Duration::from_secs(60);
@@ -212,7 +212,7 @@ impl SessionFiles {
     /// and the chat's folder.
     async fn opencode(&self, folder: &Path) -> Result<OpenCode, SessionFilesError> {
         let home = private_folder().tempdir()?;
-        let environment = if self.wrapper.is_empty() {
+        let mut environment = if self.wrapper.is_empty() {
             self.bare_environment(home.path())?
         } else {
             let mut environment = self.environment.clone();
@@ -225,6 +225,8 @@ impl SessionFiles {
             make_places(self.harness, self.port, &environment)?;
             environment
         };
+        let config = opencode_apart_from_others().to_string();
+        environment.insert(OPENCODE_CONFIG.into(), config.into());
 
         let mut program = OpenCode {
             wrapper: self.wrapper.clone(),

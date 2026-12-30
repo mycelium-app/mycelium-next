@@ -2534,7 +2534,14 @@ fn pasted_images_go_out_before_the_text(cx: &mut TestAppContext) {
     assert_eq!(formats, [ImageFormat::Png; 2]);
 
     screen.click("Open image 2 of 2", cx);
-    assert!(screen.sees("Image at full size", cx));
+    screen.act(cx, |window, _| {
+        let group = window.find_by_label("Image at full size");
+        assert_eq!(group.role(), Some(Role::Group));
+        assert!(window.find("close-image").path().starts_with(group.path()));
+        let image = window.find_by_label("Image 2 of 2");
+        assert_eq!(image.role(), Some(Role::Image));
+        assert!(image.path().starts_with(group.path()));
+    });
 }
 
 #[gpui_kit::test]

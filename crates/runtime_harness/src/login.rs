@@ -19,6 +19,7 @@ use jiff::Timestamp as Instant;
 use runtime_protocol::{
     id::{ModelId, Timestamp},
     mcp::Secret,
+    providers::{ANTHROPIC, KeyForm, MISTRAL, OPENAI, OPENCODE, Provider},
 };
 use rusqlite::{Connection, Error as SqlError, ErrorCode, OpenFlags, OptionalExtension};
 use serde::Deserialize;
@@ -44,14 +45,15 @@ use crate::{
 
 const CODEX_FILE: &str = "auth.json";
 const CODEX_CLAIMS: &str = "https://api.openai.com/auth";
-const VIBE_ADDRESS: &str = "https://api.mistral.ai";
-const VIBE_KEY: &str = "MISTRAL_API_KEY";
+const VIBE_KEY_VARIABLE: &str = MISTRAL
+    .key_variable
+    .expect("Mistral takes a key from a variable");
 const VIBE_KEY_FILE: &str = ".env";
 const VIBE_CHOICE_FILE: &str = "auth_mechanism.json";
 const VIBE_TOKEN_FILE: &str = "oidc_tokens.json";
 /// Vibe reads the first if both are equally new.
 const VIBE_ENTRIES: [&str; 2] = ["cli-oidc:v1:tokens:fallback", "cli-oidc:v1:tokens"];
-const OPENCODE_PROVIDERS: [&str; 4] = ["openai", "anthropic", "mistral", "opencode"];
+const READ_FROM_OPENCODE: [&Provider; 4] = [&OPENAI, &ANTHROPIC, &MISTRAL, &OPENCODE];
 /// Where OpenCode 2 keeps its logins: those of providers, and those of its own service.
 const OPENCODE_LOGINS: [&str; 4] = ["credential", "account_state", "account", "control_account"];
 const OPENCODE_FOLDER: &str = "opencode";
@@ -138,8 +140,8 @@ impl StoredLogin {
         Self {
             use_it: ProviderLogin {
                 address: address.to_owned(),
-                header: "Authorization",
-                format: "Bearer {}",
+                header: KeyForm::Bearer.header(),
+                format: KeyForm::Bearer.format(),
                 variable,
             },
             token: Token {
@@ -148,6 +150,10 @@ impl StoredLogin {
             },
         }
     }
+}
+
+fn address_of(provider: &Provider) -> String {
+    format!("https://{}", provider.host)
 }
 
 /// The token that a login folder holds now, for requests to this address.
@@ -256,7 +262,7 @@ pub async fn move_login(harness: Harness, from: &Path, spec: &Spec) -> Result<bo
                         return Err(LoginError::Unreadable(name));
                     }
 
-                    write(to, VIBE_KEY_FILE, &format!("{VIBE_KEY}='{key}'\n"))?;
+                    write(to, VIBE_KEY_FILE, &format!("{VIBE_KEY_VARIABLE}='{key}'\n"))?;
                 }
 
                 let is_key = vibe_key(from)?.is_some();
@@ -366,11 +372,13 @@ pub(crate) fn needed(
     model: Option<&ModelId>,
 ) -> Vec<ProviderLogin> {
     let provider = model.and_then(|model| model.as_str().split('/').next());
-    let address = provider.and_then(opencode_provider).map(|it| it.address);
+    let address = provider.and_then(read_from_opencode).map(address_of);
     let logins = stored(harness, hidden).unwrap_or_default().into_iter();
     let logins = logins.map(|login| login.use_it);
     logins
-        .filter(|login| harness != Harness::OpenCode || address == Some(login.address.as_str()))
+        .filter(|login| {
+            harness != Harness::OpenCode || address.as_deref() == Some(login.address.as_str())
+        })
         .collect()
 }
 
@@ -379,7 +387,10 @@ fn stored(harness: Harness, folder: &Path) -> Result<Vec<StoredLogin>, LoginErro
     let logins = match harness {
         Harness::Codex => vec![codex_login(&codex_file(folder)?)?],
         Harness::Vibe => match (vibe_key(folder)?, vibe_tokens(folder)?) {
-            (Some(key), _) => vec![StoredLogin::bearer(VIBE_ADDRESS, VIBE_KEY, &key, None)],
+            (Some(key), _) => {
+                let address = address_of(&MISTRAL);
+                vec![StoredLogin::bearer(&address, VIBE_KEY_VARIABLE, &key, None)]
+            }
             (None, Some(tokens)) => vec![vibe_login(&tokens)?],
             (None, None) => Vec::new(),
         },
@@ -508,8 +519,8 @@ fn codex_login(file: &CodexFile) -> Result<StoredLogin, LoginError> {
     const USUAL_LIFE: Duration = Duration::from_secs(8 * 24 * 60 * 60);
 
     if let Some(key) = file.key() {
-        let address = "https://api.openai.com";
-        return Ok(StoredLogin::bearer(address, UNREAD_VARIABLE, key, None));
+        let address = address_of(&OPENAI);
+        return Ok(StoredLogin::bearer(&address, UNREAD_VARIABLE, key, None));
     }
 
     let Some(tokens) = file.tokens() else {
@@ -638,7 +649,8 @@ fn vibe_kept_key(folder: &Path) -> Result<Option<String>, LoginError> {
         let line = line.trim();
         let line = line.strip_prefix("export ").unwrap_or(line);
         let (name, value) = line.split_once('=')?;
-        (name.trim() == VIBE_KEY).then(|| value.trim().trim_matches(['\'', '"']).to_owned())
+        (name.trim() == VIBE_KEY_VARIABLE)
+            .then(|| value.trim().trim_matches(['\'', '"']).to_owned())
     });
     Ok(key.filter(|key| !key.is_empty()))
 }
@@ -673,7 +685,7 @@ fn vibe_login(tokens: &Value) -> Result<StoredLogin, LoginError> {
     let ends = ["id_token_expires_at", "expires_at"].map(|name| tokens[name].as_f64());
     let ends_at = ends.into_iter().flatten().map(|it| (it * 1000.0) as u64);
     Ok(StoredLogin::bearer(
-        VIBE_ADDRESS,
+        &address_of(&MISTRAL),
         UNREAD_VARIABLE,
         token,
         ends_at.min(),
@@ -704,32 +716,10 @@ fn vibe_placeholder(tokens: &Value) -> Value {
     json!({ "version": 1, "entries": { VIBE_ENTRIES[0]: login.to_string() } })
 }
 
-struct OpenCodeProvider {
-    address: &'static str,
-    header: &'static str,
-    format: &'static str,
-    key_variable: &'static str,
-}
-
-fn opencode_provider(name: &str) -> Option<OpenCodeProvider> {
-    let bearer = |address, key_variable| OpenCodeProvider {
-        address,
-        header: "Authorization",
-        format: "Bearer {}",
-        key_variable,
-    };
-    Some(match name {
-        "openai" => bearer("https://api.openai.com", "OPENAI_API_KEY"),
-        "mistral" => bearer("https://api.mistral.ai", "MISTRAL_API_KEY"),
-        "opencode" => bearer("https://opencode.ai", "OPENCODE_API_KEY"),
-        "anthropic" => OpenCodeProvider {
-            address: "https://api.anthropic.com",
-            header: "x-api-key",
-            format: "{}",
-            key_variable: "ANTHROPIC_API_KEY",
-        },
-        _ => return None,
-    })
+pub(crate) fn read_from_opencode(id: &str) -> Option<&'static Provider> {
+    READ_FROM_OPENCODE
+        .into_iter()
+        .find(|provider| provider.id == id)
 }
 
 struct OpenCodeCredential {
@@ -740,7 +730,7 @@ struct OpenCodeCredential {
 
 impl OpenCodeCredential {
     fn is_chatgpt(&self) -> bool {
-        self.provider == "openai" && self.value["methodID"] == OPENCODE_CHATGPT
+        self.provider == OPENAI.id && self.value["methodID"] == OPENCODE_CHATGPT
     }
 }
 
@@ -757,16 +747,16 @@ fn opencode_credentials(folder: &Path) -> Result<Option<Vec<OpenCodeCredential>>
         }
 
         let mut found = Vec::new();
-        for provider in OPENCODE_PROVIDERS {
+        for provider in READ_FROM_OPENCODE {
             let query = "SELECT id, substr(value, 1, ?2) FROM credential WHERE integration_id = ?1 \
                          ORDER BY active DESC, time_created DESC, id DESC LIMIT 1";
-            let row = database.query_row(query, (provider, LONGEST_LOGIN as i64), |row| {
+            let row = database.query_row(query, (provider.id, LONGEST_LOGIN as i64), |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             });
             if let Some((id, value)) = row.optional()? {
                 found.push(OpenCodeCredential {
                     id,
-                    provider: provider.to_owned(),
+                    provider: provider.id.to_owned(),
                     value: serde_json::from_str(&value).unwrap_or_default(),
                 });
             }
@@ -810,15 +800,15 @@ fn opencode_old_credentials(folder: &Path) -> Result<Vec<OpenCodeCredential>, Lo
     };
     let unreadable = LoginError::Unreadable(Harness::OpenCode.name());
     let file: Value = serde_json::from_str(&text).map_err(|_| unreadable)?;
-    let found = OPENCODE_PROVIDERS.iter().filter_map(|provider| {
-        let mut value = file.get(provider)?.clone();
+    let found = READ_FROM_OPENCODE.iter().filter_map(|provider| {
+        let mut value = file.get(provider.id)?.clone();
         if value["type"] == "api" {
             value["type"] = json!("key");
         }
 
         Some(OpenCodeCredential {
-            id: format!("cred_moved_{provider}"),
-            provider: (*provider).to_owned(),
+            id: format!("cred_moved_{}", provider.id),
+            provider: provider.id.to_owned(),
             value,
         })
     });
@@ -933,14 +923,14 @@ async fn opencode_import(spec: &Spec, logins: &Value) -> Result<bool, LoginError
 }
 
 fn opencode_login(credential: &OpenCodeCredential) -> Option<StoredLogin> {
-    let provider = opencode_provider(&credential.provider)?;
+    let provider = read_from_opencode(&credential.provider)?;
     let value = &credential.value;
     if credential.is_chatgpt() {
         let ends_at = value["expires"].as_u64().filter(|ends_at| *ends_at > 0);
         let token = value["access"].as_str()?;
-        let address = provider.address;
+        let address = address_of(provider);
         return Some(StoredLogin::bearer(
-            address,
+            &address,
             UNREAD_VARIABLE,
             token,
             ends_at,
@@ -950,10 +940,10 @@ fn opencode_login(credential: &OpenCodeCredential) -> Option<StoredLogin> {
     let key = value["key"].as_str().filter(|_| value["type"] == "key")?;
     Some(StoredLogin {
         use_it: ProviderLogin {
-            address: provider.address.to_owned(),
-            header: provider.header,
-            format: provider.format,
-            variable: provider.key_variable,
+            address: address_of(provider),
+            header: provider.key.header(),
+            format: provider.key.format(),
+            variable: provider.key_variable?,
         },
         token: Token {
             secret: Secret::new(key),

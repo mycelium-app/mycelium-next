@@ -36,6 +36,7 @@ use crate::{
     needs::{own_folder, variable},
     private_folder::private_folder,
     process_group::ProcessGroup,
+    setup::{OPENCODE_CONFIG, opencode_apart_from_others},
     stored::StoredUpdates,
     version_1,
     wire::{self, Envelope},
@@ -567,6 +568,8 @@ fn agent_environment(
             ] {
                 set(name, "1");
             }
+
+            set(OPENCODE_CONFIG, &opencode_apart_from_others().to_string());
         }
         Harness::Vibe | Harness::Mock => {}
     }

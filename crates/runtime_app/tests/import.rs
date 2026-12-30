@@ -8,7 +8,7 @@ use std::{
 };
 
 use gpui_kit::{
-    TestAppContext,
+    TestAppContext, VisualTestContext,
     test::{TestQueryExt, TestWindowExt},
 };
 use runtime_app::{network::set, window::Page};
@@ -25,6 +25,7 @@ use runtime_protocol::{
     settings::{Group, SettingId},
 };
 use screen::{Asked, Screen, new_network, no_group, refused};
+use serde_json::Value;
 
 const ADDRESS: &str = "https://mycelium.example.com";
 /// 28 December 2026, 12:00 UTC.
@@ -324,6 +325,41 @@ fn chats_that_cannot_be_listed_are_looked_for_again(cx: &mut TestAppContext) {
     screen.click("Try again", cx);
     offer(&mut screen, Source::Mycelium, Vec::new(), cx);
     assert!(!screen.sees("Mycelium did not answer", cx));
+}
+
+#[gpui_kit::test]
+fn the_dialog_content_group_is_named_after_the_live_import_title(cx: &mut TestAppContext) {
+    let mut screen = page(with_run(running(86)), cx);
+    VisualTestContext::from_window(screen.window, cx).simulate_accessibility_activation();
+    screen.click("Importing 86 of 244", cx);
+    let check = |screen: &Screen, name: &str, cx: &mut TestAppContext| {
+        let tree = screen.act(cx, |window, _| window.debug_a11y_tree_json());
+        let tree: Value = serde_json::from_str(&tree.unwrap()).unwrap();
+        let nodes = &tree["nodes"];
+        let mut all = nodes.as_object().unwrap().values();
+        let dialog = all.find(|node| node["aria"]["role"] == "Dialog").unwrap();
+
+        let mut inside = vec![dialog];
+        while let Some(node) = inside.pop() {
+            if node["aria"]["role"] == "Group" && node["aria"]["label"] == name {
+                return;
+            }
+
+            let children = node["children"].as_array().into_iter().flatten();
+            inside.extend(children.map(|id| &nodes[id.as_str().unwrap()]));
+        }
+
+        panic!("no group {name:?} in the dialog");
+    };
+
+    check(&screen, "Importing chats", cx);
+    let finished = Run {
+        state: RunState::Finished,
+        ..running(244)
+    };
+
+    now_says(&mut screen, with_run(finished), cx);
+    check(&screen, "244 of 244 chats imported", cx);
 }
 
 #[gpui_kit::test]

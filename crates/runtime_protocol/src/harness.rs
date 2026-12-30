@@ -14,7 +14,16 @@ pub struct HarnessSettings {
     /// Refused for all harnesses together, because each has its own names.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub own: BTreeMap<String, RawJson>,
+    /// Names such as `main.reply_language` or `own.theme` of settings here that a version
+    /// which does not know them may leave out. Any other setting that it does not know keeps
+    /// the agent from starting, so a missing mark is safe. Only a harmless setting that is
+    /// newer than this field needs one, written by whoever writes the setting.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub harmless: BTreeSet<String>,
 }
+
+/// The efforts that a main setting can name, in order, lowest first.
+pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
 /// The settings that mean the same in every harness. `None` follows the ones
 /// shared by all harnesses, and there it follows Runtime.

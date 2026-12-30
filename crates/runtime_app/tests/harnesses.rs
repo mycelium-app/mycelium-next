@@ -3,7 +3,7 @@
 mod screen;
 
 use gpui_kit::{
-    TestAppContext, VisualTestContext, component::WindowExt, px, size, test::TestQueryExt,
+    Role, TestAppContext, VisualTestContext, component::WindowExt, px, size, test::TestQueryExt,
 };
 use runtime_app::{
     harnesses::typed_value,
@@ -405,4 +405,35 @@ fn a_typed_value_has_to_be_of_the_setting_s_kind() {
     assert!(typed_value(&SettingKind::Number, "\"1\"").is_err());
     assert_eq!(typed_value(&SettingKind::Text, "10").unwrap(), "10");
     assert!(typed_value(&SettingKind::Text, " ").is_err());
+}
+
+fn choices(screen: &Screen, control: &str, cx: &mut TestAppContext) -> Vec<String> {
+    screen.click(control, cx);
+    let choices = screen.act(cx, |window, _| {
+        let items = window.find_all_by_role(Role::MenuItem).into_iter();
+        items.map(|item| item.label().unwrap().to_owned()).collect()
+    });
+    screen.press("escape", cx);
+    choices
+}
+
+#[gpui_kit::test]
+fn the_efforts_are_offered_in_order_for_all_harnesses_and_for_one(cx: &mut TestAppContext) {
+    let mut screen = Screen::open(Page::Harnesses, new_network(), cx);
+    screen.runtime.harnesses = vec![harness(codex(), "Codex")];
+    let main = ["effort", "highest_effort"];
+    screen.runtime.harness_settings = vec![offered(codex(), &main, Vec::new())];
+    screen.tell(Update::Connected);
+    assert!(screen.asked(cx).is_empty());
+    let efforts = ["Low", "Medium", "High", "Extra high", "Max"];
+    let effort = "Reasoning effort: Its own setting";
+    let highest = "Highest reasoning effort allowed: No maximum";
+
+    assert_eq!(choices(&screen, effort, cx), efforts);
+    let with_no_maximum = [&["No maximum"][..], &efforts].concat();
+    assert_eq!(choices(&screen, highest, cx), with_no_maximum);
+
+    screen.click("Codex", cx);
+    assert_eq!(choices(&screen, effort, cx), efforts);
+    assert_eq!(choices(&screen, highest, cx), efforts);
 }

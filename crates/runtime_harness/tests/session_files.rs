@@ -10,7 +10,7 @@ use std::{
     path::Path,
 };
 
-use common::program;
+use common::{is_opencode_apart, program};
 use runtime_harness::{
     harness::Harness,
     session_files::{SessionFile, SessionFiles, SessionFilesError},
@@ -290,6 +290,7 @@ async fn a_name_from_elsewhere_cannot_reach_another_file() {
 const OPENCODE: &str = r#"
 [ "$1" = --version ] && exec cat version
 echo "$* home=$HOME data=$XDG_DATA_HOME" >> asked
+echo "$OPENCODE_CONFIG_CONTENT" >> configs
 [ -d "$HOME" ] && ls -ld "$HOME" >> homes
 session="$XDG_DATA_HOME/session"
 case "$*" in
@@ -357,6 +358,8 @@ async fn both_versions_of_opencode_replace_the_session() {
             "{asked}"
         );
         assert!(!asked.contains(&format!("home={} ", home.path().display())));
+        let configs = fs::read_to_string(folder.join("configs")).unwrap();
+        assert!(configs.lines().all(is_opencode_apart), "{configs}");
         let homes = fs::read_to_string(folder.join("homes")).unwrap();
         let is_private = |home: &str| home.starts_with("drwx------");
         assert!(homes.lines().all(is_private), "{homes}");

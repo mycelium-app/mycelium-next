@@ -14,7 +14,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use common::program;
+use common::{is_opencode_apart, program};
 use runtime_harness::{
     harness::Harness,
     stored_sessions::{StoredSessions, StoredSessionsError, has_sessions, remove_copies},
@@ -30,6 +30,7 @@ seen="$own/../seen"
 [ -n "$CLAUDE_CONFIG_DIR" ] && seen="$own/seen"
 ls -a "$own" > "$seen" 2>/dev/null
 grep -rlF made-up-login "$own" > "$seen-logins" 2>/dev/null
+printf "%s" "$OPENCODE_CONFIG_CONTENT" > "$seen-config" 2>/dev/null
 exec 3<"$HOME/../../../answers"
 while read -r question; do
     printf '%s\n' "$question" >> "$HOME/../../../questions"
@@ -237,7 +238,7 @@ async fn chats_of_an_opencode_that_cannot_be_read_are_not_shown_as_none() {
 }
 
 #[tokio::test]
-async fn no_login_of_opencode_is_in_its_copy_when_it_starts() {
+async fn opencode_starts_in_its_copy_without_a_login_and_apart_from_other_chats() {
     let machine = Machine::new(&[
         vec![answer("initialize", json!({ "protocolVersion": 1 }))],
         vec![answer(
@@ -267,8 +268,11 @@ async fn no_login_of_opencode_is_in_its_copy_when_it_starts() {
 
     assert_eq!(sessions.sessions().len(), 1);
     let copy = fs::read_dir(machine.copies()).unwrap().next().unwrap();
-    let with_login = copy.unwrap().path().join("copy/seen-logins");
+    let copy = copy.unwrap().path().join("copy");
+    let with_login = copy.join("seen-logins");
     assert_eq!(fs::read_to_string(with_login).unwrap(), "");
+    let config = fs::read_to_string(copy.join("seen-config")).unwrap();
+    assert!(is_opencode_apart(&config), "{config}");
     assert_eq!(files.map(|file| fs::read(file).unwrap()), before);
 }
 

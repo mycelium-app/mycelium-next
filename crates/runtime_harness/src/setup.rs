@@ -13,8 +13,9 @@ use agent_client_protocol::v2::schema::{
     McpServer, Meta, SessionConfigOptionCategory, SystemPrompt,
 };
 use runtime_protocol::{
-    harness::{Compaction, MainSettings, Updates},
+    harness::{Compaction, EFFORTS, MainSettings, Updates},
     id::{HarnessId, ModelId},
+    providers,
     settings::{ApiFormat, Percent},
     variables::is_refused_for,
 };
@@ -38,7 +39,6 @@ const CLAUDE_DEFAULT: &str = "default";
 const TOOL_TIME: Duration = Duration::from_secs(5 * 60);
 const CLAUDE_FILE_TOOLS: [&str; 6] = ["Read", "Edit", "Write", "NotebookEdit", "Glob", "Grep"];
 const CLAUDE_COMMAND_TOOLS: [&str; 3] = ["Bash", "PowerShell", "Monitor"];
-const CLAUDE_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 /// What Claude Code and Vibe give a command that asks for no limit.
 const CLAUDE_READS_ADDED_FOLDERS: &str = "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD";
 /// Longer instructions of a folder are left out.
@@ -53,9 +53,7 @@ const CODEX_COMMAND_WITHOUT_USAGE_DATA: [&str; 4] = [
     "feedback.enabled=false",
 ];
 const KEY_VARIABLE: &str = "MYCELIUM_RUNTIME_KEY";
-/// The only provider with models that need no login.
-pub(crate) const OPENCODE_PROVIDER: &str = "opencode";
-const OPENCODE_CONFIG: &str = "OPENCODE_CONFIG_CONTENT";
+pub(crate) const OPENCODE_CONFIG: &str = "OPENCODE_CONFIG_CONTENT";
 /// What OpenCode itself uses as its key without a login. With it, OpenCode turns off
 /// every model of its provider that costs something.
 const OPENCODE_FREE_KEY: &str = "public";
@@ -266,9 +264,12 @@ pub(crate) fn launch(spec: &Spec, program: &Path, arguments: &[&str]) -> io::Res
     );
     keep_usage_data_back(spec, &mut environment);
     keep_keys_back(spec, &mut environment);
-    if spec.only_free_models {
-        let mut config = json!({});
-        offer_only_free_models(spec, &mut config);
+    if spec.harness == Harness::OpenCode {
+        let mut config = opencode_apart_from_others();
+        if spec.only_free_models {
+            offer_only_free_models(spec, &mut config);
+        }
+
         environment.insert(OPENCODE_CONFIG.into(), config.to_string().into());
     }
 
@@ -443,6 +444,7 @@ fn instruction_files(folder: &str) -> Vec<String> {
 
 fn claude_settings(spec: &Spec, chosen: &MainSettings) -> Map<String, Value> {
     let mut settings = own(spec);
+    settings.extend(claude_apart_from_others());
     let mut set = |name: &str, value: Value| settings.insert(name.to_owned(), value);
     let compacts_itself = chosen.compaction == Some(Compaction::Harness);
     let compacts_when_idle = compacts_itself && chosen.compact_when_idle == Some(true);
@@ -456,7 +458,7 @@ fn claude_settings(spec: &Spec, chosen: &MainSettings) -> Map<String, Value> {
         ),
         (
             "maxEffortLevel",
-            json!(highest.filter(|effort| CLAUDE_EFFORTS.contains(effort))),
+            json!(highest.filter(|effort| EFFORTS.contains(effort))),
         ),
         ("showThinkingSummaries", json!(chosen.show_reasoning)),
         ("fastMode", json!(chosen.fast_mode)),
@@ -582,11 +584,35 @@ fn keep_keys_back(spec: &Spec, environment: &mut BTreeMap<OsString, OsString>) {
     }
 }
 
+/// Settings that keep Claude Code from running what another chat planned or sent. They
+/// outrank those of the person and of the chat's folder.
+fn claude_apart_from_others() -> Map<String, Value> {
+    Map::from_iter([
+        ("crossSessionInbound".to_owned(), json!("refuse")),
+        ("env".to_owned(), json!({ "CLAUDE_CODE_DISABLE_CRON": "1" })),
+    ])
+}
+
+/// Settings that keep OpenCode from running prompts and commands on a timer, and from
+/// reaching the sessions of other chats. Any OpenCode with the same database can run what
+/// another chat left there, so every start needs them.
+pub(crate) fn opencode_apart_from_others() -> Value {
+    json!({
+        "automations": false,
+        "permission": {
+            "opencode_api": "deny",
+            "opencode_session_interrupt": "deny",
+            "opencode_session_move": "deny",
+            "opencode_session_prompt": "deny",
+        },
+    })
+}
+
 fn offer_only_free_models(spec: &Spec, config: &mut Value) {
-    config["enabled_providers"] = json!([OPENCODE_PROVIDER]);
+    config["enabled_providers"] = json!([providers::OPENCODE.id]);
     config["disabled_providers"] = json!([]);
     config["provider"] =
-        json!({ OPENCODE_PROVIDER: { "options": { "apiKey": OPENCODE_FREE_KEY } } });
+        json!({ providers::OPENCODE.id: { "options": { "apiKey": OPENCODE_FREE_KEY } } });
     if let Some(model) = &spec.model {
         config["model"] = json!(model);
         config["small_model"] = json!(model);
@@ -693,7 +719,11 @@ fn codex_config(spec: &Spec, chosen: &MainSettings) -> Value {
 }
 
 fn opencode_config(spec: &Spec, chosen: &MainSettings) -> Value {
-    let mut config = Value::Object(own(spec));
+    let mut config = opencode_apart_from_others();
+    for (name, value) in own(spec) {
+        config[name] = value;
+    }
+
     if let Some(compaction) = chosen.compaction {
         config["compaction"]["auto"] = json!(compaction == Compaction::Harness);
     }
@@ -1063,6 +1093,8 @@ mod tests {
                     "bashOutputMaxChars": 30_000,
                     "showThinkingSummaries": true, "fastMode": false,
                     "autoMemoryEnabled": false, "disableAllHooks": true,
+                    "crossSessionInbound": "refuse",
+                    "env": { "CLAUDE_CODE_DISABLE_CRON": "1" },
                 },
             })
         );
@@ -1090,6 +1122,8 @@ mod tests {
                     "bashOutputMaxChars": 30_000, "showThinkingSummaries": false,
                     "fastMode": false, "language": "Welsh", "autoMemoryEnabled": false,
                     "disableAllHooks": true, "disableWorkflows": true, "attribution": false,
+                    "crossSessionInbound": "refuse",
+                    "env": { "CLAUDE_CODE_DISABLE_CRON": "1" },
                     "claudeMdExcludes": [
                         "/work/a\\[b\\]/**/CLAUDE.md",
                         "/work/a\\[b\\]/**/CLAUDE.local.md",
@@ -1222,7 +1256,14 @@ mod tests {
         let mut spec = on_its_own_login(Harness::OpenCode);
         assert_eq!(
             json_in(&spec, "OPENCODE_CONFIG_CONTENT"),
-            json!({ "compaction": { "auto": false }, "tool_output": { "max_bytes": 30_000 } })
+            json!({
+                "automations": false, "compaction": { "auto": false },
+                "tool_output": { "max_bytes": 30_000 },
+                "permission": {
+                    "opencode_api": "deny", "opencode_session_interrupt": "deny",
+                    "opencode_session_move": "deny", "opencode_session_prompt": "deny",
+                },
+            })
         );
 
         spec.settings.main = all_off();
@@ -1230,11 +1271,14 @@ mod tests {
         assert_eq!(
             json_in(&spec, "OPENCODE_CONFIG_CONTENT"),
             json!({
-                "compaction": { "auto": false }, "tool_output": { "max_bytes": 30_000 },
+                "automations": false, "compaction": { "auto": false },
+                "tool_output": { "max_bytes": 30_000 },
                 "permission": {
                     "read": "deny", "edit": "deny", "glob": "deny", "grep": "deny",
                     "bash": "deny", "websearch": "deny", "webfetch": "deny", "task": "deny",
                     "question": "deny", "skill": "deny",
+                    "opencode_api": "deny", "opencode_session_interrupt": "deny",
+                    "opencode_session_move": "deny", "opencode_session_prompt": "deny",
                 },
             })
         );
@@ -1457,6 +1501,26 @@ mod tests {
             );
             assert_eq!(config["small_model"], "opencode/big-pickle");
         }
+    }
+
+    #[test]
+    fn opencode_stays_apart_from_other_chats_when_it_is_started_outside_a_chat() {
+        let spec = on_its_own_login(Harness::OpenCode);
+
+        let (_, _, launched) = launch(&spec, Path::new("/bin/opencode"), &[]).unwrap();
+
+        let config = launched[OsStr::new("OPENCODE_CONFIG_CONTENT")].to_str();
+        let config: Value = serde_json::from_str(config.unwrap()).unwrap();
+        assert_eq!(
+            config,
+            json!({
+                "automations": false,
+                "permission": {
+                    "opencode_api": "deny", "opencode_session_interrupt": "deny",
+                    "opencode_session_move": "deny", "opencode_session_prompt": "deny",
+                },
+            })
+        );
     }
 
     #[test]

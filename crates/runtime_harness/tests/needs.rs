@@ -12,7 +12,7 @@ use runtime_harness::{
     harness::Harness,
     spec::{Key, Provider, Spec, Start},
 };
-use runtime_protocol::settings::ApiFormat;
+use runtime_protocol::{id::ModelId, settings::ApiFormat};
 
 fn write_program(path: &Path, first_line: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -133,4 +133,68 @@ fn an_agent_on_a_provider_needs_no_site() {
     });
 
     assert!(spec.needs().sites.is_empty());
+}
+
+#[test]
+fn an_agent_on_its_own_login_reaches_its_provider_and_where_it_signs_in() {
+    let root = tempfile::tempdir().unwrap();
+    let openai = [
+        "api.openai.com",
+        "auth.openai.com",
+        "chatgpt.com",
+        "models.dev",
+        "opencode.ai",
+    ];
+    let without_provider = ["models.dev", "opencode.ai"];
+    for (harness, model, sites) in [
+        (
+            Harness::ClaudeCode,
+            None,
+            &["api.anthropic.com", "claude.ai", "platform.claude.com"][..],
+        ),
+        (
+            Harness::Codex,
+            None,
+            &["api.openai.com", "auth.openai.com", "chatgpt.com"],
+        ),
+        (
+            Harness::Vibe,
+            None,
+            &["api.mistral.ai", "auth.mistral.ai", "console.mistral.ai"],
+        ),
+        (Harness::OpenCode, None, &without_provider),
+        (Harness::OpenCode, Some("openai/some-model"), &openai),
+        (
+            Harness::OpenCode,
+            Some("anthropic/some-model"),
+            &["api.anthropic.com", "models.dev", "opencode.ai"],
+        ),
+        (
+            Harness::OpenCode,
+            Some("mistral/some-model"),
+            &["api.mistral.ai", "models.dev", "opencode.ai"],
+        ),
+        (
+            Harness::OpenCode,
+            Some("opencode/some-model"),
+            &without_provider,
+        ),
+        (
+            Harness::OpenCode,
+            Some("openrouter/some-model"),
+            &without_provider,
+        ),
+        (
+            Harness::OpenCode,
+            Some("subq/some-model"),
+            &without_provider,
+        ),
+    ] {
+        let mut spec = on_login(harness, &root.path().join("agent"), root.path());
+        spec.model = model.map(ModelId::new);
+
+        let needs = spec.needs();
+
+        assert!(needs.sites.iter().eq(sites), "{model:?}: {:?}", needs.sites);
+    }
 }

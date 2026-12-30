@@ -14,7 +14,7 @@ use runtime_protocol::{
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use workspaces_protocol::{
-    ASSISTANT_TAG, STARTED,
+    ASSISTANT_TAG, STARTED, TAG,
     message::{Request, StartWorkspace},
     record::{
         AssistantId, Flag, Goal, GoalState, Key, Repeats, Schedule, ScheduleId, Secret, Step,
@@ -243,7 +243,10 @@ fn tools() -> Vec<Tool> {
             object(
                 json!({
                     "message": text("What its agent has to do"),
-                    "folder": text("The whole path. Leave out for this chat's folder"),
+                    "folder": text(
+                        "The whole path. Leave out for this chat's folder. A chat that is not a \
+                         workspace has to give it",
+                    ),
                     "name": text("What the person sees in the list"),
                 }),
                 &["message"],
@@ -357,12 +360,22 @@ fn tools() -> Vec<Tool> {
     entries
         .into_iter()
         .filter_map(|(name, title, description, kind, arguments)| {
+            let only_for: &[&str] = match name {
+                "list_workspaces" | "read_workspace" | "send_to_workspace" | "start_workspace" => {
+                    &[]
+                }
+                "request_secret" | "list_schedules" | "add_schedule" | "remove_own_schedule" => {
+                    &[TAG, ASSISTANT_TAG]
+                }
+                _ => &[TAG],
+            };
             Some(Tool {
                 name: name.to_owned(),
                 title: title.to_owned(),
                 description: description.to_owned(),
                 kind,
                 arguments: RawJson::of(&arguments).ok()?,
+                only_for: only_for.iter().map(|tag| Tag::new(*tag)).collect(),
             })
         })
         .collect()
@@ -453,6 +466,16 @@ impl AgentTools {
         tool: &str,
         arguments: &RawJson,
     ) -> Result<ToolOutput, Problem> {
+        let is_only_for_workspaces = tools()
+            .iter()
+            .any(|known| known.name == tool && !known.only_for.is_empty());
+        if is_only_for_workspaces && self.server.learn_chat(caller.chat).await.is_none() {
+            return Err(Problem::other(
+                "This works only in a chat of Mycelium Workspaces, because nothing else shows the \
+                 result. Tell the person in your answer instead",
+            ));
+        }
+
         match tool {
             "set_todos" => self.set_todos(caller, read(arguments)?).await,
             "read_todos" => self.read_todos(caller).await,
@@ -732,7 +755,6 @@ impl AgentTools {
 
     async fn start_workspace(&self, caller: &Caller, start: Start) -> Result<ToolOutput, Problem> {
         let message = not_empty(start.message)?;
-        let own = self.server.chat(caller.chat).ok_or_else(not_found)?;
         let (folder, machine) = match start.folder {
             Some(folder) => {
                 let near = self.workspace_with(caller.group, &folder);
@@ -745,6 +767,12 @@ impl AgentTools {
                 (folder, near.machine)
             }
             None => {
+                let own = self.server.learn_chat(caller.chat).await;
+                let own = own.ok_or_else(|| {
+                    Problem::other(
+                        "This chat is not a workspace. Give the folder of a workspace in your group",
+                    )
+                })?;
                 let folder = folder_of(&own).ok_or(Problem::NoFolder)?;
                 (folder.to_string_lossy().into_owned(), own.machine)
             }
@@ -799,10 +827,12 @@ impl AgentTools {
             return Err(Problem::other("This is your own chat"));
         }
 
+        let own = self.server.chat(caller.chat);
+        let answer_to = own.map(|own| format!(", with the ID {}", own.chat));
         let text = format!(
-            "Mycelium Workspaces: a message from the agent of the chat \"{}\", with the ID \
-             {}.\n\n{message}",
-            caller.agent, caller.chat
+            "Mycelium Workspaces: a message from the agent of the chat \"{}\"{}.\n\n{message}",
+            caller.agent,
+            answer_to.unwrap_or_default()
         );
         self.server
             .send_text(chat.chat, PromptId::generate(), &text)

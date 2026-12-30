@@ -16,7 +16,7 @@ use gpui_kit::{
     *,
 };
 use swarm_protocol::{agent::Agent, book::Kept, id::AgentId};
-use ui_appearance::{palette, row, text};
+use ui_appearance::{palette, row, spoken, text};
 
 use crate::{
     icons::{self, icon},
@@ -400,7 +400,10 @@ pub fn open_dialog(
                 submit(window, cx);
                 false
             })
-            .child(view.clone())
+            .child({
+                let content = div().child(view.clone());
+                spoken(content, "dialog-content", Role::Group, title.clone())
+            })
     });
 }
 

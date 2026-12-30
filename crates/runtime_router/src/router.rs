@@ -39,8 +39,8 @@ pub struct Current {
 pub struct Request<'a> {
     pub steps: &'a [RouteStep],
     pub machines: &'a [MachineId],
-    /// The rule of the chat's policy that a harness on a machine cannot
-    /// enforce, for a person to read.
+    /// Why a harness cannot start for this chat on a machine: its policy cannot be
+    /// enforced there, or a setting keeps it off. For a person to read.
     pub cannot_enforce: &'a BTreeMap<(MachineId, HarnessId), String>,
     pub now: Timestamp,
 }
@@ -61,7 +61,7 @@ pub enum Obstacle {
     KeyRefused,
     #[error("The account does not offer this model")]
     ModelNotOffered,
-    #[error("This cannot be enforced here: {0}")]
+    #[error("The agent cannot start here: {0}")]
     CannotEnforce(String),
     #[error("The provider is limiting requests")]
     RateLimited { until: Timestamp },

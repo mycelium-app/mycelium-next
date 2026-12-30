@@ -1,6 +1,6 @@
 //! The names of environment variables that an app may not give to an agent.
 
-use crate::id::HarnessId;
+use crate::{agents, id::HarnessId};
 
 struct Refused {
     names: &'static [&'static str],
@@ -56,7 +56,7 @@ const FOR_ALL: Refused = Refused {
 
 const OF_HARNESS: [(&str, Refused); 4] = [
     (
-        "claude",
+        agents::CLAUDE_CODE.id,
         Refused {
             names: &[],
             starts: &[
@@ -71,7 +71,7 @@ const OF_HARNESS: [(&str, Refused); 4] = [
         },
     ),
     (
-        "codex",
+        agents::CODEX.id,
         Refused {
             names: &[],
             starts: &[
@@ -87,7 +87,7 @@ const OF_HARNESS: [(&str, Refused); 4] = [
         },
     ),
     (
-        "opencode",
+        agents::OPENCODE.id,
         Refused {
             names: &[],
             starts: &["OPENCODE_", "ANTHROPIC_", "OPENAI_", "MISTRAL_"],
@@ -95,7 +95,7 @@ const OF_HARNESS: [(&str, Refused); 4] = [
         },
     ),
     (
-        "vibe",
+        agents::VIBE.id,
         Refused {
             names: &["PYTHON_KEYRING_BACKEND"],
             starts: &["VIBE_", "MISTRAL_"],

@@ -17,7 +17,7 @@ use runtime_protocol::{
     settings::{AccountKind, Group, Route, RouteChoice, RouteStep, SettingId},
 };
 
-use ui_appearance::palette;
+use ui_appearance::{agent_icon, palette, spoken};
 
 use crate::{
     accounts::{NameForm, Renamed},
@@ -26,9 +26,7 @@ use crate::{
     icons::{self, icon},
     network::{Changes, Edit, Network, load_missing_models, set, without_route},
     theme,
-    widgets::{
-        add_button, banner, confirm_delete, header, list_entry, list_of, more, spoken, whole,
-    },
+    widgets::{add_button, banner, confirm_delete, header, list_entry, list_of, more, whole},
 };
 
 /// Where a choice is in its route.
@@ -470,7 +468,7 @@ impl RoutesPage {
         let account = accounts.find(|(id, _)| *id == choice.account);
         let account = account.map(|(_, account)| account);
         let provider = account.as_ref().and_then(|account| match &account.kind {
-            AccountKind::ApiKey { address, .. } => Some(icons::of_provider(address, cx)),
+            AccountKind::ApiKey { address, .. } => Some(icons::of_address(address, cx)),
             AccountKind::Subscription { .. } | AccountKind::Free { .. } => None,
         });
         let account = account.map_or("Deleted account".to_owned(), |account| account.name);
@@ -546,7 +544,9 @@ impl RoutesPage {
                             .child(
                                 cell(cx)
                                     .child(
-                                        icons::of_harness(&choice.harness, cx).size_4().flex_none(),
+                                        agent_icon(choice.harness.as_str(), cx)
+                                            .size_4()
+                                            .flex_none(),
                                     )
                                     .child(
                                         whole("harness", harness).font_weight(FontWeight::SEMIBOLD),

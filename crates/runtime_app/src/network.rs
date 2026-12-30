@@ -299,7 +299,7 @@ impl Network {
         let mut accounts = self.accounts();
         let free = AccountId::OPENCODE_FREE;
         if accounts.iter().all(|(id, _)| *id != free) {
-            accounts.push((free, opencode_free()));
+            accounts.push((free, Account::opencode_free()));
         }
 
         accounts
@@ -1259,15 +1259,6 @@ pub fn without_machine(network: &Network, machine: &MachineId) -> Changes {
     changes
 }
 
-fn opencode_free() -> Account {
-    Account {
-        name: "OpenCode".to_owned(),
-        kind: AccountKind::Free {
-            harness: HarnessId::new("opencode"),
-        },
-    }
-}
-
 /// Adds the account for OpenCode's free models, if `account` is that one and it is not
 /// there yet.
 pub fn with_free_account(network: &Network, account: AccountId) -> Changes {
@@ -1275,7 +1266,7 @@ pub fn with_free_account(network: &Network, account: AccountId) -> Changes {
     let is_missing = network.setting::<Account>(&id).is_none();
     let is_needed = account == AccountId::OPENCODE_FREE && is_missing;
     is_needed
-        .then(|| set(id, &opencode_free()))
+        .then(|| set(id, &Account::opencode_free()))
         .into_iter()
         .collect()
 }

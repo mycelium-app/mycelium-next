@@ -102,7 +102,8 @@ text_id! {
     ModelId,
     /// An ACP session, as its harness names it.
     SessionId,
-    /// A label an app puts on its chats. Runtime filters by tags and never acts on them.
+    /// A label an app puts on its chats. Runtime filters by tags: chats in a list, and
+    /// the tools that an app offers only to chats with some. They grant nothing.
     Tag,
 }
 

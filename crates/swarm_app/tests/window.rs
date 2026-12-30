@@ -980,3 +980,22 @@ fn every_page_fits_a_narrow_window(cx: &mut TestAppContext) {
 fn every_page_fits_a_wide_window(cx: &mut TestAppContext) {
     nothing_sticks_out(WIDE, cx);
 }
+
+#[gpui_kit::test]
+fn the_content_of_the_new_agent_dialog_is_a_group_named_after_it(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(WIDE, cx);
+    screen.connect(cx);
+
+    screen.click_id("first-agent", cx);
+
+    screen.act(cx, |window, _| {
+        let mut named = window.find_all_by_label("New agent").into_iter();
+        let group = named.find(|it| it.role() == Some(Role::Group)).unwrap();
+        assert!(
+            window
+                .find_by_label("Name")
+                .path()
+                .starts_with(group.path())
+        );
+    });
+}
