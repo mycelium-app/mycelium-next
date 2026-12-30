@@ -87,8 +87,8 @@ pub const SECTIONS: [(&str, &[MainSetting]); 6] = [
             choice(
                 "highest_effort",
                 "Highest reasoning effort allowed",
-                efforts,
-                word,
+                highest_efforts,
+                highest_effort,
             ),
             on_or_off("show_reasoning", "Show reasoning"),
             on_or_off("fast_mode", "Fast mode"),
@@ -158,6 +158,17 @@ pub const SECTIONS: [(&str, &[MainSetting]); 6] = [
 
 fn efforts() -> Vec<Value> {
     words(&["low", "medium", "high", "xhigh", "max"])
+}
+
+fn highest_effort(value: &Value) -> String {
+    match value {
+        Value::Null => "No maximum".to_owned(),
+        _ => word(value),
+    }
+}
+
+fn highest_efforts() -> Vec<Value> {
+    [Value::Null].into_iter().chain(efforts()).collect()
 }
 
 /// Unset, the agent follows the person.

@@ -27,6 +27,7 @@ An installed app has one file, `crates/<app>_server/app.json`:
 - `app` is 1 to 32 lower-case letters, digits and `_`, and starts with a letter. It names the store and the tools, and never changes.
 - `name` is what people see.
 - `server` is a program beside `runtime_server`, or an absolute path.
+- `opens_desktops` says whether its server may open the desktop of a chat. Without it, the server may not.
 - Runtime reads these files from `share/mycelium-runtime/apps` beside its `bin` folder, or from `--apps` or `MYCELIUM_RUNTIME_APPS`. The package takes every app that has an `app.json`: its server, its window `<app>_app` and a menu entry for the window.
 
 Runtime then runs the server:

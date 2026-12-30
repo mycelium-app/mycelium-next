@@ -410,7 +410,7 @@ async fn two_machines_can_be_removed_at_once_while_one_of_them_is_off() {
 
     network
         .change(ATLAS, async |ledger| {
-            ledger.change_settings(&both, |_, _| Ok(())).await
+            ledger.change_settings(&both, &[], |_, _| Ok(())).await
         })
         .await;
 

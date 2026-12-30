@@ -251,8 +251,18 @@ pub fn client_builder(
 /// Where the host of `address` says its MCP server is. An address on another
 /// origin is ignored: the person did not enter it.
 pub async fn named_by_host(client: &reqwest::Client, address: &Url) -> Option<Url> {
-    let description = address.join("/.well-known/oauth-protected-resource").ok()?;
-    let mut response = client.get(description).send().await.ok()?;
+    let place = address.join("/.well-known/oauth-protected-resource").ok()?;
+    let description = read_description(client, place).await?;
+    let named = Url::parse(description["resource"].as_str()?).ok()?;
+    let is_allowed = named.origin() == address.origin()
+        && named.username().is_empty()
+        && named.password().is_none();
+    (is_allowed && named != *address).then_some(named)
+}
+
+/// What a host says about itself without a login. `None` if that is not JSON.
+pub async fn read_description(client: &reqwest::Client, place: Url) -> Option<Value> {
+    let mut response = client.get(place).send().await.ok()?;
     if !response.status().is_success() {
         return None;
     }
@@ -265,12 +275,7 @@ pub async fn named_by_host(client: &reqwest::Client, address: &Url) -> Option<Ur
         }
     }
 
-    let description: Value = serde_json::from_slice(&body).ok()?;
-    let named = Url::parse(description["resource"].as_str()?).ok()?;
-    let is_allowed = named.origin() == address.origin()
-        && named.username().is_empty()
-        && named.password().is_none();
-    (is_allowed && named != *address).then_some(named)
+    serde_json::from_slice(&body).ok()
 }
 
 #[derive(Clone, Copy)]

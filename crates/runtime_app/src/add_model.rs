@@ -25,6 +25,7 @@ use ui_appearance::{appearance, palette, short_model_name, times::moment};
 use crate::{
     icons::{self, icon},
     network::{Models, Network, is_free, with_free_account},
+    origin::Origin,
     routes::{self, Place, Seen, Target},
     theme,
     widgets::{
@@ -40,7 +41,8 @@ const MOST_SHOWN: usize = 100;
 
 pub struct AddModel {
     network: Entity<Network>,
-    /// The route as it was when the form last showed it.
+    origin: Entity<Origin>,
+    /// The route as it was when the form was opened.
     seen: Seen,
     /// The choice that is changed.
     replaced: Option<Place>,
@@ -56,7 +58,6 @@ pub struct AddModel {
     harness: Option<HarnessId>,
     effort: Option<String>,
     target: Target,
-    route_error: Option<SharedString>,
     is_closing: bool,
 }
 
@@ -65,6 +66,17 @@ impl AddModel {
         let network = seen.network.clone();
         let steps = seen.steps.len();
         let old = replaced.and_then(|place| choice_at(&seen.steps, place).cloned());
+        let again = (seen.clone(), old.clone());
+        let load = move |window: &mut Window, cx: &mut App| {
+            let (mut seen, old) = again.clone();
+            let id = SettingId::Route(seen.id);
+            if let Some(route) = seen.network.read(cx).setting::<Route>(&id) {
+                let replaced = old.and_then(|old| place_of(&route.steps, &old));
+                seen.steps = route.steps.into();
+                Self::open(seen, replaced, window, cx);
+            }
+        };
+        let origin = Origin::new(&network, load, cx);
         let accounts = network.read(cx).accounts();
         let mut accounts = accounts.iter().filter(|(_, account)| !is_free(account));
         let first = accounts.next().map(|(id, _)| *id);
@@ -79,6 +91,7 @@ impl AddModel {
             let entered = model.as_ref().map(ToString::to_string).unwrap_or_default();
             Self {
                 network,
+                origin,
                 seen,
                 replaced,
                 account,
@@ -91,7 +104,6 @@ impl AddModel {
                 harness: old.as_ref().map(|old| old.harness.clone()),
                 effort: old.and_then(|old| old.effort),
                 target: replaced.map_or(Target::Before(steps), |place| Target::With(place.step)),
-                route_error: None,
                 is_closing: false,
             }
         });
@@ -280,32 +292,8 @@ impl AddModel {
         self.network.read(cx).setting(&id)
     }
 
-    /// Whether the model can go where the form says. If the route has changed so
-    /// that it cannot, the form shows the route as it is now.
-    fn check_route(&mut self, cx: &mut Context<Self>) -> bool {
-        self.route_error = None;
-        let route = self.known_route(cx);
-        let steps = route.map_or(Vec::new(), |route| route.steps);
-        if *steps == *self.seen.steps {
-            return true;
-        }
-
-        let old = self.replaced.take();
-        let old = old.and_then(|place| choice_at(&self.seen.steps, place).cloned());
-        self.replaced = old.and_then(|old| place_of(&steps, &old));
-        self.target = Target::Before(steps.len());
-        self.seen.steps = steps.into();
-        if self.replaced.is_none() {
-            let error = "The route has changed. Check the position and try again";
-            self.route_error = Some(error.into());
-            cx.notify();
-        }
-
-        self.replaced.is_some()
-    }
-
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_closing {
+        if self.is_closing || widgets::is_closing(window, cx) {
             return;
         }
 
@@ -320,10 +308,6 @@ impl AddModel {
             account,
             effort: self.effort.clone(),
         };
-        if !self.check_route(cx) {
-            return;
-        }
-
         let (replaced, target) = (self.replaced, self.target);
         let change = move |route: &mut Route| {
             let old = replaced.and_then(|place| {
@@ -336,9 +320,12 @@ impl AddModel {
             }
         };
         let others = move |network: &Network| with_free_account(network, account);
-        self.seen.change_with(others, change, cx);
-        self.is_closing = true;
-        window.close_dialog(cx);
+        let edit = self.seen.changing(others, change);
+        let view = cx.entity();
+        let show = move |window: &mut Window, cx: &mut App| {
+            Self::show_settings(view, window, cx);
+        };
+        Origin::save(&self.origin, edit, show, window, cx);
     }
 
     fn accounts(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -893,9 +880,16 @@ impl Render for RunSettings {
             None => "Add to route",
         };
         let account = form.chosen_account(cx).map(|account| account.name);
-        let route_error = form.route_error.clone();
+        let origin = form.origin.read(cx);
         let back = self.0.clone();
         let save = self.0.clone();
+        let save = Button::new("save")
+            .primary()
+            .label(action)
+            .on_click(move |_, window, cx| {
+                save.update(cx, |form, cx| form.save(window, cx));
+            });
+        let (changed, save) = (origin.problem(cx), origin.button(save));
         div()
             .v_flex()
             .gap_4()
@@ -903,7 +897,7 @@ impl Render for RunSettings {
             .child(field("Run it in", self.runners(cx), cx))
             .children(self.effort(cx))
             .children(self.position(cx))
-            .children(route_error.map(|error| problem("route", error, cx)))
+            .children(changed)
             .child(
                 div()
                     .h_flex()
@@ -913,13 +907,7 @@ impl Render for RunSettings {
                         }),
                     )
                     .child(div().flex_1())
-                    .child(dialog_footer().child(cancel(cx)).child(
-                        Button::new("save").primary().label(action).on_click(
-                            move |_, window, cx| {
-                                save.update(cx, |form, cx| form.save(window, cx));
-                            },
-                        ),
-                    )),
+                    .child(dialog_footer().child(cancel(cx)).child(save)),
             )
     }
 }

@@ -1,1 +1,1 @@
-{ "app": "workspaces", "name": "Workspaces", "server": "workspaces_server" }
+{ "app": "workspaces", "name": "Workspaces", "server": "workspaces_server", "opens_desktops": true }

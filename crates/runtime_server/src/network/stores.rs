@@ -577,7 +577,7 @@ mod tests {
         let machines = machines.iter().map(|it| it.machine().unwrap());
         let group = RawJson::of(&no_group(machines.collect())).unwrap();
         let changes = vec![(SettingId::Group(Some(id)), Some(group))];
-        network.change_settings(changes).await.unwrap();
+        network.change_settings(changes, Vec::new()).await.unwrap();
     }
 
     fn all(prefix: &str) -> Query {

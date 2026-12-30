@@ -20,6 +20,9 @@ pub struct Manifest {
     pub name: String,
     /// A program beside `runtime_server`, or an absolute path.
     pub server: String,
+    /// Whether its server may ask for [`Command::OpenDesktop`].
+    #[serde(default)]
+    pub opens_desktops: bool,
 }
 
 /// Everything but the channels is refused for a connection that is not an app's

@@ -35,7 +35,7 @@ const HOURLY: [u32; 8] = [15, 30, 60, 120, 240, 360, 720, 1440];
 const MAY_START: [u32; 7] = [0, 1, 2, 3, 5, 10, 20];
 const MILLION: u64 = 1_000_000;
 const TOKENS: [u64; 8] = [1, 2, 5, 10, 20, 40, 60, 100];
-const FIRST_TOKENS: u64 = 5 * MILLION;
+const FIRST_TOKENS: u64 = 20 * MILLION;
 const FIRST_MINUTES: u32 = 120;
 
 #[derive(Clone, Copy, PartialEq, Eq)]

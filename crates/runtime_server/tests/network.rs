@@ -21,10 +21,10 @@ use runtime_protocol::{
         Command, ErrorReason, FollowFrom, FromClient, FromServer, MachineSummary, RelayStatus,
         Reply, StartChat,
     },
-    id::{ChatId, MachineId, PromptId, Timestamp},
+    id::{AccountId, ChatId, HarnessId, MachineId, PromptId, Timestamp},
     log::{AgentExited, ChatFolder, ChatLeaving, Event, ExitCause, MoveReason, Status},
     raw::RawJson,
-    settings::{LimitChoices, Machine, PlaceChoice, Relays, Role, SettingId},
+    settings::{Account, AccountKind, LimitChoices, Machine, PlaceChoice, Relays, Role, SettingId},
 };
 
 use runtime_server::copies::Copies;
@@ -37,7 +37,7 @@ use crate::server::{
     network::{
         WITHIN, a_deleted_worktree_comes_back, are_online, change, create_network, finished_turns,
         invite, join, machine_settings, moved, no_group, prompt, prompt_is_taken, reason, reasons,
-        wait_until,
+        settings, wait_until,
     },
 };
 
@@ -188,6 +188,54 @@ fn a_worker_follows_the_settings_and_cannot_change_them() {
     change(&mut on_orion, id, &worker).unwrap();
     assert_eq!(machine_settings(&mut on_orion, &orion_id), worker);
     assert_eq!(machine_settings(&mut on_atlas, &orion_id), worker);
+}
+
+#[test]
+fn a_change_is_refused_if_what_it_is_based_on_was_changed_meanwhile() {
+    let (at_atlas, at_orion) = (Folders::new(), Folders::new());
+    let atlas = Server::start(&at_atlas);
+    let orion = Server::start(&at_orion);
+    let (mut on_atlas, mut on_orion) = (atlas.connect(), orion.connect());
+    create_network(&mut on_atlas, "atlas");
+    let machine = join(&mut on_atlas, &mut on_orion, "orion", Role::Worker);
+    let mut worker = machine_settings(&mut on_atlas, &machine);
+    worker.can_change_settings = true;
+    change(&mut on_atlas, SettingId::Machine(machine), &worker).unwrap();
+    let id = SettingId::Account(AccountId::generate());
+    let named = |name: &str| {
+        let kind = AccountKind::Subscription {
+            harness: HarnessId::new("codex"),
+        };
+        let name = name.to_owned();
+        Some(RawJson::of(&Account { name, kind }).unwrap())
+    };
+    let save = |client: &mut Client, name: &str, based_on: Option<RawJson>| {
+        client.ask(Command::ChangeSettings {
+            changes: vec![(id.clone(), named(name))],
+            based_on: vec![(id.clone(), based_on)],
+        })
+    };
+    let read = |client: &mut Client| {
+        let mut all = settings(client).into_iter();
+        all.find(|(it, _)| *it == id).map(|(_, value)| value)
+    };
+    save(&mut on_atlas, "First", None).unwrap();
+    let first = wait_until(|| read(&mut on_orion), Option::is_some);
+
+    save(&mut on_atlas, "Second", first.clone()).unwrap();
+
+    for client in [&mut on_atlas, &mut on_orion] {
+        let refused = save(client, "Third", first.clone()).unwrap_err();
+        assert_eq!(refused.reason, ErrorReason::Changed);
+        assert_eq!(
+            refused.message,
+            "Somebody else changed this in the meantime"
+        );
+    }
+
+    assert_eq!(read(&mut on_atlas), named("Second"));
+    save(&mut on_orion, "Third", named("Second")).unwrap();
+    assert_eq!(read(&mut on_atlas), named("Third"));
 }
 
 #[test]

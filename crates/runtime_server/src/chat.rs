@@ -240,6 +240,7 @@ pub async fn run(
         started: None,
         is_route_new: false,
         goes_on_at: None,
+        uncounted_tokens: None,
         failed_moves: BTreeMap::new(),
         approvals: None,
         commands: None,
@@ -471,6 +472,9 @@ struct Chat {
     is_route_new: bool,
     /// Where the turn goes on, because its account is nearly full. It may be here.
     goes_on_at: Option<Placement>,
+    /// What agents used for turns that went on after them, to be counted at the next end of
+    /// a turn.
+    uncounted_tokens: Option<u64>,
     /// The moves that the router wanted and that failed. Until each is tried
     /// again, the router chooses among the other machines.
     failed_moves: BTreeMap<MachineId, FailedMove>,
@@ -1686,7 +1690,7 @@ impl Chat {
             if turn == Turn::GoesOn
                 && let Ok(batch) = &mut batch
             {
-                batch.events.retain(|event| !is_end_by_us(event));
+                leave_ends_out(batch, is_end_by_us);
             }
 
             self.take(batch).await;
@@ -1784,6 +1788,7 @@ impl Chat {
             Err(error) => return self.lose_contact(anyhow!(error)),
         }
 
+        self.uncounted_tokens = add_tokens(self.uncounted_tokens, batch.unreported_tokens);
         if let Some(agent) = &mut self.agent
             && let Err(error) = agent.confirm(&batch.bookmark)
         {
@@ -1850,6 +1855,7 @@ impl Chat {
             batch.refusal = batch.refusal.take().or(next.refusal);
             batch.summary = batch.summary.take().or(next.summary);
             batch.images_left_out += next.images_left_out;
+            batch.unreported_tokens = add_tokens(batch.unreported_tokens, next.unreported_tokens);
             batch.ended = next.ended;
         }
 
@@ -1900,7 +1906,7 @@ impl Chat {
         routing.record_refusal(refusal).await;
         self.take_until_end(&mut batch).await?;
         let is_end = |event: &Event| is_end_without_usage(event) || is_end_by_us(event);
-        batch.events.retain(|event| !is_end(event));
+        leave_ends_out(&mut batch, is_end);
         Ok(batch)
     }
 
@@ -3054,12 +3060,25 @@ impl Chat {
 
     async fn append(
         &mut self,
-        events: Vec<Event>,
+        mut events: Vec<Event>,
         bookmark: Option<RawJson>,
     ) -> runtime_log::Result<()> {
         let (id, term) = (self.id, self.state.newest.term);
+        let end = events.iter_mut().find_map(|event| match event {
+            Event::TurnEnded(ended) => Some(ended),
+            _ => None,
+        });
+        let ends_turn = end.is_some();
+        if let Some(ended) = end {
+            ended.tokens = add_tokens(ended.tokens, self.uncounted_tokens);
+        }
+
         self.write(move |log| log.append(id, term, now(), &events, bookmark.as_ref()))
             .await?;
+        if ends_turn {
+            self.uncounted_tokens = None;
+        }
+
         Ok(())
     }
 
@@ -3336,6 +3355,29 @@ fn is_end_without_usage(event: &Event) -> bool {
 /// request to do so in the log, which ends the turn later.
 fn is_end_by_us(event: &Event) -> bool {
     matches!(event, Event::TurnEnded(ended) if ended.outcome == TurnOutcome::Stopped)
+}
+
+/// Leaves out the ends of turns that go on elsewhere, but not what those turns used.
+fn leave_ends_out(batch: &mut Batch, is_left_out: impl Fn(&Event) -> bool) {
+    let mut tokens = batch.unreported_tokens;
+    batch.events.retain(|event| {
+        if !is_left_out(event) {
+            return true;
+        }
+
+        if let Event::TurnEnded(ended) = event {
+            tokens = add_tokens(tokens, ended.tokens);
+        }
+
+        false
+    });
+    batch.unreported_tokens = tokens;
+}
+
+/// `None` only if neither was reported.
+fn add_tokens(some: Option<u64>, more: Option<u64>) -> Option<u64> {
+    let reported = some.into_iter().chain(more);
+    reported.reduce(u64::saturating_add)
 }
 
 /// Every entry from `from` to the newest.

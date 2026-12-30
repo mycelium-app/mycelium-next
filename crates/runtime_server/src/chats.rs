@@ -1031,7 +1031,7 @@ impl Chats {
     }
 
     /// Opens the desktop of a chat on whichever machine runs it, for a window here or, if
-    /// `is_server`, for the server of Workspaces.
+    /// `is_server`, for the server of an app.
     pub async fn open_desktop(
         &self,
         chat: ChatId,
@@ -1215,7 +1215,9 @@ async fn keep_reading_keys(chats: Weak<Shared>, network: Network) {
         };
         for (account, provider) in network.saved_providers() {
             let last = read.get(&account).filter(|(key, _)| *key == provider);
-            if last.is_some_and(|(_, at)| !chats.used_keys().is_reading_due(account, *at)) {
+            let is_refused = network.is_key_refused(account);
+            let used = chats.used_keys();
+            if last.is_some_and(|(_, at)| !used.is_reading_due(account, *at, is_refused)) {
                 continue;
             }
 

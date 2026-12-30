@@ -282,8 +282,44 @@ fn goal(text: &str) -> Goal {
         working_since: None,
         prompt: None,
         tokens: None,
+        has_unknown_tokens: false,
         turns: 1,
     }
+}
+
+#[gpui_kit::test]
+fn a_goal_says_that_its_token_limit_cannot_be_checked(cx: &mut TestAppContext) {
+    const NARROW: Pixels = px(360.);
+    let why = "This agent does not report all of its tokens, so the token limit cannot be checked";
+    let limited = workspace("Rename the tables", "/code/ledger", Status::Working, 1);
+    let unlimited = workspace("Fix the timer", "/code/allotment", Status::Working, 5);
+    let (chat, other) = (limited.chat, unlimited.chat);
+    let without_limit = Goal {
+        has_unknown_tokens: true,
+        ..goal("Every test passes")
+    };
+    let limits = GoalLimits {
+        tokens: Some(1_000),
+        ..GoalLimits::default()
+    };
+    let with_limit = Goal {
+        limits,
+        ..without_limit.clone()
+    };
+    let mut world = World::new(vec![limited, unlimited]);
+    world.records = vec![
+        (None, Key::Goal(chat), Item::Goal(with_limit)),
+        (None, Key::Goal(other), Item::Goal(without_limit)),
+    ];
+    world.open(NARROW, cx);
+    world.click("Show sidebar", cx);
+    world.open_workspace(chat, cx);
+    assert_eq!(world.cut_off(&[why], NARROW, cx), [""; 0]);
+
+    world.click("Show sidebar", cx);
+    world.open_workspace(other, cx);
+    assert!(world.sees("Pause", cx));
+    assert!(!world.sees(why, cx));
 }
 
 #[gpui_kit::test]

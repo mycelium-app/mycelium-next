@@ -143,7 +143,6 @@ fn defaults() -> MainSettings {
         compact_when_idle: Some(true),
         longest_output_characters: Some(30_000),
         effort: Some("medium".to_owned()),
-        highest_effort: Some("high".to_owned()),
         show_reasoning: Some(true),
         fast_mode: Some(false),
         file_tools: Some(true),

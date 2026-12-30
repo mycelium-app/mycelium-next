@@ -3,7 +3,7 @@
 Owns: the MCP servers a chat can use. It connects to them, combines their
 tools into one list, holds a call until a person answers, adds the server's
 login, signs in, signs calls, records every call, and follows the instructions
-that people keep in Artefacts.
+that a server gives.
 
 Refuses:
 
@@ -84,8 +84,10 @@ Depends on: `runtime_protocol`.
 - Only an app is told in the signature that a person allowed the call.
 - Calls are signed for the address they arrive at, also after a redirect. Turning
   signing on or off keeps the connections.
-- Instructions are tried on every server with an entered token. One that never sent
-  any is tried ever less often, up to once an hour, and not again after a 401.
+- Instructions are followed only on a server that declares their addresses, on its own
+  origin, and that has an entered token: [the contract](../../docs-agent/mcp-extensions.md).
+  Runtime knows no such server by name and no path. A 401 from one that never sent any
+  ends it until its settings change.
 - After code 4401, or a 401 from a server that sent instructions before, the token
   counts as revoked: the server needs a login until its settings change.
 - Private addresses need the person's confirmation. Link-local and other

@@ -13,7 +13,7 @@ use runtime_protocol::{
     app::OpenedBy,
     command::{CommandError, ErrorReason},
     desktop::{Command, Event, Request},
-    id::{AppId, ChatId, GroupId, Term},
+    id::{ChatId, GroupId, Term},
     log::ChatFolder,
     mcp::Secret,
 };
@@ -40,8 +40,6 @@ use crate::{
     setup::Setup,
 };
 
-/// The only app whose server may open desktops.
-const WORKSPACES: &str = "workspaces";
 const TICKET_LASTS: Duration = Duration::from_secs(30);
 const LONGEST_REQUEST: u64 = 4096;
 const PIPE: usize = 64 * 1024;
@@ -212,7 +210,7 @@ fn may_run(network: &Network, chat: ChatId, term: Term) -> bool {
     }
 }
 
-/// What lets the server of Workspaces open a desktop on a connection of its own.
+/// What lets the server of an app open a desktop on a connection of its own.
 #[derive(Default)]
 pub struct Tickets(Mutex<HashMap<Uuid, Ticket>>);
 
@@ -230,19 +228,7 @@ impl Ticket {
 
 impl Tickets {
     /// It lasts no longer than `owner`, the connection of the app's server.
-    pub fn issue(
-        &self,
-        app: &AppId,
-        chat: ChatId,
-        owner: &CancellationToken,
-    ) -> Result<Secret, CommandError> {
-        if app.as_str() != WORKSPACES {
-            return Err(refusal(
-                ErrorReason::NotAllowed,
-                "Only Workspaces can request a desktop ticket",
-            ));
-        }
-
+    pub fn issue(&self, chat: ChatId, owner: &CancellationToken) -> Secret {
         let id = Uuid::new_v4();
         let mut pending = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         pending.retain(|_, ticket| ticket.valid());
@@ -255,7 +241,7 @@ impl Tickets {
             },
         );
 
-        Ok(Secret::new(id.to_string()))
+        Secret::new(id.to_string())
     }
 
     /// Works once. The desktop has to close when the token is cancelled.
@@ -266,12 +252,7 @@ impl Tickets {
         id.and_then(|id| pending.remove(&id))
             .filter(Ticket::valid)
             .map(|ticket| (ticket.chat, ticket.owner))
-            .ok_or_else(|| {
-                refusal(
-                    ErrorReason::NotAllowed,
-                    "Request a new desktop ticket from Workspaces",
-                )
-            })
+            .ok_or_else(|| refusal(ErrorReason::NotAllowed, "Request a new desktop ticket"))
     }
 }
 
@@ -455,15 +436,10 @@ impl Viewer {
 mod tests {
     use super::*;
 
-    fn issued(tickets: &Tickets, owner: &CancellationToken) -> Secret {
-        let app = AppId::new(WORKSPACES);
-        tickets.issue(&app, ChatId::generate(), owner).unwrap()
-    }
-
     #[tokio::test(start_paused = true)]
     async fn a_ticket_works_only_for_half_a_minute() {
         let (tickets, owner) = (Tickets::default(), CancellationToken::new());
-        let [in_time, late] = [(); 2].map(|()| issued(&tickets, &owner));
+        let [in_time, late] = [(); 2].map(|()| tickets.issue(ChatId::generate(), &owner));
 
         tokio::time::advance(Duration::from_secs(29)).await;
         assert!(tickets.redeem(&in_time).is_ok());

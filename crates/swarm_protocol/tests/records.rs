@@ -4,16 +4,18 @@ mod world;
 
 use runtime_protocol::{
     app::{Address, Record, Scope},
-    id::{ChatId, PromptId},
+    id::{ChatId, GroupId, PromptId},
     raw::RawJson,
 };
+use serde_json::{Value, json};
 use swarm_protocol::{
     action::{Action, Actor, act},
     book::Book,
     id::{AgentId, EventId, MessageId, TalkId},
     key::Key,
+    settings::Limits,
 };
-use world::{NOW, duty, world};
+use world::{NOW, World, duty, world};
 
 fn record(key: &str, value: &str, version: u64) -> Record {
     Record {
@@ -72,6 +74,106 @@ fn a_record_of_a_newer_version_is_left_alone() {
     assert!(book.is_unreadable(Key::Agent(agent)));
     let pause = act(&book, Actor::Person, &Action::Pause { agent }, NOW);
     assert!(pause.is_err());
+}
+
+/// A newer version of Swarm adds a field to a record, and to the duty in it.
+fn add_fields(world: &mut World, key: Key) {
+    let mut record = stored(world, key);
+    let mut value: Value = record.value.read().unwrap();
+    value["newer"] = json!(7);
+    if let Some(duty) = value.get_mut("duty") {
+        duty["newer"] = json!(8);
+    }
+
+    record.value = RawJson::of(&value).unwrap();
+    world.book.put(&record);
+}
+
+fn stored(world: &World, key: Key) -> Record {
+    let mut records = world.book.records().into_iter();
+    records
+        .find(|record| record.address.key == key.to_string())
+        .unwrap()
+}
+
+fn fields(world: &World, key: Key) -> Value {
+    stored(world, key).value.read().unwrap()
+}
+
+#[test]
+fn a_changed_agent_keeps_what_a_newer_version_added() {
+    let mut world = world();
+    let agent = world.start("Disk keeper", None, duty());
+    let key = Key::Agent(agent);
+    add_fields(&mut world, key);
+
+    world.person(Action::Pause { agent });
+    let paused = fields(&world, key);
+    assert_eq!(paused["paused"], true);
+    assert_eq!(
+        (&paused["newer"], &paused["duty"]["newer"]),
+        (&json!(7), &json!(8))
+    );
+
+    let mut changed = duty();
+    changed.text = "Keep atlas below 70% full.".into();
+    let group = Some(GroupId::generate());
+    world.person(Action::ChangeDuty {
+        agent,
+        duty: Box::new(changed),
+        group,
+        chat: ChatId::generate(),
+    });
+    assert_eq!(world.book.group_of(agent), Some(group));
+    let moved = fields(&world, key);
+    assert_eq!(moved["duty"]["text"], "Keep atlas below 70% full.");
+    assert_eq!(
+        (&moved["newer"], &moved["duty"]["newer"]),
+        (&json!(7), &json!(8))
+    );
+}
+
+#[test]
+fn a_changed_talk_keeps_what_a_newer_version_added() {
+    let mut world = world();
+    let lead = world.start("Project lead", None, duty());
+    let talk = world.talk(Actor::Person, &[lead]).unwrap();
+    add_fields(&mut world, Key::Talk(talk));
+
+    world.say(Actor::Person, talk, "Billing can wait.").unwrap();
+    world.person(Action::EndTalk {
+        talk,
+        agreement: None,
+        memory: None,
+    });
+    let ended = fields(&world, Key::Talk(talk));
+    assert!(!ended["ended"].is_null());
+    assert_eq!(ended["newer"], 7);
+}
+
+#[test]
+fn changed_choices_keep_what_a_newer_version_added() {
+    let mut world = world();
+    world.person(Action::ChangeLimits(Limits { tokens_a_day: 1000 }));
+    world.link(None, &[]);
+    add_fields(&mut world, Key::Limits);
+    add_fields(&mut world, Key::Group);
+
+    world.person(Action::ChangeLimits(Limits { tokens_a_day: 2000 }));
+    let limits = fields(&world, Key::Limits);
+    assert_eq!(limits, json!({ "tokens_a_day": 2000, "newer": 7 }));
+
+    let mut off = world.book.choices(None);
+    off.on = false;
+    world.person(Action::ChangeGroup {
+        group: None,
+        choices: off,
+    });
+    let choices = fields(&world, Key::Group);
+    assert_eq!(
+        (&choices["on"], &choices["newer"]),
+        (&json!(false), &json!(7))
+    );
 }
 
 #[test]

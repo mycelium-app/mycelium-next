@@ -7,14 +7,20 @@ use std::{
     io,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
-use common::{NETWORK, Runtime, http_server, http_settings, server_id, signing_key};
+use common::{
+    NETWORK, Runtime, http_server, http_settings, server_id, signing_key, web::WebServer,
+};
 use futures::{SinkExt, StreamExt};
 use runtime_protocol::{
     id::GroupId,
-    mcp::{FromMcp, Instructions, McpServer, NamedGroup, Secret, ServerState, Signing, ToMcp},
+    mcp::{
+        FromMcp, Instructions, McpServer, NamedGroup, Secret, ServerState, ServerStatus, Signing,
+        ToMcp,
+    },
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -26,11 +32,38 @@ use tokio::{
 };
 use tokio_websockets::{Message, ServerBuilder, WebSocketStream};
 
-/// Plays Artefacts without its MCP server: that address answers 404.
-struct Artefacts {
+const GROUPS: &str = "/given/groups";
+const LIVE: &str = "/given/live";
+
+/// An MCP server without tools that declares instructions.
+struct InstructionsServer {
     address: String,
     sockets: mpsc::UnboundedReceiver<WebSocketStream<Replayed>>,
     replacements: mpsc::UnboundedReceiver<Value>,
+    /// The first line of each request, in lower case.
+    requests: Arc<Mutex<Vec<String>>>,
+}
+
+struct Behaviour {
+    /// How many sockets it opens before it answers 401.
+    accepts: usize,
+    /// How many of the first lists of groups it answers with an error.
+    fails: usize,
+    /// The addresses it declares, if any.
+    declares: Option<Value>,
+    /// Its MCP address answers 401 too.
+    refuses_token: bool,
+}
+
+impl Default for Behaviour {
+    fn default() -> Self {
+        Self {
+            accepts: 1,
+            fails: 0,
+            declares: Some(json!({ "groups": GROUPS, "live": LIVE })),
+            refuses_token: false,
+        }
+    }
 }
 
 type Replayed = tokio::io::Join<
@@ -38,26 +71,41 @@ type Replayed = tokio::io::Join<
     tokio::net::tcp::OwnedWriteHalf,
 >;
 
-impl Artefacts {
+impl InstructionsServer {
     async fn start(accepts: usize) -> Self {
-        Self::start_failing(accepts, 0).await
+        Self::start_with(Behaviour {
+            accepts,
+            ..Behaviour::default()
+        })
+        .await
     }
 
-    /// Opens sockets as long as `accepts` allows, and then answers 401. The
-    /// first lists of groups, `fails` of them, are answered with an error.
-    async fn start_failing(accepts: usize, mut fails: usize) -> Self {
+    async fn start_with(behaviour: Behaviour) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = format!("http://{}/mcp", listener.local_addr().unwrap());
         let (to_sockets, sockets) = mpsc::unbounded_channel();
         let (to_replacements, replacements) = mpsc::unbounded_channel();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&requests);
+        let extensions = match &behaviour.declares {
+            Some(addresses) => json!({ "mycelium/instructions": { "addresses": addresses } }),
+            None => json!({}),
+        };
         tokio::spawn(async move {
-            let mut left = accepts;
+            let Behaviour {
+                accepts: mut left,
+                mut fails,
+                refuses_token,
+                ..
+            } = behaviour;
             loop {
                 let (stream, _) = listener.accept().await.unwrap();
                 let Ok((head, body, stream)) = read_request(stream).await else {
                     continue;
                 };
-                if head.starts_with("get /api/live/instructions ") && left > 0 {
+                let asked = head.lines().next().unwrap_or_default().to_owned();
+                seen.lock().unwrap().push(asked);
+                if head.starts_with(&format!("get {LIVE} ")) && left > 0 {
                     assert!(head.contains("\r\nauthorization: bearer synthetic\r\n"));
                     if let Ok((_, socket)) = ServerBuilder::new().accept(stream).await {
                         left -= 1;
@@ -67,9 +115,10 @@ impl Artefacts {
                     continue;
                 }
 
-                let status = if head.starts_with("get /api/live/instructions ") {
+                let mut answer = String::new();
+                let status = if head.starts_with(&format!("get {LIVE} ")) {
                     "401 Unauthorized"
-                } else if head.starts_with("put /api/connected-app/groups ") {
+                } else if head.starts_with(&format!("put {GROUPS} ")) {
                     assert!(head.contains("\r\nauthorization: bearer synthetic\r\n"));
                     let _ = to_replacements.send(serde_json::from_slice(&body).unwrap());
                     if fails > 0 {
@@ -78,11 +127,25 @@ impl Artefacts {
                     } else {
                         "204 No Content"
                     }
+                } else if head.starts_with("post /mcp ") && refuses_token {
+                    "401 Unauthorized"
+                } else if head.starts_with("post /mcp ") {
+                    match answer_mcp(&serde_json::from_slice(&body).unwrap(), &extensions) {
+                        Some(result) => {
+                            answer = result.to_string();
+                            "200 OK"
+                        }
+                        None => "202 Accepted",
+                    }
                 } else {
                     "404 Not Found"
                 };
                 let mut stream = stream;
-                let answer = format!("HTTP/1.1 {status}\r\nConnection: close\r\n\r\n");
+                let length = answer.len();
+                let answer = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+                     Content-Length: {length}\r\nConnection: close\r\n\r\n{answer}"
+                );
                 let _ = stream.write_all(answer.as_bytes()).await;
             }
         });
@@ -90,14 +153,41 @@ impl Artefacts {
             address,
             sockets,
             replacements,
+            requests,
         }
     }
 
+    fn requests(&self) -> Vec<String> {
+        self.requests.lock().unwrap().clone()
+    }
+
     fn server(&self) -> McpServer {
-        let mut server = http_server("artefacts", &self.address);
+        self.server_named("notes")
+    }
+
+    fn server_named(&self, name: &str) -> McpServer {
+        let mut server = http_server(name, &self.address);
         http_settings(&mut server).token = Some(Secret::new("synthetic"));
         server
     }
+}
+
+/// `None` for a notification.
+fn answer_mcp(message: &Value, extensions: &Value) -> Option<Value> {
+    let id = message.get("id")?;
+    let result = match message["method"].as_str().unwrap_or_default() {
+        "initialize" => json!({
+            "protocolVersion": message["params"]["protocolVersion"],
+            "capabilities": { "tools": {}, "extensions": extensions },
+            "serverInfo": { "name": "notes", "version": "1" },
+        }),
+        "tools/list" => json!({ "tools": [] }),
+        _ => {
+            let error = json!({ "code": -32601, "message": "Method not found" });
+            return Some(json!({ "jsonrpc": "2.0", "id": id, "error": error }));
+        }
+    };
+    Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
 }
 
 /// The head in lower case, the body, and the stream as if nothing was read.
@@ -223,7 +313,7 @@ async fn received(runtime: &mut Runtime) -> (Secret, Instructions) {
                 server,
                 address,
                 instructions,
-            } if *server == server_id("artefacts") => Some((address.clone(), instructions.clone())),
+            } if *server == server_id("notes") => Some((address.clone(), instructions.clone())),
             _ => None,
         })
         .await
@@ -236,21 +326,21 @@ async fn disconnected(runtime: &mut Runtime) {
         })
         .await;
     runtime
-        .status("artefacts", |state| *state == ServerState::NeedsLogin)
+        .status("notes", |state| *state == ServerState::NeedsLogin)
         .await;
 }
 
 #[tokio::test]
-async fn groups_go_to_artefacts_and_each_complete_set_of_instructions_comes_back() {
-    let mut artefacts = Artefacts::start(2).await;
-    let (mut runtime, _folder) = start(artefacts.server()).await;
+async fn groups_go_to_the_server_and_each_complete_set_of_instructions_comes_back() {
+    let mut notes = InstructionsServer::start(2).await;
+    let (mut runtime, _folder) = start(notes.server()).await;
     let work = group("Work");
     let follow = ToMcp::FollowInstructions(Some(vec![work.clone()]));
     runtime.send(follow).await;
 
-    let mut socket = artefacts.sockets.recv().await.unwrap();
+    let mut socket = notes.sockets.recv().await.unwrap();
     let sent = json!({ "groups": [{ "id": work.id, "name": "Work" }] });
-    assert_eq!(artefacts.replacements.recv().await.unwrap(), sent);
+    assert_eq!(notes.replacements.recv().await.unwrap(), sent);
     socket.send(Message::ping(b"ping".to_vec())).await.unwrap();
     let pong = socket.next().await.unwrap().unwrap();
     assert!(pong.is_pong() && pong.as_payload()[..] == *b"ping");
@@ -261,7 +351,7 @@ async fn groups_go_to_artefacts_and_each_complete_set_of_instructions_comes_back
     ] });
     socket.send(Message::text(pages.to_string())).await.unwrap();
     let (address, instructions) = received(&mut runtime).await;
-    assert_eq!(address.expose(), artefacts.address);
+    assert_eq!(address.expose(), notes.address);
     assert_eq!(instructions.for_all, "Be brief.");
     let for_work = BTreeMap::from([(work.id, "Use the tide table.".to_owned())]);
     assert_eq!(instructions.groups, for_work);
@@ -269,11 +359,11 @@ async fn groups_go_to_artefacts_and_each_complete_set_of_instructions_comes_back
     let follow = ToMcp::FollowInstructions(Some(Vec::new()));
     runtime.send(follow).await;
     let none = json!({ "groups": [] });
-    assert_eq!(artefacts.replacements.recv().await.unwrap(), none);
+    assert_eq!(notes.replacements.recv().await.unwrap(), none);
 
     drop(socket);
-    let mut socket = artefacts.sockets.recv().await.unwrap();
-    assert_eq!(artefacts.replacements.recv().await.unwrap(), none);
+    let mut socket = notes.sockets.recv().await.unwrap();
+    assert_eq!(notes.replacements.recv().await.unwrap(), none);
     let empty = Message::text(r#"{"instructions":[]}"#);
     socket.send(empty).await.unwrap();
     assert_eq!(received(&mut runtime).await.1, Instructions::default());
@@ -281,10 +371,10 @@ async fn groups_go_to_artefacts_and_each_complete_set_of_instructions_comes_back
 
 #[tokio::test]
 async fn groups_and_instructions_travel_over_tls() {
-    let mut artefacts = Artefacts::start(1).await;
+    let mut notes = InstructionsServer::start(1).await;
     let folder = tempfile::tempdir().unwrap();
-    let front = TlsFront::start(&artefacts.address, folder.path()).await;
-    let mut server = artefacts.server();
+    let front = TlsFront::start(&notes.address, folder.path()).await;
+    let mut server = notes.server();
     http_settings(&mut server).address = Secret::new(front.address.as_str());
     let audit = folder.path().join("calls.db");
     let trusted = [("SSL_CERT_FILE", front.certificate.as_path())];
@@ -294,26 +384,30 @@ async fn groups_and_instructions_travel_over_tls() {
     runtime.send(follow).await;
 
     let pages = r#"{"instructions":[{"groups":null,"text":"Be brief."}]}"#;
-    let connecting = timeout(Duration::from_secs(30), artefacts.sockets.recv()).await;
+    let connecting = timeout(Duration::from_secs(30), notes.sockets.recv()).await;
     let mut socket = connecting.expect("no socket was opened").unwrap();
     socket.send(Message::text(pages)).await.unwrap();
 
     assert_eq!(received(&mut runtime).await.1.for_all, "Be brief.");
     let sent = json!({ "groups": [{ "id": work.id, "name": "Work" }] });
-    assert_eq!(artefacts.replacements.recv().await.unwrap(), sent);
+    assert_eq!(notes.replacements.recv().await.unwrap(), sent);
 }
 
 #[tokio::test]
 async fn groups_that_were_not_taken_are_sent_again_on_the_same_socket() {
-    let mut artefacts = Artefacts::start_failing(1, 1).await;
-    let (mut runtime, _folder) = start(artefacts.server()).await;
+    let mut notes = InstructionsServer::start_with(Behaviour {
+        fails: 1,
+        ..Behaviour::default()
+    })
+    .await;
+    let (mut runtime, _folder) = start(notes.server()).await;
     runtime
         .send(ToMcp::FollowInstructions(Some(Vec::new())))
         .await;
-    let mut socket = artefacts.sockets.recv().await.unwrap();
-    artefacts.replacements.recv().await.unwrap();
+    let mut socket = notes.sockets.recv().await.unwrap();
+    notes.replacements.recv().await.unwrap();
 
-    artefacts.replacements.recv().await.unwrap();
+    notes.replacements.recv().await.unwrap();
 
     let empty = Message::text(r#"{"instructions":[]}"#);
     socket.send(empty).await.unwrap();
@@ -322,33 +416,33 @@ async fn groups_that_were_not_taken_are_sent_again_on_the_same_socket() {
 
 #[tokio::test]
 async fn a_person_who_disconnects_runtime_has_to_sign_in_again() {
-    let mut artefacts = Artefacts::start(2).await;
-    let (mut runtime, _folder) = start(artefacts.server()).await;
+    let mut notes = InstructionsServer::start(2).await;
+    let (mut runtime, _folder) = start(notes.server()).await;
     runtime
         .send(ToMcp::FollowInstructions(Some(Vec::new())))
         .await;
-    let mut socket = artefacts.sockets.recv().await.unwrap();
+    let mut socket = notes.sockets.recv().await.unwrap();
 
     let code = 4401u16.try_into().unwrap();
     socket.send(Message::close(Some(code), "")).await.unwrap();
 
     disconnected(&mut runtime).await;
 
-    let mut replacement = artefacts.server();
+    let mut replacement = notes.server();
     let settings = http_settings(&mut replacement);
     settings.headers = BTreeMap::from([("x-changed".to_owned(), Secret::new("yes"))]);
     runtime.send(ToMcp::Servers(vec![replacement])).await;
-    artefacts.sockets.recv().await.unwrap();
+    notes.sockets.recv().await.unwrap();
 }
 
 #[tokio::test]
 async fn a_token_that_was_revoked_while_the_socket_was_closed_ends_it_too() {
-    let mut artefacts = Artefacts::start(1).await;
-    let (mut runtime, _folder) = start(artefacts.server()).await;
+    let mut notes = InstructionsServer::start(1).await;
+    let (mut runtime, _folder) = start(notes.server()).await;
     runtime
         .send(ToMcp::FollowInstructions(Some(Vec::new())))
         .await;
-    let mut socket = artefacts.sockets.recv().await.unwrap();
+    let mut socket = notes.sockets.recv().await.unwrap();
     let empty = Message::text(r#"{"instructions":[]}"#);
     socket.send(empty).await.unwrap();
     received(&mut runtime).await;
@@ -360,31 +454,111 @@ async fn a_token_that_was_revoked_while_the_socket_was_closed_ends_it_too() {
 
 #[tokio::test]
 async fn a_known_server_that_refuses_the_token_at_the_start_needs_a_new_one() {
-    let artefacts = Artefacts::start(0).await;
-    let mut server = artefacts.server();
-    http_settings(&mut server).signing = Some(Signing {
-        network: NETWORK.to_owned(),
-        key: signing_key(),
-    });
-    let (mut runtime, _folder) = start(server).await;
-    runtime
-        .send(ToMcp::FollowInstructions(Some(Vec::new())))
+    for refuses_token in [false, true] {
+        let notes = InstructionsServer::start_with(Behaviour {
+            accepts: 0,
+            refuses_token,
+            ..Behaviour::default()
+        })
         .await;
+        let mut server = notes.server();
+        http_settings(&mut server).signing = Some(Signing {
+            network: NETWORK.to_owned(),
+            key: signing_key(),
+        });
+        let (mut runtime, _folder) = start(server).await;
+        runtime
+            .send(ToMcp::FollowInstructions(Some(Vec::new())))
+            .await;
 
-    disconnected(&mut runtime).await;
+        disconnected(&mut runtime).await;
+    }
+}
+
+/// Follows `server` beside one that declares its addresses, until that one was told of
+/// the groups twice.
+async fn followed_beside_another(server: McpServer) -> ServerStatus {
+    let mut declaring = InstructionsServer::start(1).await;
+    let folder = tempfile::tempdir().unwrap();
+    let servers = vec![server, declaring.server_named("declaring")];
+    let mut runtime = Runtime::start(&folder.path().join("calls.db"), servers).await;
+    let status = runtime.ready("notes").await;
+
+    for groups in [vec![group("Work")], Vec::new()] {
+        let follow = ToMcp::FollowInstructions(Some(groups));
+        runtime.send(follow).await;
+        declaring.replacements.recv().await.unwrap();
+    }
+
+    status
+}
+
+#[tokio::test]
+async fn a_server_that_declares_nothing_is_asked_for_nothing() {
+    let notes = InstructionsServer::start_with(Behaviour {
+        declares: None,
+        ..Behaviour::default()
+    })
+    .await;
+
+    let status = followed_beside_another(notes.server()).await;
+
+    assert!(!status.offers_instructions);
+    let requests = notes.requests();
+    let is_mcp = |request: &String| request.contains(" /mcp ");
+    assert!(requests.iter().all(is_mcp), "{requests:?}");
+}
+
+#[tokio::test]
+async fn addresses_of_another_server_are_refused() {
+    let other = InstructionsServer::start(1).await;
+    let elsewhere = other.address.replace("/mcp", LIVE);
+    let notes = InstructionsServer::start_with(Behaviour {
+        declares: Some(json!({ "groups": GROUPS, "live": elsewhere })),
+        ..Behaviour::default()
+    })
+    .await;
+
+    let status = followed_beside_another(notes.server()).await;
+
+    let [reason] = &status.skipped[..] else {
+        panic!("{status:?}");
+    };
+    assert!(reason.starts_with("instructions: ") && reason.contains("\"live\""));
+    assert_eq!(other.requests(), Vec::<String>::new());
+    let requests = notes.requests();
+    let is_mcp = |request: &String| request.contains(" /mcp ");
+    assert!(requests.iter().all(is_mcp), "{requests:?}");
+}
+
+#[tokio::test]
+async fn a_server_can_say_before_a_sign_in_that_it_offers_instructions() {
+    for offers in [false, true] {
+        let web = WebServer::start(Vec::new()).await;
+        web.state().tokens = Some(Vec::new());
+        if offers {
+            web.state().offers = vec!["com.example/other", "mycelium/instructions"];
+        }
+
+        let (mut runtime, _folder) = start(http_server("notes", &web.mcp_address())).await;
+
+        let needs_login = |state: &ServerState| *state == ServerState::NeedsLogin;
+        let status = runtime.status("notes", needs_login).await;
+        assert_eq!(status.offers_instructions, offers);
+    }
 }
 
 #[tokio::test]
 async fn the_socket_closes_when_this_node_no_longer_follows() {
-    let mut artefacts = Artefacts::start(2).await;
-    let (mut runtime, _folder) = start(artefacts.server()).await;
+    let mut notes = InstructionsServer::start(2).await;
+    let (mut runtime, _folder) = start(notes.server()).await;
     let follow = ToMcp::FollowInstructions(Some(Vec::new()));
     runtime.send(follow.clone()).await;
-    let mut socket = artefacts.sockets.recv().await.unwrap();
+    let mut socket = notes.sockets.recv().await.unwrap();
 
     runtime.send(ToMcp::FollowInstructions(None)).await;
     while let Some(Ok(_)) = socket.next().await {}
 
     runtime.send(follow).await;
-    artefacts.sockets.recv().await.unwrap();
+    notes.sockets.recv().await.unwrap();
 }

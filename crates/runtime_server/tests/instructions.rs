@@ -11,7 +11,7 @@ use std::{
 use runtime_protocol::{
     command::{Command, ErrorReason, Reply, SecretChange, StartChat},
     harness::HarnessSettings,
-    id::{ChatId, HarnessId, McpServerId},
+    id::{AccountId, ChatId, HarnessId, McpServerId},
     log::{AgentChoice, ChatFolder},
     mcp::{FromMcp, Instructions, McpSecrets, Secret, ServerState},
     settings::{McpServer, McpServerKind, SettingId},
@@ -112,6 +112,12 @@ impl Artefacts {
         artefacts.any(|it| it.state == ServerState::NeedsLogin)
     }
 
+    fn has_saved_instructions(&self, client: &mut Client) -> bool {
+        let servers = mcp_servers(client).unwrap_or_default();
+        let mut artefacts = servers.iter().filter(|it| it.server == self.server);
+        artefacts.any(|it| it.has_saved_instructions)
+    }
+
     /// The stand-in hears of every change to the settings.
     fn wake(&self, client: &mut Client) {
         for settings in [
@@ -200,12 +206,14 @@ fn a_new_chat_keeps_its_instructions_while_artefacts_refuses_the_login_and_after
     client.wait_at_most(WITHIN);
     create_network(&mut client, "atlas");
     artefacts.connect(&mut client);
+    assert!(!artefacts.has_saved_instructions(&mut client));
     artefacts.send(&mut client, "Be brief.");
     let told = || told_to_new_agent(&mut client, folders);
     wait_until(told, |told| told == "Be brief.");
 
     artefacts.refuse_login(&mut client);
     wait_until(|| artefacts.needs_login(&mut client), |needs| *needs);
+    assert!(artefacts.has_saved_instructions(&mut client));
     assert_eq!(told_to_new_agent(&mut client, folders), "Be brief.");
 
     fs::remove_file(artefacts.sent()).unwrap();
@@ -220,6 +228,10 @@ fn a_new_chat_keeps_its_instructions_while_artefacts_refuses_the_login_and_after
     let told = || told_to_new_agent(&mut client, folders);
     wait_until(told, |told| told == "Use the tide table.");
     assert!(!artefacts.needs_login(&mut client));
+
+    artefacts.send(&mut client, "\n");
+    let has_some = || artefacts.has_saved_instructions(&mut client);
+    wait_until(has_some, |has_some| !has_some);
 }
 
 #[test]
@@ -237,8 +249,19 @@ fn clients_neither_see_nor_change_the_copy_of_the_instructions() {
     let id = SettingId::Instructions(artefacts.server);
     let mut shown = settings(&mut client).into_iter();
     assert!(!shown.any(|(shown, _)| shown == id));
-    let refused = change(&mut client, id, &for_all("Be loud."));
+    let refused = change(&mut client, id.clone(), &for_all("Be loud."));
     assert_eq!(reason(refused), ErrorReason::InvalidRequest);
+
+    let guess = |id: SettingId| {
+        client.ask(Command::ChangeSettings {
+            changes: vec![(SettingId::Named("handover".to_owned()), None)],
+            based_on: vec![(id, None)],
+        })
+    };
+    let hidden = [id, SettingId::Models(AccountId::generate())];
+    for refused in hidden.map(guess) {
+        assert_eq!(reason(refused), ErrorReason::InvalidRequest);
+    }
 }
 
 #[test]

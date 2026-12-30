@@ -214,7 +214,23 @@ impl Panel {
         let share = words::share(used, duty.tokens_a_day);
         let places = words::places(&duty.works_on, |machine| swarm.machine_name(machine, cx));
         let route = swarm.route_name(swarm.route(agent, cx), cx);
-        let tokens = words::tokens_of(used, duty.tokens_a_day);
+        let tokens = if swarm.book().reports_tokens(agent) {
+            let tokens = words::tokens_of(used, duty.tokens_a_day);
+            line("Tokens today", tokens.clone(), cx).child(
+                div()
+                    .absolute()
+                    .left(px(116.))
+                    .right_0()
+                    .bottom(px(-3.))
+                    .child(bar(tokens, share, px(5.), cx)),
+            )
+        } else {
+            let limit = words::tokens(duty.tokens_a_day);
+            let unknown = format!(
+                "Unknown. This agent does not report them, so its limit of {limit} cannot be checked."
+            );
+            line("Tokens today", unknown, cx)
+        };
         let is_paused = kept.value.paused;
         let (list, form) = (self.shown.clone(), self.swarm.clone());
         let open = self.shown.clone();
@@ -229,16 +245,7 @@ impl Panel {
             .child(line("Works on", places, cx))
             .child(line("May start", words::may_start(duty.may_start), cx))
             .child(line("Route", route, cx))
-            .child(
-                line("Tokens today", tokens.clone(), cx).child(
-                    div()
-                        .absolute()
-                        .left(px(116.))
-                        .right_0()
-                        .bottom(px(-3.))
-                        .child(bar(tokens, share, px(5.), cx)),
-                ),
-            );
+            .child(tokens);
         let pause = if is_paused {
             ("Resume", Action::Resume { agent })
         } else {

@@ -221,6 +221,16 @@ impl World {
         self.prompts()
     }
 
+    /// The records, as the server on another machine of the group reaches them.
+    pub fn store_on(&self, machine: &MachineId) -> Store {
+        let (runtime, messages) = self.runtime.start_server(&AppId::new(APP), machine);
+        Store {
+            runtime,
+            group: self.group,
+            _messages: messages,
+        }
+    }
+
     pub fn has_chat(&self, chat: ChatId) -> bool {
         self.chats.lock().unwrap().summaries.contains_key(&chat)
     }
@@ -407,6 +417,28 @@ fn answer(
             reason: ErrorReason::Internal,
             message: format!("No test expects {other:?}"),
         }),
+    }
+}
+
+pub struct Store {
+    runtime: Runtime,
+    group: Option<GroupId>,
+    _messages: mpsc::UnboundedReceiver<FromServer>,
+}
+
+impl Store {
+    pub async fn read(&self, key: &Key) -> Value {
+        let record = self.runtime.read(key.address(self.group)).await.unwrap();
+        record.unwrap().value.read().unwrap()
+    }
+
+    pub async fn write(&self, key: &Key, value: &Value) {
+        let change = app::Change {
+            address: key.address(self.group),
+            value: Some(RawJson::of(value).unwrap()),
+            expects: app::Expects::Anything,
+        };
+        self.runtime.write(vec![change]).await.unwrap();
     }
 }
 

@@ -3,7 +3,7 @@
 use runtime_protocol::id::GroupId;
 use workspaces_protocol::{
     message::What,
-    record::{GoalState, Key, Workspace},
+    record::{GoalState, Key, Schedule, Workspace},
 };
 
 use crate::{problem::Problem, server::Server};
@@ -52,7 +52,8 @@ impl Server {
                     return Err(Problem::other("Enter the message to send"));
                 }
 
-                self.put(group, &Key::Schedule(assistant, schedule), &to)
+                let key = Key::Schedule(assistant, schedule);
+                self.update(group, &key, |_: Option<Schedule>| Ok(Some(to.clone())))
                     .await
             }
             What::DeleteSchedule {

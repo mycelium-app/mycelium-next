@@ -22,7 +22,7 @@ use runtime_protocol::{
 use ui_appearance::{palette, times::exact};
 
 use crate::{
-    accounts::NameForm,
+    accounts::{NameForm, Renamed},
     groups,
     icons::{self, icon},
     mcp_calls::CallsPage,
@@ -467,7 +467,7 @@ impl McpPage {
             let has_client = client_of(&server).is_some();
             let page = page.clone();
             let change = page.clone();
-            let rename = (network.clone(), server.name.clone());
+            let rename = network.clone();
             let delete = (network.clone(), server.name.clone());
             let replace = (page.clone(), server.name.clone());
             menu.when(has_address && !is_invalid, |menu| {
@@ -494,17 +494,14 @@ impl McpPage {
                 ))
             })
             .item(PopupMenuItem::new("Rename").on_click(move |_, window, cx| {
-                let (network, name) = rename.clone();
-                let changed = network.clone();
-                let done = move |name: String, _: &mut Window, cx: &mut App| {
-                    let change = move |server: &mut McpServer| server.name.clone_from(&name);
-                    changed.update(cx, |network, cx| {
-                        network.change(SettingId::McpServer(id), change, cx);
-                    });
+                let network = rename.clone();
+                let renamed = Renamed {
+                    id: SettingId::McpServer(id),
+                    name: |server: &mut McpServer| &mut server.name,
                 };
                 let servers = network.read(cx).mcp_servers();
                 let check = move |name: &str| check_name(name, &servers, Some(id));
-                NameForm::open_checked("Rename server", "Save", &name, check, window, cx, done);
+                NameForm::rename("Rename server", network, renamed, check, window, cx);
             }))
             .item(
                 PopupMenuItem::new("Delete")

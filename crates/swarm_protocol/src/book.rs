@@ -5,11 +5,11 @@ use runtime_protocol::{
     id::{ChatId, GroupId, PromptId, Timestamp},
     raw::RawJson,
 };
-use serde::{Serialize, de::DeserializeOwned};
+use serde::de::DeserializeOwned;
 
 use crate::{
     agent::{Agent, Duty},
-    history::{Event, Gone, Round},
+    history::{Event, Gone, Outcome, Round},
     id::{AgentId, EventId, MessageId, TalkId},
     key::Key,
     settings::{GroupChoices, Limits},
@@ -26,6 +26,8 @@ pub struct Kept<T> {
     pub scope: Scope,
     pub version: u64,
     pub value: T,
+    /// The value byte for byte, with what only a newer version knows.
+    pub written: RawJson,
 }
 
 impl<T> Kept<T> {
@@ -163,21 +165,26 @@ impl Book {
 
     /// The version of a record, if there is one that this version can read.
     pub fn version(&self, address: &Address) -> Option<u64> {
+        self.stored(address).map(|(version, _)| version)
+    }
+
+    /// The version of a record and the record byte for byte.
+    pub(crate) fn stored(&self, address: &Address) -> Option<(u64, &RawJson)> {
         let key = address.key.parse::<Key>().ok()?;
         let scope = address.scope;
         match key {
-            Key::Agent(agent) => version(&self.agents, &agent, scope),
-            Key::Instructions(agent) => version(&self.instructions, &agent, scope),
-            Key::Round(agent, prompt) => version(self.rounds.get(&agent)?, &prompt, scope),
-            Key::Talk(talk) => version(&self.talks, &talk, scope),
-            Key::Message(talk, message) => version(self.messages.get(&talk)?, &message, scope),
-            Key::Event(event) => version(&self.events, &event, scope),
-            Key::Gone(agent) => version(&self.gone, &agent, scope),
+            Key::Agent(agent) => stored(&self.agents, &agent, scope),
+            Key::Instructions(agent) => stored(&self.instructions, &agent, scope),
+            Key::Round(agent, prompt) => stored(self.rounds.get(&agent)?, &prompt, scope),
+            Key::Talk(talk) => stored(&self.talks, &talk, scope),
+            Key::Message(talk, message) => stored(self.messages.get(&talk)?, &message, scope),
+            Key::Event(event) => stored(&self.events, &event, scope),
+            Key::Gone(agent) => stored(&self.gone, &agent, scope),
             Key::Group => match scope {
-                Scope::Group(group) => version(&self.groups, &group, scope),
+                Scope::Group(group) => stored(&self.groups, &group, scope),
                 Scope::Network => None,
             },
-            Key::Limits => version(&self.limits, &(), scope),
+            Key::Limits => stored(&self.limits, &(), scope),
         }
     }
 
@@ -225,6 +232,19 @@ impl Book {
         ends.sort_unstable();
         let first_that_counts = ends.len().checked_sub(MOST_ROUNDS_AN_HOUR)?;
         ends.get(first_that_counts).copied()
+    }
+
+    /// Whether the agent program said in its last round how many tokens it used. If
+    /// not, no token limit can be checked. A round that was stopped or failed may
+    /// have ended before it could say.
+    pub fn reports_tokens(&self, agent: AgentId) -> bool {
+        let rounds = self.rounds.get(&agent).into_iter().flatten();
+        let could_say = rounds.map(|(_, kept)| &kept.value).filter(|round| {
+            let has_ended_well = matches!(round.outcome, Outcome::Done | Outcome::NothingToDo);
+            round.tokens.is_some() || has_ended_well
+        });
+        let last = could_say.max_by_key(|round| round.ended_at);
+        last.is_none_or(|round| round.tokens.is_some())
     }
 
     /// The name of an agent, also of one that was deleted.
@@ -279,7 +299,7 @@ impl Book {
             .map_or_else(Limits::default, |kept| kept.value)
     }
 
-    /// The tokens that all agents used today, in UTC.
+    /// The tokens that all agents used today, in UTC, as far as they say.
     pub fn used_on(&self, now: Timestamp) -> u64 {
         let agents = self.agents.values().map(|kept| kept.value.used.on(now));
         let gone = self.gone.values().map(|kept| kept.value.used.on(now));
@@ -306,6 +326,7 @@ fn keep<K: Ord, T: DeserializeOwned>(shelf: &mut Shelf<K, T>, key: K, record: &R
                 scope: record.address.scope,
                 version: record.version,
                 value,
+                written: record.value.clone(),
             };
             shelf.insert(key, kept);
             true
@@ -317,19 +338,14 @@ fn keep<K: Ord, T: DeserializeOwned>(shelf: &mut Shelf<K, T>, key: K, record: &R
     }
 }
 
-fn all<K: Copy, T: Serialize>(
-    shelf: &Shelf<K, T>,
-    key: impl Fn(K) -> Key,
-) -> impl Iterator<Item = Record> {
-    shelf.iter().filter_map(move |(id, kept)| {
-        Some(Record {
-            address: Address {
-                scope: kept.scope,
-                key: key(*id).to_string(),
-            },
-            value: RawJson::of(&kept.value).ok()?,
-            version: kept.version,
-        })
+fn all<K: Copy, T>(shelf: &Shelf<K, T>, key: impl Fn(K) -> Key) -> impl Iterator<Item = Record> {
+    shelf.iter().map(move |(id, kept)| Record {
+        address: Address {
+            scope: kept.scope,
+            key: key(*id).to_string(),
+        },
+        value: kept.written.clone(),
+        version: kept.version,
     })
 }
 
@@ -340,9 +356,13 @@ fn take<K: Ord, T>(shelf: &mut Shelf<K, T>, key: &K, scope: Scope) {
     }
 }
 
-fn version<K: Ord, T>(shelf: &Shelf<K, T>, key: &K, scope: Scope) -> Option<u64> {
+fn stored<'a, K: Ord, T>(
+    shelf: &'a Shelf<K, T>,
+    key: &K,
+    scope: Scope,
+) -> Option<(u64, &'a RawJson)> {
     shelf
         .get(key)
         .filter(|kept| kept.scope == scope)
-        .map(|kept| kept.version)
+        .map(|kept| (kept.version, &kept.written))
 }

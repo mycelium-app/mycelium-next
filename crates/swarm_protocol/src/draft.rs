@@ -4,7 +4,7 @@ use runtime_protocol::{
     app::{Address, Change, Expects, Scope},
     raw::RawJson,
 };
-use serde::Serialize;
+use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{agent::Agent, book::Book, id::AgentId, key::Key};
 
@@ -49,9 +49,11 @@ impl<'a> Draft<'a> {
         self.agents.insert(id, (scope, agent));
     }
 
-    pub fn put<T: Serialize>(&mut self, scope: Scope, key: Key, value: &T) {
-        let value = RawJson::of(value).expect("a record is plain JSON");
-        self.changes.insert(address(scope, key), Some(value));
+    /// What a newer version added to the record stays in it.
+    pub fn put<T: Serialize + DeserializeOwned>(&mut self, scope: Scope, key: Key, value: &T) {
+        let address = address(scope, key);
+        let before = self.book.stored(&address).map(|(_, before)| before);
+        self.changes.insert(address, Some(changed(value, before)));
     }
 
     pub fn remove(&mut self, scope: Scope, key: Key) {
@@ -68,7 +70,9 @@ impl<'a> Draft<'a> {
             let before = self.book.agents.get(&id);
             let is_same = before.is_some_and(|kept| kept.scope == scope && kept.value == agent);
             if !is_same {
-                self.put(scope, Key::Agent(id), &agent);
+                let value = changed(&agent, before.map(|kept| &kept.written));
+                self.changes
+                    .insert(address(scope, Key::Agent(id)), Some(value));
             }
         }
 
@@ -84,6 +88,14 @@ impl<'a> Draft<'a> {
             })
             .collect()
     }
+}
+
+fn changed<T: Serialize + DeserializeOwned>(value: &T, before: Option<&RawJson>) -> RawJson {
+    let value = match before {
+        Some(before) => RawJson::keeping_unknown(value, before),
+        None => RawJson::of(value),
+    };
+    value.expect("a record is plain JSON")
 }
 
 fn address(scope: Scope, key: Key) -> Address {

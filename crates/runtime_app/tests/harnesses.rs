@@ -2,7 +2,9 @@
 
 mod screen;
 
-use gpui_kit::{TestAppContext, VisualTestContext, px, size, test::TestQueryExt};
+use gpui_kit::{
+    TestAppContext, VisualTestContext, component::WindowExt, px, size, test::TestQueryExt,
+};
 use runtime_app::{
     harnesses::typed_value,
     network::{Changes, handover_id, set},
@@ -15,6 +17,7 @@ use runtime_protocol::{
         Compaction, HarnessSettingList, HarnessSettings, MainSettings, OwnSetting, SettingKind,
     },
     id::HarnessId,
+    raw::RawJson,
     settings::{Handover, Percent, SettingId},
 };
 use screen::{Screen, new_network, read, refused};
@@ -73,6 +76,7 @@ fn two_harnesses(settings: Changes, cx: &mut TestAppContext) -> Screen {
         "compaction",
         "compact_at",
         "extra_instructions",
+        "highest_effort",
         "web_search",
         "reply_language",
         "send_usage_data",
@@ -185,6 +189,32 @@ fn a_harness_page_fits_the_smallest_window_and_wide_ones(cx: &mut TestAppContext
         assert!(short.right() < back.left(), "{width}");
         assert!(back.right() <= width - px(20.), "{width}: {back:?}");
     }
+}
+
+#[gpui_kit::test]
+fn the_highest_effort_can_be_set_and_unset(cx: &mut TestAppContext) {
+    let mut screen = two_harnesses(Vec::new(), cx);
+    let no_maximum = "Highest reasoning effort allowed: No maximum";
+    screen.choose(no_maximum, "Medium", cx);
+    let settings = saved(&mut screen, None, cx);
+    let main = serde_json::to_value(&settings.main).unwrap();
+    assert_eq!(main["highest_effort"], "medium");
+
+    screen.choose("Highest reasoning effort allowed: Medium", "No maximum", cx);
+    let settings = saved(&mut screen, None, cx);
+    assert_eq!(settings.main, MainSettings::default());
+    assert!(screen.sees(no_maximum, cx));
+}
+
+#[gpui_kit::test]
+fn settings_that_only_a_newer_version_can_read_are_not_replaced(cx: &mut TestAppContext) {
+    let newer = RawJson::parse(r#"{"main":{},"added_later":true}"#.to_owned()).unwrap();
+    let settings = vec![(SettingId::Harness(None), Some(newer))];
+    let mut screen = two_harnesses(settings, cx);
+    screen.choose("Compact when context reaches: 80%", "90%", cx);
+    assert!(screen.asked(cx).is_empty());
+    let notices = screen.act(cx, |window, cx| window.notifications(cx).len());
+    assert_eq!(notices, 1);
 }
 
 #[gpui_kit::test]
@@ -330,12 +360,36 @@ fn a_chat_is_handed_over_when_the_person_says(cx: &mut TestAppContext) {
 
     screen.click("Hand over earlier if the next step may not fit", cx);
     let (command, answer) = screen.asked_one(cx);
-    let Command::ChangeSettings { changes } = command else {
+    let Command::ChangeSettings { changes, .. } = command else {
         panic!("not a change: {command:?}");
     };
     let handover: Handover = read(&changes, &handover_id());
     assert!(!handover.if_next_step_may_not_fit);
     answer.send(Ok(Reply::Done)).unwrap();
+}
+
+#[gpui_kit::test]
+fn an_answer_that_comes_late_does_not_bring_older_settings_back(cx: &mut TestAppContext) {
+    let mut screen = two_harnesses(Vec::new(), cx);
+    screen.click("Handover", cx);
+    screen.choose("Hand over when 5-hour usage reaches: 98%", "90%", cx);
+    let (_, answer) = screen.asked_one(cx);
+    let newer = Handover {
+        five_hours: Percent::whole(90),
+        week: Percent::whole(80),
+        ..Handover::default()
+    };
+    screen.change_elsewhere(handover_id(), &newer);
+    screen.read_again(cx);
+    screen.click("Hand over earlier if the next step may not fit", cx);
+    answer.send(Ok(Reply::Done)).unwrap();
+
+    let saved: Handover = read(&screen.saved(cx), &handover_id());
+    let expected = Handover {
+        if_next_step_may_not_fit: false,
+        ..newer
+    };
+    assert_eq!(saved, expected);
 }
 
 #[test]

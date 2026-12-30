@@ -12,14 +12,15 @@ use tokio::{
 use tokio_websockets::{ClientBuilder, WebSocketStream};
 use url::Url;
 
-use crate::address::{self, Audience};
+use crate::{
+    address::{self, Audience},
+    extensions::InstructionsAddresses,
+};
 
 const ANSWERING_LASTS: Duration = Duration::from_secs(15);
 const FIRST_RETRY: Duration = Duration::from_secs(1);
 const LONGEST_RETRY: Duration = Duration::from_secs(60);
-/// For a server that never sent instructions: most MCP servers have none.
-const LONGEST_RETRY_ELSEWHERE: Duration = Duration::from_secs(60 * 60);
-/// Artefacts sends a ping far more often than this.
+/// A server sends a ping far more often than this.
 const LONGEST_SILENCE: Duration = Duration::from_secs(3 * 60);
 const DISCONNECTED_BY_PERSON: u16 = 4401;
 /// The key of the example in RFC 6455, and what a WebSocket server answers to it.
@@ -78,8 +79,7 @@ enum Lost {
 }
 
 struct Source {
-    groups_address: Url,
-    socket_address: Url,
+    addresses: InstructionsAddresses,
     bearer: HeaderValue,
     client: reqwest::Client,
     allow_private_addresses: bool,
@@ -91,22 +91,23 @@ struct Source {
 /// `is_known` says that this server sent instructions before.
 pub async fn follow(
     http: HttpServer,
-    mut is_known: bool,
+    addresses: InstructionsAddresses,
+    is_known: &mut bool,
     mut groups: watch::Receiver<Vec<NamedGroup>>,
     pass_on: impl Fn(Instructions),
 ) -> End {
-    let Some(source) = Source::of(&http) else {
+    let Some(source) = Source::of(&http, addresses) else {
         return End::NotOffered;
     };
     let mut retry = Retry(FIRST_RETRY);
     loop {
         let started = Instant::now();
-        let lost = source.listen(&mut is_known, &mut groups, &pass_on).await;
+        let lost = source.listen(is_known, &mut groups, &pass_on).await;
         if let Lost::ForGood(end) = lost {
             return end;
         }
 
-        sleep(retry.after(started.elapsed(), is_known)).await;
+        sleep(retry.after(started.elapsed())).await;
     }
 }
 
@@ -114,25 +115,20 @@ pub async fn follow(
 struct Retry(Duration);
 
 impl Retry {
-    fn after(&mut self, connected_for: Duration, is_known: bool) -> Duration {
+    fn after(&mut self, connected_for: Duration) -> Duration {
         if connected_for > LONGEST_RETRY {
             self.0 = FIRST_RETRY;
         }
 
-        let longest = if is_known {
-            LONGEST_RETRY
-        } else {
-            LONGEST_RETRY_ELSEWHERE
-        };
-        let wait = longest.min(self.0);
+        let wait = LONGEST_RETRY.min(self.0);
         self.0 = wait * 2;
         wait
     }
 }
 
 impl Source {
-    /// `None` if the server cannot have instructions.
-    fn of(http: &HttpServer) -> Option<Self> {
+    /// `None` without a token that can be sent.
+    fn of(http: &HttpServer, addresses: InstructionsAddresses) -> Option<Self> {
         let token = http.token.as_ref()?;
         let mut bearer = HeaderValue::from_str(&format!("Bearer {}", token.expose())).ok()?;
         bearer.set_sensitive(true);
@@ -145,8 +141,7 @@ impl Source {
                 .ok()?;
 
         Some(Self {
-            groups_address: entered.join("/api/connected-app/groups").ok()?,
-            socket_address: entered.join("/api/live/instructions").ok()?,
+            addresses,
             bearer,
             client,
             allow_private_addresses,
@@ -186,7 +181,7 @@ impl Source {
                     }
 
                     let is_told = answer.is_some_and(|status| status.is_success());
-                    let wait = groups_retry.after(Duration::ZERO, true);
+                    let wait = groups_retry.after(Duration::ZERO);
                     tell_groups_at = (!is_told).then(|| Instant::now() + wait);
                 }
                 message = timeout_at(heard + LONGEST_SILENCE, socket.next()) => {
@@ -219,12 +214,12 @@ impl Source {
         &self,
         is_known: bool,
     ) -> Result<WebSocketStream<reqwest::Upgraded>, Lost> {
-        let address = self.socket_address.as_str();
+        let address = self.addresses.live.as_str();
         let checked = address::check(address, self.allow_private_addresses).await;
         checked.map_err(|_| Lost::ForNow)?;
         let request = self
             .client
-            .get(self.socket_address.clone())
+            .get(self.addresses.live.clone())
             .header(header::AUTHORIZATION, self.bearer.clone())
             .header(header::CONNECTION, "Upgrade")
             .header(header::UPGRADE, "websocket")
@@ -251,7 +246,7 @@ impl Source {
     ) -> impl Future<Output = Option<reqwest::StatusCode>> + use<> {
         let request = self
             .client
-            .put(self.groups_address.clone())
+            .put(self.addresses.groups.clone())
             .header(header::AUTHORIZATION, self.bearer.clone())
             .header(header::CONTENT_TYPE, "application/json")
             .body(json!({ "groups": groups }).to_string())
@@ -301,25 +296,28 @@ mod tests {
     }
 
     #[test]
-    fn a_server_with_instructions_is_never_left_alone_for_long() {
+    fn a_server_is_never_left_alone_for_long() {
         let mut retry = Retry(FIRST_RETRY);
-        let waits: Vec<_> = (0..20)
-            .map(|_| retry.after(Duration::ZERO, false))
-            .collect();
+        let waits: Vec<_> = (0..20).map(|_| retry.after(Duration::ZERO)).collect();
         assert_eq!(waits[..3], [1, 2, 4].map(Duration::from_secs));
-        assert_eq!(waits[19], LONGEST_RETRY_ELSEWHERE);
+        assert_eq!(waits[19], LONGEST_RETRY);
 
-        assert_eq!(retry.after(Duration::ZERO, true), LONGEST_RETRY);
-        assert_eq!(retry.after(LONGEST_RETRY * 2, true), FIRST_RETRY);
+        assert_eq!(retry.after(LONGEST_RETRY * 2), FIRST_RETRY);
     }
 
     #[tokio::test]
     async fn only_a_server_that_had_instructions_can_disconnect_runtime() {
-        for (is_known, expected) in [(false, End::NotOffered), (true, End::Disconnected)] {
+        for (mut is_known, expected) in [(false, End::NotOffered), (true, End::Disconnected)] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = format!("http://{}/mcp", listener.local_addr().unwrap());
+            let server = Url::parse(&address).unwrap();
+            let addresses = InstructionsAddresses {
+                groups: server.join("/given/groups").unwrap(),
+                live: server.join("/given/live").unwrap(),
+            };
             let http = HttpServer {
                 signing: None,
-                address: Secret::new(format!("http://{}/mcp", listener.local_addr().unwrap())),
+                address: Secret::new(address),
                 allow_private_addresses: true,
                 headers: BTreeMap::new(),
                 token: Some(Secret::new("synthetic")),
@@ -339,7 +337,8 @@ mod tests {
                 stream
             };
 
-            let (end, _stream) = tokio::join!(follow(http, is_known, current, |_| ()), refuse);
+            let following = follow(http, addresses, &mut is_known, current, |_| ());
+            let (end, _stream) = tokio::join!(following, refuse);
 
             assert_eq!(end, expected);
         }

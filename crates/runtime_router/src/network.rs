@@ -15,6 +15,8 @@ pub struct Network {
     /// What each account offers with an API key, on every machine. One without a
     /// list may offer any model.
     pub models: BTreeMap<AccountId, BTreeSet<ModelId>>,
+    /// Accounts whose API key the provider refused.
+    pub refused_keys: BTreeSet<AccountId>,
     /// Every chat with a turn in progress, except the one being placed.
     pub running: Vec<RunningChat>,
 }
@@ -57,6 +59,10 @@ impl Network {
             .accounts
             .get(account_id)
             .ok_or(Obstacle::AccountMissing)?;
+        if self.refused_keys.contains(account_id) {
+            return Err(Obstacle::KeyRefused);
+        }
+
         let offered = self
             .models
             .get(account_id)

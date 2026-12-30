@@ -668,7 +668,7 @@ async fn settings_change_together_and_only_if_the_check_allows_it() {
     let refused = network
         .with(ATLAS, async |ledger| {
             ledger
-                .change_settings(&edits, |before, after| {
+                .change_settings(&edits, &[], |before, after| {
                     assert!(!before.has_machine(&id(ORION)));
                     assert!(after.has_machine(&id(ORION)));
                     Err("not you".into())
@@ -682,10 +682,46 @@ async fn settings_change_together_and_only_if_the_check_allows_it() {
     assert_eq!(network.facts(ATLAS).settings.len(), 2);
     network
         .change(ATLAS, async |ledger| {
-            ledger.change_settings(&edits, |_, _| Ok(())).await
+            ledger.change_settings(&edits, &[], |_, _| Ok(())).await
         })
         .await;
     assert_eq!(network.facts(ATLAS).settings.len(), 4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn of_two_changes_based_on_the_same_value_only_one_is_made() {
+    let network = Network::three().await;
+    let id = SettingId::Named("handover".to_owned());
+    let first = [(id.clone(), Some(text("1")))];
+    let change = async |by: Name, value: &str, based_on: &[(SettingId, Option<RawJson>)]| {
+        let changes = [(id.clone(), Some(text(value)))];
+        let changed = network.with(by, async |ledger| {
+            ledger
+                .change_settings(&changes, based_on, |_, _| Ok(()))
+                .await
+        });
+        changed.await.unwrap()
+    };
+    change(ATLAS, "1", &[(id.clone(), None)]).await.unwrap();
+
+    let (atlas, orion) = tokio::join!(change(ATLAS, "2", &first), change(ORION, "3", &first));
+
+    let (winner, value, loser, lost) = match (atlas, orion) {
+        (Ok(()), lost) => (ATLAS, "2", ORION, lost),
+        (lost, Ok(())) => (ORION, "3", ATLAS, lost),
+        both => panic!("nobody won: {both:?}"),
+    };
+    assert!(matches!(
+        lost,
+        Err(LedgerError::Refused(Refusal::SettingChanged))
+    ));
+    for node in [winner, loser] {
+        assert_eq!(network.facts(node).settings.get(&id), Some(&text(value)));
+    }
+
+    change(loser, value, &first).await.unwrap();
+    change(loser, "4", &[]).await.unwrap();
+    assert_eq!(network.facts(loser).settings.get(&id), Some(&text("4")));
 }
 
 #[tokio::test(start_paused = true)]
@@ -866,7 +902,7 @@ async fn an_owner_cannot_become_a_viewer_and_a_removed_machine_cannot_return_at_
             ];
             (
                 set_machine(ledger, WILLOW, Role::Viewer).await,
-                ledger.change_settings(&back, |_, _| Ok(())).await,
+                ledger.change_settings(&back, &[], |_, _| Ok(())).await,
             )
         })
         .await

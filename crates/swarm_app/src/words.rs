@@ -177,6 +177,22 @@ pub fn tokens_of(used: u64, limit: u64) -> String {
     }
 }
 
+/// `None` if the tokens of every agent are known.
+pub fn unknown_tokens(agents: usize) -> Option<String> {
+    match agents {
+        0 => None,
+        1 => Some(
+            "1 agent does not report its tokens. Its limit cannot be checked, and they are not in \
+             the total."
+                .to_owned(),
+        ),
+        _ => Some(format!(
+            "{agents} agents do not report their tokens. Their limits cannot be checked, and they \
+             are not in the total."
+        )),
+    }
+}
+
 fn amount(count: u64) -> (String, &'static str) {
     match count {
         0..THOUSAND => (count.to_string(), ""),

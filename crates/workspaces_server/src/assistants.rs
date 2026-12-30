@@ -241,7 +241,8 @@ impl Server {
         .await?;
         let was_wanted = self.is_wanted(group, id, name);
         let key = Key::Secret(id, name.to_owned());
-        self.put(group, &key, &Secret::Saved { at: self.now() })
+        let saved = Secret::Saved { at: self.now() };
+        self.update(group, &key, |_: Option<Secret>| Ok(Some(saved.clone())))
             .await?;
         if was_wanted {
             let text = format!(
@@ -270,7 +271,8 @@ impl Server {
             let has_older =
                 environment.is_some_and(|environment: Environment| environment.contains_key(name));
             if has_older {
-                self.put(group, &key, &Secret::Saved { at: self.now() })
+                let saved = Secret::Saved { at: self.now() };
+                self.update(group, &key, |_: Option<Secret>| Ok(Some(saved.clone())))
                     .await?;
             } else {
                 self.remove(group, &[key]).await?;

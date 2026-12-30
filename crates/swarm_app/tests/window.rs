@@ -14,19 +14,22 @@ use memory_protocol::memory::{
     By, Filed, Forgotten, Learned, Memory, MemoryId, Place, Used, UsedIn,
 };
 use runtime_protocol::{
-    command::{ChatSummary, CommandError, ErrorReason, Reply},
-    id::{ChatId, PromptId, Timestamp},
+    app::{Address, Record},
+    client::RequestError,
+    command::{ChatSummary, CommandError, ErrorReason, FromServer, Reply},
+    id::{AppId, ChatId, McpServerId, PromptId, Timestamp},
     log::Status,
     raw::RawJson,
     settings::{Group, Route, Rule, SettingId},
 };
-use support::{NARROW, NOW, Screen, WIDE, chat};
+use support::{Change, NARROW, NOW, Screen, WIDE, chat};
 use swarm_protocol::{
+    TAG,
     action::{Action, Actor, Say},
     agent::Wake,
-    book::Kept,
     history::{Outcome, Round},
     id::{AgentId, MessageId, TalkId},
+    key::Key,
     time::{DAY, HOUR, MINUTE},
     timer::Timer,
     window::Reach,
@@ -45,22 +48,35 @@ fn with_a_talk(screen: &mut Screen, cx: &mut TestAppContext) -> (AgentId, AgentI
 }
 
 fn add_round(screen: &mut Screen, agent: AgentId, summary: &str, started_at: Timestamp) {
+    add_round_with(screen, agent, summary, started_at, Some(40_000));
+}
+
+fn add_round_with(
+    screen: &mut Screen,
+    agent: AgentId,
+    summary: &str,
+    started_at: Timestamp,
+    tokens: Option<u64>,
+) {
     let kept = &screen.book.agents[&agent];
-    let round = Kept {
-        scope: kept.scope,
-        version: 1,
-        value: Round {
-            started_at,
-            ended_at: Timestamp(started_at.0 + 5 * MINUTE),
-            chat: kept.value.chat,
-            wakes: vec![Wake::Timer],
-            outcome: Outcome::Done,
-            summary: summary.to_owned(),
-            tokens: Some(40_000),
-        },
+    let round = Round {
+        started_at,
+        ended_at: Timestamp(started_at.0 + 5 * MINUTE),
+        chat: kept.value.chat,
+        wakes: vec![Wake::Timer],
+        outcome: Outcome::Done,
+        summary: summary.to_owned(),
+        tokens,
     };
-    let rounds = screen.book.rounds.entry(agent).or_default();
-    rounds.insert(PromptId::generate(), round);
+    let address = Address {
+        scope: kept.scope,
+        key: Key::Round(agent, PromptId::generate()).to_string(),
+    };
+    screen.book.put(&Record {
+        address,
+        value: RawJson::of(&round).unwrap(),
+        version: 1,
+    });
 }
 
 #[gpui_kit::test]
@@ -83,7 +99,7 @@ fn the_first_agent_is_made_in_a_dialog_and_shows_before_the_server_answers(
     assert_eq!(start.name, "Disk keeper");
     assert_eq!(start.group, Some(screen.work));
     assert_eq!(start.duty.timer, Some(Timer::Every { minutes: 120 }));
-    assert_eq!(start.duty.tokens_a_day, 5_000_000);
+    assert_eq!(start.duty.tokens_a_day, 20_000_000);
     assert!(screen.sees("Disk keeper, Starting a round", cx));
 }
 
@@ -129,7 +145,7 @@ fn the_last_choice_at_the_foot_of_a_low_dialog_can_be_reached(cx: &mut TestAppCo
         window.scroll("duty-form", down, cx);
     });
 
-    screen.click("Tokens a day: 5 million", cx);
+    screen.click("Tokens a day: 20 million", cx);
     screen.click("100 million", cx);
 
     assert!(screen.sees("Tokens a day: 100 million", cx));
@@ -607,28 +623,214 @@ fn the_rule_for_starting_agents_is_changed_in_the_group(cx: &mut TestAppContext)
     screen.click("Deny", cx);
     assert!(screen.sees("Work, starts agents: Deny", cx));
 
-    let (changes, answer) = screen.changes.remove(0);
-    let [(SettingId::Group(group), Some(value))] = changes.as_slice() else {
+    let change = screen.changes.remove(0);
+    let changed: Group = changed_work(&screen, &change).read().unwrap();
+    assert_eq!(changed.name, "Work");
+    assert_eq!(start_rules(&changed), [Rule::Deny]);
+
+    refuse(change, ErrorReason::Unavailable);
+    assert!(screen.sees("Work, starts agents: Ask", cx));
+    assert!(screen.sees("Try again", cx));
+}
+
+fn changed_work<'a>(screen: &Screen, change: &'a Change) -> &'a RawJson {
+    let [(SettingId::Group(group), Some(value))] = change.settings.as_slice() else {
         panic!("not one group");
     };
     assert_eq!(*group, Some(screen.work));
-    let changed: Group = value.read().unwrap();
-    assert_eq!(changed.name, "Work");
-    let rules: Vec<Rule> = changed
-        .tools
-        .values()
-        .flat_map(|tools| tools.values().copied())
-        .collect();
-    assert_eq!(rules, [Rule::Deny]);
+    value
+}
 
-    let refused = CommandError {
-        reason: ErrorReason::Unavailable,
-        message: "Too few machines can be reached".to_owned(),
-    };
-    let refused = runtime_protocol::client::RequestError::Refused(refused);
-    answer.send(Err::<Reply, _>(refused)).unwrap();
+fn start_rules(group: &Group) -> Vec<Rule> {
+    let tools = group.tools.values();
+    tools.flat_map(|tools| tools.values().copied()).collect()
+}
+
+fn denied(group: &str) -> String {
+    with_start_rule(group, Rule::Deny)
+}
+
+fn allowed(group: &str) -> String {
+    with_start_rule(group, Rule::Allow)
+}
+
+/// The group, but with this rule for starting other agents.
+fn with_start_rule(group: &str, rule: Rule) -> String {
+    let group = RawJson::parse(group.to_owned()).unwrap();
+    let mut group: Group = group.read().unwrap();
+    let server = McpServerId::of_app(&AppId::new(TAG));
+    let rules = group.tools.entry(server).or_default();
+    rules.insert("start_agent".to_owned(), rule);
+    RawJson::of(&group).unwrap().as_str().to_owned()
+}
+
+fn refuse(change: Change, reason: ErrorReason) {
+    let message = "Too few machines can be reached".to_owned();
+    let refused = RequestError::Refused(CommandError { reason, message });
+    change.answer.send(Err(refused)).unwrap();
+}
+
+#[gpui_kit::test]
+fn a_rule_is_changed_in_the_group_as_another_window_left_it(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(WIDE, cx);
+    screen.connect(cx);
+    screen.click("Groups", cx);
+    let green = r#""colour":"green""#;
+    let before = screen.change_work(|group| group.replace(r#""colour":"""#, green));
+
+    screen.click("Work, starts agents: Ask", cx);
+    screen.click("Deny", cx);
+
+    let change = screen.changes.remove(0);
+    let id = SettingId::Group(Some(screen.work));
+    assert_eq!(change.based_on, [(id, Some(before))]);
+    let changed = changed_work(&screen, &change);
+    let changed: Group = changed.read().unwrap();
+    assert_eq!(changed.colour, "green");
+    assert_eq!(start_rules(&changed), [Rule::Deny]);
+}
+
+#[gpui_kit::test]
+fn a_group_that_a_newer_version_wrote_is_not_changed(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(WIDE, cx);
+    screen.connect(cx);
+    screen.click("Groups", cx);
+    screen.change_work(|group| group.replacen('{', r#"{"of_a_newer_version":7,"#, 1));
+
+    screen.click("Work, starts agents: Ask", cx);
+    screen.click("Deny", cx);
+
+    assert!(screen.changes.is_empty());
+    let message = "A newer version of Mycelium Runtime changed it. Update this machine first.";
+    assert_eq!(*screen.refusals.borrow(), [message]);
     assert!(screen.sees("Work, starts agents: Ask", cx));
-    assert!(screen.sees("Try again", cx));
+}
+
+#[gpui_kit::test]
+fn a_group_that_changed_during_the_change_shows_its_new_state(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(WIDE, cx);
+    screen.connect(cx);
+    screen.click("Groups", cx);
+    screen.click("Work, starts agents: Ask", cx);
+    screen.click("Always allow", cx);
+    let change = screen.changes.remove(0);
+
+    screen.change_work(denied);
+    screen.receive(FromServer::NetworkChanged);
+    refuse(change, ErrorReason::Changed);
+
+    assert!(screen.sees("Work, starts agents: Deny", cx));
+    assert!(says_that_it_changed(&screen));
+}
+
+fn says_that_it_changed(screen: &Screen) -> bool {
+    let refusals = screen.refusals.borrow();
+    let [refusal] = refusals.as_slice() else {
+        return false;
+    };
+    refusal.starts_with("It was changed somewhere else")
+}
+
+#[gpui_kit::test]
+fn a_rule_that_another_window_changed_unseen_is_not_replaced(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(WIDE, cx);
+    screen.connect(cx);
+    screen.click("Groups", cx);
+    screen.change_work(denied);
+    screen.click("Work, starts agents: Ask", cx);
+    screen.click("Always allow", cx);
+    assert!(screen.changes.is_empty());
+    assert!(says_that_it_changed(&screen));
+    screen.receive(FromServer::NetworkChanged);
+    assert!(screen.sees("Work, starts agents: Deny", cx));
+}
+
+#[gpui_kit::test]
+fn a_rule_chosen_while_another_is_saved_is_saved_after_it(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(WIDE, cx);
+    screen.connect(cx);
+    screen.click("Groups", cx);
+    screen.click("Work, starts agents: Ask", cx);
+    screen.click("Deny", cx);
+    screen.click("Work, starts agents: Deny", cx);
+    screen.click("Always allow", cx);
+    assert_eq!(screen.changes.len(), 1);
+
+    let first = screen.changes.remove(0);
+    screen.change_work(denied);
+    first.answer.send(Ok(Reply::Done)).unwrap();
+    screen.settle(cx);
+
+    let second = screen.changes.remove(0);
+    let changed: Group = changed_work(&screen, &second).read().unwrap();
+    assert_eq!(start_rules(&changed), [Rule::Allow]);
+    assert!(screen.sees("Work, starts agents: Always allow", cx));
+}
+
+#[gpui_kit::test]
+fn a_rule_changed_elsewhere_before_the_answer_shows_after_it(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(WIDE, cx);
+    screen.connect(cx);
+    screen.click("Groups", cx);
+    screen.click("Work, starts agents: Ask", cx);
+    screen.click("Deny", cx);
+    let change = screen.changes.remove(0);
+
+    screen.change_work(denied);
+    screen.receive(FromServer::NetworkChanged);
+    screen.settle(cx);
+    screen.change_work(allowed);
+    screen.receive(FromServer::NetworkChanged);
+    assert!(screen.sees("Work, starts agents: Deny", cx));
+
+    change.answer.send(Ok(Reply::Done)).unwrap();
+    assert!(screen.sees("Work, starts agents: Always allow", cx));
+    assert!(screen.changes.is_empty());
+}
+
+#[gpui_kit::test]
+fn a_rule_changed_back_before_the_network_showed_it_is_not_kept(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(WIDE, cx);
+    screen.connect(cx);
+    screen.click("Groups", cx);
+    screen.click("Work, starts agents: Ask", cx);
+    screen.click("Deny", cx);
+    let change = screen.changes.remove(0);
+    let before = screen.change_work(str::to_owned);
+    screen.change_work(denied);
+    change.answer.send(Ok(Reply::Done)).unwrap();
+    assert!(screen.sees("Work, starts agents: Deny", cx));
+
+    screen.change_work(|_| before.as_str().to_owned());
+    screen.receive(FromServer::NetworkChanged);
+    assert!(screen.sees("Work, starts agents: Ask", cx));
+    assert!(screen.changes.is_empty());
+}
+
+#[gpui_kit::test]
+fn an_agent_that_does_not_report_its_tokens_says_so(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(WIDE, cx);
+    let keeper = screen.start("Disk keeper", Actor::Person, None);
+    let captain = screen.start("Release captain", Actor::Person, None);
+    let earlier = Timestamp(NOW.0 - 2 * HOUR);
+    add_round_with(&mut screen, keeper, "Freed 4 GB on atlas.", earlier, None);
+    add_round(&mut screen, captain, "Released harbour.", earlier);
+    screen.connect(cx);
+
+    screen.click("Usage and limits", cx);
+    assert!(screen.sees("Disk keeper: does not report its tokens", cx));
+    let captains = screen.starting_with("Release captain: 0 tokens today", cx);
+    assert_eq!(captains.len(), 1);
+    let total = screen.starting_with("1 agent does not report its tokens.", cx);
+    assert_eq!(total.len(), 1);
+
+    screen.click("Disk keeper, Waits for a message", cx);
+    let limit = "Tokens today: Unknown. This agent does not report them";
+    if screen.starting_with(limit, cx).is_empty() {
+        screen.click("Open side panel", cx);
+    }
+
+    assert_eq!(screen.starting_with(limit, cx).len(), 1);
 }
 
 #[gpui_kit::test]
@@ -733,8 +935,9 @@ fn what_went_wrong_fits_a_narrow_window(cx: &mut TestAppContext) {
 
 fn nothing_sticks_out(width: Pixels, cx: &mut TestAppContext) {
     let mut screen = Screen::new(width, cx);
-    let (captain, ..) = with_a_talk(&mut screen, cx);
+    let (captain, reviewer, _) = with_a_talk(&mut screen, cx);
     let earlier = Timestamp(NOW.0 - 2 * HOUR);
+    add_round_with(&mut screen, reviewer, "Read harbour.", earlier, None);
     let summary = "Released harbour, and wrote to everybody who waits for billing about the delay";
     add_round(&mut screen, captain, summary, earlier);
     screen.tell(cx);

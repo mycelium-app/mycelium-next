@@ -2,6 +2,8 @@
 
 mod screen;
 
+use std::time::Duration;
+
 use gpui_kit::{TestAppContext, point, px};
 use runtime_app::{
     machines::connections,
@@ -13,14 +15,19 @@ use runtime_app::{
 use runtime_client::Update;
 use runtime_protocol::{
     account::{AccountStatus, LoginState, LoginStatus},
+    client::RequestError,
     command::{
         Command, FromServer, MachineChat, MachineLink, MachineSummary, Picture, RelayStatus, Reply,
     },
     id::{ChatId, HarnessId, MachineId, Timestamp},
     log::Status,
+    raw::RawJson,
     settings::{Group, Machine, Relays, Role, SettingId},
 };
-use screen::{Screen, atlas, atlas_summary, new_network, no_group, read, refused, subscription};
+use screen::{
+    CHANGED_ELSEWHERE, Screen, atlas, atlas_summary, new_network, no_group, read, refused,
+    subscription,
+};
 
 const RELAY: &str = "https://relay.example.com";
 const OTHER_RELAY: &str = "https://second.example.com";
@@ -241,6 +248,55 @@ fn a_node_can_be_kept_from_changing_settings(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_switch_does_not_undo_what_the_window_has_not_heard_of(cx: &mut TestAppContext) {
+    let setting = SettingId::Machine(id("willow"));
+    let mut screen = three_machines(cx);
+    screen.click("willow, Worker, Online, No chats", cx);
+    let known = screen.runtime.settings[&setting].clone();
+    let mut willow: Machine = read(&vec![(setting.clone(), Some(known))], &setting);
+    willow.vnc = !willow.vnc;
+    screen.change_elsewhere(setting.clone(), &willow);
+    screen.click("Can change settings", cx);
+    screen.refuse_changed(cx);
+
+    screen.click("Try again", cx);
+    let saved: Machine = read(&screen.saved(cx), &setting);
+    let expected = Machine {
+        can_change_settings: false,
+        ..willow
+    };
+    assert_eq!(saved, expected);
+}
+
+#[gpui_kit::test]
+fn trying_again_after_a_lost_connection_does_not_undo_what_changed_since(cx: &mut TestAppContext) {
+    let setting = SettingId::Machine(id("willow"));
+    let mut screen = three_machines(cx);
+    screen.click("willow, Worker, Online, No chats", cx);
+    let known = screen.runtime.settings[&setting].clone();
+    let mut willow: Machine = read(&vec![(setting.clone(), Some(known))], &setting);
+    screen.click("Can change settings", cx);
+    let (_, answer) = screen.asked_one(cx);
+    answer.send(Err(RequestError::Disconnected)).unwrap();
+    assert!(screen.asked(cx).is_empty());
+
+    willow.name = "elm".to_owned();
+    screen.change_elsewhere(setting.clone(), &willow);
+    screen.read_again(cx);
+    cx.executor().advance_clock(Duration::from_secs(1));
+    screen.click("Try again", cx);
+    screen.refuse_changed(cx);
+
+    screen.click("Try again", cx);
+    let saved: Machine = read(&screen.saved(cx), &setting);
+    let expected = Machine {
+        can_change_settings: false,
+        ..willow
+    };
+    assert_eq!(saved, expected);
+}
+
+#[gpui_kit::test]
 fn a_removed_node_leaves_its_groups_too(cx: &mut TestAppContext) {
     let mut screen = three_machines(cx);
     let mut group = no_group();
@@ -398,6 +454,19 @@ fn a_relay_is_added_by_its_address(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn relays_that_only_a_newer_version_can_read_are_not_replaced(cx: &mut TestAppContext) {
+    let mut screen = three_machines(cx);
+    let newer = format!(r#"{{"addresses":["{RELAY}"],"use_public":true,"added_later":1}}"#);
+    let newer = RawJson::parse(newer).unwrap();
+    screen.runtime.settings.insert(relays_id(), newer);
+    screen.read_again(cx);
+    screen.click("Connection order", cx);
+    screen.click("Use public relays", cx);
+    screen.click("Save", cx);
+    assert!(screen.asked(cx).is_empty());
+}
+
+#[gpui_kit::test]
 fn a_relay_page_tells_its_place_and_removes_it(cx: &mut TestAppContext) {
     let mut screen = three_machines(cx);
     screen.click("relay.example.com, Relay, Online", cx);
@@ -436,23 +505,23 @@ fn the_connection_order_is_changed_and_saved_as_a_whole(cx: &mut TestAppContext)
 }
 
 #[gpui_kit::test]
-fn a_new_connection_order_keeps_what_another_machine_changed_meanwhile(cx: &mut TestAppContext) {
+fn a_new_connection_order_does_not_undo_what_somebody_else_changed(cx: &mut TestAppContext) {
     const THIRD_RELAY: &str = "https://third.example.com";
     let mut screen = three_machines(cx);
-    let (setting, value) = set(relays_id(), &relays(&[RELAY, OTHER_RELAY]));
-    screen
-        .runtime
-        .settings
-        .insert(setting.clone(), value.unwrap());
+    screen.change_elsewhere(relays_id(), &relays(&[RELAY, OTHER_RELAY]));
     screen.read_again(cx);
     screen.click("Connection order", cx);
     screen.click("Use public relays", cx);
-
-    let (_, value) = set(setting.clone(), &relays(&[OTHER_RELAY, THIRD_RELAY]));
-    screen.runtime.settings.insert(setting, value.unwrap());
+    screen.change_elsewhere(relays_id(), &relays(&[OTHER_RELAY, THIRD_RELAY]));
     screen.read_again(cx);
     screen.click("Save", cx);
+    screen.refuse_changed(cx);
+    assert!(screen.sees(CHANGED_ELSEWHERE, cx));
 
+    screen.click("Load the new values", cx);
+    cx.executor().advance_clock(Duration::from_secs(1));
+    screen.click("Use public relays", cx);
+    screen.click("Save", cx);
     let saved: Relays = read(&screen.saved(cx), &relays_id());
     let expected = Relays {
         use_public: false,

@@ -67,7 +67,7 @@ impl Place {
             true => Ok(()),
             false => Err("This MCP server has another address now".into()),
         };
-        let changed = ledger.change_settings(&kept, allowed).await;
+        let changed = ledger.change_settings(&kept, &[], allowed).await;
         changed.map_err(not_changed)?;
         let name = proven_name(server);
         let proven = ledger.set_secret(&name, None, Some(address.expose()));
@@ -247,7 +247,11 @@ mod tests {
             let group = no_group(machine.into_iter().collect());
             (SettingId::Group(Some(id)), Some(json(&group).unwrap()))
         });
-        atlas.0.change_settings(groups.to_vec()).await.unwrap();
+        atlas
+            .0
+            .change_settings(groups.to_vec(), Vec::new())
+            .await
+            .unwrap();
 
         let sent = instructions("", &[(open, "For willow."), (closed, "Not for willow.")]);
         keep(&atlas.0, server, &sent).await;
@@ -301,7 +305,7 @@ mod tests {
         keep(&atlas.0, server, &instructions("Be brief.", &[])).await;
 
         let removed = vec![(SettingId::McpServer(server), None)];
-        atlas.0.change_settings(removed).await.unwrap();
+        atlas.0.change_settings(removed, Vec::new()).await.unwrap();
 
         assert_eq!(atlas.0.instructions(None).unwrap(), None);
         let facts = atlas.0.place().unwrap().facts().unwrap();

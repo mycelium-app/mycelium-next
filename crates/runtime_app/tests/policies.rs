@@ -28,7 +28,8 @@ use runtime_protocol::{
     },
 };
 use screen::{
-    Screen, atlas, atlas_summary, new_network, no_group, own_machine, read, refused, refused_for,
+    CHANGED_ELSEWHERE, Screen, atlas, atlas_summary, new_network, no_group, own_machine, read,
+    refused, refused_for,
 };
 
 fn policy(name: &str) -> (PolicyId, Policy) {
@@ -200,7 +201,7 @@ fn a_limit_shows_its_new_value_until_runtime_refuses_it(cx: &mut TestAppContext)
     assert!(screen.sees("Files it can see: Whole machine", cx));
 
     let (command, answer) = screen.asked_one(cx);
-    let Command::ChangeSettings { changes } = command else {
+    let Command::ChangeSettings { changes, .. } = command else {
         panic!("not a change: {command:?}");
     };
     let policy: Policy = read(&changes, &SettingId::Policy(id));
@@ -890,7 +891,7 @@ fn a_machine_that_cannot_change_settings_only_shows_them(cx: &mut TestAppContext
 }
 
 #[gpui_kit::test]
-fn an_edited_list_keeps_the_sites_that_another_machine_added_meanwhile(cx: &mut TestAppContext) {
+fn an_edited_list_does_not_undo_what_somebody_else_changed(cx: &mut TestAppContext) {
     let (id, mut standard) = policy("Standard");
     standard.limits.internet.value = Internet::Listed;
     let site = |name: &str| (name.to_owned(), SiteRule::ReadOnly);
@@ -902,11 +903,16 @@ fn an_edited_list_keeps_the_sites_that_another_machine_added_meanwhile(cx: &mut 
     let mut changed = standard.clone();
     changed.sites.extend([site("new.example.com")]);
     changed.other_sites = OtherSites::Ask;
-    let (setting, value) = set(SettingId::Policy(id), &changed);
-    screen.runtime.settings.insert(setting, value.unwrap());
+    screen.change_elsewhere(SettingId::Policy(id), &changed);
     screen.read_again(cx);
     screen.click("Save", cx);
+    screen.refuse_changed(cx);
+    assert!(screen.sees(CHANGED_ELSEWHERE, cx));
+    assert!(!screen.sees("Remove old.example.com", cx));
 
+    screen.click("Load the new values", cx);
+    screen.click("Remove old.example.com", cx);
+    screen.click("Save", cx);
     let policy: Policy = read(&screen.saved(cx), &SettingId::Policy(id));
     let sites = BTreeMap::from([site("kept.example.com"), site("new.example.com")]);
     assert_eq!(policy.sites, sites);
@@ -914,7 +920,7 @@ fn an_edited_list_keeps_the_sites_that_another_machine_added_meanwhile(cx: &mut 
 }
 
 #[gpui_kit::test]
-fn a_command_that_another_machine_changed_meanwhile_keeps_that_change(cx: &mut TestAppContext) {
+fn a_command_that_somebody_else_changed_is_shown_again_before_it_is_saved(cx: &mut TestAppContext) {
     let (mut screen, _, rules) = with_rules(git_over_ssh(), cx);
     screen.scroll("policy", 2000., cx);
     screen.scroll("policy", -100., cx);
@@ -932,9 +938,9 @@ fn a_command_that_another_machine_changed_meanwhile_keeps_that_change(cx: &mut T
     screen.read_again(cx);
     screen.click("Save", cx);
 
-    let notices = screen.act(cx, |window, cx| window.notifications(cx).len());
-    assert_eq!(notices, 1);
+    cx.executor().advance_clock(Duration::from_secs(1));
     assert!(screen.asked(cx).is_empty());
+    assert!(screen.sees("Load the new values", cx));
 }
 
 #[gpui_kit::test]

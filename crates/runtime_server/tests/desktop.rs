@@ -330,39 +330,39 @@ fn a_desktop_needs_a_connection_of_its_own() {
 }
 
 #[test]
-fn the_server_of_workspaces_opens_a_desktop_with_a_ticket_that_works_once() {
+fn an_app_whose_manifest_allows_it_opens_a_desktop_with_a_ticket_that_works_once() {
     let folders = Folders::new();
     let chat = ChatId::generate();
-    let workspaces = folders.install_app("workspaces", &asks_for_desktops(chat));
+    let screens = folders.install_app_with("screens", &asks_for_desktops(chat), true);
     let server = Server::start(&folders);
     let mut client = server.connect();
     create_network(&mut client, "atlas");
     client.start_chat_as(chat);
 
-    let ticket = ticket_from(&workspaces);
+    let ticket = ticket_from(&screens);
     let mut desktop = server.connect();
     desktop.ask(attach(&ticket)).unwrap();
 
     assert_eq!(next_event(&mut desktop), shows(State::Off));
     let again = server.connect().ask(attach(&ticket));
     assert_eq!(reason(again), ErrorReason::NotAllowed);
-    assert_ne!(ticket_from(&workspaces), ticket);
+    assert_ne!(ticket_from(&screens), ticket);
 }
 
 #[test]
 fn a_ticket_and_its_desktop_end_with_the_server_that_asked() {
     let folders = Folders::new();
     let chat = ChatId::generate();
-    let workspaces = folders.install_app("workspaces", &asks_for_desktops(chat));
+    let screens = folders.install_app_with("screens", &asks_for_desktops(chat), true);
     let server = Server::start(&folders);
     let mut client = server.connect();
     create_network(&mut client, "atlas");
     client.start_chat_as(chat);
-    let [used, unused] = [(); 2].map(|()| ticket_from(&workspaces));
+    let [used, unused] = [(); 2].map(|()| ticket_from(&screens));
     let mut desktop = server.connect();
     desktop.ask(attach(&used)).unwrap();
 
-    let process = fs::read_to_string(workspaces.join("process")).unwrap();
+    let process = fs::read_to_string(screens.join("process")).unwrap();
     kill("-KILL", &[process.trim().parse().unwrap()]);
 
     is_closed(&mut desktop);
@@ -371,13 +371,13 @@ fn a_ticket_and_its_desktop_end_with_the_server_that_asked() {
 }
 
 #[test]
-fn the_server_of_another_app_gets_no_desktop() {
+fn an_app_whose_manifest_does_not_allow_it_gets_no_desktop_whatever_its_name() {
     let folders = Folders::new();
     let chat = ChatId::generate();
-    let notes = folders.install_app("notes", &asks_for_desktops(chat));
+    let app = folders.install_app("workspaces", &asks_for_desktops(chat));
     let _server = Server::start(&folders);
 
-    assert_eq!(reason(asked_by_app(&notes)), ErrorReason::NotAllowed);
+    assert_eq!(reason(asked_by_app(&app)), ErrorReason::NotAllowed);
 }
 
 #[test]

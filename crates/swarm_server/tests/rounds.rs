@@ -269,6 +269,31 @@ fn a_round_keeps_what_the_agent_said_about_it() {
 }
 
 #[test]
+fn an_agent_that_does_not_report_its_tokens_is_known_and_works_on() {
+    let mut world = World::default();
+    let agent = world.start("Disk keeper", duty());
+    assert!(world.book.reports_tokens(agent));
+
+    let prompt = world.claim(agent, NOW);
+    let mut unknown = turn(prompt, Ending::Finished, "Freed 4 GB on atlas.");
+    unknown.tokens = None;
+    world.account(agent, &[unknown], NOW);
+    assert!(!world.book.reports_tokens(agent));
+    world.person(&run_now(agent));
+    assert_eq!(world.due(agent, after(HOUR)), [Wake::RunNow]);
+
+    world.round(agent, Ending::Finished, after(HOUR));
+    assert!(world.book.reports_tokens(agent));
+    assert_eq!(world.agent(agent).used.on(after(HOUR)), 1000);
+
+    let mut stopped = turn(PromptId::generate(), Ending::Stopped, "");
+    stopped.tokens = None;
+    stopped.ended_at = after(2 * HOUR);
+    world.account(agent, &[stopped], after(2 * HOUR));
+    assert!(world.book.reports_tokens(agent));
+}
+
+#[test]
 fn a_round_without_a_report_shows_the_start_of_the_answer() {
     let mut world = World::default();
     let agent = world.start("Disk keeper", duty());

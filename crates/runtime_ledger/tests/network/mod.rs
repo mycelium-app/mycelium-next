@@ -99,7 +99,7 @@ pub async fn set(
     value: Option<RawJson>,
 ) -> Result<(), LedgerError> {
     ledger
-        .change_settings(&[(setting, value)], |_, _| Ok(()))
+        .change_settings(&[(setting, value)], &[], |_, _| Ok(()))
         .await
 }
 

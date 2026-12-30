@@ -15,8 +15,8 @@ use runtime_protocol::{
     command::{Command, FromServer, Reply, SecretChange},
     id::{AppId, ChatId, GroupId, McpServerId, Timestamp},
     mcp::{
-        self, Instructions, InternalApp, McpSecrets, Outcome, RecordedCall, Secret, ServerState,
-        ServerStatus, ToolId, ToolSummary,
+        self, InternalApp, McpSecrets, Outcome, RecordedCall, Secret, ServerState, ServerStatus,
+        ToolId, ToolSummary,
     },
     raw::RawJson,
     settings::{Group, McpServer, McpServerKind, Rule, SettingId},
@@ -54,6 +54,8 @@ fn status(server: McpServerId, state: ServerState) -> ServerStatus {
         state,
         tools: vec![tool("search", "Search notes"), tool("edit", "Edit a note")],
         skipped: Vec::new(),
+        offers_instructions: false,
+        has_saved_instructions: false,
         is_client_refused: false,
         has_client_secret: false,
     }
@@ -703,27 +705,25 @@ fn a_token_is_saved_instead_of_a_sign_in(cx: &mut TestAppContext) {
     assert!(!screen.sees("Token", cx));
 }
 
-/// The page of Artefacts, which waits for a sign-in, and maybe sent instructions before.
-fn with_artefacts(
-    has_instructions: bool,
+/// The page of a server that offers instructions and waits for a sign-in. Maybe it sent
+/// some before.
+fn with_rulebook(
+    has_saved_instructions: bool,
     cx: &mut TestAppContext,
 ) -> (Screen, McpServerId, GroupId) {
-    let (artefacts, saved) = server("Artefacts");
+    let (rulebook, saved) = server("Rulebook");
     let (personal, group) = personal();
-    let mut settings = [new_network(), saved, group].concat();
-    if has_instructions {
-        let sent = Instructions {
-            for_all: "Be brief.".to_owned(),
-            ..Instructions::default()
-        };
-        settings.push(set(SettingId::Instructions(artefacts), &sent));
-    }
-
+    let settings = [new_network(), saved, group].concat();
     let mut screen = Screen::open(Page::Mcp, settings, cx);
-    tell(&mut screen, status(artefacts, ServerState::NeedsLogin));
+    let offers = ServerStatus {
+        offers_instructions: true,
+        has_saved_instructions,
+        ..status(rulebook, ServerState::NeedsLogin)
+    };
+    tell(&mut screen, offers);
     screen.asked(cx);
     screen.click("Sign in", cx);
-    (screen, artefacts, personal)
+    (screen, rulebook, personal)
 }
 
 const PUBLIC_KEY: &str =
@@ -753,8 +753,10 @@ fn enter_token(screen: &mut Screen, server: McpServerId, cx: &mut TestAppContext
 }
 
 #[gpui_kit::test]
-fn artefacts_is_connected_for_all_groups_with_the_identity_of_the_network(cx: &mut TestAppContext) {
-    let (mut screen, artefacts, _) = with_artefacts(false, cx);
+fn a_server_with_instructions_is_connected_for_all_groups_with_the_identity_of_the_network(
+    cx: &mut TestAppContext,
+) {
+    let (mut screen, rulebook, _) = with_rulebook(false, cx);
     tell_identity(&mut screen, cx);
     assert!(screen.sees("Access: All groups", cx));
     assert!(!screen.sees("Reconnect", cx));
@@ -769,18 +771,20 @@ fn artefacts_is_connected_for_all_groups_with_the_identity_of_the_network(cx: &m
     screen.click("Connect", cx);
     assert!(screen.sees("Enter the token", cx));
     screen.click("Connection token", cx);
-    enter_token(&mut screen, artefacts, cx);
+    enter_token(&mut screen, rulebook, cx);
     assert!(screen.asked(cx).is_empty());
     assert!(!screen.sees("Connection token", cx));
 }
 
 #[gpui_kit::test]
-fn artefacts_is_connected_for_a_single_group_like_any_other_server(cx: &mut TestAppContext) {
-    let (mut screen, artefacts, _) = with_artefacts(false, cx);
+fn a_server_with_instructions_is_connected_for_a_single_group_like_any_other_server(
+    cx: &mut TestAppContext,
+) {
+    let (mut screen, rulebook, _) = with_rulebook(false, cx);
     tell_identity(&mut screen, cx);
     screen.choose("Access: All groups", "Personal", cx);
     let (request, answer) = started(&mut screen, cx);
-    assert!(matches!(request, mcp::Request::StartSignIn { server, .. } if server == artefacts));
+    assert!(matches!(request, mcp::Request::StartSignIn { server, .. } if server == rulebook));
     answer_with_page(answer);
     let _browser = screen.asked_for_browser(cx);
     assert!(screen.sees("Access: Personal", cx));
@@ -789,27 +793,25 @@ fn artefacts_is_connected_for_a_single_group_like_any_other_server(cx: &mut Test
 
     screen.choose("Access: Personal", "All groups", cx);
     let (request, _answer) = started(&mut screen, cx);
-    assert_eq!(request, mcp::Request::CancelSignIn { server: artefacts });
+    assert_eq!(request, mcp::Request::CancelSignIn { server: rulebook });
     assert!(screen.sees("Network ID", cx));
 }
 
 #[gpui_kit::test]
-fn reconnecting_artefacts_keeps_its_saved_instructions(cx: &mut TestAppContext) {
-    let (mut screen, artefacts, _) = with_artefacts(true, cx);
+fn reconnecting_a_server_keeps_its_saved_instructions(cx: &mut TestAppContext) {
+    let (mut screen, rulebook, _) = with_rulebook(true, cx);
     tell_identity(&mut screen, cx);
-    let text = "Artefacts disconnected this network. Chats still use the last saved instructions. Reconnect to receive updates.";
+    let text = "Rulebook disconnected this network. Chats still use the last saved instructions. Reconnect to receive updates.";
     assert!(screen.sees(text, cx));
     assert!(screen.sees("Reconnect", cx));
 
-    enter_token(&mut screen, artefacts, cx);
+    enter_token(&mut screen, rulebook, cx);
     assert!(screen.asked(cx).is_empty(), "no setting changes");
-    let kept = SettingId::Instructions(artefacts);
-    assert!(screen.runtime.settings.contains_key(&kept));
 }
 
 #[gpui_kit::test]
 fn the_identity_of_the_network_is_asked_for_again_after_a_failure(cx: &mut TestAppContext) {
-    let (mut screen, _, _) = with_artefacts(false, cx);
+    let (mut screen, _, _) = with_rulebook(false, cx);
     let (_, answer) = screen.asked_one(cx);
     answer
         .send(refused("The network signing key cannot be read"))
@@ -823,8 +825,11 @@ fn the_identity_of_the_network_is_asked_for_again_after_a_failure(cx: &mut TestA
 }
 
 #[gpui_kit::test]
-fn a_server_other_than_artefacts_is_not_asked_whose_chats_use_it(cx: &mut TestAppContext) {
-    let (mut screen, _, _) = with_notes(ServerState::NeedsLogin, cx);
+fn a_server_without_instructions_is_not_asked_whose_chats_use_it(cx: &mut TestAppContext) {
+    let (named_like_one, saved) = server("Artefacts");
+    let settings = [new_network(), saved].concat();
+    let mut screen = Screen::open(Page::Mcp, settings, cx);
+    tell(&mut screen, status(named_like_one, ServerState::NeedsLogin));
     screen.asked(cx);
     screen.click("Sign in", cx);
     let (request, _answer) = started(&mut screen, cx);

@@ -54,6 +54,8 @@ const REPORTED: [&str; 5] = [
 /// How a group looks until a person chooses.
 const NEW_GROUP_LOOK: (&str, &str) = ("house", "pink");
 
+/// Another machine made the group, and this one is about to hear of it.
+const LOOK_FOR_GROUP_EVERY: Duration = Duration::from_secs(1);
 /// How long Runtime keeps a login that no import uses, such as after the app was closed.
 const KEEP_UNUSED: Duration = Duration::from_secs(30 * 60);
 /// How long a stop of the server waits for the chat that is being saved.
@@ -696,7 +698,7 @@ impl Chats {
                 && !matches!(saved, Ok(true))
             {
                 let unused = vec![(SettingId::Group(Some(group)), None)];
-                let _ = self.network().change_settings(unused).await;
+                let _ = self.network().change_settings(unused, Vec::new()).await;
             }
 
             saved
@@ -719,8 +721,11 @@ impl Chats {
             refusal(ErrorReason::Unavailable, no_network)
         })?;
         let id = SettingId::Group(Some(group));
-        let known = network.settings()?;
-        if known.iter().any(|(known, _)| *known == id) {
+        let is_known = || -> Result<bool, CommandError> {
+            let known = network.settings()?;
+            Ok(known.iter().any(|(known, _)| *known == id))
+        };
+        if is_known()? {
             return Ok(false);
         }
 
@@ -745,8 +750,19 @@ impl Chats {
         });
         let settings =
             settings.map_err(|error| refusal(ErrorReason::Internal, error.to_string()))?;
-        network.change_settings(vec![(id, Some(settings))]).await?;
-        Ok(true)
+        let mut news = network.follow_settings();
+        while !is_known()? {
+            let changes = vec![(id.clone(), Some(settings.clone()))];
+            let made = network.change_settings(changes, vec![(id.clone(), None)]);
+            match made.await {
+                Err(error) if error.reason == ErrorReason::Changed => {
+                    let _ = timeout(LOOK_FOR_GROUP_EVERY, news.changed()).await;
+                }
+                made => return made.map(|()| true),
+            }
+        }
+
+        Ok(false)
     }
 
     async fn count(&self, id: String, title: String, problem: Option<ProblemKind>) {

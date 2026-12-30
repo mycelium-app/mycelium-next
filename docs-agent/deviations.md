@@ -253,7 +253,7 @@ Where the build differs from the design, and problems that cost time. Kept by th
 - **Gradle in an isolated chat** stops with "Could not determine a usable wildcard IP for this machine", because `nono` refuses UDP and Java then cannot list the network interfaces. It works with a policy that sets the internet to any, allows the local network and open ports, and has no command rule with sites or a token login. On Ubuntu and Debian, Java itself also stops with "Error loading java.security file", because its settings are in `/etc/java-<version>-openjdk`, which the policy closes.
 - **pnpm keeps its locks in one folder in `/tmp`,** which chats that may change files share with each other and with you. A chat can make other installs wait or fail, or remove a lock that is in use. pnpm follows no link there and writes nothing to a lock.
 - **Claude Code's own `settings.json`** can set environment variables, and so can turn usage data on again after Runtime turned it off.
-- **Two machines that change the same settings** within a short time: the later change replaces the earlier one without a warning. That also holds for the first setup of the backup.
+- **Two machines that change the same settings** within a short time: the later change replaces the earlier one without a warning, unless the client says which values its change is `based_on`. A server of an earlier version ignores what its own client says there. That also holds for the first setup of the backup.
 - **Moving a chat's folder** packs its Git history one more time first, to find out whether all of it can be read. A chat with a policy that moves back sends its whole history once.
 - **A backup does not accept every storage address.** Google Cloud Storage and Swift are refused, and so are unusual `rclone` addresses.
 - **A folder that cannot be read whole** is left out of a backup, and the server prints the reason. After a restore, that chat can be read but not continued (not tested).
@@ -314,7 +314,14 @@ Where the build differs from the design, and problems that cost time. Kept by th
 - **The terminal type of a command that an app runs** is always `xterm-256color`. Each prepared command leaves a small folder until the next one is prepared, at the earliest after 10 minutes.
 - **Vibe and OpenCode get a chat's instructions** before the first prompt of each agent process, with a user message's priority. Each restart adds a copy to the session, the keeper's journal holds the text, and the agent's own chat title is not used.
 - **`openraft` 0.10.2 keeps only the place of a snapshot that it builds,** so the ledger builds it without rows and reads them when they are needed. A node that was away for more than a minute or two gets the whole ledger again, which may take up to 300 seconds instead of 60.
-- **Runtime settings know Artefacts** by its name, or by the instructions it sent before. An Artefacts server with another name is set up in the ordinary dialog, which does not show the network ID and public key.
+- **Runtime settings show the network ID and public key** for a server only once it declares that it offers instructions, or if it sent some before.
+- **Instructions of Mycelium Artefacts** need Mycelium Artefacts v0.1.6 or newer. With an older one, chats keep the last saved instructions and get no updates.
+- **A change of settings is compared by value, not by version.** If its answer gets lost and somebody sets the old value back within the retry, about 10 seconds for each node asked, the retry applies the change again.
+- **A form of the Runtime window** that is opened while an earlier change of the same window has no answer yet is refused if that change fails. What was typed stays.
+- **Adding an account** can be refused as changed by somebody else if saving its key failed, taking the account back failed too, and its name is then changed. Close the form, start again, and delete the first account.
+- **Only older control plane nodes in reach:** a change that says what it was based on is refused with "Not enough control plane nodes can be reached". Update a control plane node first.
+- **A refused API key** of a provider that shows its models to any key stays refused until it is entered again.
+- **Fields of a newer version** are kept in the records of Workspaces and Swarm, but not inside their lists, such as the steps of a workflow or what an agent waits for. A to-do list, a flag, a walkthrough, a request for a secret and the sign-in to Artefacts are replaced whole.
 - **A removed machine that was never told to stop** can go on running a chat that another machine has taken over.
 - **Codex sends a project's `AGENTS.md` to the provider** also with folder instructions off: `codex-acp` 2.13.0 puts it in its request for a title. The chat itself does not get it.
 - **A call can ask twice** when the group's rule for an app's tool is Ask and the app answers `AskFirst`: once for the rule, once for the app.
@@ -337,7 +344,8 @@ Where the build differs from the design, and problems that cost time. Kept by th
 - **A session that went on after its import** counts as "Already here and different" when it is imported again.
 - **The result of an import names only pictures, files, queued messages and tool outputs.** Other things that are left out, such as how many tokens an answer took, are not named.
 - **A group that an import makes** is on the machine that imports. Its icon and colour are the first ones, because Mycelium's are not read.
-- **An import can replace a group** if a control plane node made it so recently that the importing machine does not know it yet.
 - **A chat whose group Mycelium does not list** shows under No Group, but is not imported.
 - **An import holds one whole chat in memory,** pictures included, and there is no limit to its size.
 - **A login for an import can live on for up to a day** in Mycelium if Runtime is killed, or if Mycelium does not answer when the login is ended.
+- **A token count is what the agent says, and can be too low.** Claude Code gives none for a turn that failed, and OpenCode and Vibe give none for a turn that ended with an error. OpenCode leaves out its subagents, and so does Codex. Claude Code leaves out its subagents in the first turn of a resumed session. Such a turn counts as not reported, or with the part that is known.
+- **What an agent used for a turn that goes on** with another agent is counted at the end of that turn. It is lost if the server stops before that, or if the turn goes on on another machine. It is also lost if the agent is ended in the middle of the turn without being asked for a summary, because its process then stops without a cancel and never says what it used: when the next agent can go on with the same session, or when a person chose that the next model sums the chat up.

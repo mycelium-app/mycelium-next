@@ -28,12 +28,13 @@ impl UsedKeys {
         used.insert(account, Instant::now());
     }
 
-    /// Whether a request may have cost something since the key was read.
-    pub fn is_reading_due(&self, account: AccountId, read_at: Instant) -> bool {
+    /// Whether a request may have cost something since the key was read, or a refused key
+    /// may work again.
+    pub fn is_reading_due(&self, account: AccountId, read_at: Instant, is_refused: bool) -> bool {
         let used = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let used_at = used.get(&account);
         let may_have_cost = used_at.is_some_and(|used_at| *used_at + LONGEST_REQUEST > read_at);
-        may_have_cost && read_at.elapsed() >= READ_AGAIN_AFTER
+        (may_have_cost || is_refused) && read_at.elapsed() >= READ_AGAIN_AFTER
     }
 }
 
@@ -41,6 +42,7 @@ impl Chats {
     /// Leaves what is known as it is if the provider cannot be asked.
     pub async fn read_key(&self, account: AccountId, provider: Provider) {
         let at = now();
+        let was_refused = self.network().is_key_refused(account);
         let proxy = &self.setup().proxy;
         let command = Command::ReadKey {
             account,
@@ -54,7 +56,7 @@ impl Chats {
         else {
             return;
         };
-        if works == Some(false) {
+        if works == Some(false) || (works.is_none() && was_refused) {
             let check = proxy.ask(&Command::CheckKey(provider)).await;
             if matches!(check, Ok(Reply::KeyChecked(KeyCheck::Works))) {
                 works = Some(true);
@@ -81,18 +83,29 @@ mod tests {
         let (used, account) = (UsedKeys::default(), AccountId::generate());
         let read_at = Instant::now();
         advance(LONGEST_REQUEST).await;
-        assert!(!used.is_reading_due(account, read_at));
+        assert!(!used.is_reading_due(account, read_at, false));
 
         used.note(account);
 
-        assert!(used.is_reading_due(account, read_at));
+        assert!(used.is_reading_due(account, read_at, false));
         let read_at = Instant::now();
-        assert!(!used.is_reading_due(account, read_at));
+        assert!(!used.is_reading_due(account, read_at, false));
         advance(READ_AGAIN_AFTER).await;
-        assert!(used.is_reading_due(account, read_at));
+        assert!(used.is_reading_due(account, read_at, false));
         advance(LONGEST_REQUEST).await;
         let read_at = Instant::now();
         advance(READ_AGAIN_AFTER).await;
-        assert!(!used.is_reading_due(account, read_at));
+        assert!(!used.is_reading_due(account, read_at, false));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_key_is_read_again_although_no_request_uses_it() {
+        let (used, account) = (UsedKeys::default(), AccountId::generate());
+        let read_at = Instant::now();
+        assert!(!used.is_reading_due(account, read_at, true));
+
+        advance(READ_AGAIN_AFTER).await;
+
+        assert!(used.is_reading_due(account, read_at, true));
     }
 }

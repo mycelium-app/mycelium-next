@@ -244,6 +244,9 @@ pub struct Goal {
     /// `None` until an agent has reported some.
     #[serde(default)]
     pub tokens: Option<u64>,
+    /// Whether a turn ended without its tokens. Its limit on tokens cannot be checked then.
+    #[serde(default)]
+    pub has_unknown_tokens: bool,
     /// How many messages the goal has sent.
     #[serde(default)]
     pub turns: u32,

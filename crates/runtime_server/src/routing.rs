@@ -1034,10 +1034,6 @@ impl Network {
                 return (ChoiceState::InUse, None);
             }
 
-            if known.key_works(choice.account) == Some(false) {
-                return (ChoiceState::SignedOut, None);
-            }
-
             let states = chats.iter().map(|it| (state_for(choice, *it), *it));
             let states: Vec<_> = states.collect();
             let rank = |state: ChoiceState| MOST_USABLE_FIRST.iter().position(|it| *it == state);
@@ -1121,6 +1117,11 @@ impl Network {
     pub fn may_have_more_models(&self, account: AccountId) -> Result<bool, CommandError> {
         let kind = self.account_kind(account)?;
         Ok(may_have_more_models(&kind, &self.settings()?))
+    }
+
+    /// Whether the provider refused the API key that the account has now.
+    pub fn is_key_refused(&self, account: AccountId) -> bool {
+        self.routing().lock().key_works(account) == Some(false)
     }
 
     /// Whether the account may use free models only.
@@ -1336,6 +1337,7 @@ impl Network {
                 Obstacle::RateLimited { .. }
                 | Obstacle::UsedUp { .. }
                 | Obstacle::AccountMissing
+                | Obstacle::KeyRefused
                 | Obstacle::AccountNotAccepted => None,
                 Obstacle::ModelNotOffered if has_key => None,
                 _ => place,
@@ -1464,7 +1466,10 @@ impl Known {
             let models = list.models.into_iter().map(|offered| offered.model);
             is_used_with_key.then(|| (account, models.collect()))
         });
+        let refused_keys = accounts.keys().copied();
+        let refused_keys = refused_keys.filter(|it| self.key_works(*it) == Some(false));
         runtime_router::Network {
+            refused_keys: refused_keys.collect(),
             running: running.collect(),
             machines: machines.collect(),
             models: with_key.collect(),

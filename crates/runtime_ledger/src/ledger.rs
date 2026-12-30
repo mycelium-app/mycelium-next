@@ -374,14 +374,15 @@ impl Ledger {
     /// at all. `allowed` is given the facts before and after, and is asked
     /// again if another change came first, but not if the settings are so
     /// already. A machine is removed for good. What apps store for a group goes
-    /// with it.
+    /// with it. Nothing changes if a setting in `based_on` has another value by then.
     pub async fn change_settings(
         &self,
         wanted: &[(SettingId, Option<RawJson>)],
+        based_on: &[(SettingId, Option<RawJson>)],
         allowed: impl Fn(&Facts, &Facts) -> Result<(), Box<dyn Error + Send + Sync>>,
     ) -> Result<(), LedgerError> {
         self.change(|now| {
-            let mut edits = change::change_settings(&now.facts, &self.voters(), wanted)?;
+            let mut edits = change::change_settings(&now.facts, &self.voters(), wanted, based_on)?;
             if !edits.is_empty() {
                 let after = now.facts.after(&edits);
                 allowed(&now.facts, &after).map_err(LedgerError::NotAllowed)?;

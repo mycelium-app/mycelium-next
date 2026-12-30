@@ -144,7 +144,10 @@ pub fn change(
     value: &impl Serialize,
 ) -> Result<Reply, CommandError> {
     let changes = vec![(id, Some(RawJson::of(value).unwrap()))];
-    client.ask(Command::ChangeSettings { changes })
+    client.ask(Command::ChangeSettings {
+        changes,
+        based_on: Vec::new(),
+    })
 }
 
 pub fn reason(answer: Result<Reply, CommandError>) -> ErrorReason {

@@ -22,7 +22,7 @@ use runtime_protocol::{
         AccountId, CommandSetId, GroupId, HarnessId, MachineId, McpServerId, ModelId, PolicyId,
         RouteId,
     },
-    mcp::{Instructions, McpSecrets, Secret, ServerStatus},
+    mcp::{McpSecrets, Secret, ServerStatus},
     raw::RawJson,
     settings::{
         Account, AccountKind, CommandRule, CommandSet, Group, Handover, Machine, McpServer,
@@ -36,6 +36,9 @@ use ui_appearance::short_model_name;
 use crate::tool_rules::set_server_rule;
 
 pub type Changes = Vec<(SettingId, Option<RawJson>)>;
+
+/// Settings as Runtime gave them.
+pub type Known = BTreeMap<SettingId, RawJson>;
 
 /// Works a change out from the settings as they are. `None` if it no longer
 /// makes sense with them.
@@ -67,7 +70,9 @@ pub struct Refused {
 /// What a refused action would have done.
 #[derive(Clone)]
 pub enum Again {
-    Save(Edit),
+    /// With the settings as the person saw them, or `None` if they have to be looked at
+    /// again because somebody else changed them.
+    Save(Edit, Option<Known>),
     SignOut(Login),
     ReplaceKey(AccountId, Secret),
     AddMcpServer(NewMcpServer),
@@ -107,9 +112,19 @@ pub enum Offered {
 struct Saving {
     edit: Edit,
     changes: Changes,
+    /// The settings as the person saw them. Nothing is saved over newer ones.
+    shown: Known,
     again: Again,
-    /// Hears whether Runtime saved it.
-    done: Option<oneshot::Sender<bool>>,
+    done: Option<Done>,
+}
+
+/// Hears how a save went.
+enum Done {
+    /// Whether Runtime saved it.
+    Always(oneshot::Sender<bool>),
+    /// Only that somebody else changed the settings first, and why nothing was saved.
+    /// It tells the person.
+    IfChanged(oneshot::Sender<String>),
 }
 
 pub struct Network {
@@ -117,7 +132,7 @@ pub struct Network {
     link: Link,
     other_server: Option<Lost>,
     machines: Option<Vec<MachineSummary>>,
-    settings: Option<BTreeMap<SettingId, RawJson>>,
+    settings: Option<Known>,
     /// Runtime saves the first one now.
     saving: VecDeque<Saving>,
     accounts: Vec<AccountStatus>,
@@ -364,16 +379,11 @@ impl Network {
         servers.find(|known| known.server == server)
     }
 
-    /// Whether this server sent instructions for the agents, which only Artefacts does.
-    pub fn has_instructions(&self, server: McpServerId) -> bool {
-        let id = SettingId::Instructions(server);
-        self.setting::<Instructions>(&id).is_some()
-    }
-
-    /// Nothing tells Artefacts apart before its first connection, except the name
-    /// that the person gave it.
-    pub fn is_artefacts(&self, id: McpServerId, server: &McpServer) -> bool {
-        self.has_instructions(id) || server.name.eq_ignore_ascii_case("Artefacts")
+    /// Whether this server gives instructions for the agents of a whole network. One that
+    /// cannot be reached now still counts if it sent some before.
+    pub fn offers_instructions(&self, server: McpServerId) -> bool {
+        let status = self.mcp_status(server);
+        status.is_some_and(|status| status.offers_instructions || status.has_saved_instructions)
     }
 
     /// Whether the address was entered just now, and the server has not answered yet.
@@ -609,7 +619,23 @@ impl Network {
         cx: &mut Context<Self>,
     ) {
         let edit: Edit = Rc::new(edit);
-        self.start(edit.clone(), Again::Save(edit), None, cx);
+        let shown = self.settings.clone().unwrap_or_default();
+        self.start(edit.clone(), Again::Save(edit, None), shown, None, cx);
+    }
+
+    /// As [`Self::save`], for a form that shows the settings as they were when it was
+    /// opened. If somebody else changed them since, nothing is saved and the form hears
+    /// why.
+    pub fn save_form(
+        &mut self,
+        edit: Edit,
+        shown: Known,
+        cx: &mut Context<Self>,
+    ) -> oneshot::Receiver<String> {
+        let (changed, hears) = oneshot::channel();
+        let done = Some(Done::IfChanged(changed));
+        self.start(edit.clone(), Again::Save(edit, None), shown, done, cx);
+        hears
     }
 
     /// As [`Self::save`], but offers `again` if Runtime refuses it, and says
@@ -621,7 +647,8 @@ impl Network {
         cx: &mut Context<Self>,
     ) -> oneshot::Receiver<bool> {
         let (done, saved) = oneshot::channel();
-        self.start(Rc::new(edit), again, Some(done), cx);
+        let shown = self.settings.clone().unwrap_or_default();
+        self.start(Rc::new(edit), again, shown, Some(Done::Always(done)), cx);
         saved
     }
 
@@ -629,11 +656,19 @@ impl Network {
         &mut self,
         edit: Edit,
         again: Again,
-        done: Option<oneshot::Sender<bool>>,
+        shown: Known,
+        done: Option<Done>,
         cx: &mut Context<Self>,
     ) {
         let is_idle = self.saving.is_empty();
-        self.queue(edit, again, done, cx);
+        let saving = Saving {
+            edit,
+            changes: Changes::new(),
+            shown,
+            again,
+            done,
+        };
+        self.queue(saving, cx);
         if is_idle {
             self.send_next(cx);
         }
@@ -646,41 +681,62 @@ impl Network {
         change: impl Fn(&mut T) + 'static,
         cx: &mut Context<Self>,
     ) {
-        let edit = move |network: &Self| {
-            let mut value = network.setting(&id)?;
-            change(&mut value);
-            Some(vec![set(id.clone(), &value)])
-        };
-        self.save(edit, cx);
+        let edit = changing(id, change);
+        self.save(move |network| edit(network), cx);
     }
 
-    fn queue(
-        &mut self,
-        edit: Edit,
-        again: Again,
-        done: Option<oneshot::Sender<bool>>,
-        cx: &mut Context<Self>,
-    ) {
-        match edit(self) {
+    fn queue(&mut self, saving: Saving, cx: &mut Context<Self>) {
+        match (saving.edit)(self) {
             Some(changes) if changes.is_empty() => {
-                if let Some(done) = done {
+                if let Some(Done::Always(done)) = saving.done {
                     let _ = done.send(true);
                 }
             }
-            Some(changes) => self.saving.push_back(Saving {
-                edit,
-                changes,
-                again,
-                done,
-            }),
-            None => cx.emit(Refused {
-                title: "The change was not saved".to_owned(),
-                message: "The settings have changed meanwhile. Check them and try again".to_owned(),
-                again: None,
-            }),
+            Some(changes) if self.would_lose_a_setting(&changes) => {
+                let message =
+                    "This version of Mycelium Runtime cannot read these settings. Update it first";
+                Self::tell_changed(saving.done, message.to_owned(), None, cx);
+            }
+            Some(changes) => self.saving.push_back(Saving { changes, ..saving }),
+            None => {
+                let message = "The settings have changed meanwhile. Check them and try again";
+                Self::tell_changed(saving.done, message.to_owned(), None, cx);
+            }
         }
 
         cx.notify();
+    }
+
+    /// Whether one of the changes replaces a setting that the window shows defaults for,
+    /// because it cannot read what a newer version wrote.
+    fn would_lose_a_setting(&self, changes: &Changes) -> bool {
+        let mut replaced = changes.iter().filter(|(_, value)| value.is_some());
+        replaced.any(|(id, _)| {
+            let known = self.settings.as_ref().and_then(|known| known.get(id));
+            known.is_some_and(|known| !is_readable(id, known))
+        })
+    }
+
+    fn tell_changed(
+        done: Option<Done>,
+        message: String,
+        again: Option<Again>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(Done::IfChanged(form)) = done {
+            let _ = form.send(message);
+            return;
+        }
+
+        if let Some(Done::Always(done)) = done {
+            let _ = done.send(false);
+        }
+
+        cx.emit(Refused {
+            title: "The change was not saved".to_owned(),
+            message,
+            again,
+        });
     }
 
     fn send_next(&mut self, cx: &mut Context<Self>) {
@@ -689,7 +745,12 @@ impl Network {
         };
 
         let changes = next.changes.clone();
-        let answer = self.connection.request(Command::ChangeSettings { changes });
+        let based_on = changes.iter();
+        let based_on = based_on.map(|(id, _)| (id.clone(), next.shown.get(id).cloned()));
+        let answer = self.connection.request(Command::ChangeSettings {
+            based_on: based_on.collect(),
+            changes,
+        });
         cx.spawn(async move |this, cx| {
             let answer = answer.await;
             let _ = this.update(cx, |this, cx| this.saved(answer, cx));
@@ -702,25 +763,37 @@ impl Network {
             return;
         };
 
-        if let Some(done) = saved.done {
-            let _ = done.send(answer.is_ok());
-        }
-
         match answer {
             Ok(_) => {
-                let settings = self.settings.get_or_insert_default();
-                for (id, value) in saved.changes {
-                    match value {
-                        Some(value) => drop(settings.insert(id, value)),
-                        None => drop(settings.remove(&id)),
-                    }
+                let waiting = self.saving.iter_mut().map(|waiting| &mut waiting.shown);
+                let known = self.settings.get_or_insert_default();
+                for settings in waiting.chain([known]) {
+                    follow(&saved, settings);
+                }
+
+                if let Some(Done::Always(done)) = saved.done {
+                    let _ = done.send(true);
                 }
             }
-            Err(error) => cx.emit(Refused {
-                title: "The change was not saved".to_owned(),
-                message: error.to_string(),
-                again: Some(saved.again),
-            }),
+            Err(RequestError::Refused(error)) if error.reason == ErrorReason::Changed => {
+                Self::tell_changed(saved.done, error.message, Some(saved.again), cx);
+                self.refresh(cx);
+            }
+            Err(error) => {
+                if let Some(Done::Always(done)) = saved.done {
+                    let _ = done.send(false);
+                }
+
+                let again = match saved.again {
+                    Again::Save(edit, _) => Again::Save(edit, Some(saved.shown)),
+                    again => again,
+                };
+                cx.emit(Refused {
+                    title: "The change was not saved".to_owned(),
+                    message: error.to_string(),
+                    again: Some(again),
+                });
+            }
         }
 
         self.edit_again(0, cx);
@@ -731,7 +804,7 @@ impl Network {
     fn edit_again(&mut self, from: usize, cx: &mut Context<Self>) {
         let from = from.min(self.saving.len());
         for waiting in self.saving.split_off(from) {
-            self.queue(waiting.edit, waiting.again, waiting.done, cx);
+            self.queue(waiting, cx);
         }
     }
 
@@ -830,9 +903,8 @@ impl Network {
             *known = Some(client_id.clone());
             Some(vec![set(setting, &server)])
         });
-        let (done, saved) = oneshot::channel();
-        self.start(edit.clone(), Again::Save(edit), Some(done), cx);
-        saved
+        let again = Again::Save(edit.clone(), None);
+        self.save_or(move |network| edit(network), again, cx)
     }
 
     /// Forgets everything that belongs to the old address. If Runtime refuses the
@@ -948,7 +1020,10 @@ impl Network {
 
     pub fn try_again(&mut self, again: Again, cx: &mut Context<Self>) {
         match again {
-            Again::Save(edit) => self.save(move |network| edit(network), cx),
+            Again::Save(edit, shown) => {
+                let shown = shown.or_else(|| self.settings.clone()).unwrap_or_default();
+                self.start(edit.clone(), Again::Save(edit, None), shown, None, cx);
+            }
             Again::SignOut(login) => self.sign_out(login, cx),
             Again::ReplaceKey(account, key) => self.replace_key(account, key, cx),
             Again::Ask(ask) => cx.defer(move |cx| ask(cx)),
@@ -1066,6 +1141,16 @@ impl Network {
         .detach();
     }
 
+    /// All of them, with the changes that Runtime has not confirmed yet.
+    pub fn shown_settings(&self) -> Known {
+        let mut shown = self.settings.clone().unwrap_or_default();
+        for saving in &self.saving {
+            apply(&saving.changes, &mut shown);
+        }
+
+        shown
+    }
+
     fn pick<K, T: DeserializeOwned>(&self, key: impl Fn(&SettingId) -> Option<K>) -> Vec<(K, T)> {
         let settings = self.settings.iter().flatten();
         let mut picked: BTreeMap<&SettingId, &RawJson> = settings.collect();
@@ -1099,6 +1184,51 @@ fn was_refused_outright(error: &RequestError) -> bool {
         error.reason,
         ErrorReason::Conflict | ErrorReason::NotAllowed | ErrorReason::InvalidRequest
     )
+}
+
+/// Changes a part of one setting, and leaves the rest as it is by then.
+pub fn changing<T: Serialize + DeserializeOwned>(
+    id: SettingId,
+    change: impl Fn(&mut T) + 'static,
+) -> Edit {
+    Rc::new(move |network| {
+        let mut value = network.setting(&id)?;
+        change(&mut value);
+        Some(vec![set(id.clone(), &value)])
+    })
+}
+
+fn is_readable(id: &SettingId, value: &RawJson) -> bool {
+    match id {
+        SettingId::Machine(_) => value.read::<Machine>().is_ok(),
+        SettingId::Group(_) => value.read::<Group>().is_ok(),
+        SettingId::Route(_) => value.read::<Route>().is_ok(),
+        SettingId::Account(_) => value.read::<Account>().is_ok(),
+        SettingId::Policy(_) => value.read::<Policy>().is_ok(),
+        SettingId::CommandSet(_) => value.read::<CommandSet>().is_ok(),
+        SettingId::McpServer(_) => value.read::<McpServer>().is_ok(),
+        SettingId::Harness(_) => value.read::<HarnessSettings>().is_ok(),
+        SettingId::Named(_) if *id == relays_id() => value.read::<Relays>().is_ok(),
+        SettingId::Named(_) if *id == handover_id() => value.read::<Handover>().is_ok(),
+        SettingId::Models(_) | SettingId::Instructions(_) | SettingId::Named(_) => false,
+    }
+}
+
+/// Brings settings up to date with a save, except those that were read at another time.
+fn follow(saved: &Saving, settings: &mut Known) {
+    let changes = saved.changes.iter();
+    let changes = changes.filter(|(id, _)| settings.get(id) == saved.shown.get(id));
+    let changes = changes.cloned().collect();
+    apply(&changes, settings);
+}
+
+fn apply(changes: &Changes, settings: &mut Known) {
+    for (id, value) in changes.clone() {
+        match value {
+            Some(value) => drop(settings.insert(id, value)),
+            None => drop(settings.remove(&id)),
+        }
+    }
 }
 
 /// A setting with a new value.

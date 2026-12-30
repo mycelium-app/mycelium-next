@@ -17,7 +17,7 @@ use workspaces_protocol::{
 use crate::{
     problem::Problem,
     server::{LONGEST_WAIT, Server, wait},
-    store::{expects, json},
+    store::{expects, json, json_over},
 };
 
 const MINUTE_MS: u64 = 60_000;
@@ -114,11 +114,13 @@ impl Server {
         let content = json(&serde_json::json!([{ "type": "text", "text": text }]))?;
         self.write_to_assistant(due.group, due.assistant, run.prompt, content)
             .await?;
-        let done = Run {
-            is_done: true,
-            ..run
-        };
-        self.put(due.group, &key, &done).await?;
+        self.update(due.group, &key, |run: Option<Run>| {
+            Ok(run.map(|run| Run {
+                is_done: true,
+                ..run
+            }))
+        })
+        .await?;
         self.clean_up(due, now).await
     }
 
@@ -144,7 +146,7 @@ impl Server {
         };
         self.write(vec![Change {
             address: key.address(due.group),
-            value: Some(json(&run)?),
+            value: Some(json_over(record.as_ref(), &run)?),
             expects: expects(record.as_ref()),
         }])
         .await?;

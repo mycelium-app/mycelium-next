@@ -144,7 +144,12 @@ impl Version1 {
                 state["stopReason"] = json!("error");
                 state["error"] = error;
             }
-            None => state["stopReason"] = answer["result"]["stopReason"].clone(),
+            None => {
+                state["stopReason"] = answer["result"]["stopReason"].clone();
+                if let Some(usage) = answer.pointer("/result/usage") {
+                    state["usage"] = usage.clone();
+                }
+            }
         }
 
         update(&self.session, state)

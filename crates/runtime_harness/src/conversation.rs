@@ -105,6 +105,9 @@ pub struct Conversation {
     usage: Option<Vec<UsageWindow>>,
     #[serde(default)]
     context: Context,
+    /// Tokens that no reported end of a turn has counted yet.
+    #[serde(default)]
+    unreported_tokens: Option<u64>,
     refusal: Option<Refusal>,
     prompt: Option<PendingPrompt>,
     #[serde(default)]
@@ -221,6 +224,12 @@ impl Conversation {
     /// The agent cannot be used any more, and its process has to be stopped.
     pub fn has_failed(&self) -> bool {
         self.failure.is_some()
+    }
+
+    /// What the agent used since the last turn it reported the end of, such as for a
+    /// summary. `None` if it did not say.
+    pub fn unreported_tokens(&self) -> Option<u64> {
+        self.unreported_tokens
     }
 
     /// The account's usage as the agent last reported it, or `None` if it never did.
@@ -501,7 +510,10 @@ impl Conversation {
                 Event::AcpMessage(message) if !changes_options(&message) => {
                     turn.said.push(message);
                 }
-                Event::TurnEnded(ended) => turn.outcome = Some(ended.outcome),
+                Event::TurnEnded(ended) => {
+                    turn.outcome = Some(ended.outcome);
+                    self.unreported_tokens = ended.tokens;
+                }
                 Event::PromptAccepted(_) | Event::PromptWithdrawn(_) => {}
                 other => of_chat.push(other),
             }
@@ -797,6 +809,12 @@ impl Conversation {
                 None
             }
             schema::StateUpdate::Idle(idle) if self.running => {
+                let said = envelope.params::<Value>().unwrap_or_default();
+                if let Some(tokens) = usage::tokens_of_turn(&said["update"]) {
+                    let before = self.unreported_tokens.unwrap_or_default();
+                    self.unreported_tokens = Some(before.saturating_add(tokens));
+                }
+
                 let outcome = self.outcome(spec, idle.stop_reason);
                 self.end_turn(outcome)
             }
@@ -894,7 +912,7 @@ impl Conversation {
         Some(
             TurnEnded {
                 outcome,
-                tokens: None,
+                tokens: self.unreported_tokens.take(),
             }
             .into(),
         )

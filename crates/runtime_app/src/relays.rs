@@ -1,5 +1,7 @@
 //! The network's own relays, and the order in which connections try them.
 
+use std::rc::Rc;
+
 use gpui_kit::{
     component::{
         StyledExt, WindowExt,
@@ -16,8 +18,11 @@ use ui_appearance::palette;
 use crate::{
     icons::{self, icon},
     network::{Network, relays_id, set},
+    origin::Origin,
     theme,
-    widgets::{DIALOG_WIDTH, cancel, confirm, dialog_footer, more, open_dialog, state, switch},
+    widgets::{
+        DIALOG_WIDTH, cancel, confirm, dialog_footer, is_closing, more, open_dialog, state, switch,
+    },
 };
 
 /// An address as people know it, without what every address has.
@@ -87,6 +92,7 @@ fn reordered(now: &Relays, before: &Relays, chosen: &Relays) -> Relays {
 
 pub struct ConnectionOrder {
     network: Entity<Network>,
+    origin: Entity<Origin>,
     /// As they were when the form opened.
     before: Relays,
     relays: Relays,
@@ -115,11 +121,19 @@ impl Render for Dragged {
 impl ConnectionOrder {
     pub fn open(network: Entity<Network>, window: &mut Window, cx: &mut App) {
         let relays = network.read(cx).relays();
+        let again = network.clone();
+        let load = move |window: &mut Window, cx: &mut App| Self::open(again.clone(), window, cx);
+        let origin = Origin::new(&network, load, cx);
         let view = cx.new(|_| Self {
             network,
+            origin,
             before: relays.clone(),
             relays,
         });
+        Self::show(view, window, cx);
+    }
+
+    fn show(view: Entity<Self>, window: &mut Window, cx: &mut App) {
         let submit = view.clone();
         open_dialog(
             "Connection order",
@@ -133,17 +147,23 @@ impl ConnectionOrder {
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.relays != self.before {
-            let (before, chosen) = (self.before.clone(), self.relays.clone());
-            let order = move |network: &Network| {
-                let relays = reordered(&network.relays(), &before, &chosen);
-                Some(vec![set(relays_id(), &relays)])
-            };
-            self.network
-                .update(cx, |network, cx| network.save(order, cx));
+        if is_closing(window, cx) {
+            return;
         }
 
-        window.close_dialog(cx);
+        if self.relays == self.before {
+            window.close_dialog(cx);
+            return;
+        }
+
+        let (before, chosen) = (self.before.clone(), self.relays.clone());
+        let order = Rc::new(move |network: &Network| {
+            let relays = reordered(&network.relays(), &before, &chosen);
+            Some(vec![set(relays_id(), &relays)])
+        });
+        let view = cx.entity();
+        let show = move |window: &mut Window, cx: &mut App| Self::show(view, window, cx);
+        Origin::save(&self.origin, order, show, window, cx);
     }
 
     fn change(&mut self, change: impl FnOnce(&mut Vec<String>), cx: &mut Context<Self>) {
@@ -279,6 +299,10 @@ impl Render for ConnectionOrder {
                 this.relays.use_public = *use_public;
                 cx.notify();
             }));
+        let save = Button::new("save")
+            .primary()
+            .label("Save")
+            .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)));
         div()
             .v_flex()
             .gap_4()
@@ -306,13 +330,11 @@ impl Render for ConnectionOrder {
                         cx,
                     )),
             )
+            .children(self.origin.read(cx).problem(cx))
             .child(
-                dialog_footer().child(cancel(cx)).child(
-                    Button::new("save")
-                        .primary()
-                        .label("Save")
-                        .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
-                ),
+                dialog_footer()
+                    .child(cancel(cx))
+                    .child(self.origin.read(cx).button(save)),
             )
     }
 }

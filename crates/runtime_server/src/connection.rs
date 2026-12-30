@@ -8,7 +8,7 @@ use std::{
 use runtime_mesh::Joining;
 use runtime_protocol::{
     account::Login,
-    app::{self, Started},
+    app::{self, Manifest, Started},
     command::{
         Command, CommandError, ErrorReason, FollowFrom, FromClient, FromServer, Picture, Reply,
         VERSION,
@@ -50,15 +50,16 @@ const MESSAGES_WAITING_FOR_CLIENT: usize = 16;
 const LONGEST_LINE: u64 = 64 * 1024 * 1024;
 const INVITATION_LASTS: Duration = Duration::from_mins(15);
 
-/// Returns once the client is gone or breaks the protocol. `app` is set if the client is
-/// the server of an app.
+/// Returns once the client is gone or breaks the protocol. `manifest` is set if the client
+/// is the server of an app.
 pub async fn serve(
     read: impl AsyncRead + Unpin,
     write: impl AsyncWrite + Unpin,
-    app: Option<AppId>,
+    manifest: Option<&Manifest>,
     chats: Chats,
     network: Network,
 ) {
+    let app = manifest.map(|manifest| manifest.app.clone());
     let name = match &app {
         Some(app) => format!("the server of the app {app}"),
         None => "a client".to_owned(),
@@ -70,6 +71,7 @@ pub async fn serve(
         channels: Channels::new(to_client.clone(), network.clone(), app.clone()),
         to_client,
         app,
+        opens_desktops: manifest.is_some_and(|manifest| manifest.opens_desktops),
         chats,
         network,
         joining: Arc::default(),
@@ -123,6 +125,8 @@ struct Connection<R> {
     to_client: mpsc::Sender<FromServer>,
     /// Set if the client is this app's server.
     app: Option<AppId>,
+    /// Whether that server may open the desktops of chats.
+    opens_desktops: bool,
     channels: Channels,
     chats: Chats,
     network: Network,
@@ -368,10 +372,10 @@ impl<R: AsyncBufRead + Unpin> Connection<R> {
                 });
                 Reply::Settings(settings)
             }),
-            Command::ChangeSettings { changes } => {
+            Command::ChangeSettings { changes, based_on } => {
                 let network = self.network.clone();
                 return self.answer_later(id, async move {
-                    network.change_settings(changes).await?;
+                    network.change_settings(changes, based_on).await?;
                     Ok(Reply::Done)
                 });
             }
@@ -538,13 +542,14 @@ impl<R: AsyncBufRead + Unpin> Connection<R> {
             }
             (Send { channel, message }, _) => Some(self.channels.send(channel, message).await),
             (CloseChannel { channel }, _) => Some(self.channels.close(channel).await),
-            (OpenDesktop { chat }, Some(app)) => {
-                let ticket = self
-                    .chats
-                    .desktop_tickets()
-                    .issue(&app, chat, &self.lasting);
-                Some(ticket.map(|ticket| Reply::App(app::Reply::DesktopTicket { ticket })))
+            (OpenDesktop { chat }, Some(_)) if self.opens_desktops => {
+                let ticket = self.chats.desktop_tickets().issue(chat, &self.lasting);
+                Some(Ok(Reply::App(app::Reply::DesktopTicket { ticket })))
             }
+            (OpenDesktop { .. }, Some(_)) => Some(Err(refusal(
+                ErrorReason::NotAllowed,
+                "The manifest of this app does not let it open desktops",
+            ))),
             (OpenDesktop { .. } | AttachDesktop { .. }, _) => Some(Err(no_desktop_here())),
             (_, None) => Some(Err(refusal(
                 ErrorReason::NotAllowed,

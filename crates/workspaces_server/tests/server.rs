@@ -44,6 +44,17 @@ fn look(name: &str) -> AssistantLook {
     }
 }
 
+/// At 08:30 UTC.
+fn daily(message: &str) -> Schedule {
+    Schedule {
+        name: "Morning check".to_owned(),
+        message: message.to_owned(),
+        repeats: Repeats::Daily,
+        minute: 8 * 60 + 30,
+        since: Timestamp(START),
+    }
+}
+
 fn hello() -> RawJson {
     RawJson::of(&json!([{ "type": "text", "text": "Hello" }])).unwrap()
 }
@@ -70,6 +81,76 @@ async fn windows_get_every_record_and_each_change() {
     second.ask(Request::Follow).await.unwrap();
 
     second.item(&Key::Workspace(chat), |_| true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_change_keeps_what_a_newer_version_added_to_the_record() {
+    let world = World::new();
+    let orion = world.runtime.add_machine("orion", Role::ControlPlane);
+    let both = group("Work", [&world.atlas, &orion]);
+    world.runtime.set_group(world.group, both);
+    let store = world.store_on(&orion);
+    let mut window = world.window().await;
+    let (chat, assistant) = (ChatId::generate(), AssistantId::generate());
+    let schedule = ScheduleId::generate();
+    let rename = |name: &str| What::Rename {
+        chat,
+        name: Some(name.to_owned()),
+    };
+    let save = |name: &str| What::SaveAssistant {
+        assistant,
+        look: look(name),
+    };
+    let plan = |message: &str| What::SaveSchedule {
+        assistant,
+        schedule,
+        to: daily(message),
+    };
+    let site_token = |value: &str| What::SaveSecret {
+        assistant,
+        name: "SITE_TOKEN".to_owned(),
+        value: SecretValue(value.to_owned()),
+    };
+    let goal = What::SetGoal {
+        chat,
+        text: "Every webhook test passes".to_owned(),
+        limits: GoalLimits::default(),
+    };
+    let changes = [
+        (
+            Key::Workspace(chat),
+            "",
+            rename("Hooks"),
+            rename("Webhooks"),
+        ),
+        (Key::Goal(chat), "", goal, What::PauseGoal { chat }),
+        (Key::Assistant(assistant), "", save("Release"), save("Ship")),
+        (
+            Key::Schedule(assistant, schedule),
+            "",
+            plan("Check"),
+            plan("Check the release"),
+        ),
+        (
+            Key::Secret(assistant, "SITE_TOKEN".to_owned()),
+            "/saved",
+            site_token("one"),
+            site_token("two"),
+        ),
+    ];
+    for (key, place, first, second) in changes {
+        window.change(first).await.unwrap();
+        let mut value = store.read(&key).await;
+        value.pointer_mut(place).unwrap()["added"] = json!("kept");
+        store.write(&key, &value).await;
+        advance(MINUTE).await;
+
+        window.change(second).await.unwrap();
+
+        let changed = store.read(&key).await;
+        assert_ne!(changed, value, "{key}");
+        assert_eq!(changed.pointer(place).unwrap()["added"], "kept", "{key}");
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -683,13 +764,7 @@ async fn a_schedule_goes_on_in_another_chat_once_the_first_one_was_deleted() {
     let schedule = What::SaveSchedule {
         assistant,
         schedule: ScheduleId::generate(),
-        to: Schedule {
-            name: "Morning check".to_owned(),
-            message: "Check the release".to_owned(),
-            repeats: Repeats::Daily,
-            minute: 8 * 60 + 30,
-            since: Timestamp(START),
-        },
+        to: daily("Check the release"),
     };
     window.change(schedule).await.unwrap();
     world.delete_chat(first);
@@ -700,6 +775,43 @@ async fn a_schedule_goes_on_in_another_chat_once_the_first_one_was_deleted() {
     assert_ne!(prompts[1].0, first);
     assert!(prompts[1].1.ends_with("Check the release"));
     assert!(world.has_chat(prompts[1].0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_taken_over_keeps_what_a_newer_version_added_to_it() {
+    let world = World::new();
+    let orion = world.runtime.add_machine("orion", Role::ControlPlane);
+    let both = group("Work", [&world.atlas, &orion]);
+    world.runtime.set_group(world.group, both);
+    let store = world.store_on(&orion);
+    let mut window = world.window().await;
+    let (assistant, chat) = assistant_with_chat(&world, &mut window).await;
+    world.finish_turn(chat, "Hello", None);
+    let schedule = ScheduleId::generate();
+    let run = Key::Run(schedule, Timestamp(START + 30 * 60_000));
+    let given_up = json!({
+        "machine": orion,
+        "until": START,
+        "prompt": PromptId::generate(),
+        "is_done": false,
+        "added": "kept",
+    });
+    store.write(&run, &given_up).await;
+    let plan = What::SaveSchedule {
+        assistant,
+        schedule,
+        to: daily("Check the release"),
+    };
+    window.change(plan).await.unwrap();
+
+    advance(31 * MINUTE).await;
+    world.prompts_after(2).await;
+    tokio::time::sleep(MINUTE).await;
+
+    let done = store.read(&run).await;
+    assert_eq!(done["is_done"], true);
+    assert_eq!(done["machine"], json!(world.atlas));
+    assert_eq!(done["added"], "kept");
 }
 
 #[tokio::test(start_paused = true)]
@@ -716,13 +828,7 @@ async fn a_schedule_runs_once_although_two_machines_could() {
     let schedule = What::SaveSchedule {
         assistant,
         schedule: ScheduleId::generate(),
-        to: Schedule {
-            name: "Morning check".to_owned(),
-            message: "Check the release".to_owned(),
-            repeats: Repeats::Daily,
-            minute: 8 * 60 + 30,
-            since: Timestamp(START),
-        },
+        to: daily("Check the release"),
     };
     window.change(schedule).await.unwrap();
 
@@ -796,6 +902,32 @@ async fn a_goal_stops_at_its_limit() {
     let limit = |item: &Item| matches!(item, Item::Goal(goal) if matches!(goal.state, GoalState::LimitReached(_)));
     window.item(&Key::Goal(chat), limit).await;
     assert_eq!(world.prompts().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_goal_goes_on_without_the_tokens_of_a_turn_and_says_so() {
+    let world = World::new();
+    let chat = world.add_chat(Folder::empty().path());
+    let mut window = world.window().await;
+    let limits = GoalLimits {
+        tokens: Some(1_000),
+        ..GoalLimits::default()
+    };
+    set_goal(&mut window, chat, limits).await;
+    world.prompts_after(1).await;
+
+    world.finish_turn(chat, "Not yet", None);
+    let says_so = |item: &Item| matches!(item, Item::Goal(goal) if goal.has_unknown_tokens);
+    window.item(&Key::Goal(chat), says_so).await;
+    world.prompts_after(2).await;
+
+    world.finish_turn(chat, "Not yet", Some(1_200));
+    let limit = |item: &Item| matches!(item, Item::Goal(goal) if matches!(goal.state, GoalState::LimitReached(_)));
+    let Item::Goal(goal) = window.item(&Key::Goal(chat), limit).await else {
+        panic!("not a goal");
+    };
+    assert_eq!(goal.tokens, Some(1_200));
+    assert!(goal.has_unknown_tokens);
 }
 
 #[tokio::test(start_paused = true)]

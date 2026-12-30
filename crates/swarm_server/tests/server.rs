@@ -710,6 +710,33 @@ async fn what_one_agent_says_starts_a_round_of_the_other() {
 }
 
 #[tokio::test]
+async fn an_agent_started_by_another_gets_its_tokens_up_to_those_of_the_other() {
+    for (own, expected) in [(100_000_000, 20_000_000), (5_000_000, 5_000_000)] {
+        let mut network = Network::new();
+        network.start_servers();
+        let mut window = network.window(&network.atlas).await;
+        let lead_duty = Duty {
+            tokens_a_day: own,
+            ..duty()
+        };
+        let lead = window
+            .start("Project lead", Some(network.work), lead_duty)
+            .await;
+        let round = network.prompt().await;
+
+        let helper = json!({ "name": "Reviewer", "duty": { "text": "Read harbour." } });
+        network.call(&round, "start_agent", helper).await.unwrap();
+
+        window
+            .until(|window| !window.book.started_by(lead).is_empty())
+            .await;
+        let started = window.book.started_by(lead)[0];
+        let started = window.book.agent(started).unwrap();
+        assert_eq!(started.duty.tokens_a_day, expected);
+    }
+}
+
+#[tokio::test]
 async fn a_chat_without_a_duty_can_read_and_cannot_act() {
     let mut network = Network::new();
     network.start_servers();

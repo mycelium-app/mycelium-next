@@ -109,6 +109,9 @@ pub struct Batch {
     /// How many images were left out of prompts, because the agent takes none or refused
     /// a prompt that came with earlier ones. A short text stands in their place.
     pub images_left_out: usize,
+    /// What the agent used that no `TurnEnded` counts, such as for a summary or a turn that
+    /// goes on elsewhere. Only the last batch has it, and only if the agent said so.
+    pub unreported_tokens: Option<u64>,
     /// Set on the last batch.
     pub ended: Option<ExitCause>,
 }
@@ -794,6 +797,7 @@ impl Agent {
             refusal: self.refusal.take(),
             summary,
             images_left_out: std::mem::take(&mut self.images_left_out),
+            unreported_tokens: ended.and(self.conversation.unreported_tokens()),
             ended,
         })
     }

@@ -88,6 +88,7 @@ use tools::{LIST_MCP_SERVERS, LOCK_LOGIN, MCP, TOOLS, Tools};
 const WELCOME: &str = "welcome";
 const SETTINGS: &str = "settings";
 const CHANGE_SETTINGS: &str = "change_settings";
+const CHANGE_SETTINGS_BASED_ON: &str = "change_settings_based_on";
 const RENEW: &str = "renew";
 const CHANGE_CHAT: &str = "change_chat";
 const DELETED_CHATS: &str = "deleted_chats";
@@ -717,15 +718,28 @@ impl Network {
         }
     }
 
-    /// Changes all of these settings or none.
-    pub async fn change_settings(&self, changes: SettingChanges) -> Answer<()> {
+    /// Changes all of these settings or none. None if one in `based_on` has another value
+    /// by now, or if every control plane node in reach is too old to check that.
+    pub async fn change_settings(
+        &self,
+        changes: SettingChanges,
+        based_on: SettingChanges,
+    ) -> Answer<()> {
         let place = self.place()?;
         if place.ledger.is_some() {
             let me = place.mesh.machine();
-            return place.change_settings(me, changes, None).await.map(drop);
+            let changed = place.change_settings(me, changes, &based_on, None).await;
+            return changed.map(drop);
         }
 
-        let told = place.ask_control_plane(CHANGE_SETTINGS, &changes).await?;
+        let told = if based_on.is_empty() {
+            place.ask_control_plane(CHANGE_SETTINGS, &changes).await?
+        } else {
+            let question = (changes, based_on);
+            place
+                .ask_control_plane(CHANGE_SETTINGS_BASED_ON, &question)
+                .await?
+        };
         let taken_in = place.take_in(told).await;
         taken_in.map_err(|error| failed(&error))
     }
@@ -1892,7 +1906,8 @@ impl Place {
         blocking(move || write_private(&file, &serde_json::to_vec(&saved)?)).await
     }
 
-    /// Adds a machine that a person confirmed on both sides.
+    /// Adds a machine that a person confirmed on both sides. Starts again if another
+    /// change to No Group comes first.
     async fn let_in(&self, machine: MachineId, name: String, role: Role) -> Answer<()> {
         let settings = Machine {
             name,
@@ -1900,22 +1915,30 @@ impl Place {
             can_change_settings: role == Role::ControlPlane,
             vnc: false,
         };
-        let id = SettingId::Machine(machine.clone());
-        let mut changes = vec![(id, Some(json(&settings)?))];
-        if matches!(role, Role::ControlPlane | Role::Worker) {
-            let id = SettingId::Group(None);
-            let told = self.told.borrow().clone();
-            let group = told.settings.iter().find(|(setting, _)| *setting == id);
-            let mut group: Group = group
-                .and_then(|(_, group)| group.read().ok())
-                .ok_or_else(|| internal("No Group could not be read"))?;
-            group.machines.insert(machine.clone());
-            changes.push((id, Some(json(&group)?)));
-        }
-
+        let added = (SettingId::Machine(machine.clone()), Some(json(&settings)?));
         let me = self.mesh.machine();
-        let changed = self.change_settings(me, changes, Some(&machine)).await;
-        changed.map(drop)
+        loop {
+            let mut changes = vec![added.clone()];
+            let mut based_on = Vec::new();
+            if matches!(role, Role::ControlPlane | Role::Worker) {
+                let unreadable = || internal("No Group could not be read");
+                let id = SettingId::Group(None);
+                let facts = self.facts()?;
+                let before = facts.settings.get(&id).ok_or_else(unreadable)?;
+                let mut group: Group = before.read().map_err(|_| unreadable())?;
+                group.machines.insert(machine.clone());
+                changes.push((id.clone(), Some(json(&group)?)));
+                based_on.push((id, Some(before.clone())));
+            }
+
+            let changed = self
+                .change_settings(me, changes, &based_on, Some(&machine))
+                .await;
+            match changed {
+                Err(error) if error.reason == ErrorReason::Changed => {}
+                changed => return changed.map(drop),
+            }
+        }
     }
 
     /// Changes settings for `caller`, the machine that asks. Only `confirmed`
@@ -1924,6 +1947,7 @@ impl Place {
         &self,
         caller: &MachineId,
         mut changes: SettingChanges,
+        based_on: &[(SettingId, Option<RawJson>)],
         confirmed: Option<&MachineId>,
     ) -> Answer<Told> {
         let ledger = self.ledger()?;
@@ -1946,20 +1970,18 @@ impl Place {
 
             Ok(())
         };
-        if changes
-            .iter()
-            .any(|(id, _)| matches!(id, SettingId::Instructions(_)))
+        let mut named = changes.iter().chain(based_on).map(|(id, _)| id);
+        if named
+            .clone()
+            .any(|id| matches!(id, SettingId::Instructions(_)))
         {
             return Err(refusal(
                 ErrorReason::InvalidRequest,
-                "The instructions for agents are changed in Mycelium Artefacts",
+                "The instructions for agents are changed on the server they come from",
             ));
         }
 
-        if changes
-            .iter()
-            .any(|(id, _)| matches!(id, SettingId::Models(_)))
-        {
+        if named.any(|id| matches!(id, SettingId::Models(_))) {
             return Err(refusal(
                 ErrorReason::InvalidRequest,
                 "Mycelium Runtime reads the list of models itself. Ask it to read the list again",
@@ -1984,7 +2006,7 @@ impl Place {
         let gone_too: Vec<_> = gone_too.collect();
         changes.extend(gone_too);
         ledger
-            .change_settings(&changes, allowed)
+            .change_settings(&changes, based_on, allowed)
             .await
             .map_err(not_changed)?;
         for change in &changes {
@@ -2028,7 +2050,7 @@ impl Place {
                 false => Err("This account does not exist any more".into()),
             }
         };
-        let changed = ledger.change_settings(&change, allowed).await;
+        let changed = ledger.change_settings(&change, &[], allowed).await;
         changed.map_err(not_changed)?;
         self.catch_up().await.map(drop)
     }
@@ -2298,13 +2320,21 @@ impl Place {
                 Ok(seen) => encode(&self.newer_settings(&from, seen).await),
                 Err(_) => None,
             },
-            CHANGE_SETTINGS => match serde_json::from_slice(&question) {
-                Ok(changes) => {
-                    let changed = self.change_settings(&from, changes, None).await;
-                    encode(&changed.map(|told| told.for_machine(&from)))
+            CHANGE_SETTINGS | CHANGE_SETTINGS_BASED_ON => {
+                let asked = if name == CHANGE_SETTINGS {
+                    let changes = serde_json::from_slice(&question);
+                    changes.map(|changes| (changes, SettingChanges::new()))
+                } else {
+                    serde_json::from_slice(&question)
+                };
+                match asked {
+                    Ok((changes, based_on)) => {
+                        let changed = self.change_settings(&from, changes, &based_on, None).await;
+                        encode(&changed.map(|told| told.for_machine(&from)))
+                    }
+                    Err(_) => None,
                 }
-                Err(_) => None,
-            },
+            }
             SET_SECRET => match serde_json::from_slice(&question) {
                 Ok(change) => encode(&self.set_secret(&from, change).await),
                 Err(_) => None,
@@ -3000,7 +3030,8 @@ fn not_changed(error: LedgerError) -> CommandError {
         LedgerError::NotAllowed(reason) => refusal(ErrorReason::NotAllowed, reason.to_string()),
         LedgerError::Refused(reason) => {
             let kind = match reason {
-                runtime_ledger::Refusal::RecordChanged => ErrorReason::Changed,
+                runtime_ledger::Refusal::RecordChanged
+                | runtime_ledger::Refusal::SettingChanged => ErrorReason::Changed,
                 runtime_ledger::Refusal::TooLarge(_) => ErrorReason::TooLarge,
                 _ => ErrorReason::InvalidRequest,
             };
@@ -3203,5 +3234,141 @@ mod tests {
         }
 
         assert_eq!(has_sandbox, [false, true]);
+    }
+
+    fn machines_of_no_group(place: &Place) -> BTreeSet<MachineId> {
+        let facts = place.facts().unwrap();
+        let group = facts.settings.get(&SettingId::Group(None));
+        group.map_or_else(BTreeSet::new, |group| {
+            group.read::<Group>().unwrap().machines
+        })
+    }
+
+    #[tokio::test]
+    async fn a_machine_that_is_let_in_leaves_what_somebody_else_changed() {
+        let (network, _folder) = super::tools::tests::open().await;
+        network.create("atlas".to_owned()).await.unwrap();
+        let place = network.place().unwrap();
+        let old = place.told.borrow().clone();
+        let id = SettingId::Group(None);
+        let facts = place.facts().unwrap();
+        let mut group: Group = facts.settings[&id].read().unwrap();
+        group.name = "Harbour".to_owned();
+        let renamed = vec![(id.clone(), Some(json(&group).unwrap()))];
+        network.change_settings(renamed, Vec::new()).await.unwrap();
+        place.told.send_replace(old);
+
+        let orion = SecretKey::generate().machine();
+        let let_in = place.let_in(orion.clone(), "orion".to_owned(), Role::Worker);
+        let_in.await.unwrap();
+
+        let facts = place.facts().unwrap();
+        let kept: Group = facts.settings[&id].read().unwrap();
+        assert_eq!(kept.name, "Harbour");
+        assert!(machines_of_no_group(&place).contains(&orion));
+    }
+
+    #[tokio::test]
+    async fn machines_that_two_nodes_let_in_at_once_are_all_in_no_group() {
+        let nodes = super::tools::tests::atlas_and_orion(Role::ControlPlane).await;
+        let [atlas, orion] = nodes.each_ref().map(|node| node.0.place().unwrap());
+        let knows_the_network = async {
+            while machines_of_no_group(&orion).is_empty() {
+                tokio::task::yield_now().await;
+            }
+        };
+        let long_enough = super::tools::tests::LONG_ENOUGH;
+        timeout(long_enough, knows_the_network).await.unwrap();
+
+        let mut added = BTreeSet::new();
+        for _ in 0..5 {
+            let new = [(); 2].map(|()| SecretKey::generate().machine());
+            let name = "willow".to_owned();
+            let (first, second) = tokio::join!(
+                atlas.let_in(new[0].clone(), name.clone(), Role::Worker),
+                orion.let_in(new[1].clone(), name, Role::Worker),
+            );
+            first.unwrap();
+            second.unwrap();
+            added.extend(new);
+        }
+
+        let everyone_is_in = async {
+            while !machines_of_no_group(&atlas).is_superset(&added) {
+                tokio::task::yield_now().await;
+            }
+        };
+        timeout(long_enough, everyone_is_in).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_node_that_cannot_check_a_change_leaves_it_to_the_next_one() {
+        let nodes = super::tools::tests::atlas_and_orion(Role::Worker).await;
+        let [atlas, orion] = nodes.each_ref().map(|node| &node.0);
+        let worker = atlas
+            .settings()
+            .unwrap()
+            .into_iter()
+            .find_map(|(id, value)| {
+                let is_orion = id == SettingId::Machine(orion.machine().unwrap());
+                is_orion.then(|| (id, value.read::<Machine>().unwrap()))
+            });
+        let (id, mut worker) = worker.unwrap();
+        worker.can_change_settings = true;
+        let allowed = vec![(id, Some(json(&worker).unwrap()))];
+        atlas.change_settings(allowed, Vec::new()).await.unwrap();
+        let long_enough = super::tools::tests::LONG_ENOUGH;
+        let mut settings = orion.follow_settings();
+        let follows = async {
+            while orion.settings() != atlas.settings() {
+                settings.changed().await.unwrap();
+            }
+        };
+        timeout(long_enough, follows).await.unwrap();
+
+        let secret = SecretKey::generate();
+        let old_node = secret.machine();
+        let mesh = atlas.reach(secret).await.unwrap();
+        mesh.set_network(runtime_mesh::Network {
+            machines: orion.machine().into_iter().collect(),
+            relays: Vec::new(),
+            public_relays: Vec::new(),
+        });
+        let place = orion.place().unwrap();
+        place.told.send_modify(|told| {
+            let settings = Machine {
+                name: "cedar".to_owned(),
+                role: Role::ControlPlane,
+                can_change_settings: true,
+                vnc: false,
+            };
+            let id = SettingId::Machine(old_node.clone());
+            told.settings.insert(0, (id, json(&settings).unwrap()));
+        });
+        place.connect();
+        let mut links = place.mesh.links();
+        let is_connected = links.wait_for(|links| links.contains_key(&old_node));
+        timeout(long_enough, is_connected).await.unwrap().unwrap();
+        assert_eq!(place.control_plane()[0], old_node);
+        let is_asked = async {
+            loop {
+                let mut asked = mesh.accept().await;
+                let _ = asked.stream.question().await;
+                if asked.name == CHANGE_SETTINGS_BASED_ON {
+                    return;
+                }
+            }
+        };
+
+        let id = SettingId::Named("handover".to_owned());
+        let value = json(&settings::Handover::default()).unwrap();
+        let changes = vec![(id.clone(), Some(value.clone()))];
+        let change = orion.change_settings(changes, vec![(id.clone(), None)]);
+        let both = async { tokio::join!(change, is_asked) };
+        let (changed, ()) = timeout(long_enough, both).await.unwrap();
+
+        changed.unwrap();
+        let facts = atlas.place().unwrap().facts().unwrap();
+        assert_eq!(facts.settings.get(&id), Some(&value));
     }
 }

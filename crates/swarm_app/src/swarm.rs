@@ -8,9 +8,11 @@ use std::{
 };
 
 use gpui_kit::{App, AppContext, Context, Entity, EventEmitter, Hsla, rgb};
+use runtime_client::Connection;
 use runtime_protocol::{
     app::Kind,
-    command::{ChatSummary, Command, Reply},
+    client::RequestError,
+    command::{ChatSummary, Command, ErrorReason, Reply},
     id::{AppId, ChatId, GroupId, MachineId, McpServerId, RouteId, Timestamp},
     log,
     raw::RawJson,
@@ -24,6 +26,7 @@ use swarm_protocol::{
     id::{AgentId, TalkId},
     window::{FromServer, FromWindow, Reach},
 };
+use tokio::sync::watch;
 use ui_appearance::group_colour;
 use ui_chat::{
     chats::{Chats, Membership},
@@ -41,6 +44,8 @@ use crate::{
 const SLOW: Duration = Duration::from_millis(500);
 const NO_GROUP: u32 = 0xa3a7b1;
 const START_AGENT: &str = "start_agent";
+const CHANGED_ELSEWHERE: &str =
+    "It was changed somewhere else in the meantime. Look at it again before you change it.";
 
 pub type Clock = Rc<dyn Fn() -> Timestamp>;
 
@@ -82,8 +87,9 @@ pub struct Swarm {
     requests: u64,
     reach: Option<Reach>,
     unreachable: Option<String>,
-    /// The rules for starting agents that Runtime does not have yet.
-    rules: BTreeMap<Option<GroupId>, Rule>,
+    /// The rules for starting agents that the network does not show yet. Each tells
+    /// its receiver of another choice, and that the network may have changed.
+    rules: BTreeMap<Option<GroupId>, watch::Sender<Rule>>,
     /// Chats of other apps that messages name. `None` if it is not known, or gone.
     linked: BTreeMap<ChatId, Option<ChatSummary>>,
 }
@@ -99,7 +105,10 @@ impl Swarm {
         .detach();
         cx.observe(&chats, |this, _, cx| {
             this.watch_working_agents(cx);
-            this.forget_saved_rules(cx);
+            for chosen in this.rules.values() {
+                chosen.send_modify(|_| {});
+            }
+
             cx.notify();
         })
         .detach();
@@ -464,54 +473,154 @@ impl Swarm {
             let network = self.network(cx)?;
             Some(saved_rule(network.group(group)?))
         };
-        let chosen = self.rules.get(&group).copied();
+        let chosen = self.rules.get(&group).map(|chosen| *chosen.borrow());
         chosen.or_else(saved).unwrap_or(Kind::Start.start_rule())
     }
 
     pub fn set_start_rule(&mut self, group: Option<GroupId>, rule: Rule, cx: &mut Context<Self>) {
-        let network = self.network(cx);
-        let Some(mut changed) = network.and_then(|network| network.group(group)).cloned() else {
+        let is_known = self
+            .network(cx)
+            .is_some_and(|network| network.group(group).is_some());
+        if !is_known {
             return;
-        };
+        }
 
-        let rules = changed.tools.entry(server()).or_default();
-        rules.insert(START_AGENT.to_owned(), rule);
-        self.rules.insert(group, rule);
-        let value = RawJson::of(&changed).expect("a group is plain JSON");
-        let change = Command::ChangeSettings {
-            changes: vec![(SettingId::Group(group), Some(value))],
-        };
-        let answer = self.chats.read(cx).connection().request(change);
-        cx.spawn(async move |this, cx| {
-            let answer = answer.await;
-            let _ = this.update(cx, |this, cx| {
-                let is_newest = this.rules.get(&group) == Some(&rule);
-                if let Err(error) = answer
-                    && is_newest
-                {
-                    this.rules.remove(&group);
-                    cx.emit(Refused {
-                        deed: Deed::SetStartRule(group, rule),
-                        message: error.to_string(),
-                    });
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+        let shown = self.start_rule(group, cx);
+        if let Some(chosen) = self.rules.get(&group) {
+            chosen.send_replace(rule);
+        } else {
+            let (chosen, choice) = watch::channel(shown);
+            chosen.send_replace(rule);
+            self.rules.insert(group, chosen);
+            self.save_start_rules(group, shown, choice, cx);
+        }
+
         cx.notify();
     }
 
-    fn forget_saved_rules(&mut self, cx: &App) {
-        let mut rules = std::mem::take(&mut self.rules);
-        if let Some(network) = self.network(cx) {
-            rules.retain(|group, rule| {
-                let saved = network.group(*group).map(saved_rule);
-                saved.is_some_and(|saved| saved != *rule)
-            });
+    /// Saves one rule after the other, until the network shows what Runtime has.
+    fn save_start_rules(
+        &self,
+        group: Option<GroupId>,
+        shown: Rule,
+        mut choice: watch::Receiver<Rule>,
+        cx: &mut Context<Self>,
+    ) {
+        let connection = self.chats.read(cx).connection().clone();
+        cx.spawn(async move |this, cx| {
+            let mut saved = shown;
+            while choice.changed().await.is_ok() {
+                let rule = *choice.borrow_and_update();
+                if rule != saved
+                    && let Err(message) = change_start_rule(&connection, group, saved, rule).await
+                {
+                    let _ = this.update(cx, |this, cx| this.take_back_rule(group, message, cx));
+                    return;
+                }
+
+                let read = read_group(&connection, group).await;
+                let current = read.ok().map(|(_, group)| saved_rule(&group));
+                let next = this.update(cx, |this, cx| this.show_rule(group, rule, current, cx));
+                let Ok(Some(next)) = next else {
+                    return;
+                };
+                saved = next;
+            }
+        })
+        .detach();
+    }
+
+    fn take_back_rule(&mut self, group: Option<GroupId>, message: String, cx: &mut Context<Self>) {
+        if let Some(chosen) = self.rules.remove(&group) {
+            let deed = Deed::SetStartRule(group, *chosen.borrow());
+            cx.emit(Refused { deed, message });
+            cx.notify();
+        }
+    }
+
+    /// Shows the rule that Runtime has now, after `rule` was saved. Returns the rule
+    /// that the person saw last, or `None` once the network shows the same.
+    fn show_rule(
+        &mut self,
+        group: Option<GroupId>,
+        rule: Rule,
+        current: Option<Rule>,
+        cx: &mut Context<Self>,
+    ) -> Option<Rule> {
+        let chosen = self.rules.get(&group)?;
+        if *chosen.borrow() != rule {
+            return Some(rule);
         }
 
-        self.rules = rules;
+        let known = self.network(cx).and_then(|network| network.group(group));
+        let known = known.map(saved_rule);
+        let waits_for = current.filter(|current| known.is_some_and(|known| known != *current));
+        match waits_for {
+            Some(current) if current != rule => {
+                chosen.send_replace(current);
+            }
+            Some(_) => {}
+            None => {
+                self.rules.remove(&group);
+            }
+        }
+
+        cx.notify();
+        waits_for
+    }
+}
+
+/// A group as Runtime has it now, also byte for byte.
+async fn read_group(
+    connection: &Connection,
+    group: Option<GroupId>,
+) -> Result<(RawJson, Group), String> {
+    let settings = match connection.request(Command::ReadSettings).await {
+        Ok(Reply::Settings(settings)) => settings,
+        Ok(_) => return Err("Mycelium Runtime gave no settings. Try again.".to_owned()),
+        Err(error) => return Err(error.to_string()),
+    };
+    let mut settings = settings.into_iter();
+    let found = settings.find(|(id, _)| *id == SettingId::Group(group));
+    let Some((_, written)) = found else {
+        return Err("The group was deleted.".to_owned());
+    };
+
+    match written.read() {
+        Ok(group) => Ok((written, group)),
+        Err(_) => Err(
+            "A newer version of Mycelium Runtime changed it. Update this machine first.".to_owned(),
+        ),
+    }
+}
+
+/// Changes the rule in the group as it is now, unless the rule is no longer the
+/// one that was shown.
+async fn change_start_rule(
+    connection: &Connection,
+    group: Option<GroupId>,
+    shown: Rule,
+    rule: Rule,
+) -> Result<(), String> {
+    let (before, mut changed) = read_group(connection, group).await?;
+    if saved_rule(&changed) != shown {
+        return Err(CHANGED_ELSEWHERE.to_owned());
+    }
+
+    let rules = changed.tools.entry(server()).or_default();
+    rules.insert(START_AGENT.to_owned(), rule);
+    let value = RawJson::of(&changed).expect("a group is plain JSON");
+    let id = SettingId::Group(group);
+    let change = Command::ChangeSettings {
+        changes: vec![(id.clone(), Some(value))],
+        based_on: vec![(id, Some(before))],
+    };
+    match connection.request(change).await {
+        Ok(_) => Ok(()),
+        Err(RequestError::Refused(refused)) if refused.reason == ErrorReason::Changed => {
+            Err(CHANGED_ELSEWHERE.to_owned())
+        }
+        Err(error) => Err(error.to_string()),
     }
 }
 

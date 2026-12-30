@@ -140,6 +140,25 @@ fn outcomes(events: &[Event]) -> Vec<&TurnOutcome> {
     ends.collect()
 }
 
+fn used(tokens: u64) -> Value {
+    json!({ "usage": { "totalTokens": tokens } })
+}
+
+/// The tokens of each turn that ends when the agent becomes idle.
+fn tokens_after(lines: &mut Lines, mut end: Value) -> Vec<Option<u64>> {
+    end["state"] = "idle".into();
+    if end["stopReason"].is_null() {
+        end["stopReason"] = "end_turn".into();
+    }
+
+    let events = lines.becomes("s1", end);
+    let ends = events.iter().filter_map(|event| match event {
+        Event::TurnEnded(ended) => Some(ended.tokens),
+        _ => None,
+    });
+    ends.collect()
+}
+
 fn has_withdrawn(events: &[Event]) -> bool {
     events
         .iter()
@@ -1140,6 +1159,68 @@ fn a_turn_cut_short_for_a_summary_does_not_end_and_the_journal_says_why() {
         assert_eq!(reason, Some(MoveReason::UsageLimit));
         assert!(lines.conversation.can_summarise());
     }
+}
+
+#[test]
+fn a_turn_says_what_the_agent_used_for_it() {
+    let quota = |models: Value| json!({ "quota": { "model_usage": models } });
+    let model = |tokens: u64| json!({ "model": "m", "token_count": { "totalTokens": tokens } });
+    for (end, tokens) in [
+        (json!({ "usage": { "totalTokens": 900 } }), Some(900)),
+        (
+            json!({
+                "usage": { "totalTokens": 900, "cachedReadTokens": 700 },
+                "_meta": quota(json!([model(900), model(350)])),
+            }),
+            Some(1250),
+        ),
+        (
+            json!({ "usage": { "totalTokens": 900 }, "_meta": quota(json!([])) }),
+            Some(900),
+        ),
+        (
+            json!({ "usage": { "totalTokens": 0 }, "_meta": quota(json!([])) }),
+            None,
+        ),
+        (json!({}), None),
+    ] {
+        let mut lines = Lines::in_a_turn();
+        assert_eq!(tokens_after(&mut lines, end.clone()), [tokens], "{end}");
+
+        lines.becomes("s1", json!({ "state": "running" }));
+        let next = tokens_after(&mut lines, json!({}));
+        assert_eq!(next, [None], "a turn is counted once");
+    }
+}
+
+#[test]
+fn what_a_summary_used_counts_for_the_next_turn_of_its_session() {
+    let (mut lines, _) = Lines::opened(Harness::Mock, None, json!([]));
+    let request = lines.summarises();
+    let id = request.read::<Value>().unwrap()["id"].clone();
+    lines.sends(request);
+    lines.says(json!({ "id": id, "result": { "messageId": "m1" } }));
+    lines.becomes("s1", json!({ "state": "running" }));
+    assert_eq!(tokens_after(&mut lines, used(400)), []);
+    assert_eq!(lines.conversation.unreported_tokens(), Some(400));
+
+    lines.prompts();
+    lines.says(json!({ "id": lines.prompt_request(), "result": { "messageId": "m2" } }));
+    lines.becomes("s1", json!({ "state": "running" }));
+    assert_eq!(tokens_after(&mut lines, used(30)), [Some(430)]);
+    assert_eq!(lines.conversation.unreported_tokens(), None);
+}
+
+#[test]
+fn a_turn_cut_short_for_a_summary_leaves_its_tokens_to_be_counted() {
+    let mut lines = Lines::in_a_turn();
+    let cancel = lines.conversation.cut_short(MoveReason::UsageLimit);
+    lines.sends(cancel.unwrap().unwrap());
+
+    let mut end = used(70);
+    end["stopReason"] = "cancelled".into();
+    assert_eq!(tokens_after(&mut lines, end), []);
+    assert_eq!(lines.conversation.unreported_tokens(), Some(70));
 }
 
 #[test]

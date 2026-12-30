@@ -197,10 +197,15 @@ impl Folders {
 
     /// Installs an app whose server is this script. Returns the app's own folder.
     pub fn install_app(&self, app: &str, script: &str) -> PathBuf {
+        self.install_app_with(app, script, false)
+    }
+
+    pub fn install_app_with(&self, app: &str, script: &str, opens_desktops: bool) -> PathBuf {
         let program = format!("{app}_server");
         self.install(&program, script);
         let manifest = json!({
             "app": app, "name": app, "server": self.home().join("bin").join(program),
+            "opens_desktops": opens_desktops,
         });
         fs::create_dir_all(self.apps()).unwrap();
         let file = self.apps().join(format!("{app}.json"));

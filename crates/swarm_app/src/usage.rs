@@ -36,6 +36,9 @@ pub fn usage(
         words::tokens_of(used, limit)
     );
     let (changer, pauser) = (swarm.clone(), swarm.clone());
+    let unknown = state.book().agents.keys();
+    let unknown = unknown.filter(|agent| !state.book().reports_tokens(**agent));
+    let unknown = words::unknown_tokens(unknown.count());
     let can_pause = state.book().agents.values().any(|kept| !kept.value.paused);
     let summary =
         div()
@@ -47,6 +50,14 @@ pub fn usage(
             .pb(px(14.))
             .child(total.clone())
             .child(bar(total, words::share(used, limit), px(6.), cx))
+            .children(unknown.map(|unknown| {
+                div()
+                    .id("unknown-tokens")
+                    .test_support()
+                    .role(Role::Label)
+                    .aria_label(unknown.clone())
+                    .child(unknown)
+            }))
             .child(
                 div()
                     .h_flex()
@@ -73,10 +84,20 @@ pub fn usage(
         .map(|(id, kept, _)| {
             let used = kept.value.used_on(now);
             let limit = kept.value.duty.tokens_a_day;
+            let is_known = state.book().reports_tokens(id);
             let share = words::share(used, limit);
             let of_limit = format!("{:.0}% of its limit", share * 100.);
             let name = kept.value.name.clone();
-            let label = format!("{name}: {} tokens today, {of_limit}", words::tokens(used));
+            let used = if is_known {
+                words::tokens(used)
+            } else {
+                "Unknown".to_owned()
+            };
+            let label = if is_known {
+                format!("{name}: {used} tokens today, {of_limit}")
+            } else {
+                format!("{name}: does not report its tokens")
+            };
             table_row(cx)
                 .id(ElementId::Name(format!("used-{id}").into()))
                 .test_support()
@@ -89,10 +110,11 @@ pub fn usage(
                         .child(agent_picture(id, state.colour(kept.group(), cx), px(24.)))
                         .child(div().min_w_0().truncate().child(name)),
                 )
-                .child(cell(1.).whitespace_nowrap().child(words::tokens(used)))
+                .child(cell(1.).whitespace_nowrap().child(used))
                 .child(cell(1.).whitespace_nowrap().child(words::tokens(limit)))
                 .when(!is_narrow, |this| {
-                    this.child(cell(2.).child(bar(of_limit, share, px(6.), cx)))
+                    let bar = is_known.then(|| bar(of_limit, share, px(6.), cx));
+                    this.child(cell(2.).children(bar))
                 })
         })
         .collect();

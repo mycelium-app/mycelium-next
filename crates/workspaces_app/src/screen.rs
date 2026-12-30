@@ -6,7 +6,7 @@ use gpui_kit::{component::ActiveTheme, prelude::FluentBuilder, *};
 use image::RgbaImage;
 use runtime_protocol::desktop::{Frame, Input};
 
-use crate::keysyms;
+use crate::{desktop::SURROUND, keysyms};
 
 const ROUNDING: Pixels = px(3.);
 const OUT_OF_REACH: f32 = 0.35;
@@ -333,6 +333,7 @@ impl Render for Screen {
             .aria_label("The desktop of this chat. Ctrl+Shift+Tab leaves it")
             .key_context("Desktop")
             .tab_index(0)
+            .bg(rgb(SURROUND))
             .rounded(ROUNDING)
             .when(is_focused, |this| {
                 this.shadow(vec![BoxShadow {

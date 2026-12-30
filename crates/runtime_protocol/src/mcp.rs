@@ -422,6 +422,13 @@ pub struct ServerStatus {
     pub tools: Vec<ToolSummary>,
     /// Definitions that were left out, each with the reason.
     pub skipped: Vec<String>,
+    /// The server says that it gives instructions for the agents of a whole network. Known
+    /// before a sign-in only if it says so to everyone.
+    #[serde(default)]
+    pub offers_instructions: bool,
+    /// Runtime keeps instructions that the server sent, and chats use them.
+    #[serde(default)]
+    pub has_saved_instructions: bool,
     /// The server refused the client ID in its setting. Stays until that ID or its
     /// secret changes, or a sign-in succeeds.
     pub is_client_refused: bool,

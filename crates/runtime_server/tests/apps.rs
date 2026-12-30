@@ -385,6 +385,7 @@ fn a_server_cannot_do_what_only_a_person_may() {
         },
         Command::ChangeSettings {
             changes: Default::default(),
+            based_on: Vec::new(),
         },
         Command::CreateNetwork {
             name: "atlas".to_owned(),

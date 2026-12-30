@@ -8,6 +8,7 @@ mod attach;
 mod audit;
 mod chat;
 mod error_text;
+mod extensions;
 mod instructions;
 mod link;
 mod login;

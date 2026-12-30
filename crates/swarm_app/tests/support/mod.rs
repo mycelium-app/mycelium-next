@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, dead_code)]
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
     rc::Rc,
 };
@@ -26,7 +26,10 @@ use runtime_protocol::{
     settings::{Group, GroupPolicy, PlaceChoice, Route, RouteChoice, RouteStep, SettingId},
 };
 use serde::Serialize;
-use swarm_app::{swarm::Swarm, window::SwarmWindow};
+use swarm_app::{
+    swarm::{Refused, Swarm},
+    window::SwarmWindow,
+};
 use swarm_protocol::{
     TAG,
     action::{Action, Actor, NewTalk, Say, Start, act},
@@ -46,7 +49,14 @@ pub const WIDE: Pixels = px(1280.);
 pub const NARROW: Pixels = px(360.);
 const MEMORIES: ChannelId = ChannelId(1000);
 
-type Changes = Vec<(SettingId, Option<RawJson>)>;
+type Settings = Vec<(SettingId, Option<RawJson>)>;
+
+/// What Runtime was asked to change, and where to answer.
+pub struct Change {
+    pub settings: Settings,
+    pub based_on: Settings,
+    pub answer: oneshot::Sender<Answer>,
+}
 
 /// The window, and both Runtime and the server of Swarm at its other end.
 pub struct Screen {
@@ -66,8 +76,10 @@ pub struct Screen {
     pub work: GroupId,
     /// Actions that the server has not answered.
     pub asked: Vec<(u64, Action)>,
-    /// Settings that Runtime was asked to change, and where to answer.
-    pub changes: Vec<(Changes, oneshot::Sender<Answer>)>,
+    /// Changes of settings that Runtime has not answered.
+    pub changes: Vec<Change>,
+    /// Why something was not done, as the window was told.
+    pub refusals: Rc<RefCell<Vec<String>>>,
     channel: u64,
     /// What the server of Memories has.
     pub memories: Everything,
@@ -98,6 +110,14 @@ impl Screen {
         let now = Rc::new(Cell::new(NOW));
         let clock = now.clone();
         let swarm = cx.new(|cx| Swarm::new(chats.clone(), Rc::new(move || clock.get()), cx));
+        let refusals = Rc::new(RefCell::new(Vec::new()));
+        let heard = refusals.clone();
+        cx.update(|cx| {
+            cx.subscribe(&swarm, move |_, refused: &Refused, _| {
+                heard.borrow_mut().push(refused.message.clone());
+            })
+            .detach();
+        });
         let shown = swarm.clone();
         let window = cx.open_window(size(width, height), |window, cx| {
             let view = cx.new(|cx| {
@@ -134,6 +154,7 @@ impl Screen {
             work,
             asked: Vec::new(),
             changes: Vec::new(),
+            refusals,
             channel: 0,
             memories: Everything::default(),
             is_open: false,
@@ -202,8 +223,12 @@ impl Screen {
                 newest: None,
                 status: Status::Idle,
             }),
-            Command::ChangeSettings { changes } => {
-                self.changes.push((changes, answer));
+            Command::ChangeSettings { changes, based_on } => {
+                self.changes.push(Change {
+                    settings: changes,
+                    based_on,
+                    answer,
+                });
                 return;
             }
             Command::App(app::Command::OpenChannel { app, .. })
@@ -337,13 +362,7 @@ impl Screen {
             instructions: String::new(),
         };
         self.happen(by, &Action::Start(Box::new(start)));
-        self.book
-            .agents
-            .get_mut(&agent)
-            .unwrap()
-            .value
-            .waiting
-            .clear();
+        self.rest(agent);
         agent
     }
 
@@ -360,14 +379,25 @@ impl Screen {
             }),
         };
         self.happen(Actor::Agent(from), &Action::Say(Box::new(say)));
-        self.book
-            .agents
-            .get_mut(&with)
-            .unwrap()
-            .value
-            .waiting
-            .clear();
+        self.rest(with);
         talk
+    }
+
+    /// Takes away why it would start.
+    fn rest(&mut self, agent: AgentId) {
+        let kept = self.book.agents.get_mut(&agent).unwrap();
+        kept.value.waiting.clear();
+        kept.written = RawJson::of(&kept.value).unwrap();
+    }
+
+    /// Another window changes the group "Work", which this window learns with
+    /// [`FromServer::NetworkChanged`].
+    pub fn change_work(&mut self, change: impl FnOnce(&str) -> String) -> RawJson {
+        let id = SettingId::Group(Some(self.work));
+        let mut settings = self.settings.iter_mut();
+        let (_, value) = settings.find(|(known, _)| *known == id).unwrap();
+        *value = RawJson::parse(change(value.as_str())).unwrap();
+        value.clone()
     }
 
     pub fn agent(&self, agent: AgentId) -> &Agent {

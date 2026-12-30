@@ -57,6 +57,8 @@ pub enum Obstacle {
     AccountNotAccepted,
     #[error("The account is signed out on this machine")]
     SignedOut,
+    #[error("The provider refused the API key of this account")]
+    KeyRefused,
     #[error("The account does not offer this model")]
     ModelNotOffered,
     #[error("This cannot be enforced here: {0}")]
@@ -311,7 +313,7 @@ fn state_of_fit(fit: &Fit) -> ChoiceState {
         Ok((Room::NearLimit, _)) => ChoiceState::NearLimit,
         Err(Obstacle::UsedUp { .. } | Obstacle::RateLimited { .. }) => ChoiceState::UsedUp,
         Err(Obstacle::ModelNotOffered | Obstacle::AccountMissing) => ChoiceState::NoLongerOffered,
-        Err(Obstacle::SignedOut) => ChoiceState::SignedOut,
+        Err(Obstacle::SignedOut | Obstacle::KeyRefused) => ChoiceState::SignedOut,
         Err(
             Obstacle::MachineOffline
             | Obstacle::HarnessMissing

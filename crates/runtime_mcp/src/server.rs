@@ -49,6 +49,7 @@ use crate::{
     address::{self, AddressError, Audience},
     app_channel::AppChannel,
     error_text::{describe, hide, hide_address},
+    extensions::{self, AddressRefused, InstructionsAddresses},
     instructions::{self, End},
     link::Link,
     login::{Adopted, LoginStore, SignIn, SignInError},
@@ -58,6 +59,7 @@ use crate::{
 const NO_MCP_SERVER: &str = "There is no MCP server at this address. Enter the whole address, \
      as the server's instructions give it, such as https://mcp.example.com/mcp";
 const CONNECTING_LASTS: Duration = Duration::from_secs(60);
+const LOOKING_FOR_OFFERS_LASTS: Duration = Duration::from_secs(10);
 const LISTING_LASTS: Duration = Duration::from_secs(30);
 const CALL_WAITS_FOR_CONNECTION: Duration = Duration::from_secs(10);
 const FIRST_RETRY: Duration = Duration::from_secs(1);
@@ -106,6 +108,24 @@ pub struct Now {
     is_connected: bool,
     /// What the server sent when it refused a request for lack of a login.
     challenge: Option<String>,
+    offers_instructions: bool,
+    /// As the server last declared them. `None` until then.
+    instructions: Option<Result<InstructionsAddresses, AddressRefused>>,
+}
+
+impl Now {
+    fn skipped(&self) -> Vec<String> {
+        let mut skipped = self.skipped.clone();
+        if let Some(Err(refused)) = &self.instructions {
+            skipped.push(format!("instructions: {refused}"));
+        }
+
+        skipped
+    }
+
+    fn instructions_addresses(&self) -> Option<&InstructionsAddresses> {
+        self.instructions.as_ref()?.as_ref().ok()
+    }
 }
 
 struct NotConnected {
@@ -214,6 +234,8 @@ impl Server {
                 skipped: Vec::new(),
                 is_connected: false,
                 challenge: None,
+                offers_instructions: false,
+                instructions: None,
             }),
             sign_in: tokio::sync::Mutex::default(),
             recheck: Arc::default(),
@@ -226,8 +248,8 @@ impl Server {
         (server, task)
     }
 
-    /// Follows the instructions of a server that a person gave a token for, or
-    /// stops with `None`.
+    /// Follows the instructions of a server that a person gave a token for, once it
+    /// declares them, or stops with `None`.
     pub fn follow_instructions(self: &Arc<Self>, groups: Option<&[NamedGroup]>) {
         let mut following = self.following();
         let ServerKind::Http(http) = &self.config.kind else {
@@ -258,7 +280,7 @@ impl Server {
 
     async fn pass_on_instructions(
         self: Arc<Self>,
-        is_known: bool,
+        mut is_known: bool,
         groups: watch::Receiver<Vec<NamedGroup>>,
     ) {
         let ServerKind::Http(http) = &self.config.kind else {
@@ -273,7 +295,33 @@ impl Server {
                 instructions,
             });
         };
-        let end = instructions::follow(http.clone(), is_known, groups, pass_on).await;
+        let mut now = self.now.subscribe();
+        let end = loop {
+            let addresses = {
+                let can_start = |now: &Now| {
+                    let is_revoked = is_known && now.state == ServerState::NeedsLogin;
+                    now.instructions_addresses().is_some() || is_revoked
+                };
+                let Ok(now) = now.wait_for(can_start).await else {
+                    return;
+                };
+                now.instructions_addresses().cloned()
+            };
+            let Some(addresses) = addresses else {
+                break End::Disconnected;
+            };
+            let follow = instructions::follow(
+                http.clone(),
+                addresses.clone(),
+                &mut is_known,
+                groups.clone(),
+                &pass_on,
+            );
+            tokio::select! {
+                end = follow => break end,
+                _ = now.wait_for(|now| now.instructions_addresses() != Some(&addresses)) => {}
+            }
+        };
         if end == End::Disconnected {
             self.disconnected.cancel();
             self.connect_again();
@@ -687,6 +735,7 @@ impl Server {
             let lost = match connected {
                 Ok((connected, tools)) => {
                     retry = FIRST_RETRY;
+                    self.read_extensions(connected.peer());
                     let lost = self.follow(connected, tools).await;
                     self.close_groups();
                     lost
@@ -754,7 +803,9 @@ impl Server {
                     has_client_secret: matches!(&self.config.kind, ServerKind::Http(http) if http.client.as_ref().is_some_and(|client| client.client_secret.is_some())),
                     state: now.state.clone(),
                     tools: now.tools.iter().map(KnownTool::summary).collect(),
-                    skipped: now.skipped.clone(),
+                    skipped: now.skipped(),
+                    offers_instructions: now.offers_instructions,
+                    has_saved_instructions: false,
                 };
                 (status, Arc::clone(&now.tools))
             };
@@ -800,9 +851,49 @@ impl Server {
             let tools = self.read_tools(connected.peer()).await?;
             Ok((connected, tools))
         };
-        timeout(CONNECTING_LASTS, attempt)
+        let connected = timeout(CONNECTING_LASTS, attempt)
             .await
-            .unwrap_or_else(|_| Err(did_not_answer()))
+            .unwrap_or_else(|_| Err(did_not_answer()));
+        if matches!(connected, Err(ServerState::NeedsLogin)) {
+            self.look_for_offers().await;
+        }
+
+        connected
+    }
+
+    /// Reads what the server says without a login, so that a person can be asked for
+    /// the right one.
+    async fn look_for_offers(&self) {
+        let ServerKind::Http(http) = &self.config.kind else {
+            return;
+        };
+        let looking = async {
+            let allow_private = http.allow_private_addresses;
+            let address = address::check(http.address.expose(), allow_private).await;
+            let address = address.ok()?;
+            let client = address::http_client(&address, allow_private, Audience::default());
+            Some(extensions::offers_instructions(&client.ok()?, &address).await)
+        };
+        let offers = timeout(LOOKING_FOR_OFFERS_LASTS, looking).await;
+        if matches!(offers, Ok(Some(true))) {
+            self.update(|now| now.offers_instructions = true);
+        }
+    }
+
+    fn read_extensions(&self, peer: &Peer<RoleClient>) {
+        let ServerKind::Http(http) = &self.config.kind else {
+            return;
+        };
+        let Ok(address) = Url::parse(http.address.expose()) else {
+            return;
+        };
+        let info = peer.peer_info();
+        let instructions =
+            info.and_then(|info| extensions::instructions(&info.capabilities, &address));
+        self.update(|now| {
+            now.offers_instructions = instructions.is_some();
+            now.instructions = instructions;
+        });
     }
 
     async fn open(&self) -> Result<Connected, ServerState> {
@@ -1281,10 +1372,13 @@ struct Handler {
 
 impl ClientHandler for Handler {
     fn get_info(&self) -> ClientConfig {
-        ClientConfig::new(
+        let mut config = ClientConfig::new(
             ClientCapabilities::default(),
             Implementation::new("mycelium-runtime", env!("CARGO_PKG_VERSION")),
-        )
+        );
+        let supported = (extensions::INSTRUCTIONS.to_owned(), JsonObject::new());
+        config.capabilities.extensions = Some([supported].into());
+        config
     }
 
     async fn on_tool_list_changed(&self, _: NotificationContext<RoleClient>) {

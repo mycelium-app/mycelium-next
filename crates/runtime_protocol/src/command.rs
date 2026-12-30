@@ -152,9 +152,13 @@ pub enum Command {
     ReadSettings,
     /// Sets each setting, or removes it if it has no value, all together or not
     /// at all. A machine is added only by an invitation, and keeps the role it
-    /// was given then.
+    /// was given then. If a setting in `based_on` no longer has that value, as
+    /// [`Command::ReadSettings`] gave it, nothing is changed and the answer is
+    /// [`ErrorReason::Changed`]. A change that is already in place is done.
     ChangeSettings {
         changes: Vec<(SettingId, Option<RawJson>)>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        based_on: Vec<(SettingId, Option<RawJson>)>,
     },
     /// Replaces a secret, or removes it if it has no value. Nothing can read it
     /// back.

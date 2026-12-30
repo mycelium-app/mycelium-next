@@ -53,7 +53,8 @@ pub fn place_of(address: &Address) -> Option<Place> {
 
 impl Server {
     /// Reads the record, changes it and writes it, again and again until nobody
-    /// else changed it in between. `change` returns `None` to remove it.
+    /// else changed it in between. `change` returns `None` to remove it. What a newer
+    /// version added to the record stays.
     pub async fn update<T: Serialize + DeserializeOwned>(
         &self,
         group: Option<GroupId>,
@@ -62,19 +63,21 @@ impl Server {
     ) -> Result<(), Problem> {
         for _ in 0..MOST_ATTEMPTS {
             let record = self.runtime.read(key.address(group)).await?;
-            let old = match &record {
+            let old: Option<T> = match &record {
                 Some(record) => Some(record.value.read().map_err(|_| Problem::Newer)?),
                 None => None,
             };
-            let value = match change(old)? {
-                Some(new) => Some(json(&new)?),
-                None => None,
-            };
-            let is_same = value.as_ref() == record.as_ref().map(|record| &record.value);
-            if is_same {
+            let before = old.as_ref().map(json).transpose()?;
+            let new = change(old)?;
+            let after = new.as_ref().map(json).transpose()?;
+            if before == after {
                 return Ok(());
             }
 
+            let value = match new {
+                Some(new) => Some(json_over(record.as_ref(), &new)?),
+                None => None,
+            };
             let written = self.write(vec![Change {
                 address: key.address(group),
                 value,
@@ -89,6 +92,7 @@ impl Server {
         Err(Problem::Contested)
     }
 
+    /// Replaces the whole record, also what a newer version added to it.
     pub async fn put(
         &self,
         group: Option<GroupId>,
@@ -128,4 +132,16 @@ pub fn expects(record: Option<&Record>) -> Expects {
 
 pub fn json(value: &impl Serialize) -> Result<RawJson, Problem> {
     RawJson::of(value).map_err(|error| Problem::other(error.to_string()))
+}
+
+/// What to write in place of a record, with what a newer version added to it.
+pub fn json_over<T: Serialize + DeserializeOwned>(
+    record: Option<&Record>,
+    new: &T,
+) -> Result<RawJson, Problem> {
+    let Some(record) = record else {
+        return json(new);
+    };
+
+    RawJson::keeping_unknown(new, &record.value).map_err(|error| Problem::other(error.to_string()))
 }

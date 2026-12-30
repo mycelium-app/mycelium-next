@@ -1,6 +1,6 @@
 //! What a group may do with the tools of the MCP servers.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, rc::Rc};
 
 use gpui_kit::{
     component::{
@@ -23,7 +23,8 @@ use ui_appearance::palette;
 use crate::{
     icons::{self, icon},
     mcp::state_of,
-    network::{Network, set},
+    network::{Edit, Network, set},
+    origin::Origin,
     widgets::{
         DIALOG_WIDTH, cancel, dialog_footer, is_closing, list_title, open_dialog, pick, row,
         select, text_box,
@@ -72,15 +73,13 @@ pub fn set_server_rule(group: &mut Group, server: McpServerId, rule: Rule, is_in
 }
 
 /// Changes what a group may do with the tools of a server.
-fn change_rules(
-    network: &Entity<Network>,
+fn changing_rules(
     group: Option<GroupId>,
     server: McpServerId,
     is_internal: bool,
     change: impl Fn(&mut Group) + 'static,
-    cx: &mut App,
-) {
-    let edit = move |network: &Network| {
+) -> Edit {
+    Rc::new(move |network: &Network| {
         if !is_internal {
             network.setting::<McpServer>(&SettingId::McpServer(server))?;
         }
@@ -89,8 +88,7 @@ fn change_rules(
         let mut group = network.setting(&id)?;
         change(&mut group);
         Some(vec![set(id, &group)])
-    };
-    network.update(cx, |network, cx| network.save(edit, cx));
+    })
 }
 
 /// Shows a rule, and lets the person choose another one.
@@ -221,7 +219,10 @@ pub fn access_row(
     let for_all = network.clone();
     let choose = move |rule: Rule, _: &mut Window, cx: &mut App| {
         let change = move |group: &mut Group| set_server_rule(group, server, rule, is_internal);
-        change_rules(&for_all, id, server, is_internal, change, cx);
+        let edit = changing_rules(id, server, is_internal, change);
+        for_all.update(cx, |network, cx| {
+            network.save(move |network| edit(network), cx);
+        });
     };
     let label = format!("{name}{whose}");
     let select = shared_select(key("tools"), label, shared, can_change, cx, choose);
@@ -286,7 +287,8 @@ fn shared_rule(
 
 /// Chooses a rule for each tool of one server, for one group.
 struct ToolsForm {
-    network: Entity<Network>,
+    origin: Entity<Origin>,
+    title: SharedString,
     group: Option<GroupId>,
     server: McpServerId,
     is_internal: bool,
@@ -309,6 +311,16 @@ impl ToolsForm {
         window: &mut Window,
         cx: &mut App,
     ) {
+        let again = (network.clone(), name.clone(), tools.clone());
+        let load = move |window: &mut Window, cx: &mut App| {
+            let (network, name, tools) = again.clone();
+            let details = network.read(cx).setting::<Group>(&SettingId::Group(group));
+            if let Some(details) = details {
+                let group = (group, details);
+                Self::open(network, group, (server, name), tools, window, cx);
+            }
+        };
+        let origin = Origin::new(&network, load, cx);
         let rules = tools.iter().map(|tool| {
             let rule = details.tool_rule(server, &tool.tool, tool.kind);
             (tool.tool.clone(), rule)
@@ -318,16 +330,13 @@ impl ToolsForm {
         let server_rule = details.server_rule(server);
         let status = network.read(cx).mcp_status(server);
         let is_internal = status.is_some_and(|status| status.app.is_some());
-        let width = if is_internal {
-            INTERNAL_WIDTH
-        } else {
-            DIALOG_WIDTH
-        };
+        let title = format!("{name} tools for {}", details.name);
         let view = cx.new(|cx| {
             let search = cx.new(|cx| InputState::new(window, cx).placeholder("Find a tool"));
             cx.observe(&search, |_, _, cx| cx.notify()).detach();
             Self {
-                network,
+                origin,
+                title: title.into(),
                 group,
                 server,
                 is_internal,
@@ -339,9 +348,20 @@ impl ToolsForm {
                 search,
             }
         });
+        Self::show(view, window, cx);
+    }
+
+    fn show(view: Entity<Self>, window: &mut Window, cx: &mut App) {
+        let this = view.read(cx);
+        let title = this.title.to_string();
+        let width = if this.is_internal {
+            INTERNAL_WIDTH
+        } else {
+            DIALOG_WIDTH
+        };
         let submit = view.clone();
         open_dialog(
-            format!("{name} tools for {}", details.name),
+            title,
             width,
             view,
             move |window, cx| submit.update(cx, |this, cx| this.save(window, cx)),
@@ -363,20 +383,24 @@ impl ToolsForm {
         let for_all = self.is_chosen_for_all.then_some(self.server_rule);
         let mut changed = self.rules.clone();
         changed.retain(|tool, rule| for_all.or(self.seen.get(tool).copied()) != Some(*rule));
-        if for_all.is_some() || !changed.is_empty() {
-            let change = move |group: &mut Group| {
-                if let Some(rule) = for_all {
-                    set_server_rule(group, server, rule, is_internal);
-                }
-
-                for (tool, rule) in &changed {
-                    set_rule(group, server, tool, kinds.get(tool).copied(), *rule);
-                }
-            };
-            change_rules(&self.network, self.group, server, is_internal, change, cx);
+        if for_all.is_none() && changed.is_empty() {
+            window.close_dialog(cx);
+            return;
         }
 
-        window.close_dialog(cx);
+        let change = move |group: &mut Group| {
+            if let Some(rule) = for_all {
+                set_server_rule(group, server, rule, is_internal);
+            }
+
+            for (tool, rule) in &changed {
+                set_rule(group, server, tool, kinds.get(tool).copied(), *rule);
+            }
+        };
+        let edit = changing_rules(self.group, server, is_internal, change);
+        let view = cx.entity();
+        let show = move |window: &mut Window, cx: &mut App| Self::show(view, window, cx);
+        Origin::save(&self.origin, edit, show, window, cx);
     }
 }
 
@@ -435,6 +459,10 @@ impl Render for ToolsForm {
                     .into_any_element()
             })
             .collect();
+        let save = Button::new("save")
+            .primary()
+            .label("Save")
+            .on_click(cx.listener(|this, _, window, cx| this.save(window, cx)));
         div()
             .v_flex()
             .gap_4()
@@ -476,13 +504,11 @@ impl Render for ToolsForm {
                             .child(div().border_b_1().border_color(colours.line)),
                     ),
             )
+            .children(self.origin.read(cx).problem(cx))
             .child(
-                dialog_footer().child(cancel(cx)).child(
-                    Button::new("save")
-                        .primary()
-                        .label("Save")
-                        .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
-                ),
+                dialog_footer()
+                    .child(cancel(cx))
+                    .child(self.origin.read(cx).button(save)),
             )
     }
 }

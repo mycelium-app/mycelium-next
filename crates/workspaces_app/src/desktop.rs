@@ -31,7 +31,7 @@ use crate::{
 };
 
 /// Around the picture, in both themes.
-const SURROUND: u32 = 0x000a_0b0d;
+pub const SURROUND: u32 = 0x000a_0b0d;
 const WIDEST: Pixels = px(1080.);
 const NOT_CONNECTED: &str = "The desktop is not connected. Try again when it is";
 

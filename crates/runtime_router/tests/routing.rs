@@ -86,6 +86,7 @@ impl World {
                     .collect(),
                 accounts,
                 models: BTreeMap::new(),
+                refused_keys: BTreeSet::new(),
                 running: Vec::new(),
             },
             usage: Usage::default(),
@@ -824,6 +825,24 @@ fn a_signed_out_login_says_so_before_what_it_offers() {
 
     let expected = vec![(world.at("atlas", world.work), Obstacle::SignedOut)];
     assert_eq!(wait.obstacles, expected);
+}
+
+#[test]
+fn an_account_whose_key_was_refused_is_skipped_until_the_key_works() {
+    let mut world = World::new();
+    let steps = world.route(&[&[world.api], &[world.work]]);
+    world.network.refused_keys.insert(world.api);
+
+    assert_eq!(world.chosen_account(&steps, None), world.work);
+    assert_eq!(world.state_of(world.api), ChoiceState::SignedOut);
+    let wait = world.choose(&steps[..1], None).unwrap_err();
+    let why = wait.obstacles.iter().map(|(_, obstacle)| obstacle);
+    assert!(why.clone().count() > 0 && why.clone().all(|it| *it == Obstacle::KeyRefused));
+
+    world.network.refused_keys.clear();
+
+    assert_eq!(world.chosen_account(&steps, None), world.api);
+    assert_eq!(world.state_of(world.api), ChoiceState::Available);
 }
 
 #[test]

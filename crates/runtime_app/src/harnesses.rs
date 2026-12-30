@@ -1,11 +1,11 @@
 //! What people set for the harnesses: the settings they share, every setting of
 //! each, and when a chat is handed over.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, rc::Rc};
 
 use gpui_kit::{
     component::{
-        Disableable, StyledExt, WindowExt,
+        Disableable, StyledExt,
         button::{Button, ButtonVariants},
         input::{Input, InputState, Textarea, TextareaState},
         menu::{DropdownMenu, PopupMenuItem},
@@ -27,11 +27,12 @@ use ui_appearance::palette;
 use crate::{
     icons::{self, icon},
     main_settings::{Choice, Control, MainSetting, SECTIONS, percent},
-    network::{Network, Offered, handover_id, set},
+    network::{Edit, Network, Offered, handover_id, set},
+    origin::Origin,
     theme,
     widgets::{
-        DIALOG_WIDTH, cancel, cell, dialog_footer, header, list_entry, list_of, open_dialog,
-        problem, row, section, segments, select, spoken, switch, text_field,
+        DIALOG_WIDTH, cancel, cell, dialog_footer, header, is_closing, list_entry, list_of,
+        open_dialog, problem, row, section, segments, select, spoken, switch, text_field,
     },
 };
 
@@ -67,7 +68,47 @@ pub struct HarnessesPage {
     search: Entity<InputState>,
 }
 
-type ChooseValue = std::rc::Rc<dyn Fn(Option<Value>, &mut Window, &mut App)>;
+type SetValue = dyn Fn(&mut HarnessSettings, Option<&Value>);
+
+/// How a control changes one setting of a harness, or of all of them.
+#[derive(Clone)]
+struct Change {
+    network: Entity<Network>,
+    harness: Option<HarnessId>,
+    /// Without a value, the setting is no longer set.
+    set: Rc<SetValue>,
+}
+
+impl Change {
+    fn to(&self, value: Option<Value>) -> Edit {
+        let (harness, change) = (self.harness.clone(), self.set.clone());
+        Rc::new(move |network| {
+            let mut settings = network.harness_settings(harness.as_ref());
+            change(&mut settings, value.as_ref());
+            Some(vec![set(SettingId::Harness(harness.clone()), &settings)])
+        })
+    }
+
+    fn save(&self, value: Option<Value>, cx: &mut App) {
+        let edit = self.to(value);
+        self.network.update(cx, |network, cx| {
+            network.save(move |network| edit(network), cx);
+        });
+    }
+}
+
+/// Changes a setting that means the same in every harness.
+fn set_main(settings: &mut HarnessSettings, name: &str, value: Option<&Value>) {
+    let mut main = fields(&settings.main);
+    match value.cloned() {
+        Some(value) => drop(main.insert(name.to_owned(), value)),
+        None => drop(main.remove(name)),
+    }
+
+    if let Ok(main) = serde_json::from_value(Value::Object(main)) {
+        settings.main = main;
+    }
+}
 
 impl HarnessesPage {
     pub fn new(network: Entity<Network>, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -222,7 +263,7 @@ impl HarnessesPage {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let colours = *palette(cx);
-        let page = cx.entity();
+        let network = &self.network;
         let parts = SECTIONS.iter().map(|(title, settings)| {
             let settings: Vec<_> = settings
                 .iter()
@@ -235,17 +276,16 @@ impl HarnessesPage {
                     let name = setting.name;
                     let is_own = own.contains_key(name);
                     let value = own.get(name).or(inherited.get(name));
-                    let page = page.clone();
                     let is_claude = harness.is_some_and(|harness| harness.as_str() == "claude");
                     let is_off = value == Some(&Value::Bool(false));
                     let loses = is_claude && name == "send_usage_data" && is_off;
                     let harness = harness.cloned();
                     let is_shared = harness.is_none();
-                    let change: ChooseValue = std::rc::Rc::new(move |value, _, cx| {
-                        page.update(cx, |page, cx| {
-                            page.change_main(harness.clone(), name, value, cx);
-                        });
-                    });
+                    let change = Change {
+                        network: network.clone(),
+                        harness,
+                        set: Rc::new(move |settings, value| set_main(settings, name, value)),
+                    };
                     let back = change.clone();
                     let follows = (!is_shared).then(|| {
                         if is_own && can_change {
@@ -263,7 +303,7 @@ impl HarnessesPage {
                                         .whitespace_normal()
                                         .child("Use shared setting"),
                                 )
-                                .on_click(move |_, window, cx| back(None, window, cx))
+                                .on_click(move |_, _, cx| back.save(None, cx))
                                 .into_any_element()
                         } else {
                             let text = if is_own { "Set here" } else { "Shared" };
@@ -273,9 +313,7 @@ impl HarnessesPage {
                                 .into_any_element()
                         }
                     });
-                    let own = own.get(name);
-                    let control =
-                        main_control(setting, value, own, change, can_change, is_shared, cx);
+                    let control = main_control(setting, value, change, can_change, is_shared, cx);
                     let row = row(cx)
                         .py(px(5.))
                         .when(place + 1 == count, |row| row.border_b_1())
@@ -296,41 +334,6 @@ impl HarnessesPage {
         });
         let parts: Vec<_> = parts.flatten().collect();
         scrolled("main-settings").children(parts).into_any_element()
-    }
-
-    fn change_main(
-        &self,
-        harness: Option<HarnessId>,
-        name: &'static str,
-        value: Option<Value>,
-        cx: &mut Context<Self>,
-    ) {
-        self.change(harness, cx, move |settings| {
-            let mut main = fields(&settings.main);
-            match value.clone() {
-                Some(value) => drop(main.insert(name.to_owned(), value)),
-                None => drop(main.remove(name)),
-            }
-
-            if let Ok(main) = serde_json::from_value(Value::Object(main)) {
-                settings.main = main;
-            }
-        });
-    }
-
-    fn change(
-        &self,
-        harness: Option<HarnessId>,
-        cx: &mut Context<Self>,
-        change: impl Fn(&mut HarnessSettings) + 'static,
-    ) {
-        let edit = move |network: &Network| {
-            let mut settings = network.harness_settings(harness.as_ref());
-            change(&mut settings);
-            Some(vec![set(SettingId::Harness(harness.clone()), &settings)])
-        };
-        self.network
-            .update(cx, |network, cx| network.save(edit, cx));
     }
 
     fn every(
@@ -465,21 +468,18 @@ impl HarnessesPage {
             return muted(shown);
         }
 
-        let page = cx.entity();
-        let id = harness.clone();
         let name = setting.name.clone();
-        let change: ChooseValue = std::rc::Rc::new(move |value, _, cx| {
-            let name = name.clone();
-            page.update(cx, |page, cx| {
-                page.change(Some(id.clone()), cx, move |settings| match &value {
-                    Some(value) => {
-                        let value = RawJson::of(value).expect("a JSON value is valid JSON");
-                        settings.own.insert(name.clone(), value);
-                    }
-                    None => drop(settings.own.remove(&name)),
-                });
-            });
-        });
+        let change = Change {
+            network: self.network.clone(),
+            harness: Some(harness.clone()),
+            set: Rc::new(move |settings, value| match value {
+                Some(value) => {
+                    let value = RawJson::of(value).expect("a JSON value is valid JSON");
+                    settings.own.insert(name.clone(), value);
+                }
+                None => drop(settings.own.remove(&name)),
+            }),
+        };
         let colour = if value.is_some() {
             colours.text
         } else {
@@ -518,25 +518,25 @@ impl HarnessesPage {
                 let menu = menu.scrollable(true).item(
                     PopupMenuItem::new("Default")
                         .checked(value.is_none())
-                        .on_click(move |_, window, cx| default(None, window, cx)),
+                        .on_click(move |_, _, cx| default.save(None, cx)),
                 );
                 let menu = choices.into_iter().fold(menu, |menu, (text, choice)| {
                     let change = change.clone();
                     menu.item(
                         PopupMenuItem::new(text)
                             .checked(value.as_ref() == Some(&choice))
-                            .on_click(move |_, window, cx| {
-                                change(Some(choice.clone()), window, cx);
+                            .on_click(move |_, _, cx| {
+                                change.save(Some(choice.clone()), cx);
                             }),
                     )
                 });
                 menu.when(is_typed, |menu| {
-                    let (setting, value) = (setting.clone(), value.clone());
+                    let setting = setting.clone();
                     let change = change.clone();
                     menu.item(
                         PopupMenuItem::new("Enter a value").on_click(move |_, window, cx| {
                             let change = change.clone();
-                            ValueForm::open(&setting, value.as_ref(), change, window, cx);
+                            ValueForm::open(setting.clone(), change, window, cx);
                         }),
                     )
                 })
@@ -737,12 +737,11 @@ fn fills_cell(menu: impl IntoElement) -> AnyElement {
     div().flex_1().min_w_0().child(menu).into_any_element()
 }
 
-/// `value` is the one that counts, and `own` the one set on this page.
+/// `value` is the one that counts.
 fn main_control(
     setting: &'static MainSetting,
     value: Option<&Value>,
-    own: Option<&Value>,
-    change: ChooseValue,
+    change: Change,
     can_change: bool,
     is_shared: bool,
     cx: &App,
@@ -751,18 +750,17 @@ fn main_control(
     match &setting.control {
         Control::Switch => switch(label, label, value == Some(&Value::Bool(true)))
             .disabled(!can_change)
-            .on_change(move |is_on, window, cx| change(Some((*is_on).into()), window, cx))
+            .on_change(move |is_on, _, cx| change.save(Some((*is_on).into()), cx))
             .into_any_element(),
         Control::Instructions => {
-            let text = own.or(value).and_then(Value::as_str).unwrap_or_default();
-            let text = text.to_owned();
+            let name = setting.name;
             Button::new(label)
                 .min_w(ui_appearance::text(px(78.), cx))
                 .label("Edit")
                 .accessibility_label(format!("Edit: {label}"))
                 .disabled(!can_change)
                 .on_click(move |_, window, cx| {
-                    InstructionsForm::open(label, &text, change.clone(), window, cx);
+                    InstructionsForm::open(label, name, change.clone(), window, cx);
                 })
                 .into_any_element()
         }
@@ -788,8 +786,8 @@ fn main_control(
                         menu.item(
                             PopupMenuItem::new(text(&choice))
                                 .checked(value == choice)
-                                .on_click(move |_, window, cx| {
-                                    change(Some(choice.clone()), window, cx);
+                                .on_click(move |_, _, cx| {
+                                    change.save(Some(choice.clone()), cx);
                                 }),
                         )
                     })
@@ -802,42 +800,64 @@ fn main_control(
 struct InstructionsForm {
     label: &'static str,
     text: Entity<TextareaState>,
-    change: ChooseValue,
+    change: Change,
+    origin: Entity<Origin>,
 }
 
 impl InstructionsForm {
     fn open(
         label: &'static str,
-        text: &str,
-        change: ChooseValue,
+        name: &'static str,
+        change: Change,
         window: &mut Window,
         cx: &mut App,
     ) {
-        let text = text.to_owned();
+        let network = change.network.read(cx);
+        let main = |harness| fields(&network.harness_settings(harness).main).remove(name);
+        let text = main(change.harness.as_ref()).or_else(|| main(None));
+        let text = text.as_ref().and_then(Value::as_str);
+        let text = text.unwrap_or_default().to_owned();
+        let again = change.clone();
+        let load = move |window: &mut Window, cx: &mut App| {
+            Self::open(label, name, again.clone(), window, cx);
+        };
+        let origin = Origin::new(&change.network, load, cx);
         let view = cx.new(|cx| Self {
             label,
             text: cx.new(|cx| TextareaState::new(window, cx).default_value(text)),
             change,
+            origin,
         });
+        Self::show(view, window, cx);
+    }
+
+    fn show(view: Entity<Self>, window: &mut Window, cx: &mut App) {
+        let label = view.read(cx).label;
         let text = view.read(cx).text.clone();
         open_dialog(label, DIALOG_WIDTH, view, |_, _| {}, |_| {}, window, cx);
         text.update(cx, |text, cx| text.focus(window, cx));
     }
 
     fn submit(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if is_closing(window, cx) {
+            return;
+        }
+
         let text = self.text.read(cx).value().trim().to_owned();
-        let change = self.change.clone();
-        window.close_dialog(cx);
-        window.defer(cx, move |window, cx| {
-            let value = (!text.is_empty()).then(|| text.into());
-            change(value, window, cx);
-        });
+        let value = (!text.is_empty()).then(|| text.into());
+        let view = cx.entity();
+        let show = move |window: &mut Window, cx: &mut App| Self::show(view, window, cx);
+        Origin::save(&self.origin, self.change.to(value), show, window, cx);
     }
 }
 
 impl Render for InstructionsForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colours = *palette(cx);
+        let save = Button::new("save")
+            .primary()
+            .label("Save")
+            .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)));
         div()
             .v_flex()
             .gap_4()
@@ -853,13 +873,11 @@ impl Render for InstructionsForm {
                             .aria_label(self.label),
                     ),
             )
+            .children(self.origin.read(cx).problem(cx))
             .child(
-                dialog_footer().child(cancel(cx)).child(
-                    Button::new("save")
-                        .primary()
-                        .label("Save")
-                        .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
-                ),
+                dialog_footer()
+                    .child(cancel(cx))
+                    .child(self.origin.read(cx).button(save)),
             )
     }
 }
@@ -888,33 +906,42 @@ pub fn typed_value(kind: &SettingKind, text: &str) -> Result<Value, &'static str
 }
 
 struct ValueForm {
-    kind: SettingKind,
-    description: String,
+    setting: OwnSetting,
     value: Entity<InputState>,
     error: Option<SharedString>,
-    change: ChooseValue,
+    change: Change,
+    origin: Entity<Origin>,
 }
 
 impl ValueForm {
-    fn open(
-        setting: &OwnSetting,
-        value: Option<&Value>,
-        change: ChooseValue,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        let text = value.map(own_text).unwrap_or_default();
+    fn open(setting: OwnSetting, change: Change, window: &mut Window, cx: &mut App) {
+        let network = change.network.read(cx);
+        let settings = network.harness_settings(change.harness.as_ref());
+        let value = settings.own.get(&setting.name);
+        let value: Option<Value> = value.and_then(|value| value.read().ok());
+        let text = value.as_ref().map(own_text).unwrap_or_default();
+        let again = (setting.clone(), change.clone());
+        let load = move |window: &mut Window, cx: &mut App| {
+            let (setting, change) = again.clone();
+            Self::open(setting, change, window, cx);
+        };
+        let origin = Origin::new(&change.network, load, cx);
         let view = cx.new(|cx| Self {
-            kind: setting.kind.clone(),
-            description: setting.description.clone(),
+            setting,
             value: cx.new(|cx| InputState::new(window, cx).default_value(text)),
             error: None,
             change,
+            origin,
         });
+        Self::show(view, window, cx);
+    }
+
+    fn show(view: Entity<Self>, window: &mut Window, cx: &mut App) {
+        let name = view.read(cx).setting.name.clone();
         let submit = view.clone();
         let value = view.read(cx).value.clone();
         open_dialog(
-            setting.name.clone(),
+            name,
             DIALOG_WIDTH,
             view,
             move |window, cx| submit.update(cx, |this, cx| this.submit(window, cx)),
@@ -926,11 +953,16 @@ impl ValueForm {
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match typed_value(&self.kind, &self.value.read(cx).value()) {
+        if is_closing(window, cx) {
+            return;
+        }
+
+        match typed_value(&self.setting.kind, &self.value.read(cx).value()) {
             Ok(value) => {
-                let change = self.change.clone();
-                window.close_dialog(cx);
-                window.defer(cx, move |window, cx| change(Some(value), window, cx));
+                let edit = self.change.to(Some(value));
+                let view = cx.entity();
+                let show = move |window: &mut Window, cx: &mut App| Self::show(view, window, cx);
+                Origin::save(&self.origin, edit, show, window, cx);
             }
             Err(error) => {
                 self.error = Some(error.into());
@@ -942,23 +974,25 @@ impl ValueForm {
 
 impl Render for ValueForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let label = if self.kind == SettingKind::Json {
+        let label = if self.setting.kind == SettingKind::Json {
             "Value, as JSON"
         } else {
             "Value"
         };
+        let save = Button::new("save")
+            .primary()
+            .label("Save")
+            .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)));
         div()
             .v_flex()
             .gap_4()
-            .child(self.description.clone())
+            .child(self.setting.description.clone())
             .child(text_field(label, &self.value, self.error.as_ref(), cx))
+            .children(self.origin.read(cx).problem(cx))
             .child(
-                dialog_footer().child(cancel(cx)).child(
-                    Button::new("save")
-                        .primary()
-                        .label("Save")
-                        .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
-                ),
+                dialog_footer()
+                    .child(cancel(cx))
+                    .child(self.origin.read(cx).button(save)),
             )
     }
 }

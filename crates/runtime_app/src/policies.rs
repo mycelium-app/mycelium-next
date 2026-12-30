@@ -21,13 +21,14 @@ use runtime_protocol::{
 use ui_appearance::palette;
 
 use crate::{
-    accounts::NameForm,
+    accounts::{NameForm, Renamed},
     add_rules::AddRules,
     command_form::CommandForm,
     command_rules::{Shape, command_rules},
-    entries_form::{Edits, EntriesForm, Rest, Words},
+    entries_form::{Edits, EntriesForm, Keep, Rest, Words},
     icons::{self, icon},
-    network::{Network, set, without_policy},
+    network::{Network, changing, set, without_policy},
+    origin::Origin,
     theme,
     widgets::{
         add_button, all_of, banner, caution, confirm_delete, filled, header, list_entry, list_of,
@@ -177,17 +178,15 @@ impl PoliciesPage {
         let network = self.network.clone();
         let policy = policy.clone();
         more("more-policy", policy.name.clone()).dropdown_menu(move |menu, _, _| {
-            let rename = (network.clone(), policy.name.clone());
-            let delete = rename.clone();
+            let rename = network.clone();
+            let delete = (network.clone(), policy.name.clone());
             menu.item(PopupMenuItem::new("Rename").on_click(move |_, window, cx| {
-                let (network, name) = rename.clone();
-                let done = move |name: String, _: &mut Window, cx: &mut App| {
-                    let change = move |policy: &mut Policy| policy.name.clone_from(&name);
-                    network.update(cx, |network, cx| {
-                        network.change(SettingId::Policy(id), change, cx);
-                    });
+                let renamed = Renamed {
+                    id: SettingId::Policy(id),
+                    name: |policy: &mut Policy| &mut policy.name,
                 };
-                NameForm::open("Rename policy", "Save", &name, window, cx, done);
+                let network = rename.clone();
+                NameForm::rename("Rename policy", network, renamed, |_| None, window, cx);
             }))
             .item(
                 PopupMenuItem::new("Delete")
@@ -428,49 +427,15 @@ impl PoliciesPage {
     }
 
     fn edit_sites(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((id, policy)) = self.own_policy(cx) else {
-            return;
-        };
-
-        let network = self.network.clone();
-        let rest = Rest {
-            label: "Other sites",
-            options: &[("Ask", OtherSites::Ask), ("Deny", OtherSites::Deny)],
-            chosen: policy.other_sites,
-        };
-        let seen = (policy.sites.clone(), policy.other_sites);
-        let save = move |sites, other: Option<OtherSites>, cx: &mut App| {
-            let edits = Edits::between(&seen.0, &sites);
-            let other = other.filter(|other| *other != seen.1);
-            let change = move |policy: &mut Policy| {
-                edits.apply(&mut policy.sites);
-                policy.other_sites = other.unwrap_or(policy.other_sites);
-            };
-            network.update(cx, |network, cx| {
-                network.change(SettingId::Policy(id), change, cx);
-            });
-        };
-        EntriesForm::open(&SITES, &policy.sites, Some(rest), window, cx, save);
+        if let Some((id, _)) = self.own_policy(cx) {
+            edit_sites_of(self.network.clone(), id, window, cx);
+        }
     }
 
     fn edit_folders(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((id, policy)) = self.own_policy(cx) else {
-            return;
-        };
-
-        let network = self.network.clone();
-        let seen = policy.limits.extra_folders.value.clone();
-        let save = move |folders: BTreeMap<String, FolderUse>, cx: &mut App| {
-            let edits = Edits::between(&seen, &folders);
-            change_limits(&network, id, cx, move |limits| {
-                let limit = &mut limits.extra_folders;
-                edits.apply(&mut limit.value);
-                let value = &limit.value;
-                limit.choices.retain(|choice| choice != value);
-            });
-        };
-        let folders = &policy.limits.extra_folders.value;
-        edit_folders(&self.network, folders, window, cx, save);
+        if let Some((id, _)) = self.own_policy(cx) {
+            edit_folders_of(self.network.clone(), id, window, cx);
+        }
     }
 
     fn details(
@@ -605,23 +570,79 @@ impl Render for PoliciesPage {
     }
 }
 
+fn edit_sites_of(network: Entity<Network>, id: PolicyId, window: &mut Window, cx: &mut App) {
+    let setting = SettingId::Policy(id);
+    let Some(policy) = network.read(cx).setting::<Policy>(&setting) else {
+        return;
+    };
+
+    let rest = Rest {
+        label: "Other sites",
+        options: &[("Ask", OtherSites::Ask), ("Deny", OtherSites::Deny)],
+        chosen: policy.other_sites,
+    };
+    let again = network.clone();
+    let load = move |window: &mut Window, cx: &mut App| {
+        edit_sites_of(again.clone(), id, window, cx);
+    };
+    let origin = Origin::new(&network, load, cx);
+    let seen = (policy.sites.clone(), policy.other_sites);
+    let edit = move |sites, other: Option<OtherSites>| {
+        let edits = Edits::between(&seen.0, &sites);
+        let other = other.filter(|other| *other != seen.1);
+        changing(setting.clone(), move |policy: &mut Policy| {
+            edits.apply(&mut policy.sites);
+            policy.other_sites = other.unwrap_or(policy.other_sites);
+        })
+    };
+    let keep = Keep::InSettings(origin, Rc::new(edit));
+    EntriesForm::open(&SITES, &policy.sites, Some(rest), window, cx, keep);
+}
+
+fn edit_folders_of(network: Entity<Network>, id: PolicyId, window: &mut Window, cx: &mut App) {
+    let setting = SettingId::Policy(id);
+    let Some(policy) = network.read(cx).setting::<Policy>(&setting) else {
+        return;
+    };
+
+    let again = network.clone();
+    let load = move |window: &mut Window, cx: &mut App| {
+        edit_folders_of(again.clone(), id, window, cx);
+    };
+    let origin = Origin::new(&network, load, cx);
+    let folders = policy.limits.extra_folders.value;
+    let seen = folders.clone();
+    let edit = move |folders, _: Option<()>| {
+        let edits = Edits::between(&seen, &whole_paths(folders));
+        changing(setting.clone(), move |policy: &mut Policy| {
+            let limit = &mut policy.limits.extra_folders;
+            edits.apply(&mut limit.value);
+            let value = &limit.value;
+            limit.choices.retain(|choice| choice != value);
+        })
+    };
+    let keep = Keep::InSettings(origin, Rc::new(edit));
+    edit_folders(&network, &folders, window, cx, keep);
+}
+
 /// Edits a list of folders beside the chat's own.
 pub fn edit_folders(
     network: &Entity<Network>,
     folders: &BTreeMap<String, FolderUse>,
     window: &mut Window,
     cx: &mut App,
-    save: impl Fn(BTreeMap<String, FolderUse>, &mut App) + 'static,
+    keep: Keep<FolderUse, ()>,
 ) {
     let machines = network.read(cx).machines();
     let is_alone = machines.is_some_and(|machines| machines.len() == 1);
     let words = if is_alone { &FOLDERS_HERE } else { &FOLDERS };
-    let save = move |folders: BTreeMap<String, FolderUse>, _: Option<()>, cx: &mut App| {
-        let folders = folders.into_iter();
-        let whole = folders.map(|(folder, access)| (from_home(&folder), access));
-        save(whole.collect(), cx);
-    };
-    EntriesForm::open(words, folders, None, window, cx, save);
+    EntriesForm::open(words, folders, None, window, cx, keep);
+}
+
+pub fn whole_paths(folders: BTreeMap<String, FolderUse>) -> BTreeMap<String, FolderUse> {
+    let folders = folders.into_iter();
+    let whole = folders.map(|(folder, access)| (from_home(&folder), access));
+    whole.collect()
 }
 
 fn change_limits(

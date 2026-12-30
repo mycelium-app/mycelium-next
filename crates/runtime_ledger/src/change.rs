@@ -53,6 +53,8 @@ pub enum Refusal {
     OldTerm,
     #[error("the chat's owner may still be running it")]
     OwnerMayBeRunning,
+    #[error("Somebody else changed this in the meantime")]
+    SettingChanged,
     #[error("a record was changed meanwhile")]
     RecordChanged,
     #[error("{0}")]
@@ -105,11 +107,13 @@ fn group_moves_chats(facts: &Facts, group: Option<GroupId>) -> Result<bool, Refu
 
 /// Sets each setting, or removes it if it has no value. Removing a machine
 /// refuses its key from now on. One of `voters` has to stay a control plane
-/// node, because a new one cannot catch up from nobody.
+/// node, because a new one cannot catch up from nobody. Refuses a change if a
+/// setting in `based_on` has another value by now, unless all is as `wanted` already.
 pub(crate) fn change_settings(
     facts: &Facts,
     voters: &BTreeSet<MachineId>,
     wanted: &[(SettingId, Option<RawJson>)],
+    based_on: &[(SettingId, Option<RawJson>)],
 ) -> Edits {
     let mut edits = Vec::new();
     let mut after = facts.clone();
@@ -131,6 +135,12 @@ pub(crate) fn change_settings(
         };
         after.apply(&edit);
         edits.push(edit);
+    }
+
+    let mut seen = based_on.iter();
+    let is_as_seen = seen.all(|(id, value)| facts.settings.get(id) == value.as_ref());
+    if !edits.is_empty() && !is_as_seen {
+        return Err(Refusal::SettingChanged);
     }
 
     let changes_machines = wanted

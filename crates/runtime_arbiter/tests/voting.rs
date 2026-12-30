@@ -65,7 +65,7 @@ impl Node {
     async fn set(&self, id: &MachineId, value: Option<RawJson>) -> Result<(), LedgerError> {
         let setting = SettingId::Machine(id.clone());
         self.ledger
-            .change_settings(&[(setting, value)], |_, _| Ok(()))
+            .change_settings(&[(setting, value)], &[], |_, _| Ok(()))
             .await
     }
 

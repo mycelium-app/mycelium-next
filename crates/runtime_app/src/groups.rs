@@ -23,7 +23,8 @@ use ui_appearance::{
 
 use crate::{
     icons::{self, icon},
-    network::{Network, set, without_group},
+    network::{Network, changing, set, without_group},
+    origin::Origin,
     tool_rules::tools_of_group,
     widgets::{
         DIALOG_WIDTH, add_button, cancel, confirm_delete, dialog_footer, field, header, list_entry,
@@ -345,14 +346,14 @@ impl GroupsPage {
 
     fn menu(&self, id: GroupId, group: &Group) -> impl IntoElement + use<> {
         let network = self.network.clone();
-        let group = group.clone();
-        more("more-group", group.name.clone()).dropdown_menu(move |menu, _, _| {
-            let edit = (network.clone(), group.clone());
-            let delete = (network.clone(), group.name.clone());
+        let name = group.name.clone();
+        more("more-group", name.clone()).dropdown_menu(move |menu, _, _| {
+            let edit = network.clone();
+            let delete = (network.clone(), name.clone());
             menu.item(
                 PopupMenuItem::new("Change name and icon").on_click(move |_, window, cx| {
-                    let (network, group) = edit.clone();
-                    GroupForm::open(None, network, Some((id, group)), window, cx);
+                    let network = edit.clone();
+                    GroupForm::open(None, network, Some(id), window, cx);
                 }),
             )
             .item(
@@ -435,6 +436,7 @@ fn name_of(id: Option<GroupId>) -> String {
 /// Makes a group, or changes how one looks.
 struct GroupForm {
     network: Entity<Network>,
+    origin: Entity<Origin>,
     page: Option<Entity<GroupsPage>>,
     /// The group that is changed.
     group: Option<(GroupId, Group)>,
@@ -450,14 +452,25 @@ impl GroupForm {
     fn open(
         page: Option<Entity<GroupsPage>>,
         network: Entity<Network>,
-        group: Option<(GroupId, Group)>,
+        changed: Option<GroupId>,
         window: &mut Window,
         cx: &mut App,
     ) {
-        let title = match &group {
-            Some((_, group)) => format!("Change {}", group.name),
-            None => "New group".to_owned(),
+        let group = changed.and_then(|id| {
+            let setting = SettingId::Group(Some(id));
+            let group = network.read(cx).setting::<Group>(&setting)?;
+            Some((id, group))
+        });
+        if changed.is_some() && group.is_none() {
+            return;
+        }
+
+        let again = (page.clone(), network.clone());
+        let load = move |window: &mut Window, cx: &mut App| {
+            let (page, network) = again.clone();
+            Self::open(page, network, changed, window, cx);
         };
+        let origin = Origin::new(&network, load, cx);
         let name = group.as_ref().map(|(_, group)| group.name.clone());
         let icon = group.as_ref().and_then(|(_, group)| {
             let mut icons = GROUP_ICONS.iter();
@@ -469,6 +482,7 @@ impl GroupForm {
         });
         let view = cx.new(|cx| Self {
             network,
+            origin,
             page,
             name: cx.new(|cx| InputState::new(window, cx).default_value(name.unwrap_or_default())),
             error: None,
@@ -478,8 +492,18 @@ impl GroupForm {
             is_done: false,
             group,
         });
+        Self::show(view, window, cx);
+    }
+
+    fn show(view: Entity<Self>, window: &mut Window, cx: &mut App) {
+        view.update(cx, |this, _| this.is_done = false);
         let submit = view.clone();
-        let name = view.read(cx).name.clone();
+        let this = view.read(cx);
+        let title = match &this.group {
+            Some((_, group)) => format!("Change {}", group.name),
+            None => "New group".to_owned(),
+        };
+        let name = this.name.clone();
         open_dialog(
             title,
             DIALOG_WIDTH - px(60.),
@@ -505,7 +529,6 @@ impl GroupForm {
         }
 
         self.is_done = true;
-        window.close_dialog(cx);
         let (icon, colour) = (self.icon, self.colour);
         if let Some((id, _)) = self.group {
             let change = move |group: &mut Group| {
@@ -513,12 +536,14 @@ impl GroupForm {
                 group.icon = icon.to_owned();
                 group.colour = colour.to_owned();
             };
-            self.network.update(cx, |network, cx| {
-                network.change(SettingId::Group(Some(id)), change, cx);
-            });
+            let edit = changing(SettingId::Group(Some(id)), change);
+            let view = cx.entity();
+            let show = move |window: &mut Window, cx: &mut App| Self::show(view, window, cx);
+            Origin::save(&self.origin, edit, show, window, cx);
             return;
         }
 
+        window.close_dialog(cx);
         let base = {
             let groups = self.network.read(cx).groups();
             let mut groups = groups.into_iter();
@@ -631,19 +656,21 @@ impl Render for GroupForm {
         let is_new = self.group.is_none();
         let action = if is_new { "Create group" } else { "Save" };
         let copy = is_new.then(|| field("Copy access from", self.copy_from(cx), cx));
+        let save = Button::new("save")
+            .primary()
+            .label(action)
+            .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)));
         div()
             .v_flex()
             .gap_4()
             .child(text_field("Name", &self.name, self.error.as_ref(), cx))
             .children(self.looks(cx))
             .children(copy)
+            .children(self.origin.read(cx).problem(cx))
             .child(
-                dialog_footer().child(cancel(cx)).child(
-                    Button::new("save")
-                        .primary()
-                        .label(action)
-                        .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
-                ),
+                dialog_footer()
+                    .child(cancel(cx))
+                    .child(self.origin.read(cx).button(save)),
             )
     }
 }

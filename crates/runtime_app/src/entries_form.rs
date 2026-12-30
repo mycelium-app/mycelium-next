@@ -13,6 +13,8 @@ use gpui_kit::{
 
 use crate::{
     icons::{self, icon},
+    network::Edit,
+    origin::Origin,
     widgets::{
         DIALOG_WIDTH, dialog_button, dialog_footer, is_closing, numbered, open_dialog, pick,
         problem, select, text_box,
@@ -46,7 +48,15 @@ struct Entry<T> {
     error: Option<SharedString>,
 }
 
-type Save<T, R> = Rc<dyn Fn(BTreeMap<String, T>, Option<R>, &mut App)>;
+type ToForm<T, R> = dyn Fn(BTreeMap<String, T>, Option<R>, &mut App);
+type ToEdit<T, R> = dyn Fn(BTreeMap<String, T>, Option<R>) -> Edit;
+
+/// Where the list goes.
+pub enum Keep<T, R> {
+    /// To the form below this one.
+    InForm(Rc<ToForm<T, R>>),
+    InSettings(Entity<Origin>, Rc<ToEdit<T, R>>),
+}
 
 pub struct EntriesForm<T: 'static, R: 'static> {
     words: &'static Words<T>,
@@ -55,7 +65,7 @@ pub struct EntriesForm<T: 'static, R: 'static> {
     numbers: usize,
     /// Answered, so that a second answer does not go to a dialog below this one.
     is_over: bool,
-    save: Save<T, R>,
+    keep: Keep<T, R>,
 }
 
 impl<T: Copy + PartialEq + 'static, R: Copy + PartialEq + 'static> EntriesForm<T, R> {
@@ -65,7 +75,7 @@ impl<T: Copy + PartialEq + 'static, R: Copy + PartialEq + 'static> EntriesForm<T
         rest: Option<Rest<R>>,
         window: &mut Window,
         cx: &mut App,
-        save: impl Fn(BTreeMap<String, T>, Option<R>, &mut App) + 'static,
+        keep: Keep<T, R>,
     ) {
         let view = cx.new(|cx| {
             let mut form = Self {
@@ -74,7 +84,7 @@ impl<T: Copy + PartialEq + 'static, R: Copy + PartialEq + 'static> EntriesForm<T
                 rest,
                 numbers: 0,
                 is_over: false,
-                save: Rc::new(save),
+                keep,
             };
             for (name, choice) in entries {
                 form.add(name.clone(), *choice, window, cx);
@@ -86,9 +96,15 @@ impl<T: Copy + PartialEq + 'static, R: Copy + PartialEq + 'static> EntriesForm<T
 
             form
         });
+        Self::show(view, window, cx);
+    }
+
+    fn show(view: Entity<Self>, window: &mut Window, cx: &mut App) {
+        view.update(cx, |this, _| this.is_over = false);
+        let title = view.read(cx).words.title;
         let submit = view.clone();
         open_dialog(
-            words.title,
+            title,
             DIALOG_WIDTH,
             view,
             move |window, cx| submit.update(cx, |this, cx| this.submit(window, cx)),
@@ -150,10 +166,19 @@ impl<T: Copy + PartialEq + 'static, R: Copy + PartialEq + 'static> EntriesForm<T
             return;
         }
 
-        self.close(window, cx);
         let rest = self.rest.as_ref().map(|rest| rest.chosen);
-        let save = self.save.clone();
-        cx.defer(move |cx| save(listed, rest, cx));
+        match &self.keep {
+            Keep::InForm(keep) => {
+                let keep = keep.clone();
+                self.close(window, cx);
+                cx.defer(move |cx| keep(listed, rest, cx));
+            }
+            Keep::InSettings(origin, edit) => {
+                let view = cx.entity();
+                let show = move |window: &mut Window, cx: &mut App| Self::show(view, window, cx);
+                Origin::save(origin, edit(listed, rest), show, window, cx);
+            }
+        }
     }
 }
 
@@ -256,6 +281,17 @@ impl<T: Copy + PartialEq + 'static, R: Copy + PartialEq + 'static> Render for En
                 .child(choices(access.into_any_element()))
                 .child(end())
         });
+        let mut save = Button::new("save")
+            .primary()
+            .label("Save")
+            .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)));
+        let mut changed = None;
+        if let Keep::InSettings(origin, _) = &self.keep {
+            let origin = origin.read(cx);
+            changed = origin.problem(cx);
+            save = origin.button(save);
+        }
+
         div()
             .v_flex()
             .gap_4()
@@ -276,18 +312,14 @@ impl<T: Copy + PartialEq + 'static, R: Copy + PartialEq + 'static> Render for En
                         .on_click(cx.listener(|this, _, window, cx| this.add_empty(window, cx))),
                 ),
             )
+            .children(changed)
             .child(
                 dialog_footer()
                     .child(
                         dialog_button("cancel", "Cancel", cx)
                             .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
                     )
-                    .child(
-                        Button::new("save")
-                            .primary()
-                            .label("Save")
-                            .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
-                    ),
+                    .child(save),
             )
     }
 }

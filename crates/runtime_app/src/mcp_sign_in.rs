@@ -50,7 +50,7 @@ pub enum Wanted {
     },
 }
 
-/// Whose chats a connection to Artefacts is for.
+/// Whose chats a connection is for, to a server that offers instructions.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Access {
     AllGroups,
@@ -58,7 +58,7 @@ enum Access {
 }
 
 enum Step {
-    /// The person adds the whole network to Artefacts, which gives a token.
+    /// The person adds the whole network to the server, which gives a token.
     AddNetwork,
     /// Says what the server asks for, before anything opens.
     Explain {
@@ -90,9 +90,9 @@ pub struct McpSignIn {
     step: Step,
     /// `None` for a server that knows nothing of groups.
     access: Option<Access>,
-    /// Artefacts disconnected Runtime, and its instructions are still used.
+    /// The server disconnected Runtime, and its instructions are still used.
     was_disconnected: bool,
-    /// What Artefacts knows the network by, once Runtime has told it.
+    /// What the server knows the network by, once Runtime has told it.
     identity: Option<NetworkIdentity>,
     network_id: Entity<TextareaState>,
     public_key: Entity<TextareaState>,
@@ -130,11 +130,11 @@ impl McpSignIn {
     ) {
         let name = server.name.clone();
         let known = network.read(cx);
-        let is_waiting = known.mcp_status(id);
-        let is_waiting = is_waiting.is_some_and(|it| it.state == ServerState::NeedsLogin);
-        let adds_network = matches!(wanted, Wanted::Login) && known.is_artefacts(id, &server);
-        let was_disconnected =
-            adds_network && is_waiting && !is_new_address && known.has_instructions(id);
+        let is_cut_off = known.mcp_status(id).is_some_and(|status| {
+            status.state == ServerState::NeedsLogin && status.has_saved_instructions
+        });
+        let adds_network = matches!(wanted, Wanted::Login) && known.offers_instructions(id);
+        let was_disconnected = adds_network && is_cut_off && !is_new_address;
         let title = match wanted {
             _ if was_disconnected => format!("Reconnect {name}").into(),
             _ if adds_network => format!("Connect {name}").into(),

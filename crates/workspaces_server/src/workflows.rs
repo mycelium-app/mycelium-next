@@ -373,13 +373,15 @@ impl Server {
             inputs: Default::default(),
         }))
         .await?;
-        let workspace = Workspace {
-            name: start.name,
-            seen_at: None,
-            started_by: Some(start.by),
-        };
-        self.put(start.group, &Key::Workspace(start.chat), &workspace)
-            .await
+        let key = Key::Workspace(start.chat);
+        self.update(start.group, &key, |old: Option<Workspace>| {
+            Ok(Some(Workspace {
+                name: start.name.clone(),
+                started_by: Some(start.by),
+                ..old.unwrap_or_default()
+            }))
+        })
+        .await
     }
 }
 

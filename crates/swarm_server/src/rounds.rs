@@ -142,7 +142,10 @@ pub fn account(
 
         let round = round(agent, turn, claimed);
         did_its_duty |= round.wakes.iter().any(Wake::is_for_the_duty);
-        agent.used = agent.used.with(round.tokens.unwrap_or(0), turn.ended_at);
+        if let Some(tokens) = round.tokens {
+            agent.used = agent.used.with(tokens, turn.ended_at);
+        }
+
         draft.put(kept.scope, Key::Round(id, turn.prompt()), &round);
         if is_news(&round, previous.as_ref()) {
             tell_watchers(&mut draft, kept, id, turn.prompt(), round.outcome);

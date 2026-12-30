@@ -20,11 +20,11 @@ use runtime_protocol::{
 use ui_appearance::palette;
 
 use crate::{
-    accounts::NameForm,
+    accounts::{NameForm, Renamed},
     add_model::AddModel,
     groups::allow_route,
     icons::{self, icon},
-    network::{Changes, Network, load_missing_models, set, without_route},
+    network::{Changes, Edit, Network, load_missing_models, set, without_route},
     theme,
     widgets::{
         add_button, banner, confirm_delete, header, list_entry, list_of, more, spoken, whole,
@@ -137,18 +137,20 @@ pub struct Seen {
 
 impl Seen {
     pub fn change(&self, change: impl Fn(&mut Route) + 'static, cx: &mut App) {
-        self.change_with(|_| Changes::new(), change, cx);
+        let edit = self.changing(|_| Changes::new(), change);
+        self.network.update(cx, |network, cx| {
+            network.save(move |network| edit(network), cx);
+        });
     }
 
     /// Changes the route and what `others` says, both or neither.
-    pub fn change_with(
+    pub fn changing(
         &self,
         others: impl Fn(&Network) -> Changes + 'static,
         change: impl Fn(&mut Route) + 'static,
-        cx: &mut App,
-    ) {
+    ) -> Edit {
         let (id, steps) = (SettingId::Route(self.id), self.steps.clone());
-        let edit = move |network: &Network| {
+        Rc::new(move |network: &Network| {
             let mut route: Route = network.setting(&id)?;
             if *route.steps != *steps {
                 return None;
@@ -158,9 +160,7 @@ impl Seen {
             let mut changes = others(network);
             changes.push(set(id.clone(), &route));
             Some(changes)
-        };
-        self.network
-            .update(cx, |network, cx| network.save(edit, cx));
+        })
     }
 }
 
@@ -573,17 +573,15 @@ impl RoutesPage {
         let network = self.network.clone();
         let name = route.name.clone();
         more("more-route", route.name.clone()).dropdown_menu(move |menu, _, _| {
-            let rename = (network.clone(), name.clone());
+            let rename = network.clone();
             let delete = (network.clone(), name.clone());
             menu.item(PopupMenuItem::new("Rename").on_click(move |_, window, cx| {
-                let (network, name) = rename.clone();
-                let done = move |name: String, _: &mut Window, cx: &mut App| {
-                    network.update(cx, |network, cx| {
-                        let rename = move |route: &mut Route| route.name.clone_from(&name);
-                        network.change(SettingId::Route(id), rename, cx);
-                    });
+                let renamed = Renamed {
+                    id: SettingId::Route(id),
+                    name: |route: &mut Route| &mut route.name,
                 };
-                NameForm::open("Rename route", "Save", &name, window, cx, done);
+                let network = rename.clone();
+                NameForm::rename("Rename route", network, renamed, |_| None, window, cx);
             }))
             .item(
                 PopupMenuItem::new("Delete")

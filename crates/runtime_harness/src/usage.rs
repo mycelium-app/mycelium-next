@@ -7,6 +7,7 @@ use runtime_protocol::{
     usage::{RefusalReason, UsageWindow},
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::{harness::Harness, spec::Spec};
 
@@ -142,6 +143,24 @@ fn timestamp(text: &str) -> Option<Timestamp> {
     let instant: Instant = text.parse().ok()?;
     let milliseconds = u64::try_from(instant.as_millisecond()).ok()?;
     Some(Timestamp(milliseconds))
+}
+
+/// Everything a turn used, read and written, by what its end says. Claude Code and Codex
+/// also count for each model, and there Claude Code includes its subagents.
+pub(crate) fn tokens_of_turn(end: &Value) -> Option<u64> {
+    let count = |counts: &Value| counts["totalTokens"].as_u64();
+    let models = end
+        .pointer("/_meta/quota/model_usage")
+        .and_then(Value::as_array);
+    let of_models = models.map(|models| {
+        let counts = models
+            .iter()
+            .filter_map(|model| count(&model["token_count"]));
+        counts.fold(0, u64::saturating_add)
+    });
+    count(&end["usage"])
+        .max(of_models)
+        .filter(|tokens| *tokens > 0)
 }
 
 /// Whether an error says in words that no usage is left. This is the last

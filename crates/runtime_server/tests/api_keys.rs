@@ -16,6 +16,7 @@ use runtime_protocol::{
     account::{AccountModels, ChoiceState, Spending},
     command::{Command, CommandError, ErrorReason, Reply, SecretChange},
     id::{AccountId, ChatId, HarnessId, ModelId, RouteId},
+    log::Event,
     mcp::Secret,
     settings::{
         Account, AccountKind, ApiFormat, Group, Role, Route, RouteChoice, RouteStep, SettingId,
@@ -462,6 +463,51 @@ fn every_machine_hears_whether_the_key_of_an_account_works() {
 }
 
 #[test]
+fn a_chat_skips_an_account_whose_key_was_refused_until_its_key_works() {
+    let folders = folders();
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    create_network(&mut client, "atlas");
+    let (address, _requests) = provider();
+    let account = account_at(&mut client, &address);
+    let spare = AccountId::generate();
+    change(
+        &mut client,
+        SettingId::Account(spare),
+        &api_account(&address),
+    )
+    .unwrap();
+    let id = SettingId::Route(no_group(&mut client).default_route.unwrap());
+    let all = settings(&mut client);
+    let (_, route) = all.iter().find(|(it, _)| *it == id).unwrap();
+    let mut route: Route = route.read().unwrap();
+    let mut next = route.steps[0].clone();
+    next.choices[0].account = spare;
+    route.steps.push(next);
+    change(&mut client, id, &route).unwrap();
+    client.ask(set_key(spare, Some(KEY))).unwrap();
+    client.ask(set_key(account, Some("sk-wrong"))).unwrap();
+    wait_until(|| key_works(&mut client, account), |it| *it == Some(false));
+    assert_eq!(state_of_route(&mut client), ChoiceState::SignedOut);
+    let runs_on = |client: &mut Client| {
+        let chat = client.start_chat_on_route();
+        prompt(client, chat, "work");
+        let transcript = client.follow_until(chat, |it| it.spoken() == "ready");
+        transcript.pick(|event| match event {
+            Event::AgentStarting(starting) => starting.account,
+            _ => None,
+        })
+    };
+
+    assert_eq!(runs_on(&mut client), [spare]);
+
+    client.ask(set_key(account, Some(KEY))).unwrap();
+    wait_until(|| key_works(&mut client, account), |it| *it == Some(true));
+    assert_eq!(runs_on(&mut client), [account]);
+}
+
+#[test]
 fn every_machine_hears_what_the_requests_with_a_key_cost() {
     let (at_atlas, at_orion) = (folders(), folders());
     let atlas = Server::start(&at_atlas);
@@ -535,13 +581,19 @@ fn the_models_of_an_api_key_are_kept_for_every_machine_until_the_account_is_remo
     let id = SettingId::Models(account);
     let by_hand = on_atlas.ask(Command::ChangeSettings {
         changes: vec![(id.clone(), None)],
+        based_on: Vec::new(),
     });
     assert_eq!(reason(by_hand), ErrorReason::InvalidRequest);
     let shown = settings(&mut on_atlas);
     assert!(shown.iter().all(|(shown, _)| *shown != id));
 
     let changes = vec![(SettingId::Account(account), None)];
-    on_atlas.ask(Command::ChangeSettings { changes }).unwrap();
+    on_atlas
+        .ask(Command::ChangeSettings {
+            changes,
+            based_on: Vec::new(),
+        })
+        .unwrap();
     let removed = models(&mut on_atlas, account, false);
     assert_eq!(
         reason(removed.map(Reply::Models)),
@@ -638,6 +690,7 @@ fn an_account_that_is_removed_takes_its_key_with_it() {
     let id = SettingId::Account(account);
     let remove = Command::ChangeSettings {
         changes: vec![(id.clone(), None)],
+        based_on: Vec::new(),
     };
     client.ask(remove).unwrap();
     let set_again = client.ask(set_key(account, Some(KEY)));

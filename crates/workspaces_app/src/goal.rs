@@ -48,6 +48,15 @@ fn line(cx: &App) -> Div {
         .px(px(9.))
 }
 
+fn below(text: impl Into<SharedString>, cx: &App) -> Div {
+    div()
+        .pl(px(35.))
+        .pr(px(9.))
+        .pb(px(7.))
+        .text_color(palette(cx).muted)
+        .child(text.into())
+}
+
 /// The goal of a chat, with what can be done about it.
 pub fn goal_card(
     group: Option<GroupId>,
@@ -86,6 +95,16 @@ pub fn goal_card(
             sign("goal", icons::GOAL, px(16.), colours.text, "Goal")
         }
     };
+    let is_unchecked = goal.limits.tokens.is_some() && goal.has_unknown_tokens;
+    let unchecked = (is_unchecked && !matches!(goal.state, GoalState::Done(_))).then(|| {
+        let why = "This agent does not report all of its tokens, so the token limit cannot be \
+                   checked";
+        below(why, cx)
+            .id("goal-tokens")
+            .test_support()
+            .role(Role::Note)
+            .aria_label(why)
+    });
     let is_note_long = !matches!(goal.state, GoalState::Active | GoalState::Paused);
     let is_note_below = is_note_long || window.viewport_size().width < FITS_NOTE;
     let button = act.map(|(name, what)| {
@@ -134,16 +153,8 @@ pub fn goal_card(
                 .children(button)
                 .child(menu),
         )
-        .when(is_note_below, |this| {
-            this.child(
-                div()
-                    .pl(px(35.))
-                    .pr(px(9.))
-                    .pb(px(7.))
-                    .text_color(colours.muted)
-                    .child(note),
-            )
-        })
+        .when(is_note_below, |this| this.child(below(note, cx)))
+        .children(unchecked)
         .into_any_element()
 }
 

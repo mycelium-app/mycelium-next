@@ -308,7 +308,12 @@ fn remove_default_route(client: &mut Client, is_deleted: bool) {
         changes.push((SettingId::Route(route), None));
     }
 
-    client.ask(Command::ChangeSettings { changes }).unwrap();
+    client
+        .ask(Command::ChangeSettings {
+            changes,
+            based_on: Vec::new(),
+        })
+        .unwrap();
 }
 
 fn starts(transcript: &Transcript) -> Vec<AgentStarting> {
@@ -586,6 +591,49 @@ fn an_agent_sums_the_chat_up_for_another_one() {
         accepted_by_each_agent(&transcript),
         [vec![first], vec![first]]
     );
+}
+
+#[test]
+fn a_turn_counts_what_every_agent_that_worked_on_it_used() {
+    let using = |script: &str, reason: &str, tokens: u64| {
+        let reason = format!(r#""stopReason":"{reason}""#);
+        let used = format!(r#"{reason},"usage":{{"totalTokens":{tokens}}}"#);
+        script.replace(&reason, &used)
+    };
+    let sums_up_nothing = using(&nearly_full_agent("exit"), "cancelled", 70);
+    let sums_up = nearly_full_agent(&using(FINISHES, "end_turn", 400));
+    let sums_up = using(&sums_up, "cancelled", 70);
+    let is_used_up = agent(&using(USED_UP_HALFWAY, "error", 50));
+    let (says, says_nothing) = (agent(&using(FINISHES, "end_turn", 30)), agent(FINISHES));
+    for (first, next, tokens) in [
+        (&sums_up_nothing, &says, [Some(100), Some(30)]),
+        (&sums_up, &says, [Some(500), Some(30)]),
+        (&sums_up, &says_nothing, [Some(470), None]),
+        (&is_used_up, &says, [Some(80), Some(30)]),
+        (&agent(USED_UP_HALFWAY), &says_nothing, [None, None]),
+    ] {
+        let folders = Folders::new();
+        folders.install("acp_mock", first);
+        folders.install("codex-acp", next);
+        let server = Server::start(&folders);
+        let mut client = server.connect();
+        client.wait_at_most(WITHIN);
+        create_network(&mut client, "atlas");
+        route_through(&mut client, &["mock", "codex"]);
+        let chat = client.start_chat_on_route();
+
+        for (sent, text) in ["work", "more"].into_iter().enumerate() {
+            send(&mut client, chat, text);
+            client.follow_until(chat, |it| ended_turns(it) == sent + 1);
+        }
+
+        let transcript = client.follow_until(chat, |it| ended_turns(it) == 2);
+        let used = transcript.pick(|event| match event {
+            Event::TurnEnded(ended) => Some(ended.tokens),
+            _ => None,
+        });
+        assert_eq!(used, tokens, "{:?}", transcript.events());
+    }
 }
 
 #[test]

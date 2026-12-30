@@ -3,6 +3,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
+    rc::Rc,
 };
 
 use gpui_kit::{
@@ -28,10 +29,11 @@ use ui_appearance::palette;
 
 use crate::{
     command_rules::host_of,
-    entries_form::{EntriesForm, Words},
+    entries_form::{EntriesForm, Keep, Words},
     icons::{self, icon},
     network::{Changes, Network, set, without_command},
-    policies::{check_site, edit_folders, folders_name},
+    origin::Origin,
+    policies::{check_site, edit_folders, folders_name, whole_paths},
     theme,
     tool_rules::rule_select,
     widgets::{
@@ -138,6 +140,7 @@ fn with_command(network: &Network, draft: &Draft, rule: &CommandRule) -> Option<
 
 pub struct CommandForm {
     network: Entity<Network>,
+    origin: Entity<Origin>,
     draft: Draft,
     others: BTreeSet<String>,
     rule: CommandRule,
@@ -188,8 +191,22 @@ impl CommandForm {
             return;
         };
 
-        let title = DialogTitle::Command(draft.command.clone().into());
-        let view = cx.new(|cx| Self::new(network, draft, rule, window, cx));
+        let again = (network.clone(), draft.clone());
+        let load = move |window: &mut Window, cx: &mut App| {
+            let (network, draft) = again.clone();
+            if draft.is_new {
+                Self::open(network, draft, window, cx);
+            } else {
+                Self::edit(network, draft.policy, draft.id, &draft.command, window, cx);
+            }
+        };
+        let origin = Origin::new(&network, load, cx);
+        let view = cx.new(|cx| Self::new((network, origin), draft, rule, window, cx));
+        Self::show(view, window, cx);
+    }
+
+    fn show(view: Entity<Self>, window: &mut Window, cx: &mut App) {
+        let title = DialogTitle::Command(view.read(cx).draft.command.clone().into());
         let submit = view.clone();
         open_dialog(
             title,
@@ -203,7 +220,7 @@ impl CommandForm {
     }
 
     fn new(
-        network: Entity<Network>,
+        (network, origin): (Entity<Network>, Entity<Origin>),
         draft: Draft,
         rule: CommandRule,
         window: &mut Window,
@@ -238,6 +255,7 @@ impl CommandForm {
         });
         let mut form = Self {
             network,
+            origin,
             draft,
             others,
             program,
@@ -395,11 +413,11 @@ impl CommandForm {
         }
 
         rule.login = self.login();
-        window.close_dialog(cx);
         let draft = self.draft.clone();
-        self.network.update(cx, |network, cx| {
-            network.save(move |network| with_command(network, &draft, &rule), cx);
-        });
+        let edit = Rc::new(move |network: &Network| with_command(network, &draft, &rule));
+        let view = cx.entity();
+        let show = move |window: &mut Window, cx: &mut App| Self::show(view, window, cx);
+        Origin::save(&self.origin, edit, show, window, cx);
     }
 
     /// The policies that have this set of rules.
@@ -773,13 +791,14 @@ impl CommandForm {
         let edit = pencil("edit-command-folders", "Edit extra folders").on_click(cx.listener(
             |this, _, window, cx| {
                 let form = cx.entity();
-                let save = move |folders: BTreeMap<String, FolderUse>, cx: &mut App| {
+                let save = move |folders, _: Option<()>, cx: &mut App| {
                     form.update(cx, |form, cx| {
-                        form.rule.folders = folders;
+                        form.rule.folders = whole_paths(folders);
                         cx.notify();
                     });
                 };
-                edit_folders(&this.network, &this.rule.folders, window, cx, save);
+                let keep = Keep::InForm(Rc::new(save));
+                edit_folders(&this.network, &this.rule.folders, window, cx, keep);
             },
         ));
         listed("Extra folders", folders_name(&self.rule.folders), edit, cx)
@@ -797,7 +816,8 @@ impl CommandForm {
                         cx.notify();
                     });
                 };
-                EntriesForm::open(&VARIABLES, &names, None, window, cx, save);
+                let keep = Keep::InForm(Rc::new(save));
+                EntriesForm::open(&VARIABLES, &names, None, window, cx, keep);
             }),
         );
         let count = match self.rule.environment.len() {
@@ -849,6 +869,10 @@ impl Render for CommandForm {
                 .accessibility_label(format!("Delete the rules for {}", self.draft.command))
                 .on_click(cx.listener(|this, _, window, cx| this.delete(window, cx)))
         });
+        let save = Button::new("save")
+            .primary()
+            .label("Save")
+            .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)));
         div()
             .v_flex()
             .gap_4()
@@ -883,17 +907,13 @@ impl Render for CommandForm {
                             .child(third(self.variables(cx))),
                     ),
             )
+            .children(self.origin.read(cx).problem(cx))
             .child(
                 dialog_footer()
                     .children(delete)
                     .child(div().flex_1())
                     .child(cancel(cx))
-                    .child(
-                        Button::new("save")
-                            .primary()
-                            .label("Save")
-                            .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
-                    ),
+                    .child(self.origin.read(cx).button(save)),
             )
     }
 }

@@ -1092,6 +1092,23 @@ mod tests {
     }
 
     #[test]
+    fn claude_code_has_an_effort_cap_only_if_a_person_set_one() {
+        let mut spec = on_its_own_login(Harness::ClaudeCode);
+        let cap = |spec: &Spec| {
+            claude_options(spec)["settings"]
+                .get("maxEffortLevel")
+                .cloned()
+        };
+        assert_eq!(cap(&spec), None);
+
+        spec.shared_settings.highest_effort = Some("high".to_owned());
+        assert_eq!(cap(&spec), Some(json!("high")));
+
+        spec.settings.main.highest_effort = Some("low".to_owned());
+        assert_eq!(cap(&spec), Some(json!("low")));
+    }
+
+    #[test]
     fn claude_code_gets_the_main_settings() {
         let mut spec = on_its_own_login(Harness::ClaudeCode);
         assert_eq!(
@@ -1102,7 +1119,7 @@ mod tests {
                 "additionalDirectories": [spec.folder],
                 "settings": {
                     "autoCompactEnabled": false, "idleCompaction": false,
-                    "bashOutputMaxChars": 30_000, "maxEffortLevel": "high",
+                    "bashOutputMaxChars": 30_000,
                     "showThinkingSummaries": true, "fastMode": false,
                     "autoMemoryEnabled": false, "disableAllHooks": true,
                 },

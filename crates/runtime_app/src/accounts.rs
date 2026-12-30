@@ -1,6 +1,6 @@
 //! The accounts of the network, their usage, and where each is signed in.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, rc::Rc};
 
 use gpui_kit::{
     base::ObservedElement,
@@ -23,6 +23,7 @@ use runtime_protocol::{
     settings::{Account, AccountKind, ApiFormat, SettingId},
     usage::UsageWindow,
 };
+use serde::{Serialize, de::DeserializeOwned};
 use ui_appearance::{
     appearance, palette,
     times::{absolute, has_passed, moment},
@@ -31,12 +32,15 @@ use ui_appearance::{
 use crate::{
     icons::{self, icon},
     logins::Logins,
-    network::{Network, is_free, load_missing_models, set, subscription, without_account},
+    network::{
+        Edit, Network, changing, is_free, load_missing_models, set, subscription, without_account,
+    },
+    origin::Origin,
     theme,
     usage_words::limit_name,
     widgets::{
         self, DIALOG_WIDTH, busy, cancel, choice, dialog_button, dialog_footer, dollars, field,
-        filled, header, more, open_dialog, problem, spoken, state, text_field,
+        filled, header, is_closing, more, open_dialog, problem, spoken, state, text_field,
     },
     window::side_width,
 };
@@ -564,25 +568,12 @@ struct Target {
 }
 
 fn rename(target: Target, window: &mut Window, cx: &mut App) {
-    let Target {
-        network,
-        id,
-        account,
-    } = target;
-    let name = account.name.clone();
-    NameForm::open(
-        "Rename account",
-        "Save",
-        &name,
-        window,
-        cx,
-        move |name, _, cx| {
-            network.update(cx, |network, cx| {
-                let rename = move |account: &mut Account| account.name.clone_from(&name);
-                network.change(SettingId::Account(id), rename, cx);
-            });
-        },
-    );
+    let Target { network, id, .. } = target;
+    let renamed = Renamed {
+        id: SettingId::Account(id),
+        name: |account: &mut Account| &mut account.name,
+    };
+    NameForm::rename("Rename account", network, renamed, |_| None, window, cx);
 }
 
 fn confirm_delete(target: Target, window: &mut Window, cx: &mut App) {
@@ -675,15 +666,38 @@ impl Render for KeyForm {
 }
 
 type NameHandler = Box<dyn FnOnce(String, &mut Window, &mut App)>;
-type NameCheck = Box<dyn Fn(&str) -> Option<SharedString>>;
+type NameCheck = Rc<dyn Fn(&str) -> Option<SharedString>>;
+
+/// A setting that has a name.
+pub struct Renamed<T> {
+    pub id: SettingId,
+    pub name: fn(&mut T) -> &mut String,
+}
+
+impl<T> Clone for Renamed<T> {
+    fn clone(&self) -> Self {
+        Self {
+            id: self.id.clone(),
+            name: self.name,
+        }
+    }
+}
+
+/// What a name is for.
+enum NameFor {
+    /// `None` once it was given.
+    New(Option<NameHandler>),
+    Setting(Entity<Origin>, Rc<dyn Fn(String) -> Edit>),
+}
 
 /// Asks for one name.
 pub struct NameForm {
+    title: &'static str,
     name: Entity<InputState>,
     action: &'static str,
     check: NameCheck,
     error: Option<SharedString>,
-    done: Option<NameHandler>,
+    given: NameFor,
 }
 
 impl NameForm {
@@ -710,14 +724,68 @@ impl NameForm {
     ) {
         let name = name.to_owned();
         let view = cx.new(|cx| Self {
+            title,
             name: cx.new(|cx| InputState::new(window, cx).default_value(name)),
             action,
-            check: Box::new(check),
+            check: Rc::new(check),
             error: None,
-            done: Some(Box::new(done)),
+            given: NameFor::New(Some(Box::new(done))),
         });
+        Self::show(view, window, cx);
+    }
+
+    /// Changes the name of a setting.
+    pub fn rename<T: Serialize + DeserializeOwned + 'static>(
+        title: &'static str,
+        network: Entity<Network>,
+        renamed: Renamed<T>,
+        check: impl Fn(&str) -> Option<SharedString> + 'static,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        Self::rename_checked(title, network, renamed, Rc::new(check), window, cx);
+    }
+
+    fn rename_checked<T: Serialize + DeserializeOwned + 'static>(
+        title: &'static str,
+        network: Entity<Network>,
+        renamed: Renamed<T>,
+        check: NameCheck,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let Some(mut value) = network.read(cx).setting::<T>(&renamed.id) else {
+            return;
+        };
+
+        let name = (renamed.name)(&mut value).clone();
+        let again = (network.clone(), renamed.clone(), check.clone());
+        let load = move |window: &mut Window, cx: &mut App| {
+            let (network, renamed, check) = again.clone();
+            Self::rename_checked(title, network, renamed, check, window, cx);
+        };
+        let origin = Origin::new(&network, load, cx);
+        let edit = move |name: String| {
+            let part = renamed.name;
+            changing(renamed.id.clone(), move |value: &mut T| {
+                part(value).clone_from(&name);
+            })
+        };
+        let view = cx.new(|cx| Self {
+            title,
+            name: cx.new(|cx| InputState::new(window, cx).default_value(name)),
+            action: "Save",
+            check,
+            error: None,
+            given: NameFor::Setting(origin, Rc::new(edit)),
+        });
+        Self::show(view, window, cx);
+    }
+
+    fn show(view: Entity<Self>, window: &mut Window, cx: &mut App) {
         let submit = view.clone();
-        let name = view.read(cx).name.clone();
+        let this = view.read(cx);
+        let (title, name) = (this.title, this.name.clone());
         open_dialog(
             title,
             DIALOG_WIDTH,
@@ -744,29 +812,47 @@ impl NameForm {
             return;
         }
 
-        let Some(done) = self.done.take() else {
-            return;
-        };
+        match &mut self.given {
+            NameFor::New(done) => {
+                let Some(done) = done.take() else {
+                    return;
+                };
 
-        window.close_dialog(cx);
-        window.defer(cx, move |window, cx| done(name, window, cx));
+                window.close_dialog(cx);
+                window.defer(cx, move |window, cx| done(name, window, cx));
+            }
+            NameFor::Setting(origin, edit) => {
+                if is_closing(window, cx) {
+                    return;
+                }
+
+                let view = cx.entity();
+                let show = move |window: &mut Window, cx: &mut App| Self::show(view, window, cx);
+                Origin::save(origin, edit(name), show, window, cx);
+            }
+        }
     }
 }
 
 impl Render for NameForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut save = Button::new("save")
+            .primary()
+            .label(self.action)
+            .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)));
+        let mut changed = None;
+        if let NameFor::Setting(origin, _) = &self.given {
+            let origin = origin.read(cx);
+            changed = origin.problem(cx);
+            save = origin.button(save);
+        }
+
         div()
             .v_flex()
             .gap_4()
             .child(text_field("Name", &self.name, self.error.as_ref(), cx))
-            .child(
-                dialog_footer().child(cancel(cx)).child(
-                    Button::new("save")
-                        .primary()
-                        .label(self.action)
-                        .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
-                ),
-            )
+            .children(changed)
+            .child(dialog_footer().child(cancel(cx)).child(save))
     }
 }
 
@@ -997,8 +1083,10 @@ impl AccountForm {
             let request = |command: Command, cx: &mut AsyncWindowContext| {
                 network.update(cx, |network, _| network.request(command))
             };
+            let added = set(SettingId::Account(id), &account);
             let save = Command::ChangeSettings {
-                changes: vec![set(SettingId::Account(id), &account)],
+                changes: vec![added.clone()],
+                based_on: vec![(SettingId::Account(id), None)],
             };
             let mut saved = request(save, cx).await;
             if saved.is_ok()
@@ -1012,6 +1100,7 @@ impl AccountForm {
                 if saved.is_err() {
                     let undo = Command::ChangeSettings {
                         changes: vec![(SettingId::Account(id), None)],
+                        based_on: vec![added],
                     };
                     let _ = request(undo, cx).await;
                 }

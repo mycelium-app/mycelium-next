@@ -42,6 +42,8 @@ Depends on: `runtime_protocol`.
 - The largest recent step is the largest rise between two readings that are
   kept, so it includes other chats on the account.
 - A model can be missing for an account everywhere, or only for its login on one
-  machine. A signed-out login says so first, whatever models it had.
-- To a person, a rate limit counts as used up, a deleted account as a choice that
+  machine. A signed-out login or a refused API key says so first, whatever models the
+  account had.
+- To a person, a refused API key counts as signed out, a rate limit as used up, a
+  deleted account as a choice that
   is no longer offered, and a harness that cannot use the account as no machine.

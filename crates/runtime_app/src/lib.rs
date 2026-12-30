@@ -22,6 +22,7 @@ pub mod mcp;
 pub mod mcp_calls;
 pub mod mcp_sign_in;
 pub mod network;
+mod origin;
 pub mod pictures;
 mod policies;
 pub mod relays;

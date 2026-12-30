@@ -4,6 +4,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     iter,
+    time::Duration,
 };
 
 use gpui_kit::{
@@ -37,6 +38,7 @@ use runtime_protocol::{
         SettingId,
     },
 };
+use serde::Serialize;
 use tempfile::TempDir;
 use tokio::sync::{mpsc, oneshot};
 
@@ -85,8 +87,18 @@ impl Runtime {
         calls.take(most).cloned().collect()
     }
 
+    /// What the settings in a change are now.
+    fn values_of(&self, changes: &Changes) -> Changes {
+        let ids = changes.iter().map(|(id, _)| id);
+        let values = ids.map(|id| (id.clone(), self.settings.get(id).cloned()));
+        values.collect()
+    }
+
     fn answer(&self, command: &Command) -> Option<Reply> {
-        let settings = self.settings.clone().into_iter().collect();
+        let settings = self.settings.clone().into_iter();
+        let told =
+            |id: &SettingId| !matches!(id, SettingId::Models(_) | SettingId::Instructions(_));
+        let settings = settings.filter(|(id, _)| told(id)).collect();
         Some(match command {
             Command::FollowNetwork => Reply::Done,
             Command::ListMachines => Reply::Machines(self.machines.clone()),
@@ -116,6 +128,8 @@ impl Runtime {
         })
     }
 }
+
+pub const CHANGED_ELSEWHERE: &str = "Somebody else changed these settings first";
 
 pub struct Screen {
     pub runtime: Runtime,
@@ -253,9 +267,10 @@ impl Screen {
     /// The changes that the app wants saved, which Runtime then saves.
     pub fn saved(&mut self, cx: &mut TestAppContext) -> Changes {
         let (command, answer) = self.asked_one(cx);
-        let Command::ChangeSettings { changes } = command else {
+        let Command::ChangeSettings { changes, based_on } = command else {
             panic!("not a change: {command:?}");
         };
+        assert_eq!(based_on, self.runtime.values_of(&changes));
         for (id, value) in changes.clone() {
             match value {
                 Some(value) => drop(self.runtime.settings.insert(id, value)),
@@ -266,6 +281,26 @@ impl Screen {
         answer.send(Ok(Reply::Done)).unwrap();
         cx.run_until_parked();
         changes
+    }
+
+    /// Somebody else changes a setting.
+    pub fn change_elsewhere<T: Serialize>(&mut self, id: SettingId, value: &T) {
+        let (id, value) = set(id, value);
+        self.runtime.settings.insert(id, value.unwrap());
+    }
+
+    /// Runtime saves nothing, because the app wants to change settings that are no longer
+    /// what it showed.
+    pub fn refuse_changed(&mut self, cx: &mut TestAppContext) {
+        let (command, answer) = self.asked_one(cx);
+        let Command::ChangeSettings { changes, based_on } = command else {
+            panic!("not a change: {command:?}");
+        };
+        assert_ne!(based_on, self.runtime.values_of(&changes));
+        let refusal = refused_for(ErrorReason::Changed, CHANGED_ELSEWHERE);
+        answer.send(refusal).unwrap();
+        assert!(self.asked(cx).is_empty());
+        cx.executor().advance_clock(Duration::from_secs(1));
     }
 
     pub fn act<R>(

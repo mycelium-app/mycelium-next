@@ -134,7 +134,12 @@ impl Server {
         let changes = changes.into_iter();
         let changes = changes.map(|(id, value)| (id, Some(value.unwrap())));
         let changes = changes.collect();
-        let saved = client.request(Request::ChangeSettings { changes }).await;
+        let saved = client
+            .request(Request::ChangeSettings {
+                changes,
+                based_on: Vec::new(),
+            })
+            .await;
         saved.unwrap();
     }
 

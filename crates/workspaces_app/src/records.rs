@@ -352,6 +352,7 @@ fn apply(items: &mut Items, change: &Change, at: Timestamp) {
                 working_since: None,
                 prompt: None,
                 tokens: None,
+                has_unknown_tokens: false,
                 turns: 0,
             };
             match goal(items, group, *chat) {

@@ -199,7 +199,7 @@ async fn prepare(
         Some(json(&group).map(|group| (id.clone(), Some(group))))
     });
     let groups: Vec<_> = groups.collect::<Answer<_>>()?;
-    let changed = ledger.change_settings(&groups, |_, _| Ok(())).await;
+    let changed = ledger.change_settings(&groups, &[], |_, _| Ok(())).await;
     changed.map_err(not_changed)?;
 
     let plan = facts.secrets.get(PLAN);

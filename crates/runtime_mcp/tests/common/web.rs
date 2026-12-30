@@ -45,6 +45,8 @@ pub struct WebState {
     pub sent_to_root: Vec<HeaderMap>,
     /// What a proxy answers while the MCP server behind it is down.
     pub proxy_answers: Option<StatusCode>,
+    /// The extensions that it names to everyone.
+    pub offers: Vec<&'static str>,
     pub registers_clients: bool,
     /// What the registration answers instead of a client.
     pub registration_fails: Option<StatusCode>,
@@ -95,6 +97,7 @@ impl WebServer {
             root_answers: Some(StatusCode::NOT_FOUND),
             sent_to_root: Vec::new(),
             proxy_answers: None,
+            offers: Vec::new(),
             registers_clients: true,
             registration_fails: None,
             client_secret: None,
@@ -278,6 +281,7 @@ async fn resource(State(shared): State<Shared>) -> Json<Value> {
         "resource": format!("{}/mcp", shared.address),
         "authorization_servers": [shared.address],
         "scopes_supported": ["read", "write"],
+        "mycelium/extensions": shared.state.lock().unwrap().offers,
     }))
 }
 

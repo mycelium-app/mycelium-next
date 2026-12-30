@@ -114,8 +114,7 @@ impl Running {
             let server = AppServer {
                 folder: folders.data().join("apps").join(app.as_str()),
                 runtime_folder: folders.runtime().to_owned(),
-                app,
-                program: manifest.server,
+                manifest,
                 chats: chats.clone(),
                 network: network.clone(),
                 is_stopping: is_stopping.subscribe(),
@@ -137,8 +136,7 @@ impl Running {
 }
 
 struct AppServer {
-    app: AppId,
-    program: String,
+    manifest: Manifest,
     folder: PathBuf,
     runtime_folder: PathBuf,
     chats: Chats,
@@ -156,7 +154,7 @@ impl AppServer {
             }
 
             let started = Instant::now();
-            let app = &self.app;
+            let app = &self.manifest.app;
             match self.run().await {
                 Ok(None) => {}
                 Ok(Some(status)) => eprintln!("The server of the app {app} ended: {status}"),
@@ -188,7 +186,7 @@ impl AppServer {
             make_private(&folder)?;
             open_output(&folder.join("server.log")).map_err(anyhow::Error::from)
         });
-        let mut server = Command::new(&self.program)
+        let mut server = Command::new(&self.manifest.server)
             .current_dir(&self.folder)
             .env("MYCELIUM_APP_DATA_DIR", &self.folder)
             .env(RUNTIME_FOLDER_VARIABLE, &self.runtime_folder)
@@ -198,12 +196,12 @@ impl AppServer {
             .process_group(0)
             .kill_on_drop(true)
             .spawn()
-            .with_context(|| format!("{} could not be started", self.program))?;
+            .with_context(|| format!("{} could not be started", self.manifest.server))?;
         let process = server.id().and_then(|id| Pid::from_raw(id.cast_signed()));
         let process = process.context("it has no process")?;
         let from_server = server.stdout.take().context("it has no output")?;
         let to_server = server.stdin.take().context("it has no input")?;
-        let app = Some(self.app.clone());
+        let app = Some(&self.manifest);
         let (chats, network) = (self.chats.clone(), self.network.clone());
         let had_to_end = tokio::select! {
             () = connection::serve(from_server, to_server, app, chats, network) => false,

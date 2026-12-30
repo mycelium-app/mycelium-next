@@ -225,6 +225,7 @@ impl Server {
                 working_since: None,
                 prompt: None,
                 tokens: None,
+                has_unknown_tokens: false,
                 turns: 0,
             });
             goal.text.clone_from(&text);
@@ -254,8 +255,9 @@ fn end_turn(goal: &mut Goal, since: Timestamp, turn: &EndedTurn) {
     goal.worked_ms += turn.at.0.saturating_sub(since.0);
     goal.working_since = None;
     goal.prompt = None;
-    if let Some(tokens) = turn.end.tokens {
-        *goal.tokens.get_or_insert(0) += tokens;
+    match turn.end.tokens {
+        Some(tokens) => *goal.tokens.get_or_insert(0) += tokens,
+        None => goal.has_unknown_tokens = true,
     }
 
     if goal.state != GoalState::Active {

@@ -1,5 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
+use std::collections::BTreeMap;
+
 use runtime_protocol::{
     app::{Address, Change, Command, Expects, Kind, Manifest, Scope},
     command::{self, FromClient},
@@ -7,6 +9,8 @@ use runtime_protocol::{
     raw::RawJson,
     settings::{Group, Rule},
 };
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 const VALUE: &str = r#"{"z": 1.10, "a" : 12345678901234567890123}"#;
 
@@ -77,4 +81,53 @@ fn an_app_keeps_the_id_of_its_tools_in_every_version() {
 
     assert_eq!(id("swarm"), "ff77a1e6-b630-4b26-2d98-d0727e4fa4c2");
     assert_ne!(id("swarm"), id("memories"));
+}
+
+#[derive(Serialize, Deserialize)]
+struct Duty {
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ends: Option<u64>,
+    rules: BTreeMap<String, Limit>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Limit {
+    most: u64,
+}
+
+fn kept(change: impl FnOnce(&mut Duty)) -> Value {
+    let old = r#"{"name":"night","ends":7,"colour":"red","rules":{"a":{"most":1,"unit":"h"},"b":{"most":2}}}"#;
+    let old = RawJson::parse(old.to_owned()).unwrap();
+    let mut duty: Duty = old.read().unwrap();
+    change(&mut duty);
+    RawJson::keeping_unknown(&duty, &old)
+        .unwrap()
+        .read()
+        .unwrap()
+}
+
+#[test]
+fn a_change_keeps_the_fields_that_only_a_newer_version_knows() {
+    let changed = kept(|duty| {
+        duty.name = "day".to_owned();
+        duty.rules.get_mut("a").unwrap().most = 3;
+    });
+    let expected = json!({
+        "name": "day",
+        "ends": 7,
+        "colour": "red",
+        "rules": { "a": { "most": 3, "unit": "h" }, "b": { "most": 2 } },
+    });
+    assert_eq!(changed, expected);
+}
+
+#[test]
+fn what_this_version_removes_does_not_come_back() {
+    let changed = kept(|duty| {
+        duty.ends = None;
+        duty.rules.remove("a");
+    });
+    let expected = json!({ "name": "night", "colour": "red", "rules": { "b": { "most": 2 } } });
+    assert_eq!(changed, expected);
 }

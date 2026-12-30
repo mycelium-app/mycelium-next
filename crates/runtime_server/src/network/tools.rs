@@ -802,6 +802,12 @@ impl Place {
                     status.state = ServerState::NeedsLogin;
                 }
 
+                let saved = facts.settings.get(&SettingId::Instructions(id));
+                let saved = saved.and_then(|saved| saved.read::<mcp::Instructions>().ok());
+                status.has_saved_instructions = saved.is_some_and(|saved| {
+                    let mut texts = saved.groups.values().chain([&saved.for_all]);
+                    texts.any(|text| !text.trim().is_empty())
+                });
                 status.has_client_secret = secrets.is_some_and(|it| it.client_secret.is_some());
                 status
             })
@@ -1092,6 +1098,8 @@ fn status(server: McpServerId, state: ServerState) -> ServerStatus {
         state,
         tools: Vec::new(),
         skipped: Vec::new(),
+        offers_instructions: false,
+        has_saved_instructions: false,
         is_client_refused: false,
         has_client_secret: false,
     }
@@ -1155,7 +1163,7 @@ pub(super) mod tests {
         };
         let setting = RawJson::of(&setting).unwrap();
         let changes = vec![(SettingId::McpServer(server), Some(setting))];
-        atlas.0.change_settings(changes).await.unwrap();
+        atlas.0.change_settings(changes, Vec::new()).await.unwrap();
         enter(&atlas.0, server, "https://one.example.com/mcp").await;
         ([atlas, orion], server)
     }
@@ -1226,7 +1234,7 @@ pub(super) mod tests {
         let (login, _held) = lock(&place, server).await;
         assert_eq!(login, None);
         let removed = vec![(SettingId::McpServer(server), None)];
-        atlas.0.change_settings(removed).await.unwrap();
+        atlas.0.change_settings(removed, Vec::new()).await.unwrap();
         let saved = place.save_login(server, Secret::new("made-up")).await;
         saved.unwrap_err();
         assert!(

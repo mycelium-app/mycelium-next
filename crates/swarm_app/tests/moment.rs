@@ -2,16 +2,21 @@
 
 use std::collections::BTreeSet;
 
-use runtime_protocol::id::{ChatId, GroupId, PromptId, Timestamp};
+use runtime_protocol::{
+    app::{Address, Record},
+    id::{ChatId, GroupId, PromptId, Timestamp},
+    raw::RawJson,
+};
 use swarm_app::moment::{
     Doing, Happened, PART, activity, agents_at, happenings, said_at, said_now,
 };
 use swarm_protocol::{
     action::{Action, Actor, NewTalk, Say, Start, act},
     agent::{Duty, Wake},
-    book::{Book, Kept},
+    book::Book,
     history::{Outcome, Round},
     id::{AgentId, MessageId, TalkId},
+    key::Key,
     time::{DAY, HOUR, MINUTE},
 };
 
@@ -59,21 +64,24 @@ impl Day {
 
     fn round(&mut self, agent: AgentId, wake: Wake, outcome: Outcome, from: Timestamp) {
         let kept = &self.book.agents[&agent];
-        let round = Kept {
-            scope: kept.scope,
-            version: 1,
-            value: Round {
-                started_at: from,
-                ended_at: Timestamp(from.0 + 20 * MINUTE),
-                chat: kept.value.chat,
-                wakes: vec![wake],
-                outcome,
-                summary: "Freed 4 GB on atlas.".into(),
-                tokens: None,
-            },
+        let round = Round {
+            started_at: from,
+            ended_at: Timestamp(from.0 + 20 * MINUTE),
+            chat: kept.value.chat,
+            wakes: vec![wake],
+            outcome,
+            summary: "Freed 4 GB on atlas.".into(),
+            tokens: None,
         };
-        let rounds = self.book.rounds.entry(agent).or_default();
-        rounds.insert(PromptId::generate(), round);
+        let address = Address {
+            scope: kept.scope,
+            key: Key::Round(agent, PromptId::generate()).to_string(),
+        };
+        self.book.put(&Record {
+            address,
+            value: RawJson::of(&round).unwrap(),
+            version: 1,
+        });
     }
 
     fn say(&mut self, from: AgentId, with: AgentId, now: Timestamp) -> TalkId {

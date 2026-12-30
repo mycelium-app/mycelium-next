@@ -7,6 +7,7 @@ use std::time::Duration;
 use gpui_kit::{
     AppContext, TestAppContext,
     base::Root,
+    component::WindowExt,
     px, size,
     test::{TestQueryExt, TestWindowExt},
 };
@@ -22,12 +23,13 @@ use runtime_protocol::{
         RouteStatus, SignInEvent, SignInPage,
     },
     command::{Command, FromServer, HarnessState, HarnessSummary, Picture, Reply, SecretChange},
-    id::{AccountId, HarnessId, MachineId, ModelId, RouteId},
+    id::{AccountId, GroupId, HarnessId, MachineId, ModelId, RouteId},
     mcp::Secret,
     settings::{Account, Group, Machine, Role, Route, SettingId},
 };
 use screen::{
-    Screen, atlas, atlas_summary, choice, new_network, no_group, read, refused, route, subscription,
+    CHANGED_ELSEWHERE, Screen, atlas, atlas_summary, choice, new_network, no_group, read, refused,
+    route, subscription,
 };
 use tokio::sync::mpsc::{self, error::TryRecvError};
 
@@ -626,7 +628,16 @@ fn a_change_that_no_longer_makes_sense_does_not_repeat_the_one_before_it(cx: &mu
         panic!("nothing is saved");
     };
     let changes = new_network();
-    assert_eq!(command, Command::ChangeSettings { changes });
+    assert_eq!(
+        command,
+        Command::ChangeSettings {
+            changes,
+            based_on: new_network()
+                .into_iter()
+                .map(|(id, _)| (id, None))
+                .collect(),
+        }
+    );
     assert!(requests.try_recv().is_err());
 }
 
@@ -655,7 +666,7 @@ fn changes_are_saved_one_after_the_other_on_what_the_settings_are_by_then(cx: &m
 }
 
 #[gpui_kit::test]
-fn a_new_name_leaves_what_another_machine_changed_meanwhile(cx: &mut TestAppContext) {
+fn a_form_saves_nothing_over_the_change_of_somebody_else(cx: &mut TestAppContext) {
     let (account, saved) = subscription("Personal");
     let id = SettingId::Route(RouteId::generate());
     let before = set(id.clone(), &route("Coding", Vec::new()));
@@ -667,14 +678,73 @@ fn a_new_name_leaves_what_another_machine_changed_meanwhile(cx: &mut TestAppCont
     screen.write("Writing", cx);
 
     let steps = vec![vec![choice(account, "large")]];
-    let (_, changed) = set(id.clone(), &route("Coding", steps.clone()));
-    screen.runtime.settings.insert(id.clone(), changed.unwrap());
-    screen.tell(Update::Message(FromServer::NetworkChanged));
-    assert!(screen.asked(cx).is_empty());
+    screen.change_elsewhere(id.clone(), &route("Coding", steps.clone()));
+    screen.read_again(cx);
     screen.press("enter", cx);
+    screen.refuse_changed(cx);
+    assert!(screen.sees(CHANGED_ELSEWHERE, cx));
 
+    screen.press("enter", cx);
+    assert!(screen.asked(cx).is_empty(), "the person decides first");
+    screen.click("Load the new values", cx);
+    cx.executor().advance_clock(Duration::from_secs(1));
+    assert!(!screen.sees(CHANGED_ELSEWHERE, cx));
+    screen.press("ctrl-a", cx);
+    screen.write("Writing", cx);
+    screen.press("enter", cx);
     let saved: Route = read(&screen.saved(cx), &id);
     assert_eq!(saved, route("Writing", steps));
+}
+
+#[gpui_kit::test]
+fn a_group_form_starts_from_the_settings_and_not_from_an_open_menu(cx: &mut TestAppContext) {
+    let id = SettingId::Group(Some(GroupId::generate()));
+    let mut group = Group {
+        name: "Personal".to_owned(),
+        colour: "blue".to_owned(),
+        ..no_group()
+    };
+    let personal = set(id.clone(), &group);
+    let settings = [new_network(), vec![personal]].concat();
+    let mut screen = Screen::open(Page::Groups, settings, cx);
+    screen.click_link("Personal", cx);
+    screen.click("More for Personal", cx);
+    group.colour = "green".to_owned();
+    screen.change_elsewhere(id.clone(), &group);
+    screen.read_again(cx);
+
+    screen.click("Change name and icon", cx);
+    screen.press("ctrl-a", cx);
+    screen.write("Home", cx);
+    screen.press("enter", cx);
+    let saved: Group = read(&screen.saved(cx), &id);
+    assert_eq!(
+        (saved.name.as_str(), saved.colour.as_str()),
+        ("Home", "green")
+    );
+}
+
+#[gpui_kit::test]
+fn a_form_says_that_somebody_else_deleted_what_it_changes(cx: &mut TestAppContext) {
+    let id = SettingId::Route(RouteId::generate());
+    let coding = set(id.clone(), &route("Coding", Vec::new()));
+    let settings = [new_network(), vec![coding]].concat();
+    let mut screen = Screen::open(Page::Routes, settings, cx);
+    screen.click("More for Coding", cx);
+    screen.click("Rename", cx);
+    screen.runtime.settings.remove(&id);
+    screen.read_again(cx);
+    screen.press("enter", cx);
+    assert!(screen.asked(cx).is_empty());
+    cx.executor().advance_clock(Duration::from_secs(1));
+
+    let notices =
+        |cx: &mut TestAppContext| screen.act(cx, |window, cx| window.notifications(cx).len());
+    assert_eq!(notices(cx), 0);
+    screen.click("Load the new values", cx);
+    assert_eq!(notices(cx), 1);
+    cx.executor().advance_clock(Duration::from_secs(1));
+    assert!(!screen.sees("Load the new values", cx));
 }
 
 #[gpui_kit::test]

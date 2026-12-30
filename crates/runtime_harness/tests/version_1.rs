@@ -205,6 +205,19 @@ async fn it_is_spoken_to_in_version_1_and_logged_in_version_2() {
 }
 
 #[tokio::test]
+async fn a_turn_says_what_the_answer_to_its_prompt_says_it_used() {
+    let usage = json!({ "inputTokens": 100, "outputTokens": 20, "totalTokens": 120 });
+    let ending = json!({ "result": { "stopReason": "end_turn", "usage": usage } });
+    let (log, _, _) = run_a_turn(&[], &ending).await;
+
+    let tokens = log.events.iter().find_map(|event| match event {
+        Event::TurnEnded(ended) => Some(ended.tokens),
+        _ => None,
+    });
+    assert_eq!(tokens, Some(Some(120)));
+}
+
+#[tokio::test]
 async fn a_limit_in_words_counts_as_out_of_usage() {
     let error = json!({ "code": -32603, "message": "Usage limit reached for this week" });
     let (log, _, _) = run_a_turn(&[], &json!({ "error": error })).await;

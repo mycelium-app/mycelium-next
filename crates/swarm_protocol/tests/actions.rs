@@ -4,15 +4,16 @@ mod world;
 
 use memory_protocol::memory::MemoryId;
 use runtime_protocol::{
-    app::{Expects, Scope},
+    app::{Address, Expects, Record, Scope},
     id::{ChatId, GroupId, MachineId, PromptId, RouteId, Timestamp},
+    raw::RawJson,
 };
 use swarm_protocol::{
     action::{Action, Actor, act},
     agent::{Claim, Duty, Place, Used, Wake, WakeUp},
-    book::Kept,
     history::{Outcome, Round, What},
     id::{AgentId, WakeUpId},
+    key::Key,
     settings::{GroupChoices, Limits},
     time::{HOUR, MINUTE, day},
     timer::Timer,
@@ -279,21 +280,24 @@ fn an_agent_with_many_rounds_in_an_hour_rests_until_the_first_is_an_hour_old() {
     for minutes in 1..=20 {
         assert_eq!(rest(&world), None);
         let ended_at = Timestamp(NOW.0 - minutes * MINUTE);
-        let round = Kept {
-            scope: Scope::Group(None),
-            version: 1,
-            value: Round {
-                started_at: ended_at,
-                ended_at,
-                chat: ChatId::generate(),
-                wakes: vec![Wake::Timer],
-                outcome: Outcome::Done,
-                summary: "Freed 4 GB on atlas.".into(),
-                tokens: None,
-            },
+        let round = Round {
+            started_at: ended_at,
+            ended_at,
+            chat: ChatId::generate(),
+            wakes: vec![Wake::Timer],
+            outcome: Outcome::Done,
+            summary: "Freed 4 GB on atlas.".into(),
+            tokens: None,
         };
-        let rounds = world.book.rounds.entry(agent).or_default();
-        rounds.insert(PromptId::generate(), round);
+        let address = Address {
+            scope: Scope::Group(None),
+            key: Key::Round(agent, PromptId::generate()).to_string(),
+        };
+        world.book.put(&Record {
+            address,
+            value: RawJson::of(&round).unwrap(),
+            version: 1,
+        });
     }
 
     assert_eq!(rest(&world), Some(Timestamp(NOW.0 + 40 * MINUTE)));
