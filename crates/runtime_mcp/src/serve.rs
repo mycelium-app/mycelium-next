@@ -267,8 +267,16 @@ async fn handle(request: Request, shared: &Shared) -> Result<Reply, String> {
             Ok(Reply::Done)
         }
         Request::ListCalls(filter) => {
+            let is_paged = filter.pages.is_some();
             let calls = shared.audit.list(filter).await;
-            calls.map(Reply::Calls).map_err(|error| error.to_string())
+            let reply = calls.map(|calls| match is_paged {
+                true => Reply::NetworkCalls {
+                    calls,
+                    missing: Vec::new(),
+                },
+                false => Reply::Calls(calls),
+            });
+            reply.map_err(|error| error.to_string())
         }
     }
 }

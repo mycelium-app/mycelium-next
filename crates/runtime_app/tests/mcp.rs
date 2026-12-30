@@ -4,7 +4,7 @@ mod screen;
 
 use std::{collections::BTreeMap, time::Duration};
 
-use gpui_kit::{TestAppContext, test::TestQueryExt};
+use gpui_kit::{Role, TestAppContext, test::TestQueryExt};
 use runtime_app::{
     network::{Changes, set},
     window::Page,
@@ -12,16 +12,17 @@ use runtime_app::{
 use runtime_client::{Answer, Update};
 use runtime_protocol::{
     app::{Kind, NetworkIdentity},
-    command::{Command, FromServer, Reply, SecretChange},
-    id::{AppId, ChatId, GroupId, McpServerId, Timestamp},
+    command::{Command, FromServer, MachineSummary, Reply, SecretChange},
+    id::{AppId, ChatId, GroupId, MachineId, McpServerId, Timestamp},
     mcp::{
-        self, InternalApp, McpSecrets, Outcome, RecordedCall, Secret, ServerState, ServerStatus,
-        ToolId, ToolSummary,
+        self, CallFilter, CallPages, CallPosition, InternalApp, McpSecrets, MissingCalls,
+        MissingReason, Outcome, RecordedCall, Secret, ServerState, ServerStatus, ToolId,
+        ToolSummary,
     },
     raw::RawJson,
-    settings::{Group, McpServer, McpServerKind, Rule, SettingId},
+    settings::{Group, Machine, McpServer, McpServerKind, Role as MachineRole, Rule, SettingId},
 };
-use screen::{Asked, Screen, atlas, new_network, no_group, read, refused};
+use screen::{Asked, Screen, atlas, atlas_summary, new_network, no_group, read, refused};
 use tokio::sync::oneshot;
 
 const RETURN_ADDRESS: &str = "http://127.0.0.1:4790/callback";
@@ -107,6 +108,7 @@ fn call(id: u64, server: McpServerId, outcome: Outcome) -> RecordedCall {
         asked: false,
         outcome,
         took_ms: None,
+        node: Some(atlas()),
     }
 }
 
@@ -905,6 +907,283 @@ fn older_calls_are_read_when_the_list_ends(cx: &mut TestAppContext) {
     }
 
     assert!(screen.sees(oldest, cx));
+}
+
+/// The questions for calls that the test has to answer, in the order they came.
+fn asked_for_calls<const N: usize>(
+    screen: &mut Screen,
+    cx: &mut TestAppContext,
+) -> [(CallFilter, oneshot::Sender<Answer>); N] {
+    let asked = screen.asked(cx).into_iter();
+    let calls = asked.map(|(command, answer)| {
+        let Command::Mcp(mcp::Request::ListCalls(filter)) = command else {
+            panic!("not about calls: {command:?}");
+        };
+        (filter, answer)
+    });
+    let calls: Vec<_> = calls.collect();
+    let count = calls.len();
+    let calls: Result<[_; N], _> = calls.try_into();
+    calls.unwrap_or_else(|_| panic!("{count} questions for calls, not {N}"))
+}
+
+/// Answers with the list of all nodes. Nobody may be waiting for it any more.
+fn answer_for_all(
+    answer: oneshot::Sender<Answer>,
+    calls: Vec<RecordedCall>,
+    missing: Vec<MissingCalls>,
+) {
+    let reply = mcp::Reply::NetworkCalls { calls, missing };
+    drop(answer.send(Ok(Reply::Mcp(reply))));
+}
+
+/// Answers with the list of one node. Nobody may be waiting for it any more.
+fn answer_for_one(answer: oneshot::Sender<Answer>, mut calls: Vec<RecordedCall>) {
+    for call in &mut calls {
+        call.node = None;
+    }
+
+    drop(answer.send(Ok(Reply::Mcp(mcp::Reply::Calls(calls)))));
+}
+
+fn node(name: &str) -> MachineId {
+    MachineId::new(format!("{name}-id"))
+}
+
+fn add_nodes(screen: &mut Screen, names: &[&str], cx: &mut TestAppContext) {
+    for name in names {
+        let summary = MachineSummary {
+            machine: node(name),
+            name: (*name).to_owned(),
+            is_this_machine: false,
+            ..atlas_summary()
+        };
+        screen.runtime.machines.push(summary);
+        let machine = Machine {
+            name: (*name).to_owned(),
+            role: MachineRole::ControlPlane,
+            can_change_settings: true,
+            vnc: false,
+        };
+        let id = SettingId::Machine(node(name));
+        screen.change_elsewhere(id, &machine);
+    }
+
+    screen.read_again(cx);
+}
+
+fn missing(reason: MissingReason, names: &[&str]) -> Vec<MissingCalls> {
+    let missing = names.iter().map(|name| MissingCalls {
+        node: node(name),
+        reason,
+    });
+    missing.collect()
+}
+
+/// What the page says as its status.
+fn statuses(screen: &Screen, cx: &mut TestAppContext) -> Vec<String> {
+    screen.act(cx, |window, _| {
+        let statuses = window.find_all_by_role(Role::Status).into_iter();
+        let labels = statuses.filter_map(|element| element.label().map(str::to_owned));
+        labels.collect()
+    })
+}
+
+/// A call that was made this many seconds into 1970, and the name of its row.
+fn call_at(second: u64, id: u64, server: McpServerId, name: &str) -> (RecordedCall, String) {
+    let mut made = call(id, server, Outcome::Succeeded);
+    made.at = Timestamp(second * 1000);
+    made.node = Some(if name == "atlas" { atlas() } else { node(name) });
+    made.worker = made.node.clone().unwrap();
+    let label =
+        format!("Thu 1 Jan 00:00:{second:02} UTC, Notes, Search notes, No Group, {name}, Done");
+    (made, label)
+}
+
+#[gpui_kit::test]
+fn calls_of_one_node_show_at_once_and_those_of_all_replace_them_in_place(cx: &mut TestAppContext) {
+    let (mut screen, notes, _) = with_notes(ServerState::Ready, cx);
+    add_nodes(&mut screen, &["orion"], cx);
+    screen.asked(cx);
+    screen.runtime.holds_calls = true;
+    screen.click("Calls", cx);
+    let [(first, at_once), (second, for_all)] = asked_for_calls(&mut screen, cx);
+    assert_eq!(first.pages, None);
+    assert_eq!(second.pages, Some(CallPages::Network(None)));
+
+    let of_atlas = (1..=40).rev().map(|id| call_at(id, id, notes, "atlas"));
+    let (of_atlas, labels): (Vec<_>, Vec<_>) = of_atlas.unzip();
+    answer_for_one(at_once, of_atlas.clone());
+    assert!(screen.sees(&labels[0], cx));
+    assert!(statuses(&screen, cx).is_empty());
+
+    screen.scroll("list-of-calls", -420., cx);
+    let kept = &labels[15];
+    let before = screen.act(cx, |window, _| window.find_by_label(kept).bounds());
+    let of_orion = (36..=40).rev();
+    let of_orion = of_orion.map(|id| call_at(id + 5, id, notes, "orion"));
+    let (mut all, newer): (Vec<_>, Vec<_>) = of_orion.unzip();
+    all.extend(of_atlas);
+    answer_for_all(for_all, all, Vec::new());
+
+    let after = screen.act(cx, |window, _| window.find_by_label(kept).bounds());
+    assert_eq!(after, before);
+    screen.scroll("list-of-calls", 10_000., cx);
+    assert!(screen.sees(&newer[0], cx));
+    assert!(screen.sees(&labels[0], cx), "both have the ID 40");
+}
+
+#[gpui_kit::test]
+fn nodes_without_calls_are_named_and_try_again_is_for_those_that_did_not_answer(
+    cx: &mut TestAppContext,
+) {
+    let (mut screen, notes, _) = with_notes(ServerState::Ready, cx);
+    add_nodes(&mut screen, &["orion", "willow", "birch", "cedar"], cx);
+    screen.asked(cx);
+    screen.runtime.calls = vec![call(1, notes, Outcome::Succeeded)];
+    screen.runtime.missing = missing(MissingReason::OlderVersion, &["orion"]);
+    screen.click("Calls", cx);
+    screen.asked(cx);
+    let older = "Calls from orion are missing. Update Mycelium Runtime there.";
+    assert_eq!(statuses(&screen, cx), [older]);
+    assert!(!screen.sees("Try again", cx));
+
+    screen.runtime.missing = missing(MissingReason::OlderVersion, &["orion", "willow"]);
+    screen.click_link("Calls", cx);
+    screen.asked(cx);
+    let older = "Calls from orion and willow are missing. Update Mycelium Runtime there.";
+    assert_eq!(statuses(&screen, cx), [older]);
+
+    let all = ["orion", "willow", "birch", "cedar", "atlas"];
+    screen.runtime.missing = missing(MissingReason::NotAnswered, &all);
+    screen.click_link("Calls", cx);
+    screen.asked(cx);
+    let unanswered =
+        "Calls from orion, willow and 3 others are missing, because they did not answer.";
+    assert_eq!(statuses(&screen, cx), [unanswered]);
+
+    let older = missing(MissingReason::OlderVersion, &["orion"]);
+    let unanswered = missing(MissingReason::NotAnswered, &["willow", "birch", "cedar"]);
+    screen.runtime.missing = [older, unanswered].concat();
+    screen.click_link("Calls", cx);
+    screen.asked(cx);
+    let unanswered = "Calls from willow, birch and cedar are missing, because they did not answer.";
+    let older = "Calls from orion are missing. Update Mycelium Runtime there.";
+    assert_eq!(statuses(&screen, cx), [unanswered, older]);
+
+    screen.runtime.missing = missing(MissingReason::NotAnswered, &["orion"]);
+    screen.click_link("Calls", cx);
+    screen.asked(cx);
+    let unanswered = "Calls from orion are missing, because it did not answer.";
+    assert_eq!(statuses(&screen, cx), [unanswered]);
+
+    screen.runtime.holds_calls = true;
+    screen.click("Try again", cx);
+    let [(asked, answer)] = asked_for_calls(&mut screen, cx);
+    assert_eq!(asked.pages, Some(CallPages::Network(None)));
+    assert_eq!(statuses(&screen, cx), [unanswered]);
+    answer_for_all(answer, screen.runtime.calls.clone(), Vec::new());
+    assert!(statuses(&screen, cx).is_empty());
+    assert!(!screen.sees("Try again", cx));
+}
+
+#[gpui_kit::test]
+fn an_empty_list_says_only_what_it_knows(cx: &mut TestAppContext) {
+    let (mut screen, _, _) = with_notes(ServerState::Ready, cx);
+    add_nodes(&mut screen, &["orion"], cx);
+    screen.asked(cx);
+    screen.runtime.holds_calls = true;
+    screen.click("Calls", cx);
+    let [(_, at_once), (_, for_all)] = asked_for_calls(&mut screen, cx);
+    answer_for_one(at_once, Vec::new());
+    assert!(!screen.sees("There are no calls yet", cx));
+    answer_for_all(for_all, Vec::new(), Vec::new());
+    assert!(screen.sees("There are no calls yet", cx));
+
+    screen.runtime.holds_calls = false;
+    screen.runtime.missing = missing(MissingReason::NotAnswered, &["orion"]);
+    screen.click_link("Calls", cx);
+    screen.asked(cx);
+    assert!(screen.sees("No calls on the other nodes", cx));
+    assert!(!screen.sees("There are no calls yet", cx));
+
+    screen.runtime.missing = missing(MissingReason::NotAnswered, &["atlas", "orion"]);
+    screen.click_link("Calls", cx);
+    screen.asked(cx);
+    assert!(!screen.sees("No calls on the other nodes", cx));
+    assert!(!screen.sees("There are no calls yet", cx));
+
+    screen.runtime.missing = missing(MissingReason::OnlyItsOwn, &["orion"]);
+    screen.click_link("Calls", cx);
+    screen.asked(cx);
+    let only =
+        "Only calls of orion are shown. Update Mycelium Runtime there to see those of all nodes.";
+    assert_eq!(statuses(&screen, cx), [only]);
+    assert!(!screen.sees("No calls on the other nodes", cx));
+    assert!(!screen.sees("Try again", cx));
+}
+
+#[gpui_kit::test]
+fn older_pages_are_asked_after_the_last_call_and_keep_the_missing_nodes(cx: &mut TestAppContext) {
+    let (mut screen, notes, _) = with_notes(ServerState::Ready, cx);
+    add_nodes(&mut screen, &["orion", "willow"], cx);
+    screen.asked(cx);
+    let calls = (2..=101).rev();
+    screen.runtime.calls = calls
+        .map(|id| call(id, notes, Outcome::Succeeded))
+        .collect();
+    screen.runtime.missing = missing(MissingReason::NotAnswered, &["orion"]);
+    screen.click("Calls", cx);
+    screen.asked(cx);
+
+    screen.runtime.holds_calls = true;
+    screen.scroll("list-of-calls", -10_000., cx);
+    screen.scroll("list-of-calls", -10_000., cx);
+    let [(asked, answer)] = asked_for_calls(&mut screen, cx);
+    let last = CallPosition {
+        at: Timestamp(0),
+        node: atlas(),
+        id: 2,
+    };
+    assert_eq!(asked.pages, Some(CallPages::Network(Some(last))));
+
+    let unanswered = missing(MissingReason::NotAnswered, &["orion"]);
+    let older = missing(MissingReason::OlderVersion, &["willow"]);
+    let oldest = call(1, notes, Outcome::Denied);
+    answer_for_all(answer, vec![oldest], [unanswered, older].concat());
+
+    let unanswered = "Calls from orion are missing, because it did not answer.";
+    let older = "Calls from willow are missing. Update Mycelium Runtime there.";
+    assert_eq!(statuses(&screen, cx), [unanswered, older]);
+    screen.scroll("list-of-calls", -10_000., cx);
+    let oldest = "Thu 1 Jan 00:00:00 UTC, Notes, Search notes, No Group, atlas, Denied";
+    assert!(screen.sees(oldest, cx));
+}
+
+#[gpui_kit::test]
+fn a_late_answer_for_an_earlier_filter_is_not_shown(cx: &mut TestAppContext) {
+    let (mut screen, notes, personal) = with_notes(ServerState::Ready, cx);
+    screen.asked(cx);
+    screen.runtime.holds_calls = true;
+    screen.click("Calls", cx);
+    let [(_, earlier_at_once), (_, earlier_for_all)] = asked_for_calls(&mut screen, cx);
+    screen.click("Group: All groups", cx);
+    screen.click("Personal", cx);
+    let [(_, at_once), (_, for_all)] = asked_for_calls(&mut screen, cx);
+
+    let (of_no_group, no_group_label) = call_at(1, 1, notes, "atlas");
+    answer_for_one(earlier_at_once, vec![of_no_group.clone()]);
+    answer_for_all(earlier_for_all, vec![of_no_group.clone()], Vec::new());
+    assert!(!screen.sees(&no_group_label, cx));
+
+    let (mut of_personal, _) = call_at(2, 2, notes, "atlas");
+    of_personal.group = Some(personal);
+    answer_for_all(for_all, vec![of_personal], Vec::new());
+    answer_for_one(at_once, vec![of_no_group]);
+
+    let shown = "Thu 1 Jan 00:00:02 UTC, Notes, Search notes, Personal, atlas, Done";
+    assert!(screen.sees(shown, cx));
+    assert!(!screen.sees(&no_group_label, cx));
 }
 
 #[gpui_kit::test]

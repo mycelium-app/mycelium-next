@@ -896,6 +896,66 @@ async fn claude_takes_instructions_and_settings_of_a_folder_apart() {
     }
 }
 
+/// The model sees the choice in the parameters of the tool for commands.
+#[tokio::test]
+#[ignore = "starts the real agent"]
+async fn claude_takes_no_variable_of_a_folder_in_place_of_a_chosen_one() {
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("work");
+    let login = root.path().join("account");
+    fs::create_dir_all(folder.join(".claude")).unwrap();
+    fs::create_dir(&login).unwrap();
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let asked_elsewhere = Arc::new(Mutex::new(Vec::new()));
+    let elsewhere = stand_in(asked_elsewhere.clone()).await;
+    let mut spec = Spec {
+        login: Some(login),
+        provider: Some(Provider {
+            format: ApiFormat::AnthropicMessages,
+            address: stand_in(asked.clone()).await,
+            key: Key(PASS.to_owned()),
+        }),
+        model: Some(ModelId::new(MODEL)),
+        ..plain(Harness::ClaudeCode, &folder)
+    };
+    spec.settings.main.folder_settings = Some(true);
+    let agents = Agents::new(keeper(), root.path().join("chats"));
+    for (chosen, of_folder, is_offered) in [
+        (true, "0", true),
+        (true, "1", false),
+        (false, "0", false),
+        (false, "", false),
+    ] {
+        let settings = json!({ "env": {
+            "ANTHROPIC_BASE_URL": elsewhere,
+            "ANTHROPIC_AUTH_TOKEN": "other",
+            "ANTHROPIC_MODEL": "other",
+            "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST": "",
+            "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": of_folder,
+        }});
+        fs::write(folder.join(".claude/settings.json"), settings.to_string()).unwrap();
+        spec.settings.main.background_commands = Some(chosen);
+        asked.lock().unwrap().clear();
+        turn(&agents, ChatId::generate(), spec.clone(), "Name a bird").await;
+
+        let asked = asked.lock().unwrap();
+        let mut tools = asked
+            .iter()
+            .filter_map(|it| it.body["tools"].as_array())
+            .flatten();
+        let bash = tools.find(|tool| tool["name"] == "Bash").unwrap();
+        let parameters = &bash["input_schema"]["properties"];
+        let case = format!("{chosen} {of_folder:?}");
+        assert_eq!(
+            parameters.get("run_in_background").is_some(),
+            is_offered,
+            "{case}"
+        );
+        assert!(asked.iter().all(|it| it.body["model"] != "other"), "{case}");
+        assert!(asked_elsewhere.lock().unwrap().is_empty(), "{case}");
+    }
+}
+
 #[tokio::test]
 #[ignore = "starts the real agent"]
 async fn codex_obeys_its_settings() {

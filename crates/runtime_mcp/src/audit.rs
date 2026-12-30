@@ -6,12 +6,13 @@ use std::{
 
 use runtime_protocol::{
     id::{ChatId, GroupId, MachineId, McpServerId, Timestamp},
-    mcp::{CallFilter, ChatOpened, GroupFilter, Outcome, RecordedCall, ToolId},
+    mcp::{
+        CallFilter, CallPages, ChatOpened, GroupFilter, MOST_CALLS_AT_ONCE, Outcome, RecordedCall,
+        ToolId,
+    },
 };
 use rusqlite::{Connection, Row, ToSql, params, params_from_iter};
 use serde::{Serialize, de::DeserializeOwned};
-
-const MOST_CALLS_AT_ONCE: u32 = 500;
 
 /// Every call, saved before its tool runs.
 #[derive(Clone)]
@@ -138,14 +139,31 @@ impl Audit {
                 conditions.push("group_id IS NULL".to_owned());
             }
 
-            if let Some(before) = filter.before {
-                values.push(Box::new(i64::try_from(before).unwrap_or(i64::MAX)));
-                conditions.push(format!("id < ?{}", values.len()));
+            let mut bind = |value: u64| {
+                values.push(Box::new(i64::try_from(value).unwrap_or(i64::MAX)));
+                values.len()
+            };
+            match filter.pages {
+                None => {
+                    if let Some(before) = filter.before {
+                        conditions.push(format!("id < ?{}", bind(before)));
+                    }
+                }
+                Some(CallPages::Node { at, id }) => {
+                    let (at, id) = (bind(at.0), bind(id));
+                    conditions.push(format!("(at < ?{at} OR (at = ?{at} AND id < ?{id}))"));
+                }
+                Some(CallPages::Network(_)) => {}
             }
+
+            let order = match filter.pages {
+                Some(_) => "at DESC, id DESC",
+                None => "id DESC",
+            };
 
             let query = format!(
                 "SELECT id, at, chat, group_id, worker, server, server_name, tool, asked, outcome, took_ms
-                 FROM calls WHERE {} ORDER BY id DESC LIMIT {}",
+                 FROM calls WHERE {} ORDER BY {order} LIMIT {}",
                 conditions.join(" AND "),
                 filter.limit.min(MOST_CALLS_AT_ONCE),
             );
@@ -193,6 +211,7 @@ fn read_call(row: &Row<'_>) -> Result<RecordedCall, AuditError> {
         asked: row.get(8)?,
         outcome: from_text(&outcome)?,
         took_ms: took_ms.map(i64::unsigned_abs),
+        node: None,
     })
 }
 

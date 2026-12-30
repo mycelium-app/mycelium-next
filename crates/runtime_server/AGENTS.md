@@ -120,6 +120,13 @@ Depends on: all libraries.
   machine and term that the ledger has. The chat's machine asks the person and
   remembers what was allowed for the whole chat. An agent starts without tools if its
   group has none, and is restarted before the next turn once it has.
+- Each control plane node records the calls it served. The list of the network is
+  ordered by time, then node, then ID descending, and every node is asked for the same
+  most calls, so that a page leaves no holes. A window that does not send
+  `CallFilter::pages` gets one node's list, because it could not read the other reply.
+  Only a control plane node may ask for one node's part of it, never a window. A machine
+  that forwards the question asks on past a node with an older version, and if there is
+  no other, shows its calls and names it as `OnlyItsOwn`.
 - Each control plane node backs itself up, in `backup.rs`: a copy of the ledger, the logs
   and one file for each chat's folder, put together in `backup` in the data folder and
   removed afterwards. Copies of different chats never share a store: an agent can write a
@@ -142,6 +149,8 @@ Depends on: all libraries.
   on this machine. With no machine it could not have the chats.
 - `copies.rs` copies a chat's folder with the `git` program. It only reads the
   folder's own Git data and never runs a command that data configures.
+- Only the ledger's leader tells arbiters the relays, so that a node that is behind cannot
+  send old ones. A relays setting that it cannot read is not told.
 
 ## Running it
 

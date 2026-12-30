@@ -32,7 +32,7 @@ use crate::{
     origin::Origin,
     theme,
     widgets::{
-        DIALOG_WIDTH, cancel, cell, dialog_footer, header, is_closing, list_entry, list_of,
+        DIALOG_WIDTH, cancel, cell, dialog_footer, header, is_closing, list_entry, list_of, listed,
         open_dialog, problem, row, section, segments, select, switch, text_field,
     },
 };
@@ -387,6 +387,33 @@ impl HarnessesPage {
             )
         });
         let rows: Vec<_> = rows.collect();
+        let made_for = list.version.as_ref();
+        let warning = made_for
+            .filter(|_| !settings.own.is_empty())
+            .and_then(|made_for| {
+                let network = self.network.read(cx);
+                let machines = network.machines().unwrap_or_default().iter();
+                let others: Vec<_> = machines
+                    .filter_map(|machine| {
+                        let installed = machine.harness_versions.get(harness)?;
+                        (installed != made_for).then_some((machine.name.as_str(), installed))
+                    })
+                    .collect();
+                let name = network.harness_name(harness);
+                let has = match others.as_slice() {
+                    [] => return None,
+                    [(machine, installed)] => format!("{machine} has {name} {installed}"),
+                    several => {
+                        let machines: Vec<_> =
+                            several.iter().map(|(machine, _)| *machine).collect();
+                        format!("{} have other versions of {name}", listed(&machines))
+                    }
+                };
+                Some(format!(
+                    "{has}. This list was made for {made_for}, so a setting you chose may not \
+                     work there."
+                ))
+            });
         let page = cx.entity();
         let filters = [("All", Filter::All), ("Changed", Filter::Changed)];
         let filter = segments(
@@ -430,6 +457,15 @@ impl HarnessesPage {
                     )
                     .child(filter),
             )
+            .children(warning.map(|text| {
+                let line = div()
+                    .flex_none()
+                    .px(px(20.))
+                    .pb(px(10.))
+                    .text_color(colours.muted)
+                    .child(text.clone());
+                spoken(line, "other-versions", Role::Note, text)
+            }))
             .child(
                 scrolled("every-setting")
                     .when(is_empty, |this| {

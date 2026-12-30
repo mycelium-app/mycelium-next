@@ -32,6 +32,7 @@ pub async fn confirm(mesh: &Mesh, joining: Joining, code: &JoinCode) -> Result<J
     let joined = Joined {
         machine: joining.confirm().await?,
         relays: code.relays().to_vec(),
+        told_relays: None,
     };
     mesh.set_network(network(
         BTreeSet::from([joined.machine.clone()]),
@@ -46,7 +47,38 @@ pub async fn confirm(mesh: &Mesh, joining: Joining, code: &JoinCode) -> Result<J
     Ok(joined)
 }
 
-pub(crate) fn network(machines: BTreeSet<MachineId>, relays: &[RelayAddress]) -> Network {
+impl Joined {
+    /// What the mesh is given while these are the machines. Until the arbiter is
+    /// told otherwise, it uses the relays of its join code and the public ones.
+    /// Without public relays, those of the join code follow the told ones.
+    pub fn network(&self, machines: BTreeSet<MachineId>) -> Network {
+        let Some(told) = &self.told_relays else {
+            return network(machines, &self.relays);
+        };
+
+        let addresses = told.addresses.iter();
+        let mut relays: Vec<RelayAddress> = addresses
+            .filter_map(|address| address.parse().ok())
+            .collect();
+        if told.use_public {
+            return network(machines, &relays);
+        }
+
+        for relay in &self.relays {
+            if !relays.contains(relay) {
+                relays.push(relay.clone());
+            }
+        }
+
+        Network {
+            machines,
+            relays,
+            public_relays: Vec::new(),
+        }
+    }
+}
+
+fn network(machines: BTreeSet<MachineId>, relays: &[RelayAddress]) -> Network {
     Network {
         machines,
         relays: relays.to_vec(),

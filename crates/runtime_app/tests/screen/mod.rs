@@ -31,7 +31,9 @@ use runtime_protocol::{
     harness::HarnessSettingList,
     id::{AccountId, HarnessId, MachineId, ModelId, Timestamp},
     import,
-    mcp::{self, CallFilter, GroupFilter, RecordedCall, Secret, ServerStatus},
+    mcp::{
+        self, CallFilter, CallPages, GroupFilter, MissingCalls, RecordedCall, Secret, ServerStatus,
+    },
     raw::RawJson,
     settings::{
         Account, AccountKind, Group, GroupPolicy, Machine, Role, Route, RouteChoice, RouteStep,
@@ -61,6 +63,10 @@ pub struct Runtime {
     pub harness_settings: Vec<HarnessSettingList>,
     pub mcp_servers: Vec<ServerStatus>,
     pub calls: Vec<RecordedCall>,
+    /// The nodes that a list of all nodes says it has no calls of.
+    pub missing: Vec<MissingCalls>,
+    /// Leaves questions for calls to the test.
+    pub holds_calls: bool,
     pub backup: backup::Status,
     pub import: import::Status,
 }
@@ -71,8 +77,18 @@ impl Runtime {
         connections.find_map(|requests| requests.try_recv().ok())
     }
 
-    fn calls_that_match(&self, filter: &CallFilter) -> Vec<RecordedCall> {
-        let calls = self.calls.iter().filter(|call| {
+    fn list_calls(&self, filter: &CallFilter) -> mcp::Reply {
+        let older_than = match &filter.pages {
+            Some(CallPages::Network(last)) => last.as_ref(),
+            _ => None,
+        };
+        let start = older_than.map_or(0, |last| {
+            let mut calls = self.calls.iter();
+            let found =
+                calls.position(|call| call.id == last.id && call.node.as_ref() == Some(&last.node));
+            found.map_or(self.calls.len(), |place| place + 1)
+        });
+        let calls = self.calls.iter().skip(start).filter(|call| {
             let of_group = match filter.group {
                 GroupFilter::Any => true,
                 GroupFilter::NoGroup => call.group.is_none(),
@@ -80,11 +96,20 @@ impl Runtime {
             };
             let of_worker = filter.worker.as_ref().is_none_or(|it| *it == call.worker);
             let of_server = filter.server.is_none_or(|it| it == call.tool.server);
-            let is_older = filter.before.is_none_or(|before| call.id < before);
-            of_group && of_worker && of_server && is_older
+            of_group && of_worker && of_server
         });
         let most = usize::try_from(filter.limit).unwrap();
-        calls.take(most).cloned().collect()
+        let mut calls: Vec<RecordedCall> = calls.take(most).cloned().collect();
+        if filter.pages.is_some() {
+            let missing = self.missing.clone();
+            return mcp::Reply::NetworkCalls { calls, missing };
+        }
+
+        for call in &mut calls {
+            call.node = None;
+        }
+
+        mcp::Reply::Calls(calls)
     }
 
     /// What the settings in a change are now.
@@ -119,8 +144,8 @@ impl Runtime {
                 read_at: Some(Timestamp(0)),
             }),
             Command::ListMcpServers => Reply::McpServers(self.mcp_servers.clone()),
-            Command::Mcp(mcp::Request::ListCalls(filter)) => {
-                Reply::Mcp(mcp::Reply::Calls(self.calls_that_match(filter)))
+            Command::Mcp(mcp::Request::ListCalls(filter)) if !self.holds_calls => {
+                Reply::Mcp(self.list_calls(filter))
             }
             Command::Backup(backup::Request::Read) => Reply::Backup(self.backup.clone()),
             Command::ImportChats(import::Request::Read) => Reply::ChatImport(self.import.clone()),
@@ -189,6 +214,8 @@ impl Screen {
                 harness_settings: Vec::new(),
                 mcp_servers: Vec::new(),
                 calls: Vec::new(),
+                missing: Vec::new(),
+                holds_calls: false,
                 backup: backup::Status::default(),
                 import: import::Status::default(),
             },
@@ -378,6 +405,7 @@ pub fn atlas_summary() -> MachineSummary {
         links: Vec::new(),
         chats: None,
         sandbox_gaps: Vec::new(),
+        harness_versions: Default::default(),
     }
 }
 

@@ -8,10 +8,10 @@ use common::{
     web::{WebServer, tool},
 };
 use runtime_protocol::{
-    id::{ChatId, GroupId, MachineId},
+    id::{ChatId, GroupId, MachineId, Timestamp},
     mcp::{
-        CallFilter, FromMcp, GroupFilter, Outcome, PersonAnswer, Request, Secret, ServerState,
-        Signing, ToMcp,
+        CallFilter, CallPages, FromMcp, GroupFilter, Outcome, PersonAnswer, Reply, Request, Secret,
+        ServerState, Signing, ToMcp,
     },
     settings::Rule,
 };
@@ -591,6 +591,45 @@ async fn recorded_calls_can_be_filtered_and_read_in_pages() {
     };
     assert_eq!(first.len(), 2);
     assert_eq!(runtime.calls(second).await.len(), 1);
+}
+
+#[tokio::test]
+async fn calls_of_the_same_millisecond_are_each_listed_once_across_pages_by_time() {
+    let (mut runtime, _web, folder) = runtime_with("read", Rule::Allow).await;
+    for _ in 0..3 {
+        runtime.call("docs__read").await;
+    }
+
+    let database = rusqlite::Connection::open(folder.path().join("calls.db")).unwrap();
+    database.execute("UPDATE calls SET at = 1000", []).unwrap();
+    runtime.call("docs__read").await;
+    let all = runtime.all_calls().await;
+
+    let mut before = (Timestamp(u64::MAX), u64::MAX);
+    let mut paged = Vec::new();
+    loop {
+        let (at, id) = before;
+        let filter = CallFilter {
+            limit: 2,
+            pages: Some(CallPages::Node { at, id }),
+            ..CallFilter::default()
+        };
+        let reply = runtime.request(Request::ListCalls(filter)).await;
+        let Ok(Reply::NetworkCalls { calls, missing }) = reply else {
+            panic!("{reply:?}");
+        };
+        assert_eq!(missing, []);
+        let Some(last) = calls.last() else {
+            break;
+        };
+
+        before = (last.at, last.id);
+        paged.extend(calls);
+        assert!(paged.len() <= all.len(), "{paged:?}");
+    }
+
+    assert_eq!(all.len(), 4);
+    assert_eq!(paged, all);
 }
 
 #[tokio::test]

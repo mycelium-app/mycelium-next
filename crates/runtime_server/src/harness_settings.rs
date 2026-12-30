@@ -53,7 +53,7 @@ pub fn check_harness_settings(
     check(known(harness)?, &settings).map_err(|error| invalid(error.to_string()))
 }
 
-/// What can be set for the version that is installed here.
+/// What can be set for an agent. Only Vibe is asked what the version installed here has.
 pub async fn list_harness_settings(harness: HarnessId) -> Result<HarnessSettingList, CommandError> {
     Ok(list(known(&harness)?, None).await)
 }

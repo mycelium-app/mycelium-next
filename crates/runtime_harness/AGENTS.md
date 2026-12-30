@@ -60,6 +60,8 @@ Depends on: `runtime_keeper` (client half) and `runtime_protocol`.
   Version 1 cannot be signed out without questions. After an update of an agent, run
   `the_page_to_sign_in_is_found` in `tests/real.rs`, with and without a sandbox.
 - Nothing in `sign_in` is logged, and no error repeats what an agent wrote there.
+- `installed_version` asks the agent through the adapter that a chat starts. `codex-acp --version`
+  gives the adapter's own version, so it is asked with `cli -V`.
 - Saving settings is strict. `usable` tells harmless settings, which are left out, from
   restricting ones, which keep the agent from starting. Who adds a setting decides which it
   is (`HARMLESS`, or `harmless` in the JSON), in doubt restricting. Who adds the first
@@ -72,13 +74,29 @@ Depends on: `runtime_keeper` (client half) and `runtime_protocol`.
   names. `set_by_runtime` marks what Runtime decides, and all that would open the
   sandbox, move a login or a session, or change where model requests go. When an agent
   gets a new setting, add it only after deciding that.
+- Before a release, compare each file in `src/settings` with the newest version of its agent
+  that a chat can start. The newest adapter on npm decides it for two of them:
+  `@agentclientprotocol/claude-agent-acp` through the `@anthropic-ai/claude-agent-sdk` that it
+  pins (0.3.355 brings Claude Code 2.1.355), and `@agentclientprotocol/codex-acp` through its
+  `@openai/codex`. OpenCode and Vibe speak ACP themselves, so their own newest version counts.
+  Vibe is `mistral-vibe` on PyPI. OpenCode 2 is only in the GitHub releases of
+  `anomalyco/opencode`, with tags such as `v2.7.0`: the npm package `opencode-ai` has
+  version 1, and the tags `cli-rs-` are previews.
+  Claude Code's program sends the schema of its whole settings file to the model for
+  `-p /update-config`. Run it with an empty home, a made-up key and a pretend API server on
+  this machine, and compare the schema with that of the version before.
 - OpenCode 2.7.0 lets a chat plan prompts and commands for later, and any OpenCode with the same
   database runs them, under its own policy and outside of any turn. A chat can also write into
   the session of another chat. So every start of OpenCode gets `opencode_apart_from_others`,
   also one that only lists or exports sessions.
 - Claude Code runs what another chat of the same folder planned, and takes messages from other
-  chats. So every session of it gets `claude_apart_from_others`. The variable in it has to be
-  in the settings: one in the environment loses against the settings of the person or the folder.
+  chats. So `claude_settings` refuses those messages, and turns planned prompts off.
+- Claude Code applies the `env` of a settings file over its own environment. So what Runtime
+  decides with a variable goes into the settings of the session too, which outrank the files of
+  the person and the folder: `claude_variables`. It stays in the environment as well, because
+  claude-agent-acp reads some of it there and sends the settings only after the start. It can
+  also put the settings on the command line, so a key never goes into them. For the key of a
+  provider, `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST` keeps the files from replacing it.
 - A main setting that an agent cannot do is not in `main_fields`. After an update of an
   agent, run the `obeys_its_settings` tests in `tests/providers.rs`: they compare the
   tools and instructions that reach the model.
@@ -118,8 +136,8 @@ Depends on: `runtime_keeper` (client half) and `runtime_protocol`.
   without the settings and plugins of the home and the chat's folder. Version 2
   can still load some from its own data, so do not use it for a chat with a policy.
 - `stored_sessions` reads what a person's own agents keep, for an import. No login, model
-  or setting of the person is used, and their files stay as they are. Claude Code 0.120.1
-  reads them in place. Codex 2.18.0 writes logs and plugins beside its sessions when it
+  or setting of the person is used, and their files stay as they are. claude-agent-acp 0.120.1
+  reads them in place. codex-acp 2.18.0 writes logs and plugins beside its sessions when it
   only starts, and Vibe 3.2.9 and OpenCode 2.3.0 open a session to read it, so these three
   get a copy. OpenCode 2 keeps its logins in the same database, so they are deleted from
   the copy before OpenCode starts. After an update of an agent, run the four tests in

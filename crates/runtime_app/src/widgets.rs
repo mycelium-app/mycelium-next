@@ -55,6 +55,19 @@ pub fn header(title: impl Into<SharedString>, cx: &App) -> Div {
         .child(div().flex_1())
 }
 
+/// Names the nodes, the first two of more than three.
+pub fn listed(names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => (*one).to_owned(),
+        [first, second] => format!("{first} and {second}"),
+        [first, second, third] => format!("{first}, {second} and {third}"),
+        [first, second, others @ ..] => {
+            format!("{first}, {second} and {} others", others.len())
+        }
+    }
+}
+
 /// The title of a part of a page.
 pub fn section(title: impl Into<SharedString>, cx: &App) -> ObservedElement<Stateful<Div>> {
     section_title(title, cx).px(px(20.)).pt(px(18.)).pb_2()

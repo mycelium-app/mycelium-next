@@ -17,14 +17,14 @@
         system = "x86_64-linux";
         config.allowUnfreePredicate = package: nixpkgs.lib.getName package == "claude-code";
       };
+      programs = pkgs.callPackage ./nix/programs.nix { craneLib = crane.mkLib pkgs; };
     in
     {
-      packages.x86_64-linux = {
-        default = pkgs.callPackage ./nix/package.nix {
-          craneLib = crane.mkLib pkgs;
-          built = self.lastModified;
-          inherit (nixpkgs-stable.legacyPackages.x86_64-linux) opencode;
-        };
+      packages.x86_64-linux.default = pkgs.callPackage ./nix/package.nix {
+        inherit programs;
+        inherit (programs) manifests version;
+        built = self.lastModified;
+        inherit (nixpkgs-stable.legacyPackages.x86_64-linux) opencode;
       };
     };
 }

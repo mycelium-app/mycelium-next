@@ -357,7 +357,15 @@ pub enum Reply {
     },
     /// Newest first.
     Calls(Vec<RecordedCall>),
+    /// The calls of all control plane nodes, newest first.
+    NetworkCalls {
+        calls: Vec<RecordedCall>,
+        missing: Vec<MissingCalls>,
+    },
 }
+
+/// The most calls that one reply lists.
+pub const MOST_CALLS_AT_ONCE: u32 = 500;
 
 /// Every field that is set has to match.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -366,9 +374,33 @@ pub struct CallFilter {
     pub worker: Option<MachineId>,
     pub chat: Option<ChatId>,
     pub server: Option<McpServerId>,
-    /// Only calls older than this one.
+    /// Only calls older than this one. Counts only without `pages`.
     pub before: Option<u64>,
     pub limit: u32,
+    /// With it the answer is [`Reply::NetworkCalls`], without it [`Reply::Calls`]
+    /// with the calls of one node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pages: Option<CallPages>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallPages {
+    /// The calls of all control plane nodes that are older than this one, or
+    /// the newest.
+    Network(Option<CallPosition>),
+    /// Only the calls of the node that is asked, that are older than `at`, or
+    /// of the same time with a smaller `id`.
+    Node { at: Timestamp, id: u64 },
+}
+
+/// A call's place among those of all control plane nodes: newest first, then by
+/// `node` ascending, then by `id` descending.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallPosition {
+    pub at: Timestamp,
+    pub node: MachineId,
+    pub id: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -395,6 +427,28 @@ pub struct RecordedCall {
     pub asked: bool,
     pub outcome: Outcome,
     pub took_ms: Option<u64>,
+    /// The control plane node that recorded it. `None` from an older version,
+    /// and in the list of one node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<MachineId>,
+}
+
+/// A control plane node whose calls are not in the list.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissingCalls {
+    pub node: MachineId,
+    pub reason: MissingReason,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MissingReason {
+    NotAnswered,
+    /// Its version lists only its own calls, and not by this position.
+    OlderVersion,
+    /// The node that answered has an older version: the list has its calls only,
+    /// and those of all others are missing.
+    OnlyItsOwn,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

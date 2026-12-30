@@ -531,6 +531,7 @@ pub fn machine(name: &str, is_this_machine: bool, role: Role) -> (MachineSummary
         links: Vec::new(),
         chats: None,
         sandbox_gaps: Vec::new(),
+        harness_versions: Default::default(),
     };
     let setting = Machine {
         name: name.to_owned(),

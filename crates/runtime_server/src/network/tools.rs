@@ -3,6 +3,7 @@
 
 use std::{
     any::Any,
+    cmp::Ordering,
     collections::{BTreeMap, BTreeSet, HashMap},
     path::PathBuf,
     process::Stdio,
@@ -10,15 +11,18 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
+use futures_util::future::join_all;
 use runtime_ledger::{Facts, Ledger};
 use runtime_protocol::{
     app::{ChannelId, OpenedBy},
     command::{CommandError, ErrorReason},
-    id::{AppId, ChatId, MachineId, McpServerId, Tag, Term},
+    id::{AppId, ChatId, MachineId, McpServerId, Tag, Term, Timestamp},
     mcp::{
-        self, Answer as ToolAnswer, AppServer, ChatOpened, CheckedTool, ConnectionId, FromMcp,
-        HttpServer, InternalApp, McpSecrets, McpServer, PersonAnswer, ProgramServer, Question,
-        RegisteredClient, Secret, ServerKind, ServerState, ServerStatus, ToMcp, ToolCall,
+        self, Answer as ToolAnswer, AppServer, CallFilter, CallPages, CallPosition, ChatOpened,
+        CheckedTool, ConnectionId, FromMcp, HttpServer, InternalApp, MOST_CALLS_AT_ONCE,
+        McpSecrets, McpServer, MissingCalls, MissingReason, PersonAnswer, ProgramServer, Question,
+        RecordedCall, RegisteredClient, Secret, ServerKind, ServerState, ServerStatus, ToMcp,
+        ToolCall,
     },
     raw::RawJson,
     settings::{self, McpServerKind, Rule, SettingId},
@@ -38,6 +42,7 @@ use uuid::Uuid;
 
 use super::{
     ASK_AGAIN, Answer, ChannelEnd, Network, Place, Priority, Stream, TAKE_REQUEST_WITHIN, ToOther,
+    ask,
     instructions::{named_groups, proven_name},
     internal, is_worth_asking_another, not_allowed, not_changed, out_of_contact, owned_chat,
     read_message, rules, write_message,
@@ -52,6 +57,7 @@ const MESSAGES_WAITING: usize = 256;
 const LOCAL_BUFFER: usize = 64 * 1024;
 /// `runtime_mcp` takes up to ten seconds for programs that do not want to stop.
 const TOOLS_STOP_WITHIN: Duration = Duration::from_secs(15);
+const NODE_LISTS_CALLS_WITHIN: Duration = Duration::from_secs(3);
 /// Another node can become the ledger's leader without a change to the ledger.
 const LOOK_WHO_LEADS_EVERY: Duration = Duration::from_secs(10);
 /// `runtime_mcp` would send its requests, with the logins in them, there.
@@ -148,11 +154,25 @@ impl Network {
     }
 
     pub async fn mcp(&self, request: mcp::Request) -> Answer<mcp::Reply> {
+        if is_for_one_node(&request) {
+            return Err(refusal(
+                ErrorReason::NotAllowed,
+                "Only a control plane node can ask for the calls of one node",
+            ));
+        }
+
         let place = self.place()?;
         match place.mcp(place.mesh.machine(), request.clone()).await {
-            Err(error) if is_worth_asking_another(&error) => {
-                place.ask_control_plane(MCP, &request).await
-            }
+            Err(error) if is_worth_asking_another(&error) => match &request {
+                mcp::Request::ListCalls(CallFilter {
+                    pages: Some(CallPages::Network(before)),
+                    ..
+                }) => {
+                    let is_older_page = before.is_some();
+                    place.ask_for_network_calls(&request, is_older_page).await
+                }
+                _ => place.ask_control_plane(MCP, &request).await,
+            },
             answer => answer,
         }
     }
@@ -823,9 +843,121 @@ impl Place {
         caller: &MachineId,
         request: mcp::Request,
     ) -> Answer<mcp::Reply> {
-        rules(&self.facts()?.settings)
-            .may_change_settings(caller)
-            .map_err(not_allowed)?;
+        if !(is_for_one_node(&request) && self.control_plane().contains(caller)) {
+            rules(&self.facts()?.settings)
+                .may_change_settings(caller)
+                .map_err(not_allowed)?;
+        }
+
+        if let mcp::Request::ListCalls(filter) = &request
+            && let Some(CallPages::Network(before)) = &filter.pages
+        {
+            let calls = self.calls_of_network(filter, before.as_ref()).await;
+            return Ok(calls);
+        }
+
+        self.ask_tools(request).await
+    }
+
+    /// Asks the control plane nodes one after another for the calls of the network.
+    /// A node with an older version lists only its own, so the next one is asked too.
+    async fn ask_for_network_calls(
+        &self,
+        request: &mcp::Request,
+        is_older_page: bool,
+    ) -> Answer<mcp::Reply> {
+        let mut result = Err(out_of_contact());
+        let mut only_its_own = None;
+        for node in self.control_plane() {
+            let answer: Option<Answer<mcp::Reply>> = ask(&self.mesh, &node, MCP, request).await;
+            match answer {
+                Some(Ok(mcp::Reply::Calls(calls))) => only_its_own = Some((node, calls)),
+                Some(Err(error)) if is_worth_asking_another(&error) => result = Err(error),
+                Some(answer) => return answer,
+                None => {}
+            }
+        }
+
+        let Some((node, mut calls)) = only_its_own else {
+            return result;
+        };
+        if is_older_page {
+            calls.clear();
+        }
+
+        for call in &mut calls {
+            call.node = Some(node.clone());
+        }
+
+        let missing = vec![MissingCalls {
+            node,
+            reason: MissingReason::OnlyItsOwn,
+        }];
+        Ok(mcp::Reply::NetworkCalls { calls, missing })
+    }
+
+    /// Lists the calls of every control plane node, and names those that did not.
+    async fn calls_of_network(
+        &self,
+        filter: &CallFilter,
+        before: Option<&CallPosition>,
+    ) -> mcp::Reply {
+        let limit = filter.limit.min(MOST_CALLS_AT_ONCE);
+        let asked = self.control_plane().into_iter().map(|node| async move {
+            let (at, id) = match before {
+                None => (Timestamp(u64::MAX), u64::MAX),
+                Some(before) => {
+                    let id = match node.cmp(&before.node) {
+                        Ordering::Less => 0,
+                        Ordering::Equal => before.id,
+                        Ordering::Greater => u64::MAX,
+                    };
+                    (before.at, id)
+                }
+            };
+            let request = mcp::Request::ListCalls(CallFilter {
+                pages: Some(CallPages::Node { at, id }),
+                limit,
+                ..filter.clone()
+            });
+            let answer = async {
+                if node == *self.mesh.machine() {
+                    return Some(self.ask_tools(request).await);
+                }
+
+                ask(&self.mesh, &node, MCP, &request).await
+            };
+            let answer = timeout(NODE_LISTS_CALLS_WITHIN, answer).await;
+            (node, answer)
+        });
+        let mut calls = Vec::new();
+        let mut missing = Vec::new();
+        for (node, answer) in join_all(asked).await {
+            let reason = match answer {
+                Ok(Some(Ok(mcp::Reply::NetworkCalls { calls: its, .. }))) => {
+                    calls.extend(its.into_iter().map(|call| RecordedCall {
+                        node: Some(node.clone()),
+                        ..call
+                    }));
+                    continue;
+                }
+                Ok(Some(Ok(mcp::Reply::Calls(_)))) => MissingReason::OlderVersion,
+                _ => MissingReason::NotAnswered,
+            };
+            missing.push(MissingCalls { node, reason });
+        }
+
+        calls.sort_by(|one, other| {
+            let by_time = other.at.cmp(&one.at);
+            let by_node = by_time.then_with(|| one.node.cmp(&other.node));
+            by_node.then_with(|| other.id.cmp(&one.id))
+        });
+        calls.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+        mcp::Reply::NetworkCalls { calls, missing }
+    }
+
+    /// Has the `runtime_mcp` of this node answer.
+    async fn ask_tools(&self, request: mcp::Request) -> Answer<mcp::Reply> {
         let process = self.tools.process()?;
         let (reply, replied) = oneshot::channel();
         let id = {
@@ -975,6 +1107,16 @@ impl Place {
         state.chats.insert(opened.connection, connected);
         Ok((opened, process, messages))
     }
+}
+
+fn is_for_one_node(request: &mcp::Request) -> bool {
+    matches!(
+        request,
+        mcp::Request::ListCalls(CallFilter {
+            pages: Some(CallPages::Node { .. }),
+            ..
+        })
+    )
 }
 
 async fn wait_for_end(mut process: Child) {
@@ -1196,6 +1338,36 @@ pub(super) mod tests {
             }
         };
         timeout(LONG_ENOUGH, locking).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_worker_cannot_ask_a_control_plane_node_for_its_calls() {
+        let [atlas, orion] = atlas_and_orion(Role::Worker).await;
+        let [atlas, orion] = [&atlas.0, &orion.0].map(|node| node.place().unwrap());
+        let request = mcp::Request::ListCalls(CallFilter {
+            limit: 1,
+            pages: Some(CallPages::Node {
+                at: Timestamp(u64::MAX),
+                id: u64::MAX,
+            }),
+            ..CallFilter::default()
+        });
+
+        let asking = async {
+            loop {
+                let node = atlas.mesh.machine();
+                let answer: Option<Answer<mcp::Reply>> =
+                    ask(&orion.mesh, node, MCP, &request).await;
+                if let Some(answer) = answer {
+                    return answer;
+                }
+
+                tokio::task::yield_now().await;
+            }
+        };
+        let answer = timeout(LONG_ENOUGH, asking).await.unwrap();
+
+        assert_eq!(answer.unwrap_err().reason, ErrorReason::NotAllowed);
     }
 
     #[tokio::test]

@@ -6,7 +6,7 @@ Rust, prefixed `runtime_`. Agreed: the prefix, a minimal keeper, SSH and VNC as 
 
 | Crate | Job | Depends on |
 |---|---|---|
-| `runtime_server` | Runs on every machine. Its role, control plane or worker, decides which parts are active. Passes messages between the libraries | All libraries, `proxy` for its messages, `sandbox` and `runtime_worker_vnc` |
+| `runtime_server` | Runs on every machine. Its role, control plane or worker, decides which parts are active. Passes messages between the libraries | All libraries, `proxy` for its messages, `sandbox` and `runtime_worker_vnc`, and `arbiter` in tests |
 | `runtime_arbiter` | Votes and stores the encrypted ledger, on a small server of its own | `ledger`, `mesh`, `protocol` |
 | `runtime_keeper` | Starts one process, holds its input and output, journals them, allows reconnecting | None of ours |
 | `runtime_sandbox` | Applies group policies to agent commands and isolates each chat desktop | None of ours |

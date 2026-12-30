@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+# publish.sh <commit> <built package> <version> <notes file>
+#
+# Copies the source of the commit to GitHub as one new commit, and publishes a release with
+# the programs and the flake. The branch nix gets the flake as one more commit. It can run
+# again after a failure.
+# GITHUB_TOKEN    may write the contents of the repository
+# PRIVATE_WORDS   a file with one extended regular expression per line; a match stops it
+# FILES           the folder that pack.sh wrote, to not pack again
+set -euo pipefail
+commit=$1 package=$(realpath "$2") version=$3 notes=$(realpath "$4")
+repository=mycelium-app/mycelium-next
+api=https://api.github.com/repos/$repository
+: "${GITHUB_TOKEN:?set it to a token that may write the contents of $repository}"
+export GITHUB_TOKEN
+words=$(realpath "${PRIVATE_WORDS:?name the file with the private words}")
+[ -s "$words" ] || { echo "$words is empty"; exit 1; }
+root=$(realpath "$(dirname "$0")/../..")
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+github() {
+  curl -sS --fail-with-body --retry 3 -H @- -H 'Accept: application/vnd.github+json' "$@" \
+    <<< "Authorization: Bearer $GITHUB_TOKEN"
+}
+
+files=${FILES:-$work/files}
+[ -n "${FILES:-}" ] || "$root/scripts/release/pack.sh" "$package" "$version" "$files"
+archive=mycelium-runtime-$version-x86_64-linux.tar.xz
+
+echo "Looking for private words"
+mkdir "$work/source" "$work/flake" "$work/programs"
+git -C "$root" archive "$commit" | tar x -C "$work/source"
+tar xzf "$files/mycelium-next-flake.tar.gz" -C "$work/flake"
+tar xJf "$files/$archive" -C "$work/programs"
+if grep -rniEI -f "$words" "$work/source" "$work/flake" "$notes"; then
+  echo "The source, the flake or the notes hold private words"
+  exit 1
+fi
+if find "$work/programs" -type f -exec strings -n 6 {} + | grep -iE -f "$words"; then
+  echo "The programs hold private words"
+  exit 1
+fi
+
+echo "Copying the source"
+export GIT_AUTHOR_NAME=Claude GIT_AUTHOR_EMAIL=noreply@anthropic.com
+export GIT_COMMITTER_NAME=Claude GIT_COMMITTER_EMAIL=noreply@anthropic.com
+export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=credential.helper
+export GIT_CONFIG_VALUE_0='!f() { echo username=x-access-token; echo "password=$GITHUB_TOKEN"; }; f'
+trailers='Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Co-Authored-By: puppybat <puppybat@tb.pro>'
+git clone -q --depth 1 "https://github.com/$repository.git" "$work/copy"
+find "$work/copy" -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
+cp -a "$work/source/." "$work/copy/"
+cd "$work/copy"
+git add -A -f
+[ "$(git write-tree)" = "$(git -C "$root" rev-parse "$commit^{tree}")" ] ||
+  { echo "The copy differs from $commit"; exit 1; }
+if ! git diff --cached --quiet; then
+  git commit -q -m "feat: [ai] publish Mycelium Runtime $version" -m "$trailers"
+  git push -q origin HEAD:main
+fi
+copy=$(git rev-parse HEAD)
+
+publish() {
+  jq -n --arg tag "v$version" --arg copy "$copy" --rawfile notes "$notes" \
+    '{tag_name: $tag, target_commitish: $copy, name: "Mycelium Runtime \($tag)", body: $notes,
+      draft: true}' > "$work/release.json"
+  id=$(github -X POST -d "@$work/release.json" "$api/releases" | jq -r .id)
+  for file in "$archive" mycelium-next-flake.tar.gz; do
+    github -X POST -H 'Content-Type: application/octet-stream' -T "$files/$file" \
+      "https://uploads.github.com/repos/$repository/releases/$id/assets?name=$file" |
+      jq -r '"\(.name) \(.state)"'
+  done
+  github -X PATCH -d '{"draft": false, "make_latest": "true"}' "$api/releases/$id" |
+    jq -r .html_url
+}
+
+echo "Publishing v$version"
+is_published=false
+old=$(github "$api/releases?per_page=50" |
+  jq -r --arg tag "v$version" '.[] | select(.tag_name == $tag) | "\(.id) \(.draft)"')
+while read -r id is_draft; do
+  [ -n "$id" ] || continue
+  if [ "$is_draft" = true ]; then
+    github -X DELETE "$api/releases/$id"
+  else
+    is_published=true
+  fi
+done <<< "$old"
+if $is_published; then
+  echo "v$version is published already"
+  curl -sSL --fail --retry 3 \
+    "https://github.com/$repository/releases/download/v$version/mycelium-next-flake.tar.gz" |
+    cmp - "$files/mycelium-next-flake.tar.gz"
+else
+  publish
+fi
+
+echo "Adding the flake to the branch nix"
+git init -q -b nix "$work/nix"
+cd "$work/nix"
+git remote add origin "https://github.com/$repository.git"
+if [ -n "$(git ls-remote origin refs/heads/nix)" ]; then
+  git fetch -q --depth 1 origin nix
+  git reset -q --soft FETCH_HEAD
+fi
+cp -a "$work/flake/mycelium-next/." .
+git add -A -f
+if ! git diff --cached --quiet; then
+  git commit -q -m "feat: [ai] install Mycelium Runtime $version" -m "$trailers"
+  git push -q origin HEAD:nix
+fi
+echo "github:$repository/nix is at $(git rev-parse HEAD)"

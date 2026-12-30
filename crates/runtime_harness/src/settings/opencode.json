@@ -1,5 +1,5 @@
 {
-  "version": "2.3.0",
+  "version": "2.7.0",
   "settings": [
     {"name": "shell", "section": "", "description": "Default shell to use for terminal and shell tool execution", "kind": "text", "set_by_runtime": false},
     {"name": "model", "section": "", "description": "Default model to use when no session or agent model is selected", "kind": "json", "set_by_runtime": true},

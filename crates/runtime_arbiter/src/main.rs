@@ -97,10 +97,9 @@ async fn run(folder: &Folder) -> anyhow::Result<()> {
         .joined()?
         .context("this arbiter has not joined a network. Use the command join first")?;
     let mesh = Arc::new(start_mesh(folder).await?);
-    let ledger = folder.ledger();
     let mut stop = signal::unix::signal(signal::unix::SignalKind::terminate())?;
     tokio::select! {
-        failed = serve(mesh, &joined, &ledger) => match failed.context(ADVICE)? {},
+        failed = serve(mesh, joined, folder) => match failed.context(ADVICE)? {},
         _ = stop.recv() => Ok(()),
         interrupted = signal::ctrl_c() => Ok(interrupted?),
     }

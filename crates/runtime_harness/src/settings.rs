@@ -2,6 +2,9 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    env,
+    ffi::OsString,
+    fs,
     path::Path,
     process::Stdio,
     time::Duration,
@@ -17,11 +20,19 @@ use runtime_protocol::{
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use thiserror::Error;
-use tokio::{process::Command, time::timeout};
+use tokio::{io::AsyncReadExt, process::Command, time::timeout};
 
-use crate::{harness::Harness, sign_in::beside, spec::Spec};
+use crate::{
+    harness::Harness,
+    private_folder::private_folder,
+    process_group::ProcessGroup,
+    setup::{CLAUDE_NO_UPDATES, OPENCODE_NO_UPDATES, turn_usage_data_off, use_places},
+    sign_in::beside,
+    spec::Spec,
+};
 
 const LIST_TIME: Duration = Duration::from_secs(20);
+const LONGEST_VERSION: usize = 64;
 
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum SettingError {
@@ -33,8 +44,9 @@ pub enum SettingError {
     WrongKind(String, String),
 }
 
-/// What can be set for an agent. An agent that can print its settings is run for it,
-/// without a login, and what its version does not have is left out.
+/// What can be set for an agent, as the version offers it that the list was read from. Only
+/// Vibe can print its settings: it is run for them, without a login, and what its installed
+/// version does not have is left out.
 pub async fn list(harness: Harness, program: Option<&Path>) -> HarnessSettingList {
     let mut own = own_settings(harness);
     if harness == Harness::Vibe
@@ -44,12 +56,87 @@ pub async fn list(harness: Harness, program: Option<&Path>) -> HarnessSettingLis
     }
 
     let main = main_fields(harness).iter().map(|&name| name.to_owned());
+    let version = reviewed(harness).version;
     HarnessSettingList {
         harness: HarnessId::new(harness.id()),
+        version: (!version.is_empty()).then_some(version),
         main: main.collect(),
         defaults: layered(harness, &[&defaults()]),
         own,
     }
+}
+
+/// The version of the installed agent. `program` is the one that a chat would start, as in
+/// [`Harness::find_program`]. `None` if it is not installed or does not say which version it
+/// is, and for [`Harness::Mock`]. It is at most 64 ASCII letters, digits, `.`, `-` and `+`. The
+/// agent is run for it with an empty home and login folder.
+pub async fn installed_version(harness: Harness, program: Option<&Path>) -> Option<String> {
+    if harness == Harness::Mock {
+        return None;
+    }
+
+    let program = harness.find_program(program).ok()?;
+    let folder = private_folder().tempdir().ok()?;
+    let [home, login] = ["home", "login"].map(|name| folder.path().join(name));
+    fs::create_dir(&home).ok()?;
+    fs::create_dir(&login).ok()?;
+
+    let mut environment: BTreeMap<OsString, OsString> = env::vars_os().collect();
+    environment.insert("HOME".into(), home.clone().into());
+    for (name, place) in [
+        ("XDG_CONFIG_HOME", ".config"),
+        ("XDG_CACHE_HOME", ".cache"),
+        ("XDG_DATA_HOME", ".local/share"),
+        ("XDG_STATE_HOME", ".local/state"),
+    ] {
+        environment.insert(name.into(), home.join(place).into());
+    }
+
+    use_places(harness, Some(&login), None, &mut environment);
+    turn_usage_data_off(harness, &mut environment);
+    for name in [CLAUDE_NO_UPDATES, OPENCODE_NO_UPDATES] {
+        environment.insert(name.into(), "1".into());
+    }
+
+    let mut process = Command::new(program)
+        .args(harness.version_arguments())
+        .current_dir(&home)
+        .env_clear()
+        .envs(environment)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .kill_on_drop(true)
+        .spawn()
+        .ok()?;
+    let group = ProcessGroup::of(&process);
+    let mut output = process.stdout.take()?;
+    let mut printed = Vec::new();
+    let ended = async {
+        let status = process.wait().await;
+        drop(group);
+        status
+    };
+    let finished = async { tokio::join!(ended, output.read_to_end(&mut printed)) };
+    let (status, read) = timeout(LIST_TIME, finished).await.ok()?;
+    read.ok()?;
+    if !status.ok()?.success() {
+        return None;
+    }
+
+    let printed = String::from_utf8_lossy(&printed);
+    let mut words = printed.split_whitespace();
+    words.find_map(|word| {
+        let number = word.strip_prefix('v').unwrap_or(word);
+        let is_version = number.starts_with(|first: char| first.is_ascii_digit())
+            && number.contains('.')
+            && number.len() <= LONGEST_VERSION
+            && number
+                .chars()
+                .all(|it| it.is_ascii_alphanumeric() || ".-+".contains(it));
+        is_version.then(|| number.to_owned())
+    })
 }
 
 /// Refuses what [`Agents::start`](crate::agent::Agents::start) would refuse. No error
@@ -419,6 +506,7 @@ fn main_fields(harness: Harness) -> &'static [&'static str] {
 
 #[derive(Default, Deserialize)]
 struct Reviewed {
+    version: String,
     settings: Vec<Sorted>,
 }
 
@@ -438,15 +526,18 @@ fn own_settings(harness: Harness) -> Vec<OwnSetting> {
 /// The settings that were read and sorted by hand, from the version that each file
 /// names. A setting that is in none of them cannot be set.
 fn sorted_settings(harness: Harness) -> Vec<Sorted> {
+    reviewed(harness).settings
+}
+
+fn reviewed(harness: Harness) -> Reviewed {
     let list = match harness {
         Harness::ClaudeCode => include_str!("settings/claude.json"),
         Harness::Codex => include_str!("settings/codex.json"),
         Harness::OpenCode => include_str!("settings/opencode.json"),
         Harness::Vibe => include_str!("settings/vibe.json"),
-        Harness::Mock => return Vec::new(),
+        Harness::Mock => return Reviewed::default(),
     };
-    let list: Reviewed = serde_json::from_str(list).unwrap_or_default();
-    list.settings
+    serde_json::from_str(list).unwrap_or_default()
 }
 
 #[derive(Deserialize)]

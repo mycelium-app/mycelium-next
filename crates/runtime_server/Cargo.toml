@@ -41,6 +41,7 @@ uuid.workspace = true
 [dev-dependencies]
 acp_mock.workspace = true
 iroh-relay = { version = "1.7.0", features = ["server"] }
+runtime_arbiter = { path = "../runtime_arbiter" }
 tokio = { workspace = true, features = ["test-util"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

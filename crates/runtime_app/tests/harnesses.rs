@@ -2,6 +2,8 @@
 
 mod screen;
 
+use std::collections::BTreeMap;
+
 use gpui_kit::{
     Role, TestAppContext, VisualTestContext, component::WindowExt, px, size, test::TestQueryExt,
 };
@@ -12,15 +14,15 @@ use runtime_app::{
 };
 use runtime_client::Update;
 use runtime_protocol::{
-    command::{Command, HarnessState, HarnessSummary, Reply},
+    command::{Command, HarnessState, HarnessSummary, MachineSummary, Reply},
     harness::{
         Compaction, HarnessSettingList, HarnessSettings, MainSettings, OwnSetting, SettingKind,
     },
-    id::HarnessId,
+    id::{HarnessId, MachineId},
     raw::RawJson,
     settings::{Handover, Percent, SettingId},
 };
-use screen::{Screen, new_network, read, refused};
+use screen::{Screen, atlas_summary, new_network, read, refused};
 
 fn claude() -> HarnessId {
     HarnessId::new("claude")
@@ -55,6 +57,7 @@ fn own(name: &str, kind: SettingKind) -> OwnSetting {
 fn offered(harness: HarnessId, main: &[&str], own: Vec<OwnSetting>) -> HarnessSettingList {
     HarnessSettingList {
         harness,
+        version: Some("2.0.0".to_owned()),
         main: main.iter().map(|name| (*name).to_owned()).collect(),
         defaults: MainSettings {
             compaction: Some(Compaction::Harness),
@@ -390,6 +393,110 @@ fn an_answer_that_comes_late_does_not_bring_older_settings_back(cx: &mut TestApp
         ..newer
     };
     assert_eq!(saved, expected);
+}
+
+/// Every setting of Claude Code, of which the person has set `retries` if `has_own`, in a
+/// network of machines that have these versions of it.
+fn on_machines(
+    has_own: bool,
+    versions: &[(&str, Option<&str>)],
+    cx: &mut TestAppContext,
+) -> Screen {
+    let mut settings = HarnessSettings::default();
+    if has_own {
+        let retries = RawJson::of(&3).unwrap();
+        settings.own.insert("retries".to_owned(), retries);
+    }
+
+    let chosen = vec![set(SettingId::Harness(Some(claude())), &settings)];
+    let mut screen = two_harnesses(chosen, cx);
+    screen.runtime.machines = versions
+        .iter()
+        .map(|(name, version)| {
+            let version = version.map(|version| (claude(), version.to_owned()));
+            MachineSummary {
+                machine: MachineId::new(format!("{name}-id")),
+                name: (*name).to_owned(),
+                harness_versions: version.into_iter().collect::<BTreeMap<_, _>>(),
+                ..atlas_summary()
+            }
+        })
+        .collect();
+    screen.read_again(cx);
+    screen.click("Claude Code", cx);
+    screen.click("Every setting", cx);
+    screen
+}
+
+fn warns(screen: &Screen, cx: &mut TestAppContext) -> bool {
+    screen.act(cx, |window, _| {
+        let notes = window.find_all_by_role(Role::Note).into_iter();
+        let mut labels = notes.filter_map(|note| note.label().map(str::to_owned));
+        labels.any(|label| label.contains("This list was made for"))
+    })
+}
+
+const MADE_FOR: &str = "This list was made for 2.0.0, so a setting you chose may not work there.";
+
+#[gpui_kit::test]
+fn a_machine_with_a_different_version_is_named_with_it(cx: &mut TestAppContext) {
+    let versions = [("atlas", Some("2.0.1")), ("orion", Some("2.0.0"))];
+    let screen = on_machines(true, &versions, cx);
+
+    let line = format!("atlas has Claude Code 2.0.1. {MADE_FOR}");
+    assert!(screen.sees(&line, cx));
+}
+
+#[gpui_kit::test]
+fn two_machines_with_different_versions_are_named(cx: &mut TestAppContext) {
+    let versions = [("atlas", Some("2.0.1")), ("orion", Some("1.9.0"))];
+    let screen = on_machines(true, &versions, cx);
+
+    let line = format!("atlas and orion have other versions of Claude Code. {MADE_FOR}");
+    assert!(screen.sees(&line, cx));
+}
+
+#[gpui_kit::test]
+fn of_many_machines_with_different_versions_two_are_named(cx: &mut TestAppContext) {
+    let names = ["atlas", "cedar", "elm", "orion", "willow"];
+    let screen = on_machines(true, &names.map(|name| (name, Some("2.0.1"))), cx);
+
+    let line = format!("atlas, cedar and 3 others have other versions of Claude Code. {MADE_FOR}");
+    assert!(screen.sees(&line, cx));
+}
+
+#[gpui_kit::test]
+fn nothing_is_said_of_versions_without_a_setting_of_the_person(cx: &mut TestAppContext) {
+    let screen = on_machines(false, &[("atlas", Some("2.0.1"))], cx);
+
+    assert!(!warns(&screen, cx));
+}
+
+#[gpui_kit::test]
+fn nothing_is_said_of_the_version_that_the_list_was_made_for(cx: &mut TestAppContext) {
+    let screen = on_machines(true, &[("atlas", Some("2.0.0"))], cx);
+
+    assert!(!warns(&screen, cx));
+}
+
+#[gpui_kit::test]
+fn nothing_is_said_of_a_version_that_is_not_known(cx: &mut TestAppContext) {
+    let screen = on_machines(true, &[("atlas", None)], cx);
+
+    assert!(!warns(&screen, cx));
+}
+
+#[gpui_kit::test]
+fn nothing_is_said_of_versions_with_a_list_of_an_older_machine(cx: &mut TestAppContext) {
+    let mut screen = on_machines(true, &[("atlas", Some("2.0.1"))], cx);
+    assert!(warns(&screen, cx));
+
+    screen.runtime.harness_settings[0].version = None;
+    screen.tell(Update::Connected);
+    assert!(screen.asked(cx).is_empty());
+
+    assert!(screen.sees("retries: 3", cx));
+    assert!(!warns(&screen, cx));
 }
 
 #[test]

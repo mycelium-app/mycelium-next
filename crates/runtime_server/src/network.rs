@@ -13,7 +13,11 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, ensure};
-use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
+use futures_util::{
+    StreamExt,
+    future::{BoxFuture, join_all},
+    stream::FuturesUnordered,
+};
 use runtime_access::{ChatPolicy, Move, OwnedChat, Rules, StoredSettings};
 use runtime_ledger::{
     Facts, Ledger, LedgerError, LedgerKey, NewChat, Outgoing, Refusal,
@@ -123,6 +127,11 @@ const REPORTS_APART: Duration = Duration::from_secs(1);
 const READ_MODELS_WITHIN: Duration = Duration::from_secs(120);
 const SIGN_IN_BEGINS_WITHIN: Duration = Duration::from_secs(60);
 const ANSWER_REPORT_WITHIN: Duration = Duration::from_secs(5);
+const TELL_ARBITERS_EVERY: Duration = Duration::from_secs(60);
+const TELL_ARBITERS_AGAIN_AFTER: Duration = Duration::from_secs(5);
+/// Few, because an arbiter of an older version never answers.
+const QUICK_TELLINGS_AGAIN: u32 = 12;
+const TELL_ARBITER_WITHIN: Duration = Duration::from_secs(5);
 const COPIES_WAITING: usize = 16;
 const ASK_AGAIN: Duration = Duration::from_secs(1);
 const ANSWER_SETTINGS_WITHIN: Duration = Duration::from_secs(60);
@@ -606,6 +615,7 @@ impl Network {
                 links: about.links,
                 chats: is_online.then_some(about.chats),
                 sandbox_gaps: about.sandbox_gaps,
+                harness_versions: about.harness_versions,
             })
         });
         let mut machines: Vec<_> = machines.collect();
@@ -1782,6 +1792,7 @@ impl Network {
         if place.ledger.is_some() {
             tasks.spawn(place.clone().keep_connected());
             tasks.spawn(place.clone().keep_tools());
+            tasks.spawn(place.clone().keep_arbiters_told());
         }
 
         tasks.spawn(place.clone().serve());
@@ -1852,11 +1863,15 @@ impl Place {
     }
 
     fn control_plane(&self) -> Vec<MachineId> {
+        self.machines_with(Role::ControlPlane)
+    }
+
+    fn machines_with(&self, role: Role) -> Vec<MachineId> {
         let told = self.told.borrow();
         let nodes = told.settings.iter().filter_map(|(id, value)| match id {
             SettingId::Machine(id) => {
                 let machine: Machine = value.read().ok()?;
-                (machine.role == Role::ControlPlane).then(|| id.clone())
+                (machine.role == role).then(|| id.clone())
             }
             _ => None,
         });
@@ -2630,6 +2645,63 @@ impl Place {
         }
     }
 
+    /// Only the leader, so that a node that is behind sends no old relays.
+    async fn keep_arbiters_told(self: Arc<Self>) {
+        let Some(ledger) = &self.ledger else {
+            return;
+        };
+        let mut due = interval(LOOK_FOR_MEMBERS_EVERY);
+        let mut told = None;
+        let mut told_at = Instant::now();
+        let mut unanswered: u32 = 0;
+        loop {
+            due.tick().await;
+            if ledger.leader().as_ref() != Some(self.mesh.machine()) {
+                told = None;
+                continue;
+            }
+
+            let relays = readable_relays(&self.told.borrow().settings);
+            let Some(relays) = relays else {
+                continue;
+            };
+            let next = Some((relays, ledger.voters()));
+            let wait = if (1..=QUICK_TELLINGS_AGAIN).contains(&unanswered) {
+                TELL_ARBITERS_AGAIN_AFTER
+            } else {
+                TELL_ARBITERS_EVERY
+            };
+            if next != told {
+                unanswered = 0;
+            } else if told_at.elapsed() < wait {
+                continue;
+            }
+
+            told = next;
+            told_at = Instant::now();
+            let question = told.as_ref().and_then(|(relays, _)| encode(relays));
+            let Some(question) = question else {
+                continue;
+            };
+            let arbiters = self.machines_with(Role::Arbiter).into_iter();
+            let asked = arbiters.map(|arbiter| {
+                let (mesh, question) = (&self.mesh, &question);
+                async move {
+                    let name = settings::RELAYS_FOR_ARBITER;
+                    let asked = mesh.ask(&arbiter, name, Priority::Normal, question);
+                    let answer = timeout(TELL_ARBITER_WITHIN, asked).await;
+                    matches!(answer, Ok(Ok(_)))
+                }
+            });
+            let answers = join_all(asked).await;
+            unanswered = if answers.into_iter().all(|answered| answered) {
+                0
+            } else {
+                unanswered.saturating_add(1)
+            };
+        }
+    }
+
     /// Follows the settings, in the ledger or as a control plane node tells them.
     async fn keep_told(self: Arc<Self>) {
         let mut changes = self.ledger.as_ref().map(Ledger::changes);
@@ -2917,16 +2989,29 @@ fn owned_chat(facts: &Facts, chat: ChatId, term: Term) -> Answer<OwnedChat> {
     })
 }
 
-/// Without the setting, machines meet at public relays only.
+/// Without the setting, and with one that cannot be read, machines meet at
+/// public relays only.
 fn relays_in(settings: &[(SettingId, RawJson)]) -> Relays {
-    let relays = settings.iter().find_map(|(id, value)| match id {
-        SettingId::Named(name) if name == RELAYS => value.read().ok(),
+    readable_relays(settings).unwrap_or_else(only_public_relays)
+}
+
+/// `None` if the setting exists and cannot be read.
+fn readable_relays(settings: &[(SettingId, RawJson)]) -> Option<Relays> {
+    let setting = settings.iter().find_map(|(id, value)| match id {
+        SettingId::Named(name) if name == RELAYS => Some(value),
         _ => None,
     });
-    relays.unwrap_or(Relays {
+    match setting {
+        Some(value) => value.read().ok(),
+        None => Some(only_public_relays()),
+    }
+}
+
+fn only_public_relays() -> Relays {
+    Relays {
         addresses: Vec::new(),
         use_public: true,
-    })
+    }
 }
 
 fn check_relays(value: &RawJson) -> Answer<()> {
@@ -3400,5 +3485,69 @@ mod tests {
         changed.unwrap();
         let facts = atlas.place().unwrap().facts().unwrap();
         assert_eq!(facts.settings.get(&id), Some(&value));
+    }
+
+    #[test]
+    fn relays_that_cannot_be_read_are_not_taken_for_the_default() {
+        let set_to = |value: Value| {
+            let id = SettingId::Named(RELAYS.to_owned());
+            readable_relays(&[(id, json(&value).unwrap())])
+        };
+        let own = Relays {
+            addresses: vec!["https://relay.example.com/".to_owned()],
+            use_public: false,
+        };
+        let readable = serde_json::to_value(&own).unwrap();
+        let mut newer = readable.clone();
+        newer["unknown"] = Value::Bool(true);
+
+        let default = Relays {
+            addresses: Vec::new(),
+            use_public: true,
+        };
+        assert_eq!(readable_relays(&[]), Some(default));
+        assert_eq!(set_to(newer), None);
+        assert_eq!(set_to(readable), Some(own));
+    }
+
+    #[tokio::test]
+    async fn an_arbiter_that_did_not_answer_is_told_again_soon() {
+        let (network, _folder) = super::tools::tests::open().await;
+        network.create("atlas".to_owned()).await.unwrap();
+        let place = network.place().unwrap();
+        let secret = SecretKey::generate();
+        let cedar = secret.machine();
+        let mesh = network.reach(secret).await.unwrap();
+        mesh.set_network(runtime_mesh::Network {
+            machines: BTreeSet::from([place.mesh.machine().clone()]),
+            relays: Vec::new(),
+            public_relays: Vec::new(),
+        });
+        let let_in = place.let_in(cedar.clone(), "cedar".to_owned(), Role::Arbiter);
+        let_in.await.unwrap();
+        let long_enough = super::tools::tests::LONG_ENOUGH;
+        let mut links = place.mesh.links();
+        let is_connected = links.wait_for(|links| links.contains_key(&cedar));
+        timeout(long_enough, is_connected).await.unwrap().unwrap();
+        let next_telling = async || loop {
+            let asked = mesh.accept().await;
+            if asked.name == settings::RELAYS_FOR_ARBITER {
+                return asked.stream;
+            }
+        };
+
+        let own = Relays {
+            addresses: vec!["http://127.0.0.1:1".to_owned()],
+            use_public: true,
+        };
+        let id = SettingId::Named(RELAYS.to_owned());
+        let changes = vec![(id, Some(json(&own).unwrap()))];
+        network.change_settings(changes, Vec::new()).await.unwrap();
+        let mut unanswered = timeout(long_enough, next_telling()).await.unwrap();
+        unanswered.question().await.unwrap();
+        drop(unanswered);
+
+        let again = timeout(Duration::from_secs(30), next_telling()).await;
+        again.unwrap().answer(&[]).await.unwrap();
     }
 }

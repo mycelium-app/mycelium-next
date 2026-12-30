@@ -14,11 +14,11 @@ use std::{
 
 use runtime_protocol::{
     command::{Command, CommandError, ErrorReason, Reply, SecretChange, StartChat, VERSION},
-    id::{AppId, ChatId, GroupId, Mark, McpServerId, Tag},
+    id::{AppId, ChatId, GroupId, Mark, McpServerId, Tag, Timestamp},
     log::{AcpSide, ChatFolder, Event, Status},
     mcp::{
-        self, CallFilter, McpSecrets, Outcome, RecordedCall, Request, Secret, ServerState,
-        ServerStatus,
+        self, CallFilter, CallPages, CallPosition, McpSecrets, MissingCalls, MissingReason,
+        Outcome, RecordedCall, Request, Secret, ServerState, ServerStatus,
     },
     raw::RawJson,
     settings::{
@@ -209,6 +209,23 @@ fn calls(client: &mut Client) -> Vec<RecordedCall> {
     match client.ask(Command::Mcp(Request::ListCalls(filter))) {
         Ok(Reply::Mcp(mcp::Reply::Calls(calls))) => calls,
         reply => panic!("expected calls, got {reply:?}"),
+    }
+}
+
+/// The calls of all control plane nodes that are older than `before`.
+fn network_calls(
+    client: &mut Client,
+    before: Option<CallPosition>,
+    limit: u32,
+) -> (Vec<RecordedCall>, Vec<MissingCalls>) {
+    let filter = CallFilter {
+        limit,
+        pages: Some(CallPages::Network(before)),
+        ..CallFilter::default()
+    };
+    match client.ask(Command::Mcp(Request::ListCalls(filter))) {
+        Ok(Reply::Mcp(mcp::Reply::NetworkCalls { calls, missing })) => (calls, missing),
+        reply => panic!("expected the calls of the network, got {reply:?}"),
     }
 }
 
@@ -1155,6 +1172,12 @@ fn a_server_without_an_address_says_so_and_only_a_machine_that_may_change_settin
     assert_eq!(reason(refused), ErrorReason::NotAllowed);
     let listed = orion.ask(Command::Mcp(Request::ListCalls(CallFilter::default())));
     assert_eq!(reason(listed), ErrorReason::NotAllowed);
+    let of_network = CallFilter {
+        pages: Some(CallPages::Network(None)),
+        ..CallFilter::default()
+    };
+    let listed = orion.ask(Command::Mcp(Request::ListCalls(of_network)));
+    assert_eq!(reason(listed), ErrorReason::NotAllowed);
 
     enter_secrets(&mut atlas, id, address).unwrap();
     let has_tried = |servers: &Result<Vec<ServerStatus>, CommandError>| match servers {
@@ -1365,4 +1388,163 @@ fn a_program_that_does_not_want_to_stop_is_gone_after_its_server_was_stopped() {
     server.stop();
 
     wait_until(|| program.exists(), |exists| !exists);
+}
+
+/// In place of `runtime_mcp` of an earlier version: it knows of no pages.
+const LISTS_ONLY_ITS_OWN_CALLS: &str = r#"#!/bin/sh
+while IFS= read -r line; do
+    case "$line" in '{"request":'*) ;; *) continue ;; esac
+    id=${line#*'"id":'}
+    id=${id%%,*}
+    printf '{"reply":{"id":%s,"result":{"Ok":{"calls":[]}}}}\n' "$id"
+done
+"#;
+
+#[test]
+fn either_control_plane_node_lists_the_calls_of_both_in_pages() {
+    let [here, there] = [folders(), folders()];
+    let [atlas, orion] = [&here, &there].map(Server::start);
+    let [mut atlas, mut orion] = [&atlas, &orion].map(Server::connect);
+    create_network(&mut atlas, "atlas");
+    let second = join(&mut atlas, &mut orion, "orion", Role::ControlPlane);
+    free_throwaway_chats(&mut atlas);
+    let server = add_server(&mut atlas);
+    allow(&mut atlas, server, &[("show", Rule::Allow)]);
+    wait_until(
+        || no_group(&mut orion).tools.contains_key(&server),
+        |knows| *knows,
+    );
+    for client in [&mut atlas, &mut orion] {
+        wait_until(
+            || network_calls(client, None, 100).1,
+            |missing| missing.is_empty(),
+        );
+        wait_until_ready(client);
+    }
+
+    for client in [&mut atlas, &mut orion] {
+        let chat = client.start_chat();
+        for turn in 1..=2 {
+            prompt(client, chat, "post__show");
+            finished_turns(client, chat, turn);
+        }
+    }
+
+    let (all, missing) = network_calls(&mut atlas, None, 100);
+    assert_eq!(missing, []);
+    assert_eq!(all.len(), 4);
+    assert!(
+        all.iter()
+            .all(|call| call.node.as_ref() == Some(&call.worker))
+    );
+    assert_eq!(all.iter().filter(|call| call.worker == second).count(), 2);
+    assert!(all.is_sorted_by(|newer, older| newer.at >= older.at));
+    assert_eq!(network_calls(&mut orion, None, 100).0, all);
+
+    let mut paged: Vec<RecordedCall> = Vec::new();
+    loop {
+        let before = paged.last().map(|call| CallPosition {
+            at: call.at,
+            node: call.node.clone().unwrap(),
+            id: call.id,
+        });
+        let (page, _) = network_calls(&mut orion, before, 1);
+        if page.is_empty() {
+            break;
+        }
+
+        paged.extend(page);
+        assert!(paged.len() <= all.len(), "{paged:?}");
+    }
+
+    assert_eq!(paged, all);
+    let of_one_node = calls(&mut atlas);
+    assert_eq!(of_one_node.len(), 2);
+    assert!(of_one_node.iter().all(|call| call.node.is_none()));
+}
+
+#[test]
+fn a_control_plane_node_that_is_stopped_is_named_and_the_calls_of_the_other_are_listed() {
+    let [here, there] = [folders(), folders()];
+    let [atlas, orion] = [&here, &there].map(Server::start);
+    let [mut atlas, mut second] = [&atlas, &orion].map(Server::connect);
+    create_network(&mut atlas, "atlas");
+    let node = join(&mut atlas, &mut second, "orion", Role::ControlPlane);
+    free_throwaway_chats(&mut atlas);
+    let server = add_server(&mut atlas);
+    allow(&mut atlas, server, &[("show", Rule::Allow)]);
+    wait_until(
+        || network_calls(&mut atlas, None, 100).1,
+        |missing| missing.is_empty(),
+    );
+    let chat = atlas.start_chat();
+    prompt(&mut atlas, chat, "post__show");
+    finished_turns(&mut atlas, chat, 1);
+
+    drop(second);
+    orion.kill();
+    let (listed, missing) = network_calls(&mut atlas, None, 100);
+
+    assert_eq!(listed.len(), 1);
+    let not_answered = MissingCalls {
+        node,
+        reason: MissingReason::NotAnswered,
+    };
+    assert_eq!(missing, [not_answered]);
+}
+
+#[test]
+fn a_control_plane_node_that_cannot_list_by_position_is_named_as_older() {
+    let here = folders();
+    let there = Folders::new();
+    there.install("lists_only_its_own_calls", LISTS_ONLY_ITS_OWN_CALLS);
+    let program = there.home().join("bin/lists_only_its_own_calls");
+    let there = there.with_mcp_at(program);
+    let [atlas, orion] = [&here, &there].map(Server::start);
+    let [mut atlas, mut orion] = [&atlas, &orion].map(Server::connect);
+    create_network(&mut atlas, "atlas");
+    let node = join(&mut atlas, &mut orion, "orion", Role::ControlPlane);
+    let older = [MissingCalls {
+        node,
+        reason: MissingReason::OlderVersion,
+    }];
+
+    wait_until(
+        || network_calls(&mut atlas, None, 100),
+        |(listed, missing)| listed.is_empty() && *missing == older,
+    );
+}
+
+#[test]
+fn a_window_that_may_not_change_settings_gets_no_calls_on_a_control_plane_node() {
+    let [here, there] = [folders(), folders()];
+    let [atlas, orion] = [&here, &there].map(Server::start);
+    let [mut atlas, mut orion] = [&atlas, &orion].map(Server::connect);
+    create_network(&mut atlas, "atlas");
+    let second = join(&mut atlas, &mut orion, "orion", Role::ControlPlane);
+    let mut machine = machine_settings(&mut atlas, &second);
+    machine.can_change_settings = false;
+    change(&mut atlas, SettingId::Machine(second), &machine).unwrap();
+    let list = |pages: CallPages| {
+        Command::Mcp(Request::ListCalls(CallFilter {
+            limit: 100,
+            pages: Some(pages),
+            ..CallFilter::default()
+        }))
+    };
+
+    wait_until(
+        || orion.ask(list(CallPages::Network(None))),
+        |answer| matches!(answer, Err(error) if error.reason == ErrorReason::NotAllowed),
+    )
+    .unwrap_err();
+
+    let of_one_node = CallPages::Node {
+        at: Timestamp(u64::MAX),
+        id: u64::MAX,
+    };
+    let listed = orion.ask(list(of_one_node.clone()));
+    assert_eq!(reason(listed), ErrorReason::NotAllowed);
+    let listed = atlas.ask(list(of_one_node));
+    assert_eq!(reason(listed), ErrorReason::NotAllowed);
 }

@@ -6,8 +6,9 @@ use std::{
 };
 
 use runtime_mesh::{RelayAddress, SecretKey};
-use runtime_protocol::id::MachineId;
-use serde::{Deserialize, Serialize};
+use runtime_protocol::{id::MachineId, settings::Relays};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
 
 const KEY: &str = "key";
 const JOINED: &str = "joined.json";
@@ -36,6 +37,19 @@ pub struct Joined {
     /// The machine that let it in.
     pub machine: MachineId,
     pub relays: Vec<RelayAddress>,
+    /// The network's relays, as the arbiter was last told them. `None` also if
+    /// what was saved cannot be read.
+    #[serde(
+        default,
+        deserialize_with = "readable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub told_relays: Option<Relays>,
+}
+
+fn readable<'de, D: Deserializer<'de>>(saved: D) -> Result<Option<Relays>, D::Error> {
+    let value = Value::deserialize(saved)?;
+    Ok(Relays::deserialize(value).ok())
 }
 
 /// Everything the arbiter keeps. Only its own user can read it.

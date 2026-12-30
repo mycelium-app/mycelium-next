@@ -440,7 +440,12 @@ impl MachinesPage {
                 Signed::SigningIn => (None, colours.muted, "Signing in".to_owned()),
                 Signed::NotInstalled => (None, colours.muted, "Not installed".to_owned()),
             };
-            let label = format!("{harness_name}, {account}, {text}");
+            let version = summary.harness_versions.get(&harness);
+            let agent = match version {
+                Some(version) => format!("{harness_name} {version}"),
+                None => harness_name.clone(),
+            };
+            let label = format!("{agent}, {account}, {text}");
             let state = match picture {
                 Some(picture) => state(picture, colour, text),
                 None => div().text_color(colour).child(text),
@@ -477,7 +482,32 @@ impl MachinesPage {
                 .child(
                     cell(1.1)
                         .child(agent_icon(harness.as_str(), cx).size_4().flex_none())
-                        .child(div().truncate().child(harness_name)),
+                        .child(
+                            div()
+                                .h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .flex_wrap()
+                                .gap_x(px(7.))
+                                .child(
+                                    div()
+                                        .id("agent")
+                                        .test_support()
+                                        .flex_none()
+                                        .max_w_full()
+                                        .truncate()
+                                        .child(harness_name),
+                                )
+                                .children(version.cloned().map(|version| {
+                                    div()
+                                        .id("version")
+                                        .test_support()
+                                        .max_w_full()
+                                        .truncate()
+                                        .text_color(colours.muted)
+                                        .child(version)
+                                })),
+                        ),
                 )
                 .child(cell(1.2).child(div().truncate().child(account)))
                 .child(cell(1.).child(state))

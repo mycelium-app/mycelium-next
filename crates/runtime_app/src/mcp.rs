@@ -15,7 +15,7 @@ use gpui_kit::{
 use runtime_protocol::{
     command::{Command, Reply},
     id::{GroupId, McpServerId, Timestamp},
-    mcp::{self, CallFilter, McpSecrets, Secret, ServerState, ServerStatus},
+    mcp::{self, CallFilter, CallPages, McpSecrets, Secret, ServerState, ServerStatus},
     settings::{McpServer, McpServerKind, Role as MachineRole, Rule, SettingId},
 };
 
@@ -115,11 +115,15 @@ impl McpPage {
         let command = Command::Mcp(mcp::Request::ListCalls(CallFilter {
             server: Some(server),
             limit: 1,
+            pages: Some(CallPages::Network(None)),
             ..CallFilter::default()
         }));
         let answer = self.network.read(cx).request(command);
         cx.spawn(async move |this, cx| {
-            if let Ok(Reply::Mcp(mcp::Reply::Calls(calls))) = answer.await {
+            if let Ok(Reply::Mcp(
+                mcp::Reply::NetworkCalls { calls, .. } | mcp::Reply::Calls(calls),
+            )) = answer.await
+            {
                 let _ = this.update(cx, |this, cx| {
                     let newest = calls.first().map(|call| call.at);
                     this.last_calls.insert(server, newest);

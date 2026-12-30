@@ -343,6 +343,10 @@ pub struct Relays {
     pub use_public: bool,
 }
 
+/// The name of the question with which the ledger's leader tells an arbiter the
+/// network's [`Relays`]. An empty answer means that the arbiter has saved them.
+pub const RELAYS_FOR_ARBITER: &str = "relays_for_arbiter";
+
 /// Hundredths of a percent, so 98% is 9800.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]

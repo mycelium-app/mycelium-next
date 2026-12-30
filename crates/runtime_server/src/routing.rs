@@ -85,6 +85,7 @@ struct Known {
     agents: BTreeMap<ChatId, RunningAgent>,
     joined_at: Option<Timestamp>,
     sandbox_gaps: Vec<String>,
+    harness_versions: BTreeMap<HarnessId, String>,
     server_changes: u64,
     others: BTreeMap<MachineId, Heard>,
     /// What of the reports of each machine was logged as left out.
@@ -148,6 +149,7 @@ impl Report {
                 chats: list_of(&mut about, "chats", out),
                 links: list_of(&mut about, "links", out),
                 sandbox_gaps: list_of(&mut about, "sandbox_gaps", out),
+                harness_versions: map_of(&mut about, "harness_versions", out),
             },
         };
         if left_out.contains("no_policies") {
@@ -179,6 +181,7 @@ pub struct About {
     pub chats: Vec<MachineChat>,
     pub links: Vec<MachineLink>,
     pub sandbox_gaps: Vec<String>,
+    pub harness_versions: BTreeMap<HarnessId, String>,
 }
 
 /// An agent of this machine.
@@ -285,6 +288,7 @@ impl Routing {
         let mut known = self.lock();
         *known = Known {
             sandbox_gaps: mem::take(&mut known.sandbox_gaps),
+            harness_versions: mem::take(&mut known.harness_versions),
             ..Known::default()
         };
         drop(known);
@@ -592,6 +596,24 @@ impl Routing {
         }
     }
 
+    /// The installed version of an agent of this machine, for people to see on every machine.
+    /// `None` if it is not known.
+    pub fn tell_harness_version(&self, harness: Harness, version: Option<String>) {
+        let harness = HarnessId::new(harness.id());
+        let is_new = {
+            let mut known = self.lock();
+            let earlier = match version.clone() {
+                Some(version) => known.harness_versions.insert(harness, version),
+                None => known.harness_versions.remove(&harness),
+            };
+            earlier != version
+        };
+
+        if is_new {
+            self.0.own_changed.send_replace(());
+        }
+    }
+
     async fn change_own(&self, change: impl FnOnce(&mut Known)) {
         let is_new = {
             let mut known = self.lock();
@@ -814,6 +836,7 @@ impl Known {
             chats: self.agents.values().map(|it| it.chat.clone()).collect(),
             links,
             sandbox_gaps: self.sandbox_gaps.clone(),
+            harness_versions: self.harness_versions.clone(),
         }
     }
 
@@ -1917,6 +1940,54 @@ mod tests {
         routing.hear(machine.clone(), Value::Null, Duration::ZERO);
 
         assert_eq!(routing.about(&machine), Some(About::default()));
+    }
+
+    #[test]
+    fn a_version_that_cannot_be_read_is_left_out_by_itself() {
+        let codex = (HarnessId::new("codex"), "2.0.0".to_owned());
+        let about = About {
+            harness_versions: BTreeMap::from([codex.clone()]),
+            ..About::default()
+        };
+        let report = Report {
+            about,
+            ..Report::default()
+        };
+        let mut report = serde_json::to_value(report).unwrap();
+        report["about"]["harness_versions"]["claude"] = 7.into();
+
+        let (read, left_out) = Report::read(report.clone());
+
+        assert_eq!(read.about.harness_versions, BTreeMap::from([codex]));
+        assert_eq!(left_out, BTreeSet::from(["harness_versions"]));
+        let about = report["about"].as_object_mut().unwrap();
+        about.remove("harness_versions");
+        let (read, left_out) = Report::read(report);
+        assert!(read.about.harness_versions.is_empty());
+        assert!(left_out.is_empty());
+    }
+
+    #[tokio::test]
+    async fn only_a_change_of_a_version_is_news() {
+        let folder = tempfile::tempdir().unwrap();
+        let routing = Routing::open(folder.path().join("usage.json")).await;
+        let mut news = routing.follow_own();
+        let mut is_news_after = |version: Option<&str>| {
+            routing.tell_harness_version(Harness::Codex, version.map(str::to_owned));
+            let is_news = news.has_changed().unwrap();
+            news.mark_unchanged();
+            is_news
+        };
+        let told = || routing.report(&[], Vec::new()).about.harness_versions;
+
+        assert!(!is_news_after(None));
+        assert!(is_news_after(Some("1.0.0")));
+        assert!(!is_news_after(Some("1.0.0")));
+        assert!(is_news_after(Some("1.1.0")));
+        let codex = (HarnessId::new("codex"), "1.1.0".to_owned());
+        assert_eq!(told(), BTreeMap::from([codex]));
+        assert!(is_news_after(None));
+        assert!(told().is_empty());
     }
 
     #[test]

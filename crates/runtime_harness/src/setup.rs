@@ -52,6 +52,8 @@ const CODEX_COMMAND_WITHOUT_USAGE_DATA: [&str; 4] = [
     "-c",
     "feedback.enabled=false",
 ];
+pub(crate) const CLAUDE_NO_UPDATES: &str = "DISABLE_AUTOUPDATER";
+pub(crate) const OPENCODE_NO_UPDATES: &str = "OPENCODE_DISABLE_AUTOUPDATE";
 const KEY_VARIABLE: &str = "MYCELIUM_RUNTIME_KEY";
 pub(crate) const OPENCODE_CONFIG: &str = "OPENCODE_CONFIG_CONTENT";
 /// What OpenCode itself uses as its key without a login. With it, OpenCode turns off
@@ -59,6 +61,8 @@ pub(crate) const OPENCODE_CONFIG: &str = "OPENCODE_CONFIG_CONTENT";
 const OPENCODE_FREE_KEY: &str = "public";
 /// Claude Code lists the model in it, also if its own list leaves that model out.
 const CLAUDE_NAMED_MODEL: &str = "ANTHROPIC_CUSTOM_MODEL_OPTION";
+const CLAUDE_WITHOUT_USAGE_DATA: [(&str, &str); 2] =
+    [("DISABLE_TELEMETRY", "1"), ("DISABLE_ERROR_REPORTING", "1")];
 const PORT_VARIABLE: &str = "MYCELIUM_RUNTIME_PORT";
 const PORT_SCRIPT_VARIABLE: &str = "BUN_INSPECT_PRELOAD";
 
@@ -83,31 +87,12 @@ pub(crate) fn set_environment(spec: &Spec, environment: &mut BTreeMap<OsString, 
     let mut set = |name: &str, value: String| environment.insert(name.into(), value.into());
     match spec.harness {
         Harness::ClaudeCode => {
-            if !spec.mcp_servers.is_empty() {
-                let limit = tool_limit(spec.harness);
-                set(
-                    "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT",
-                    limit.as_millis().to_string(),
-                );
+            for (name, value) in claude_variables(spec, &settings) {
+                set(&name, value);
             }
 
-            for (name, value) in claude_variables(&settings) {
-                set(name, value);
-            }
-
-            if let Some(model) = hidden_model(spec) {
-                set(CLAUDE_NAMED_MODEL, model.to_owned());
-            }
-
-            let Some(provider) = provider else {
-                return;
-            };
-            set("ANTHROPIC_BASE_URL", provider.address.clone());
-            set("ANTHROPIC_AUTH_TOKEN", provider.key.0.clone());
-            set("ANTHROPIC_MODEL", model.to_owned());
-            set("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST", "1".to_owned());
-            for tier in ["OPUS", "SONNET", "HAIKU", "FABLE"] {
-                set(&format!("ANTHROPIC_DEFAULT_{tier}_MODEL"), model.to_owned());
+            if let Some(provider) = provider {
+                set("ANTHROPIC_AUTH_TOKEN", provider.key.0.clone());
             }
         }
         Harness::Codex => {
@@ -131,7 +116,7 @@ pub(crate) fn set_environment(spec: &Spec, environment: &mut BTreeMap<OsString, 
         Harness::OpenCode => {
             let mut config = opencode_config(spec, &settings);
             if settings.updates == Some(Updates::Off) {
-                set("OPENCODE_DISABLE_AUTOUPDATE", "1".to_owned());
+                set(OPENCODE_NO_UPDATES, "1".to_owned());
             }
 
             if let Some(provider) = provider {
@@ -444,8 +429,9 @@ fn instruction_files(folder: &str) -> Vec<String> {
 
 fn claude_settings(spec: &Spec, chosen: &MainSettings) -> Map<String, Value> {
     let mut settings = own(spec);
-    settings.extend(claude_apart_from_others());
     let mut set = |name: &str, value: Value| settings.insert(name.to_owned(), value);
+    set("env", json!(claude_variables(spec, chosen)));
+    set("crossSessionInbound", json!("refuse"));
     let compacts_itself = chosen.compaction == Some(Compaction::Harness);
     let compacts_when_idle = compacts_itself && chosen.compact_when_idle == Some(true);
     set("autoCompactEnabled", json!(compacts_itself));
@@ -510,37 +496,62 @@ fn claude_tools_without(chosen: &MainSettings) -> Vec<&'static str> {
     off.flat_map(|(_, tools)| tools.iter().copied()).collect()
 }
 
-fn claude_variables(chosen: &MainSettings) -> Vec<(&'static str, String)> {
-    let mut variables = Vec::new();
+/// What Runtime decides for Claude Code with a variable. It has to be in the settings too,
+/// where it outranks the settings of the person and of the chat's folder: those outrank the
+/// environment. Settings can be on a command line, so no key is among these.
+fn claude_variables(spec: &Spec, chosen: &MainSettings) -> BTreeMap<String, String> {
+    let mut variables = BTreeMap::new();
+    let mut set = |name: &str, value: String| variables.insert(name.to_owned(), value);
+    set("CLAUDE_CODE_DISABLE_CRON", "1".to_owned());
+    if !sends_usage_data(spec) {
+        for (name, value) in CLAUDE_WITHOUT_USAGE_DATA {
+            set(name, value.to_owned());
+        }
+    }
+
+    if !spec.mcp_servers.is_empty() {
+        let limit = tool_limit(spec.harness).as_millis();
+        set("CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT", limit.to_string());
+    }
+
     if reads_only_instructions(chosen) {
-        variables.push((CLAUDE_READS_ADDED_FOLDERS, "1".to_owned()));
+        set(CLAUDE_READS_ADDED_FOLDERS, "1".to_owned());
     }
 
     if let Some(at) = own_limit(chosen) {
         let percent = whole_percent(at).to_string();
-        variables.push(("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE", percent));
+        set("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE", percent);
     }
 
     if let Some(seconds) = chosen.longest_command_seconds {
         let usual = seconds.min(USUAL_COMMAND_SECONDS);
-        variables.push(("BASH_MAX_TIMEOUT_MS", format!("{seconds}000")));
-        variables.push(("BASH_DEFAULT_TIMEOUT_MS", format!("{usual}000")));
+        set("BASH_MAX_TIMEOUT_MS", format!("{seconds}000"));
+        set("BASH_DEFAULT_TIMEOUT_MS", format!("{usual}000"));
     }
 
     if let Some(most) = chosen.most_subagents {
-        variables.push(("CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS", most.to_string()));
+        set("CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS", most.to_string());
     }
 
-    let has_no_updates = chosen.updates == Some(Updates::Off);
-    for (is_off, name) in [
-        (
-            chosen.background_commands == Some(false),
-            "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS",
-        ),
-        (has_no_updates, "DISABLE_AUTOUPDATER"),
-    ] {
-        if is_off {
-            variables.push((name, "1".to_owned()));
+    if chosen.background_commands == Some(false) {
+        set("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "1".to_owned());
+    }
+
+    if chosen.updates == Some(Updates::Off) {
+        set(CLAUDE_NO_UPDATES, "1".to_owned());
+    }
+
+    if let Some(model) = hidden_model(spec) {
+        set(CLAUDE_NAMED_MODEL, model.to_owned());
+    }
+
+    if let Some(provider) = &spec.provider {
+        let model = spec.model.as_ref().map_or("", ModelId::as_str);
+        set("ANTHROPIC_BASE_URL", provider.address.clone());
+        set("ANTHROPIC_MODEL", model.to_owned());
+        set("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST", "1".to_owned());
+        for tier in ["OPUS", "SONNET", "HAIKU", "FABLE"] {
+            set(&format!("ANTHROPIC_DEFAULT_{tier}_MODEL"), model.to_owned());
         }
     }
 
@@ -554,12 +565,17 @@ fn sends_usage_data(spec: &Spec) -> bool {
 /// Unless a person chose otherwise. It holds for every run of an agent's program, also one
 /// that gets no other setting.
 fn keep_usage_data_back(spec: &Spec, environment: &mut BTreeMap<OsString, OsString>) {
-    if sends_usage_data(spec) {
-        return;
+    if !sends_usage_data(spec) {
+        turn_usage_data_off(spec.harness, environment);
     }
+}
 
-    let variables: &[(&str, &str)] = match spec.harness {
-        Harness::ClaudeCode => &[("DISABLE_TELEMETRY", "1"), ("DISABLE_ERROR_REPORTING", "1")],
+pub(crate) fn turn_usage_data_off(
+    harness: Harness,
+    environment: &mut BTreeMap<OsString, OsString>,
+) {
+    let variables: &[(&str, &str)] = match harness {
+        Harness::ClaudeCode => &CLAUDE_WITHOUT_USAGE_DATA,
         Harness::Codex => &[(
             "CODEX_CONFIG",
             r#"{"analytics":{"enabled":false},"feedback":{"enabled":false}}"#,
@@ -582,15 +598,6 @@ fn keep_keys_back(spec: &Spec, environment: &mut BTreeMap<OsString, OsString>) {
             !name.ends_with("_API_KEY") && name != "OPENCODE_DISABLE_FREE_MODELS"
         });
     }
-}
-
-/// Settings that keep Claude Code from running what another chat planned or sent. They
-/// outrank those of the person and of the chat's folder.
-fn claude_apart_from_others() -> Map<String, Value> {
-    Map::from_iter([
-        ("crossSessionInbound".to_owned(), json!("refuse")),
-        ("env".to_owned(), json!({ "CLAUDE_CODE_DISABLE_CRON": "1" })),
-    ])
 }
 
 /// Settings that keep OpenCode from running prompts and commands on a timer, and from
@@ -1094,12 +1101,16 @@ mod tests {
                     "showThinkingSummaries": true, "fastMode": false,
                     "autoMemoryEnabled": false, "disableAllHooks": true,
                     "crossSessionInbound": "refuse",
-                    "env": { "CLAUDE_CODE_DISABLE_CRON": "1" },
+                    "env": {
+                        "BASH_DEFAULT_TIMEOUT_MS": "120000", "BASH_MAX_TIMEOUT_MS": "600000",
+                        "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD": "1",
+                        "CLAUDE_CODE_DISABLE_CRON": "1",
+                        "CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS": "4",
+                        "DISABLE_ERROR_REPORTING": "1", "DISABLE_TELEMETRY": "1",
+                    },
                 },
             })
         );
-        assert!(!given(&spec).contains_key("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"));
-        assert_eq!(given(&spec)[CLAUDE_READS_ADDED_FOLDERS], "1");
 
         spec.settings.main = all_off();
         spec.settings.main.folder_settings = Some(true);
@@ -1123,7 +1134,14 @@ mod tests {
                     "fastMode": false, "language": "Welsh", "autoMemoryEnabled": false,
                     "disableAllHooks": true, "disableWorkflows": true, "attribution": false,
                     "crossSessionInbound": "refuse",
-                    "env": { "CLAUDE_CODE_DISABLE_CRON": "1" },
+                    "env": {
+                        "BASH_DEFAULT_TIMEOUT_MS": "60000", "BASH_MAX_TIMEOUT_MS": "60000",
+                        "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1",
+                        "CLAUDE_CODE_DISABLE_CRON": "1",
+                        "CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS": "4",
+                        "DISABLE_AUTOUPDATER": "1", "DISABLE_ERROR_REPORTING": "1",
+                        "DISABLE_TELEMETRY": "1",
+                    },
                     "claudeMdExcludes": [
                         "/work/a\\[b\\]/**/CLAUDE.md",
                         "/work/a\\[b\\]/**/CLAUDE.local.md",
@@ -1137,20 +1155,27 @@ mod tests {
         );
         let meta = session_meta(&spec).unwrap();
         assert_eq!(meta["systemPrompt"], json!({ "append": "Be brief." }));
-        assert_eq!(
-            given(&spec),
-            [
-                ("BASH_DEFAULT_TIMEOUT_MS", "60000"),
-                ("BASH_MAX_TIMEOUT_MS", "60000"),
-                ("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "1"),
-                ("CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS", "4"),
-                ("DISABLE_AUTOUPDATER", "1"),
-                ("DISABLE_ERROR_REPORTING", "1"),
-                ("DISABLE_TELEMETRY", "1"),
-            ]
-            .map(|(name, value)| (name.to_owned(), value.to_owned()))
-            .into()
-        );
+    }
+
+    #[test]
+    fn no_settings_file_outranks_a_variable_of_claude_code_and_no_key_is_in_the_settings() {
+        for settings in [all_off(), MainSettings::default()] {
+            for has_provider in [true, false] {
+                let mut spec = on_a_provider(Harness::ClaudeCode, ApiFormat::AnthropicMessages);
+                spec.provider = spec.provider.filter(|_| has_provider);
+                spec.settings.main = settings.clone();
+                spec.settings.main.folder_settings = Some(true);
+                let server = McpServerStdio::new("tools", "/bin/tools");
+                spec.mcp_servers = vec![McpServer::Stdio(server)];
+                let mut environment = given(&spec);
+                let settings = claude_options(&spec)["settings"].clone();
+
+                let key = environment.remove("ANTHROPIC_AUTH_TOKEN");
+                assert_eq!(key.is_some(), has_provider);
+                assert_eq!(settings["env"], json!(environment));
+                assert!(!settings.to_string().contains("chat-pass"));
+            }
+        }
     }
 
     #[test]

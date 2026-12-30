@@ -11,6 +11,7 @@ use runtime_access::ChatPolicy;
 use runtime_harness::{
     harness::Harness,
     inspect::inspect,
+    settings::installed_version,
     spec::{Spec, Start},
 };
 use runtime_import::ImportedChat;
@@ -32,7 +33,7 @@ use runtime_proxy::messages::Provider;
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
     task::JoinHandle,
-    time::{Instant, interval, timeout},
+    time::{Instant, interval, sleep, timeout},
 };
 
 use crate::{
@@ -167,6 +168,10 @@ impl Chats {
             chats.0.network.clone(),
         ));
         tokio::spawn(keep_inspecting(
+            Arc::downgrade(&chats.0),
+            chats.0.network.clone(),
+        ));
+        tokio::spawn(keep_asking_versions(
             Arc::downgrade(&chats.0),
             chats.0.network.clone(),
         ));
@@ -1202,6 +1207,19 @@ async fn keep_inspecting(chats: Weak<Shared>, network: Network) {
             }
         };
         let _ = timeout(INSPECT_EVERY, has_new_agent).await;
+    }
+}
+
+/// Asks every installed agent again and again for its version, because a person may update
+/// one at any time.
+async fn keep_asking_versions(chats: Weak<Shared>, network: Network) {
+    while chats.strong_count() > 0 {
+        let asked = Harness::ALL.map(async |harness| {
+            let version = installed_version(harness, None).await;
+            network.routing().tell_harness_version(harness, version);
+        });
+        join_all(asked).await;
+        sleep(INSPECT_EVERY).await;
     }
 }
 

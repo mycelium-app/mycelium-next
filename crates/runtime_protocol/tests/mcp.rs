@@ -2,7 +2,7 @@
 
 use runtime_protocol::{
     id::McpServerId,
-    mcp::{FromMcp, HttpServer, Instructions, Secret, Signing},
+    mcp::{CallFilter, FromMcp, HttpServer, Instructions, Secret, Signing},
 };
 use serde_json::json;
 
@@ -44,4 +44,21 @@ fn an_empty_snapshot_clears_instructions_without_disconnecting() {
     let received: FromMcp = serde_json::from_slice(&bytes).unwrap();
 
     assert_eq!(received, snapshot);
+}
+
+#[test]
+fn a_call_filter_without_pages_reads_and_is_written_as_before() {
+    let before = json!({
+        "group": "any",
+        "worker": null,
+        "chat": null,
+        "server": null,
+        "before": 7,
+        "limit": 50
+    });
+
+    let filter: CallFilter = serde_json::from_value(before.clone()).unwrap();
+
+    assert_eq!(filter.pages, None);
+    assert_eq!(serde_json::to_value(&filter).unwrap(), before);
 }

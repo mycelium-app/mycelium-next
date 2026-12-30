@@ -3,19 +3,22 @@
 mod server;
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{BufRead, BufReader, Write},
     mem,
     net::{Ipv4Addr, TcpListener},
     os::unix::fs::PermissionsExt,
+    sync::Arc,
+    thread,
     time::{Duration, Instant, SystemTime},
 };
 
 use iroh_relay::server::{RelayConfig, Server as Relay, ServerConfig};
+use runtime_arbiter::{Folder, Joined, serve};
 use runtime_ledger::renewal::RightToRun;
 use runtime_log::Log;
-use runtime_mesh::JoinCode;
+use runtime_mesh::{JoinCode, Mesh, Settings};
 use runtime_protocol::{
     command::{
         Command, ErrorReason, FollowFrom, FromClient, FromServer, MachineSummary, RelayStatus,
@@ -29,6 +32,7 @@ use runtime_protocol::{
 
 use runtime_server::copies::Copies;
 use serde_json::json;
+use tokio::time::timeout;
 
 use crate::server::{
     Client, Folders, Server, Transcript,
@@ -45,6 +49,8 @@ fn now() -> Timestamp {
     let since = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
     Timestamp(since.unwrap().as_millis() as u64)
 }
+
+const CODEX_OF_A_VERSION: &str = "#!/bin/sh\n[ \"$1 $2\" = \"cli -V\" ] && echo codex-cli 0.0.1\n";
 
 /// It works until its machine is gone, and then says something.
 const SPEAKS_WHEN_TOLD: &str = r#"answer '"messageId":"m1"'
@@ -427,6 +433,59 @@ fn every_machine_shows_what_the_sandboxes_of_another_cannot_do() {
 }
 
 #[test]
+fn every_machine_shows_which_versions_of_the_agents_another_has() {
+    let [here, there] = [Folders::new(), Folders::new()];
+    there.install("codex-acp", CODEX_OF_A_VERSION);
+    let [atlas, orion] = [&here, &there].map(Server::start);
+    let [mut on_atlas, mut on_orion] = [&atlas, &orion].map(Server::connect);
+    create_network(&mut on_atlas, "atlas");
+    let orion_id = join(&mut on_atlas, &mut on_orion, "orion", Role::Worker);
+    let versions = |client: &mut Client| {
+        let machines = client.machines().into_iter();
+        let (of_orion, of_atlas): (Vec<_>, Vec<_>) =
+            machines.partition(|it| it.machine == orion_id);
+        [of_atlas, of_orion].map(|it| {
+            let versions = it.into_iter().flat_map(|it| it.harness_versions);
+            versions.collect::<Vec<_>>()
+        })
+    };
+
+    let [of_atlas, of_orion] = wait_until(|| versions(&mut on_atlas), |told| !told[1].is_empty());
+
+    assert!(of_atlas.is_empty(), "{of_atlas:?}");
+    assert_eq!(of_orion, [(HarnessId::new("codex"), "0.0.1".to_owned())]);
+}
+
+#[test]
+fn an_agent_that_hangs_when_asked_does_not_keep_back_the_version_of_another() {
+    let folders = Folders::new();
+    let hangs = "#!/bin/sh\necho $$ > \"$0.pid\"\nexec /bin/sleep 600\n";
+    folders.install("claude-agent-acp", hangs);
+    folders.install("codex-acp", CODEX_OF_A_VERSION);
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    create_network(&mut client, "atlas");
+    let versions = |client: &mut Client| client.machines().remove(0).harness_versions;
+
+    let told = wait_until(|| versions(&mut client), |told| !told.is_empty());
+
+    let noted = folders.home().join("bin/claude-agent-acp.pid");
+    let read = || fs::read_to_string(&noted).unwrap_or_default();
+    let pid: u32 = wait_until(read, |pid| pid.ends_with('\n'))
+        .trim()
+        .parse()
+        .unwrap();
+    let command = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+    assert!(
+        !command.is_empty(),
+        "the hanging agent is still being asked"
+    );
+    kill("-KILL", &[pid]);
+    let codex = (HarnessId::new("codex"), "0.0.1".to_owned());
+    assert_eq!(told, BTreeMap::from([codex]));
+}
+
+#[test]
 fn a_machine_tells_its_version_when_it_joined_and_which_chats_it_runs() {
     let (at_atlas, at_orion) = (Folders::new(), Folders::new());
     let atlas = Server::start(&at_atlas);
@@ -526,6 +585,77 @@ fn every_machine_uses_the_relays_of_its_network_without_a_restart() {
     let code: JoinCode = invite(&mut on_atlas).parse().unwrap();
     assert_eq!(code.relays().len(), 2);
     assert_eq!(code.relays()[1].to_string(), format!("{address}/"));
+}
+
+#[test]
+fn an_arbiter_is_told_the_relays_of_its_network() {
+    let folders = Folders::new();
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    create_network(&mut client, "atlas");
+    let at_arbiter = tempfile::tempdir().unwrap();
+    let path = at_arbiter.path().join("arbiter");
+    let folder = Folder::open(&path).unwrap();
+    let code: JoinCode = invite(&mut client).parse().unwrap();
+    let running = tokio::runtime::Runtime::new().unwrap();
+    let settings = Settings {
+        secret: folder.secret().unwrap(),
+        local_discovery: true,
+    };
+    let mesh = Arc::new(running.block_on(Mesh::start(settings)).unwrap());
+    let finding = async { timeout(WITHIN, mesh.join(&code, None)).await };
+    let joining = running.block_on(finding).unwrap().unwrap();
+    let (machine, _) = client.next_machine_joining();
+    let admission = Command::ConfirmMachine {
+        machine,
+        name: "willow".to_owned(),
+        role: Role::Arbiter,
+    };
+    let (let_in, atlas) = thread::scope(|scope| {
+        let let_in = scope.spawn(|| client.ask(admission));
+        let confirming = async {
+            let confirmed = timeout(WITHIN, joining.confirm()).await;
+            let atlas = confirmed.unwrap().unwrap();
+            mesh.set_network(runtime_mesh::Network {
+                machines: [atlas.clone()].into(),
+                ..runtime_mesh::Network::default()
+            });
+            atlas
+        };
+        let atlas = running.block_on(confirming);
+        (let_in.join().unwrap(), atlas)
+    });
+    assert_eq!(let_in, Ok(Reply::Done));
+    let joined = Joined {
+        machine: atlas,
+        relays: Vec::new(),
+        told_relays: Some(Relays {
+            addresses: Vec::new(),
+            use_public: false,
+        }),
+    };
+    folder.save_joined(&joined).unwrap();
+    let kept = Folder::open(&path).unwrap();
+    running.spawn(async move { serve(mesh, joined, &folder).await });
+
+    let nothing_answers = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let relays = Relays {
+        addresses: vec![format!("http://{}", nothing_answers.local_addr().unwrap())],
+        use_public: false,
+    };
+    drop(nothing_answers);
+    let setting = SettingId::Named("relays".to_owned());
+    wait_until(
+        || change(&mut client, setting.clone(), &relays),
+        |answer| answer.is_ok(),
+    )
+    .unwrap();
+
+    wait_until(
+        || kept.joined().unwrap().unwrap().told_relays,
+        |told| told.as_ref() == Some(&relays),
+    );
 }
 
 #[test]

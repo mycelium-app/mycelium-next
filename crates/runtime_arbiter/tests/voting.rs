@@ -3,20 +3,24 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     convert::Infallible,
+    fs::File,
+    os::unix::fs::MetadataExt,
     sync::Arc,
     time::Duration,
 };
 
-use runtime_arbiter::{JoinFailed, Joined, confirm, find, serve};
+use runtime_arbiter::{Folder, JoinFailed, Joined, confirm, find, serve};
 use runtime_ledger::{
     Ledger, LedgerError, LedgerKey, Outgoing,
     voter::{STREAM, VoterError},
 };
-use runtime_mesh::{MemoryNetwork, Mesh, Network, Priority, SecretKey};
+use runtime_mesh::{
+    MemoryNetwork, Mesh, Network, OpenError, Priority, RelayAddress, SecretKey, public_relays,
+};
 use runtime_protocol::{
     id::MachineId,
     raw::RawJson,
-    settings::{Machine, Role, SettingId},
+    settings::{Machine, RELAYS_FOR_ARBITER, Relays, Role, SettingId},
 };
 use tempfile::TempDir;
 use tokio::{
@@ -41,6 +45,7 @@ fn machine(role: Role) -> RawJson {
 /// A control plane node, connected the way `runtime_server` does it.
 struct Node {
     id: MachineId,
+    mesh: Arc<Mesh>,
     ledger: Arc<Ledger>,
     task: JoinHandle<()>,
 }
@@ -58,8 +63,14 @@ impl Node {
             ..Network::default()
         });
         let ledger = Arc::new(ledger);
-        let task = tokio::spawn(connect(Arc::new(mesh), ledger.clone(), outgoing));
-        Self { id, ledger, task }
+        let mesh = Arc::new(mesh);
+        let task = tokio::spawn(connect(mesh.clone(), ledger.clone(), outgoing));
+        Self {
+            id,
+            mesh,
+            ledger,
+            task,
+        }
     }
 
     async fn set(&self, id: &MachineId, value: Option<RawJson>) -> Result<(), LedgerError> {
@@ -73,6 +84,38 @@ impl Node {
         let expected: BTreeSet<_> = expected.iter().map(|id| (*id).clone()).collect();
         eventually(|| self.ledger.voters() == expected).await;
     }
+
+    /// Tells it again until it takes it, because it may still be learning who
+    /// votes, or starting.
+    async fn tell_arbiter(&self, arbiter: &MachineId, relays: &Relays) -> Vec<u8> {
+        let message = serde_json::to_vec(relays).unwrap();
+        timeout(Duration::from_secs(60), async {
+            loop {
+                if let Ok(answer) = ask_arbiter(&self.mesh, arbiter, &message).await {
+                    return answer;
+                }
+
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+}
+
+async fn ask_arbiter(
+    mesh: &Mesh,
+    arbiter: &MachineId,
+    message: &[u8],
+) -> Result<Vec<u8>, OpenError> {
+    let mut links = mesh.links();
+    let linked = links.wait_for(|links| links.contains_key(arbiter));
+    timeout(Duration::from_secs(60), linked)
+        .await
+        .unwrap()
+        .unwrap();
+    mesh.ask(arbiter, RELAYS_FOR_ARBITER, Priority::Normal, message)
+        .await
 }
 
 async fn connect(
@@ -115,6 +158,24 @@ async fn eventually(mut check: impl FnMut() -> bool) {
     })
     .await
     .unwrap();
+}
+
+fn start_arbiter(
+    network: &MemoryNetwork,
+    arbiter: &MachineId,
+    folder: &TempDir,
+    joined: Joined,
+) -> JoinHandle<Result<Infallible, VoterError>> {
+    let mesh = Arc::new(network.start(arbiter.clone()));
+    let folder = Folder::open(&folder.path().join("arbiter")).unwrap();
+    tokio::spawn(async move { serve(mesh, joined, &folder).await })
+}
+
+fn own_relays() -> Relays {
+    Relays {
+        addresses: vec!["https://relay.example.com/".to_owned()],
+        use_public: false,
+    }
 }
 
 /// atlas leads, and orion follows. The arbiter is on, but nobody has added it.
@@ -165,10 +226,9 @@ impl Three {
         let joined = Joined {
             machine: through.clone(),
             relays: Vec::new(),
+            told_relays: None,
         };
-        let mesh = Arc::new(network.start(arbiter.clone()));
-        let path = folder.path().join("arbiter");
-        let arbiter_task = tokio::spawn(async move { serve(mesh, &joined, &path).await });
+        let arbiter_task = start_arbiter(&network, &arbiter, &folder, joined);
         Self {
             folder,
             network,
@@ -189,11 +249,31 @@ impl Three {
             .await;
     }
 
+    fn arbiter_folder(&self) -> Folder {
+        Folder::open(&self.folder.path().join("arbiter")).unwrap()
+    }
+
+    fn told_relays(&self) -> Option<Relays> {
+        let joined = self.arbiter_folder().joined().unwrap();
+        joined.and_then(|joined| joined.told_relays)
+    }
+
+    async fn restart_arbiter(&mut self) {
+        self.arbiter_task.abort();
+        let _ = (&mut self.arbiter_task).await;
+        let lock = self.arbiter_folder().ledger().with_added_extension("lock");
+        let lock = File::open(lock).unwrap();
+        eventually(|| lock.try_lock().is_ok()).await;
+        drop(lock);
+
+        let joined = self.arbiter_folder().joined().unwrap().unwrap();
+        self.arbiter_task = start_arbiter(&self.network, &self.arbiter, &self.folder, joined);
+    }
+
     fn arbiter_disk(&self) -> Vec<u8> {
-        let files = std::fs::read_dir(self.folder.path()).unwrap();
+        let files = std::fs::read_dir(self.folder.path().join("arbiter")).unwrap();
         files
             .map(Result::unwrap)
-            .filter(|file| file.file_name().to_string_lossy().starts_with("arbiter"))
             .flat_map(|file| std::fs::read(file.path()).unwrap())
             .collect()
     }
@@ -255,7 +335,7 @@ async fn the_arbiter_stores_what_it_cannot_read() {
     let three = Three::start(true).await;
     three.add_arbiter().await;
     let rows = || {
-        let disk = rusqlite::Connection::open(three.folder.path().join("arbiter")).unwrap();
+        let disk = rusqlite::Connection::open(three.arbiter_folder().ledger()).unwrap();
         let mut rows = disk.prepare("SELECT value FROM row").unwrap();
         let rows = rows.query_map([], |row| row.get(0)).unwrap();
         rows.collect::<Result<Vec<Vec<u8>>, _>>().unwrap()
@@ -281,7 +361,7 @@ async fn the_arbiter_stores_what_it_cannot_read() {
 async fn the_arbiter_stops_when_its_storage_fails() {
     let mut three = Three::start(true).await;
     three.add_arbiter().await;
-    let disk = rusqlite::Connection::open(three.folder.path().join("arbiter")).unwrap();
+    let disk = rusqlite::Connection::open(three.arbiter_folder().ledger()).unwrap();
     disk.execute("DROP TABLE log", []).unwrap();
 
     let _ = three
@@ -321,4 +401,196 @@ async fn joining_succeeds_only_once_the_other_machine_adds_the_arbiter() {
             assert!(matches!(joined, Err(JoinFailed::NotLetIn)));
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_a_voter_tells_about_relays_is_saved_answered_and_kept() {
+    let mut three = Three::start(true).await;
+    three.add_arbiter().await;
+
+    let answer = three
+        .atlas
+        .tell_arbiter(&three.arbiter, &own_relays())
+        .await;
+
+    assert!(answer.is_empty());
+    assert_eq!(three.told_relays(), Some(own_relays()));
+
+    three.restart_arbiter().await;
+    three
+        .atlas
+        .tell_arbiter(&three.arbiter, &own_relays())
+        .await;
+
+    assert_eq!(three.told_relays(), Some(own_relays()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn relays_that_the_arbiter_already_has_are_answered_and_not_saved_again() {
+    let three = Three::start(true).await;
+    three.add_arbiter().await;
+    let saved = three.folder.path().join("arbiter/joined.json");
+    let file = || std::fs::metadata(&saved).unwrap().ino();
+    three
+        .atlas
+        .tell_arbiter(&three.arbiter, &own_relays())
+        .await;
+    let first = file();
+
+    let answer = three
+        .orion
+        .tell_arbiter(&three.arbiter, &own_relays())
+        .await;
+
+    assert!(answer.is_empty());
+    assert_eq!(file(), first);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_machine_that_does_not_vote_cannot_tell_the_arbiter_relays() {
+    let three = Three::start(true).await;
+    let message = serde_json::to_vec(&own_relays()).unwrap();
+
+    let answer = ask_arbiter(&three.atlas.mesh, &three.arbiter, &message).await;
+
+    assert!(answer.is_err());
+    assert_eq!(three.told_relays(), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_control_plane_node_that_does_not_vote_cannot_tell_the_arbiter_relays() {
+    let three = Three::start(true).await;
+    three.add_arbiter().await;
+    three
+        .atlas
+        .tell_arbiter(&three.arbiter, &own_relays())
+        .await;
+    let cedar = three.network.start(SecretKey::generate().machine());
+    cedar.set_network(Network {
+        machines: BTreeSet::from([three.arbiter.clone()]),
+        ..Network::default()
+    });
+    three
+        .atlas
+        .set(cedar.machine(), Some(machine(Role::ControlPlane)))
+        .await
+        .unwrap();
+    let other = Relays {
+        addresses: vec!["https://other.example.com/".to_owned()],
+        use_public: false,
+    };
+    let message = serde_json::to_vec(&other).unwrap();
+
+    let answer = ask_arbiter(&cedar, &three.arbiter, &message).await;
+
+    assert!(answer.is_err());
+    assert_eq!(three.told_relays(), Some(own_relays()));
+    assert!(!three.atlas.ledger.voters().contains(cedar.machine()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_arbiter_refuses_relays_that_would_cut_it_off_and_goes_on_voting() {
+    let three = Three::start(true).await;
+    three.add_arbiter().await;
+    three
+        .atlas
+        .tell_arbiter(&three.arbiter, &own_relays())
+        .await;
+    let none = Relays {
+        addresses: Vec::new(),
+        use_public: false,
+    };
+    let none_that_parses = Relays {
+        addresses: vec!["relay".to_owned()],
+        use_public: false,
+    };
+
+    for message in [
+        serde_json::to_vec(&none).unwrap(),
+        serde_json::to_vec(&none_that_parses).unwrap(),
+        b"nonsense".to_vec(),
+    ] {
+        let answer = ask_arbiter(&three.atlas.mesh, &three.arbiter, &message).await;
+        assert!(answer.is_err());
+    }
+
+    assert_eq!(three.told_relays(), Some(own_relays()));
+    three.network.split(std::slice::from_ref(&three.orion.id));
+    let changed = three.atlas.ledger.set_secret("secret", None, Some(SECRET));
+    changed.await.unwrap();
+}
+
+#[test]
+fn relays_that_a_newer_arbiter_saved_do_not_keep_an_older_one_from_starting() {
+    let folder = TempDir::new().unwrap();
+    let folder = Folder::open(&folder.path().join("arbiter")).unwrap();
+    let machine = SecretKey::generate().machine();
+    let joining = "https://joining.example.com/";
+    let newer = serde_json::json!({
+        "machine": machine,
+        "relays": [joining],
+        "told_relays": { "addresses": [], "use_public": false, "unknown": true },
+    });
+    std::fs::write(
+        folder.ledger().with_file_name("joined.json"),
+        newer.to_string(),
+    )
+    .unwrap();
+
+    let joined = folder.joined().unwrap().unwrap();
+
+    let expected = Joined {
+        machine,
+        relays: vec![joining.parse().unwrap()],
+        told_relays: None,
+    };
+    assert_eq!(joined, expected);
+}
+
+#[test]
+fn the_mesh_gets_the_relays_that_the_arbiter_was_last_told() {
+    let folder = TempDir::new().unwrap();
+    let folder = Folder::open(&folder.path().join("arbiter")).unwrap();
+    let machine = SecretKey::generate().machine();
+    let [joining, own] = ["https://joining.example.com/", "https://own.example.com/"];
+    let [joining_relay, own_relay]: [RelayAddress; 2] =
+        [joining, own].map(|address| address.parse().unwrap());
+    let todays = serde_json::json!({ "machine": machine, "relays": [joining] });
+    std::fs::write(
+        folder.ledger().with_file_name("joined.json"),
+        todays.to_string(),
+    )
+    .unwrap();
+    let joined = folder.joined().unwrap().unwrap();
+    let machines = BTreeSet::from([machine]);
+    let mesh_gets = |addresses: Option<(&[&str], bool)>| {
+        let told_relays = addresses.map(|(addresses, use_public)| Relays {
+            addresses: addresses.iter().map(|it| (*it).to_owned()).collect(),
+            use_public,
+        });
+        let joined = Joined {
+            told_relays,
+            ..joined.clone()
+        };
+        let network = joined.network(machines.clone());
+        assert_eq!(network.machines, machines);
+        (network.relays, network.public_relays)
+    };
+
+    assert_eq!(
+        mesh_gets(None),
+        (vec![joining_relay.clone()], public_relays())
+    );
+    assert_eq!(
+        mesh_gets(Some((&[own, "relay"], true))),
+        (vec![own_relay.clone()], public_relays())
+    );
+    assert_eq!(
+        mesh_gets(Some((&[own], false))),
+        (vec![own_relay.clone(), joining_relay.clone()], Vec::new())
+    );
+    assert_eq!(
+        mesh_gets(Some((&[joining, own], false))),
+        (vec![joining_relay, own_relay], Vec::new())
+    );
 }

@@ -110,10 +110,14 @@ pub enum Updates {
     Off,
 }
 
-/// What a harness offers in the version that is installed.
+/// What can be set for a harness. Only Vibe is asked what its installed version offers. For
+/// the others it is what the version offers that the list was read from.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HarnessSettingList {
     pub harness: HarnessId,
+    /// The version of the harness that `own` was read from; `None` from an older machine.
+    #[serde(default)]
+    pub version: Option<String>,
     /// The fields of [`MainSettings`] that do something in this harness.
     pub main: BTreeSet<String>,
     /// What Runtime uses for a main setting nobody has set.

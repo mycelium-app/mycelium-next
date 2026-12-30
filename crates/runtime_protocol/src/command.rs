@@ -3,7 +3,7 @@
 //! Every enum here is externally tagged, because the messages carry
 //! [`RawJson`].
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -424,6 +424,9 @@ pub struct MachineSummary {
     /// What its sandboxes cannot do, each as a sentence for a person, as it last
     /// told it.
     pub sandbox_gaps: Vec<String>,
+    /// The installed version of each harness that says it, as the machine last told it.
+    #[serde(default)]
+    pub harness_versions: BTreeMap<HarnessId, String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

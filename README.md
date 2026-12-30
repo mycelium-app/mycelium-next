@@ -25,21 +25,45 @@ It has a few opinionated design decisions:
 - **Mycelium Swarm:** agents with a duty, which work in rounds and talk with each other.
 - **Mycelium Memories:** what agents learn, shared by the agents of every app.
 
-## Run it on NixOS
+## Install it on NixOS
 
-In a clone of this repository, on x86_64:
+On x86_64. Nix downloads the programs, and nothing of Mycelium is compiled. The newest version is on [the releases page](https://github.com/mycelium-app/mycelium-next/releases).
 
-```sh
-nix run
+In the flake of your system or of Home Manager:
+
+```nix
+{
+  inputs.mycelium.url = "github:mycelium-app/mycelium-next/nix";
+}
 ```
 
-If flakes are not switched on:
+With NixOS, pass `inputs` to your modules through `specialArgs` and add:
 
-```sh
-nix --extra-experimental-features 'nix-command flakes' run
+```nix
+environment.systemPackages = [ inputs.mycelium.packages.x86_64-linux.default ];
 ```
 
-This opens the chat app, which starts Mycelium Runtime when it is not running. Claude Code, Codex, Mistral Vibe and OpenCode come with it.
+With Home Manager, pass it through `extraSpecialArgs` and add:
+
+```nix
+home.packages = [ inputs.mycelium.packages.x86_64-linux.default ];
+```
+
+To update, run `nix flake update mycelium`.
+
+Do not let its `nixpkgs` follow yours: the agents then come in versions that were not tried with it.
+
+To try it without installing:
+
+```sh
+nix run github:mycelium-app/mycelium-next/nix
+```
+
+If flakes are not switched on, put `--extra-experimental-features 'nix-command flakes'` after `nix`.
+
+In a clone of this repository, `nix run` builds it from the source.
+
+The chat app, Mycelium Chats, starts Mycelium Runtime when it is not running. Claude Code, Codex, Mistral Vibe and OpenCode come with it.
 
 Every chat needs a route: the accounts and models it may use, in the order to try them. Accounts, signing in, groups and routes are in Runtime settings, which the chat app opens. They need a network: Runtime settings makes one when you ask, also for a single machine.
 

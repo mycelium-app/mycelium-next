@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
 use runtime_protocol::{
-    command::{Command, FromClient, FromServer},
+    command::{Command, FromClient, FromServer, MachineSummary},
     id::{ChatId, Position, PromptId, Term, Timestamp},
     log::{AcpMessage, AcpSide, Entry, Event, WithdrawnBy},
     raw::RawJson,
@@ -123,4 +123,17 @@ fn entries_from_before_routes_and_limits_can_still_be_read() {
     assert_eq!(created.limits, LimitChoices::default());
     assert_eq!(withdrawn.by, WithdrawnBy::Person);
     assert_eq!(starting.machine, None);
+}
+
+#[test]
+fn a_machine_that_says_nothing_about_versions_is_still_read() {
+    let told = serde_json::json!({
+        "machine": "orion", "name": "orion", "is_this_machine": false, "is_online": true,
+        "version": null, "joined_at": null, "offline_since": null, "links": [], "chats": null,
+        "sandbox_gaps": [],
+    });
+
+    let machine: MachineSummary = serde_json::from_value(told).unwrap();
+
+    assert!(machine.harness_versions.is_empty());
 }

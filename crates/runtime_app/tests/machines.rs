@@ -2,9 +2,12 @@
 
 mod screen;
 
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 
-use gpui_kit::{TestAppContext, point, px};
+use gpui_kit::{
+    TestAppContext, VisualTestContext, point, px, size,
+    test::{TestQueryExt, TestWindowExt},
+};
 use runtime_app::{
     machines::connections,
     map::{Layer, arrange},
@@ -17,7 +20,8 @@ use runtime_protocol::{
     account::{AccountStatus, LoginState, LoginStatus},
     client::RequestError,
     command::{
-        Command, FromServer, MachineChat, MachineLink, MachineSummary, Picture, RelayStatus, Reply,
+        Command, FromServer, HarnessState, HarnessSummary, MachineChat, MachineLink,
+        MachineSummary, Picture, RelayStatus, Reply,
     },
     id::{ChatId, HarnessId, MachineId, Timestamp},
     log::Status,
@@ -28,6 +32,7 @@ use screen::{
     CHANGED_ELSEWHERE, Screen, atlas, atlas_summary, new_network, no_group, read, refused,
     subscription,
 };
+use ui_appearance::TextSize;
 
 const RELAY: &str = "https://relay.example.com";
 const OTHER_RELAY: &str = "https://second.example.com";
@@ -223,6 +228,72 @@ fn a_node_page_offers_the_sign_ins_that_are_missing(cx: &mut TestAppContext) {
     screen.click("Sign in: Chats without a sandbox", cx);
     let (command, _answer) = screen.asked_one(cx);
     assert!(matches!(command, Command::StartSignIn(login) if login.machine == Some(id("willow"))));
+}
+
+#[gpui_kit::test]
+fn a_node_page_names_the_installed_version_of_an_agent(cx: &mut TestAppContext) {
+    let (_, account) = subscription("Personal");
+    let mut screen = three_machines(cx);
+    let account = account.into_iter();
+    let account = account.map(|(id, value)| (id, value.unwrap()));
+    screen.runtime.settings.extend(account);
+    let version = (HarnessId::new("claude"), "2.0.1".to_owned());
+    screen.runtime.machines[2].harness_versions = BTreeMap::from([version]);
+    screen.read_again(cx);
+
+    screen.click("willow, Worker, Online, No chats", cx);
+    assert!(screen.sees("claude 2.0.1, Personal, Signed out", cx));
+
+    screen.runtime.machines[2].harness_versions.clear();
+    screen.read_again(cx);
+    assert!(screen.sees("claude, Personal, Signed out", cx));
+}
+
+#[gpui_kit::test]
+fn the_version_of_an_agent_goes_under_its_name_if_there_is_no_room(cx: &mut TestAppContext) {
+    let (_, account) = subscription("Personal");
+    let mut screen = three_machines(cx);
+    let account = account.into_iter();
+    let account = account.map(|(id, value)| (id, value.unwrap()));
+    screen.runtime.settings.extend(account);
+    screen.runtime.harnesses = vec![HarnessSummary {
+        harness: HarnessId::new("claude"),
+        account: None,
+        sandboxed: false,
+        name: "Claude Code".to_owned(),
+        state: HarnessState::Ready,
+        takes_images: true,
+        models: Vec::new(),
+    }];
+    let version = (HarnessId::new("claude"), "2.1.355".to_owned());
+    screen.runtime.machines[2].harness_versions = BTreeMap::from([version]);
+    screen.tell(Update::Connected);
+    assert!(screen.asked(cx).is_empty());
+    screen.click("willow, Worker, Online, No chats", cx);
+    cx.update(|cx| {
+        ui_appearance::change(cx, |chosen| chosen.text_size = TextSize::ExtraLarge);
+    });
+
+    let [wide, narrow] = [px(1600.), px(760.)].map(|width| {
+        let window = VisualTestContext::from_window(screen.window, cx);
+        window.simulate_resize(size(width, px(480.)));
+        screen.act(cx, |window, _| {
+            let row = window.find_by_label("Claude Code 2.1.355, Personal, Signed out");
+            let id = row.path().last().unwrap().clone();
+            let texts = ["agent", "version"];
+            let [agent, version] = texts.map(|text| window.within(id.clone()).find(text).bounds());
+            assert!(row.bounds().top() <= agent.top(), "{agent:?}");
+            assert!(version.bottom() <= row.bounds().bottom(), "{version:?}");
+            [agent, version]
+        })
+    });
+
+    assert_eq!(wide[0].top(), wide[1].top());
+    assert!(narrow[0].bottom() <= narrow[1].top(), "{narrow:?}");
+    assert!(
+        narrow[1].size.width > wide[1].size.width - px(1.),
+        "{narrow:?}, {wide:?}"
+    );
 }
 
 #[gpui_kit::test]

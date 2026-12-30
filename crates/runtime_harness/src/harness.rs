@@ -195,6 +195,16 @@ impl Harness {
         }
     }
 
+    /// What makes the program that speaks ACP print the version of its agent.
+    pub(crate) fn version_arguments(self) -> &'static [&'static str] {
+        match self {
+            Self::ClaudeCode => &["--cli", "--version"],
+            Self::Codex => &["cli", "-V"],
+            Self::OpenCode | Self::Vibe => &["--version"],
+            Self::Mock => &[],
+        }
+    }
+
     pub(crate) fn arguments(self) -> &'static [&'static str] {
         match self {
             Self::OpenCode => &["acp"],

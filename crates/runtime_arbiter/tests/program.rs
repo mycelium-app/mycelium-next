@@ -58,6 +58,7 @@ fn the_folder_keeps_the_key_and_the_network_to_itself() {
     let joined = Joined {
         machine: machine.clone(),
         relays: vec!["https://relay.example.com/".parse().unwrap()],
+        told_relays: None,
     };
     assert_eq!(folder.joined().unwrap(), None);
     folder.save_joined(&joined).unwrap();
@@ -93,6 +94,7 @@ fn a_lost_key_is_not_replaced_after_joining() {
         .save_joined(&Joined {
             machine,
             relays: Vec::new(),
+            told_relays: None,
         })
         .unwrap();
     fs::remove_file(path.join("key")).unwrap();
