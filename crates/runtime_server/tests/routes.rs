@@ -233,7 +233,16 @@ fn add_account(client: &mut Client, harness: &str) -> AccountId {
         harness: HarnessId::new(harness),
     };
     let name = format!("Login of {harness}");
-    change(client, SettingId::Account(account), &Account { name, kind }).unwrap();
+    change(
+        client,
+        SettingId::Account(account),
+        &Account {
+            name,
+            kind,
+            monthly_limit: None,
+        },
+    )
+    .unwrap();
     account
 }
 
@@ -3248,6 +3257,7 @@ fn codex_account(client: &mut Client) -> AccountId {
         kind: AccountKind::Subscription {
             harness: HarnessId::new("codex"),
         },
+        monthly_limit: None,
     };
     change(client, SettingId::Account(account), &settings).unwrap();
     account
@@ -3457,6 +3467,7 @@ fn add_free_models(client: &mut Client) {
         kind: AccountKind::Free {
             harness: HarnessId::new("opencode"),
         },
+        monthly_limit: None,
     };
     change(
         client,

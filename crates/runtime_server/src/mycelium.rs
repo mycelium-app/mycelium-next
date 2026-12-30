@@ -1,4 +1,4 @@
-//! Reads a person's chats out of a Mycelium, with a login that can do nothing else.
+//! Reads what a person imports out of a Mycelium, with a login that can do nothing else.
 
 use std::{net::IpAddr, time::Duration};
 
@@ -6,17 +6,19 @@ use reqwest::{Client, RequestBuilder, Response, StatusCode, Url, redirect::Polic
 use runtime_import::{Conversation, Event};
 use runtime_protocol::{
     account::SignInPage,
-    id::{ChatId, GroupId},
+    id::{ChatId, GroupId, ImportedId},
     mcp::Secret,
 };
 use rustix::system::uname;
 use serde::{Deserialize, de::DeserializeOwned};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use thiserror::Error;
 use tokio::time::{Instant, sleep, timeout};
 
-/// The kind of login that can only read chats.
-const KIND: &str = "chats";
+/// The kind of login that can read chats, and everything else that is imported.
+const SETUP: &str = "setup";
+/// All that an older Mycelium offers. It can only read chats.
+const CHATS: &str = "chats";
 const CONNECT_WITHIN: Duration = Duration::from_secs(10);
 const ANSWER_WITHIN: Duration = Duration::from_secs(60);
 const END_WITHIN: Duration = Duration::from_secs(10);
@@ -59,6 +61,10 @@ pub enum Problem {
     NotAllowed,
     #[error("Mycelium does not have this chat any more")]
     Gone,
+    #[error("Mycelium does not have this file any more")]
+    FileGone,
+    #[error("This Mycelium is too old for this. Update it, then sign in again")]
+    TooOld,
     #[error("Mycelium could not answer (status {0}). Try again")]
     Failed(u16),
     #[error("Mycelium at {0} is not available now. Try again in a few minutes")]
@@ -83,6 +89,7 @@ type Result<T> = std::result::Result<T, Problem>;
 pub struct SignInAttempt {
     client: Client,
     address: String,
+    kind: &'static str,
     device: Device,
 }
 
@@ -99,16 +106,24 @@ impl SignInAttempt {
     pub async fn begin(address: &str) -> Result<Self> {
         let address = origin(address)?;
         let client = client(&address).map_err(|_| Problem::Unreachable(address.clone()))?;
-        let request = client
-            .post(format!("{address}/api/v1/device"))
-            .json(&json!({
-                "kind": KIND,
-                "label": "Mycelium Runtime",
-                "hostname": uname().nodename().to_string_lossy(),
-                "os": "",
-                "arch": "",
-            }));
-        let answer = send(&address, request).await?;
+        let ask_for = |kind| {
+            client
+                .post(format!("{address}/api/v1/device"))
+                .json(&json!({
+                    "kind": kind,
+                    "label": "Mycelium Runtime",
+                    "hostname": uname().nodename().to_string_lossy(),
+                    "os": "",
+                    "arch": "",
+                }))
+        };
+        let mut kind = SETUP;
+        let mut answer = send(&address, ask_for(kind)).await?;
+        if answer.status().is_client_error() {
+            kind = CHATS;
+            answer = send(&address, ask_for(kind)).await?;
+        }
+
         if !answer.status().is_success() {
             return Err(match answer.status() {
                 status if status.is_server_error() => Problem::Failed(status.as_u16()),
@@ -127,6 +142,7 @@ impl SignInAttempt {
         Ok(Self {
             client,
             address,
+            kind,
             device,
         })
     }
@@ -175,9 +191,10 @@ impl SignInAttempt {
                     client: self.client,
                     address: self.address,
                     token: allowed.token,
+                    reads_setup: self.kind == SETUP,
                     patience: PATIENCE,
                 };
-                if allowed.kind != KIND {
+                if allowed.kind != self.kind {
                     login.end().await;
                     return Err(Problem::Unreadable);
                 }
@@ -203,6 +220,7 @@ pub struct Login {
     client: Client,
     address: String,
     token: Secret,
+    reads_setup: bool,
     patience: Duration,
 }
 
@@ -268,6 +286,30 @@ impl Login {
         }
     }
 
+    /// Everything but chats that can be imported, as Mycelium's setup export says.
+    pub async fn setup(&self) -> Result<Map<String, Value>> {
+        if !self.reads_setup {
+            return Err(Problem::TooOld);
+        }
+
+        self.get("export/setup").await
+    }
+
+    pub async fn assistant_file(&self, assistant: ImportedId, path: &str) -> Result<Vec<u8>> {
+        if !self.reads_setup {
+            return Err(Problem::TooOld);
+        }
+
+        let path = in_address(path).ok_or(Problem::FileGone)?;
+        let path = format!("export/setup/assistants/{assistant}/files/{path}");
+        let (status, file) = self.ask(&path).await?;
+        match status {
+            status if status.is_success() => Ok(file),
+            StatusCode::NOT_FOUND => Err(Problem::FileGone),
+            status => Err(refused(status)),
+        }
+    }
+
     /// `None` if Mycelium does not give it.
     pub async fn picture(&self, digest: &str) -> Result<Option<Vec<u8>>> {
         if !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
@@ -296,10 +338,8 @@ impl Login {
             status if status.is_success() => {
                 serde_json::from_slice(&answer).map_err(|_| Problem::Unreadable)
             }
-            StatusCode::UNAUTHORIZED => Err(Problem::SignedOut),
-            StatusCode::FORBIDDEN => Err(Problem::NotAllowed),
             StatusCode::NOT_FOUND => Err(Problem::Gone),
-            status => Err(Problem::Failed(status.as_u16())),
+            status => Err(refused(status)),
         }
     }
 
@@ -330,6 +370,39 @@ impl Login {
         let answer = answer.map_err(|_| Problem::Unreachable(self.address.clone()))?;
         Ok((status, answer.into()))
     }
+}
+
+fn refused(status: StatusCode) -> Problem {
+    match status {
+        StatusCode::UNAUTHORIZED => Problem::SignedOut,
+        StatusCode::FORBIDDEN => Problem::NotAllowed,
+        status => Problem::Failed(status.as_u16()),
+    }
+}
+
+/// The path of a file as the end of an address. `None` if it could lead to another
+/// address.
+fn in_address(path: &str) -> Option<String> {
+    let mut address = String::new();
+    for name in path.split('/') {
+        if matches!(name, "" | "." | "..") {
+            return None;
+        }
+
+        if !address.is_empty() {
+            address.push('/');
+        }
+
+        for byte in name.bytes() {
+            if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
+                address.push(char::from(byte));
+            } else {
+                address.push_str(&format!("%{byte:02X}"));
+            }
+        }
+    }
+
+    Some(address)
 }
 
 /// Follows no redirect, which could take the login to another address. An address

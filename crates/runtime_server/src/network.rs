@@ -34,7 +34,7 @@ use runtime_protocol::{
     command::{CommandError, ErrorReason, MachineSummary, RelayStatus, SecretChange},
     id::{AccountId, AppId, ChatId, GroupId, MachineId, McpServerId, RouteId, Term, Timestamp},
     log::{AgentChoice, ChatFolder},
-    mcp::McpSecrets,
+    mcp::{McpSecrets, Secret},
     notifications::Notifications,
     raw::RawJson,
     settings::{
@@ -95,7 +95,9 @@ use mentions::START_FOR_MENTION;
 pub use mentions::{Outlook, WaitingMentions, Waits};
 use stores::{Followed, STORE, STORE_NEWS};
 pub use stores::{FollowingStore, Query};
-use tools::{CHANGE_AGAIN, LIST_MCP_SERVERS, LOCK_LOGIN, MCP, PERSON_CHANNEL, TOOLS, Tools};
+use tools::{
+    CHANGE_AGAIN, FIND_ADDRESSES, LIST_MCP_SERVERS, LOCK_LOGIN, MCP, PERSON_CHANNEL, TOOLS, Tools,
+};
 pub use tools::{FromChat, FromTools, OpenTools, ToChat, ToTools, ToolsStream};
 
 const WELCOME: &str = "welcome";
@@ -2063,6 +2065,9 @@ impl Place {
                 (SettingId::Harness(harness), Some(value)) => {
                     check_harness_settings(harness.as_ref(), value)?;
                 }
+                (SettingId::Account(account), Some(value)) => {
+                    self.check_spending_limit(*account, value)?;
+                }
                 _ => {}
             }
         }
@@ -2103,6 +2108,28 @@ impl Place {
         }
 
         self.catch_up().await
+    }
+
+    /// Without known prices nothing would ever reach a limit.
+    fn check_spending_limit(&self, account: AccountId, value: &RawJson) -> Answer<()> {
+        let refused = |why: &str| Err(refusal(ErrorReason::InvalidRequest, why));
+        let limit_of = |value: &RawJson| value.read::<Account>().ok()?.monthly_limit;
+        let Some(limit) = limit_of(value) else {
+            return Ok(());
+        };
+        if limit == 0 {
+            return refused("Enter a spending limit of more than 0 dollars");
+        }
+
+        let facts = self.facts()?;
+        let before = facts.settings.get(&SettingId::Account(account));
+        if before.and_then(limit_of).is_some() || self.routing.has_prices(account) {
+            return Ok(());
+        }
+
+        refused(
+            "This account cannot have a spending limit, because Mycelium Runtime knows no prices for it",
+        )
     }
 
     /// Follows what the ledger says now, and returns it.
@@ -2458,6 +2485,10 @@ impl Place {
                 return;
             }
             LIST_MCP_SERVERS => encode(&self.mcp_servers()),
+            FIND_ADDRESSES => match serde_json::from_slice::<Vec<Secret>>(&question) {
+                Ok(addresses) => encode(&self.find_addresses(&addresses)),
+                Err(_) => None,
+            },
             MCP => match serde_json::from_slice(&question) {
                 Ok(request) => encode(&self.mcp(&from, request).await),
                 Err(_) => None,

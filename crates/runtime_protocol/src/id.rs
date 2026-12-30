@@ -63,6 +63,8 @@ uuid_id! {
     ChatId,
     CommandSetId,
     GroupId,
+    /// Something that only Mycelium knows, such as an assistant.
+    ImportedId,
     McpServerId,
     PolicyId,
     /// Chosen by the device that sends the prompt, so a repeat is recognised.

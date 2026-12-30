@@ -1,4 +1,4 @@
-//! Bringing chats here from Mycelium, or from the agents on this machine.
+//! Bringing chats and rules here from Mycelium, and chats from the agents on this machine.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -9,22 +9,23 @@ use crate::{
     id::{ChatId, GroupId, HarnessId, Timestamp},
 };
 
-/// All but `Find` are answered with
+/// All but `Find`, `FindRules` and `ImportRules` are answered with
 /// [`Reply::ChatImport`](crate::command::Reply::ChatImport).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Request {
     Read,
-    /// Asks the Mycelium at this address for a login that can only read chats. It is
-    /// kept in memory until the import ends.
+    /// Asks the Mycelium at this address for a login that can only read what is
+    /// imported. It serves every import, and is kept in memory until nobody used it for
+    /// half an hour.
     SignIn {
         address: String,
     },
-    /// Also forgets a login that no import uses, and ends a `Find`.
+    /// Also forgets a login that no import uses, and ends a `Find` or `FindRules`.
     CancelSignIn,
     /// Answered with
     /// [`Reply::ChatsToImport`](crate::command::Reply::ChatsToImport). Ends an earlier
-    /// one that has no answer yet.
+    /// `Find` or `FindRules` that has no answer yet.
     Find(Source),
     /// Goes on without the client. Refused while another import runs.
     Start(Start),
@@ -32,6 +33,18 @@ pub enum Request {
     Stop,
     /// Forgets the result of an import that has ended.
     Dismiss,
+    /// Answered with
+    /// [`Reply::RulesToImport`](crate::command::Reply::RulesToImport). Ends an earlier
+    /// one as `Find` does.
+    FindRules,
+    /// Saves the rules of these groups, all at once. `None` is No Group. A group that
+    /// does not exist here is made. A rule that is set here already is kept. Goes on
+    /// without the client. Answered with
+    /// [`Reply::RulesImported`](crate::command::Reply::RulesImported). If it is refused,
+    /// nothing was saved.
+    ImportRules {
+        groups: BTreeSet<Option<GroupId>>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,6 +162,70 @@ pub enum ProblemKind {
     Failed(String),
     /// The chat was imported without these, counted by kind.
     LeftOut(BTreeMap<String, usize>),
+}
+
+/// The rules of one group.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleCollection {
+    /// Never a folder.
+    pub place: Place,
+    pub rules: usize,
+    /// How many MCP servers they are about.
+    pub servers: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportedRules {
+    /// The rules of the chosen groups.
+    pub total: usize,
+    /// How many of them count here now, also if they did before.
+    pub imported: usize,
+    /// What was denied in a group that was here already, and no longer is.
+    pub opened: Vec<OpenedTools>,
+    /// One for each group, server and kind.
+    pub problems: Vec<RuleProblem>,
+}
+
+/// The tools of one MCP server that the import allows a group, asking first or not.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenedTools {
+    pub place: Place,
+    /// By its name here.
+    pub server: String,
+    /// Those that Mycelium names, in the order of their names.
+    pub tools: Vec<String>,
+    /// Also every tool without a rule of its own.
+    pub other_tools: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleProblem {
+    pub place: Place,
+    /// By its name in Mycelium.
+    pub server: String,
+    pub kind: RuleProblemKind,
+    pub rules: usize,
+}
+
+/// Rules of the first four kinds were not imported. Those of the others were, as rules that
+/// allow less, because Runtime has no equal ones. One rule can be of several of these.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleProblemKind {
+    /// The MCP server is not here.
+    NoServer,
+    /// More than one MCP server here can be the one that is meant.
+    SeveralServers,
+    /// Another rule is set here.
+    KeptHere,
+    /// Mycelium hides a part of the address, because it can hold a key.
+    AddressShortened,
+    /// Mycelium allows only some values of a field.
+    FieldLimits,
+    /// In Mycelium, a person edits the answer before the agent gets it.
+    EditedAnswers,
+    /// Mycelium blocks some kinds of model.
+    KindsOfModel,
 }
 
 /// The kinds of [`ProblemKind::LeftOut`].

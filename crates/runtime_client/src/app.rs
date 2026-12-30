@@ -4,6 +4,7 @@
 
 pub mod answer;
 pub mod folder;
+mod mycelium;
 #[cfg(feature = "testing")]
 pub mod testing;
 mod tools;
@@ -32,6 +33,7 @@ use tokio::{
 };
 
 use crate::desktop::{self, Desktop};
+pub use mycelium::FromMycelium;
 use tools::AcceptedCalls;
 pub use tools::{Caller, Tool, ToolError, ToolOutput, Tools};
 

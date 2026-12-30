@@ -8,7 +8,7 @@ use std::{
 };
 
 use gpui_kit::{
-    TestAppContext, VisualTestContext,
+    TestAppContext, VisualTestContext, px, size,
     test::{TestQueryExt, TestWindowExt},
 };
 use runtime_app::{network::set, window::Page};
@@ -18,8 +18,9 @@ use runtime_protocol::{
     command::{Command, HarnessState, HarnessSummary, Reply},
     id::{ChatId, GroupId, HarnessId, Timestamp},
     import::{
-        Collection, FILES, Found, PICTURES, Place, Problem, ProblemKind, QUEUED_MESSAGES, Request,
-        Run, RunState, SignIn, Source, Start, Status, TOOL_OUTPUTS, UNKNOWN_QUEUE,
+        Collection, FILES, Found, ImportedRules, OpenedTools, PICTURES, Place, Problem,
+        ProblemKind, QUEUED_MESSAGES, Request, RuleCollection, RuleProblem, RuleProblemKind, Run,
+        RunState, SignIn, Source, Start, Status, TOOL_OUTPUTS, UNKNOWN_QUEUE,
     },
     mcp::Secret,
     settings::{Group, SettingId},
@@ -36,6 +37,41 @@ fn dialog(status: Status, cx: &mut TestAppContext) -> Screen {
     let screen = page(status, cx);
     screen.click("Import chats", cx);
     screen
+}
+
+/// Opens the dialog of the rules, through the menu beside "Import chats".
+fn rules_dialog(status: Status, cx: &mut TestAppContext) -> Screen {
+    let screen = page(status, cx);
+    screen.click("More to import", cx);
+    screen.click("Import rules", cx);
+    screen
+}
+
+fn group_rules(
+    group: GroupId,
+    name: &str,
+    is_new: bool,
+    rules: usize,
+    servers: usize,
+) -> RuleCollection {
+    let place = Place::Group {
+        group,
+        name: name.to_owned(),
+        is_new,
+    };
+    RuleCollection {
+        place,
+        rules,
+        servers,
+    }
+}
+
+fn our_rules(rules: usize) -> RuleCollection {
+    RuleCollection {
+        place: Place::NoGroup,
+        rules,
+        servers: 0,
+    }
 }
 
 fn page(status: Status, cx: &mut TestAppContext) -> Screen {
@@ -80,6 +116,13 @@ fn offer(screen: &mut Screen, source: Source, chats: Vec<Collection>, cx: &mut T
     let (asked, answer) = request(screen.asked_one(cx));
     assert_eq!(asked, Request::Find(source));
     answer.send(Ok(Reply::ChatsToImport(chats))).unwrap();
+    assert!(screen.asked(cx).is_empty());
+}
+
+fn found_rules(screen: &mut Screen, rules: Vec<RuleCollection>, cx: &mut TestAppContext) {
+    let (asked, answer) = request(screen.asked_one(cx));
+    assert_eq!(asked, Request::FindRules);
+    answer.send(Ok(Reply::RulesToImport(rules))).unwrap();
     assert!(screen.asked(cx).is_empty());
 }
 
@@ -439,4 +482,319 @@ fn an_import_that_could_not_go_on_says_why(cx: &mut TestAppContext) {
     let screen = page(with_run(run), cx);
     screen.click("Import chats", cx);
     assert!(screen.sees(reason, cx));
+}
+
+#[gpui_kit::test]
+fn the_menu_beside_import_chats_opens_the_dialog_of_the_rules(cx: &mut TestAppContext) {
+    let mut screen = page(Status::default(), cx);
+    screen.click("More to import", cx);
+    screen.click("Import rules", cx);
+    assert!(screen.sees("From: Mycelium", cx));
+    assert!(screen.sees("Address", cx));
+    assert!(screen.sees("Sign in", cx));
+    assert!(screen.asked(cx).is_empty());
+}
+
+#[gpui_kit::test]
+fn the_dialog_lists_what_each_group_has_and_counts_the_ticked_rules(cx: &mut TestAppContext) {
+    let mut screen = rules_dialog(signed_in(), cx);
+    let offered = vec![
+        group_rules(GroupId::generate(), "Work", false, 38, 4),
+        group_rules(GroupId::generate(), "Personal", true, 9, 1),
+        our_rules(3),
+    ];
+    found_rules(&mut screen, offered, cx);
+
+    for counts in [
+        "38 rules, 4 servers",
+        "New group, 9 rules, 1 server",
+        "3 rules",
+    ] {
+        assert!(screen.sees(counts, cx), "{counts}");
+    }
+
+    screen.click("Work", cx);
+    assert!(screen.sees("Import 38 rules", cx));
+    screen.click("No Group", cx);
+    assert!(screen.sees("Import 41 rules", cx));
+}
+
+#[gpui_kit::test]
+fn nothing_ticked_asks_for_a_group_and_asks_runtime_for_nothing(cx: &mut TestAppContext) {
+    let mut screen = rules_dialog(signed_in(), cx);
+    let offered = vec![group_rules(GroupId::generate(), "Work", false, 38, 4)];
+    found_rules(&mut screen, offered, cx);
+    screen.act(cx, |window, cx| window.click("start", cx));
+    assert!(screen.asked(cx).is_empty());
+    assert!(screen.sees("Choose at least one group", cx));
+}
+
+#[gpui_kit::test]
+fn the_ticked_groups_are_the_ones_that_are_imported(cx: &mut TestAppContext) {
+    let work = GroupId::generate();
+    let mut screen = rules_dialog(signed_in(), cx);
+    let offered = vec![group_rules(work, "Work", false, 38, 4), our_rules(3)];
+    found_rules(&mut screen, offered, cx);
+    screen.click("Work", cx);
+    screen.click("No Group", cx);
+    screen.click("Import 41 rules", cx);
+    let (asked, _answer) = request(screen.asked_one(cx));
+    let groups = BTreeSet::from([Some(work), None]);
+    assert_eq!(asked, Request::ImportRules { groups });
+}
+
+#[gpui_kit::test]
+fn a_refused_import_says_why_and_keeps_what_is_ticked(cx: &mut TestAppContext) {
+    let work = GroupId::generate();
+    let mut screen = rules_dialog(signed_in(), cx);
+    let offered = vec![group_rules(work, "Work", false, 38, 4)];
+    found_rules(&mut screen, offered, cx);
+    screen.click("Work", cx);
+    screen.click("Import 38 rules", cx);
+    let (asked, answer) = request(screen.asked_one(cx));
+    let groups = BTreeSet::from([Some(work)]);
+    assert_eq!(asked, Request::ImportRules { groups });
+    answer.send(refused("Another import runs")).unwrap();
+    assert!(screen.sees("Another import runs", cx));
+    assert_eq!(tick(&screen, "Work", cx).0, Some(true));
+    assert!(screen.sees("Import 38 rules", cx));
+}
+
+#[gpui_kit::test]
+fn the_result_says_what_was_imported_and_what_became_of_each_rule(cx: &mut TestAppContext) {
+    let work = GroupId::generate();
+    let personal = GroupId::generate();
+    let place = |group: GroupId, name: &str| Place::Group {
+        group,
+        name: name.to_owned(),
+        is_new: false,
+    };
+    let problem = |group: GroupId, name: &str, server: &str, kind, rules| RuleProblem {
+        place: place(group, name),
+        server: server.to_owned(),
+        kind,
+        rules,
+    };
+    let imported = ImportedRules {
+        total: 50,
+        imported: 40,
+        opened: Vec::new(),
+        problems: vec![
+            problem(work, "Work", "Tracker", RuleProblemKind::NoServer, 4),
+            problem(work, "Work", "Notes", RuleProblemKind::SeveralServers, 3),
+            problem(work, "Work", "Search", RuleProblemKind::AddressShortened, 2),
+            problem(work, "Work", "Calendar", RuleProblemKind::KeptHere, 1),
+            problem(
+                personal,
+                "Personal",
+                "Mail",
+                RuleProblemKind::FieldLimits,
+                2,
+            ),
+            problem(
+                personal,
+                "Personal",
+                "Chat",
+                RuleProblemKind::EditedAnswers,
+                5,
+            ),
+            problem(
+                personal,
+                "Personal",
+                "Recipes",
+                RuleProblemKind::KindsOfModel,
+                1,
+            ),
+        ],
+    };
+    let mut screen = rules_dialog(signed_in(), cx);
+    let offered = vec![group_rules(work, "Work", false, 50, 2)];
+    found_rules(&mut screen, offered, cx);
+    screen.click("Work", cx);
+    screen.click("Import 50 rules", cx);
+    let (asked, answer) = request(screen.asked_one(cx));
+    let groups = BTreeSet::from([Some(work)]);
+    assert_eq!(asked, Request::ImportRules { groups });
+    answer.send(Ok(Reply::RulesImported(imported))).unwrap();
+    assert!(screen.sees("40 of 50 rules imported", cx));
+
+    for said in [
+        "Work, Tracker: Left out 4 rules: add the server first",
+        "Work, Notes: Left out 3 rules: several servers here match",
+        "Work, Search: Left out 2 rules: Mycelium hides part of the address",
+        "Work, Calendar: Kept the level set here for 1 tool",
+        "Personal, Mail: Made 2 rules stricter: Mycelium limits a field",
+        "Personal, Chat: Denied 5 tools: Runtime can't show you a response before the agent gets it",
+        "Personal, Recipes: Made 1 rule stricter: Mycelium blocks some models",
+    ] {
+        assert!(screen.sees(said, cx), "{said}");
+    }
+}
+
+#[gpui_kit::test]
+fn the_result_names_every_tool_that_is_no_longer_denied_first(cx: &mut TestAppContext) {
+    let opened = |server: &str, tools: &[&str], other_tools| OpenedTools {
+        place: Place::NoGroup,
+        server: server.to_owned(),
+        tools: tools.iter().map(ToString::to_string).collect(),
+        other_tools,
+    };
+    let left_out = RuleProblem {
+        place: Place::NoGroup,
+        server: "Mail".to_owned(),
+        kind: RuleProblemKind::NoServer,
+        rules: 1,
+    };
+    let imported = ImportedRules {
+        total: 9,
+        imported: 8,
+        opened: vec![
+            opened("Tracker", &["merge", "delete_branch", "push"], false),
+            opened("Notes", &["erase"], false),
+            opened("Search", &["index", "forget"], true),
+            opened("Calendar", &[], true),
+        ],
+        problems: vec![left_out],
+    };
+    let mut screen = rules_dialog(signed_in(), cx);
+    found_rules(&mut screen, vec![our_rules(9)], cx);
+    screen.click("No Group", cx);
+    screen.click("Import 9 rules", cx);
+    let (_, answer) = request(screen.asked_one(cx));
+    answer.send(Ok(Reply::RulesImported(imported))).unwrap();
+    assert!(screen.asked(cx).is_empty());
+
+    let lines = [
+        "No Group, Tracker: 3 tools no longer denied: merge, delete_branch, push",
+        "No Group, Notes: 1 tool no longer denied: erase",
+        "No Group, Search: 2 tools no longer denied: index, forget and its other tools",
+        "No Group, Calendar: Its tools are no longer denied",
+        "No Group, Mail: Left out 1 rule: add the server first",
+    ];
+    let tops = screen.act(cx, |window, _| {
+        lines.map(|line| window.find_by_label(line).bounds().top())
+    });
+    assert!(tops.is_sorted(), "{tops:?}");
+}
+
+#[gpui_kit::test]
+fn done_closes_the_dialog_and_asks_nothing_more(cx: &mut TestAppContext) {
+    let work = GroupId::generate();
+    let mut screen = rules_dialog(signed_in(), cx);
+    let offered = vec![group_rules(work, "Work", false, 38, 4)];
+    found_rules(&mut screen, offered, cx);
+    screen.click("Work", cx);
+    screen.click("Import 38 rules", cx);
+    let (asked, answer) = request(screen.asked_one(cx));
+    let groups = BTreeSet::from([Some(work)]);
+    assert_eq!(asked, Request::ImportRules { groups });
+    let imported = ImportedRules {
+        total: 38,
+        imported: 38,
+        opened: Vec::new(),
+        problems: Vec::new(),
+    };
+    answer.send(Ok(Reply::RulesImported(imported))).unwrap();
+    assert!(screen.sees("38 of 38 rules imported", cx));
+
+    screen.click("Done", cx);
+    assert!(screen.asked(cx).is_empty());
+    assert!(!screen.sees("Done", cx));
+}
+
+#[gpui_kit::test]
+fn closing_the_dialog_of_the_rules_gives_up_the_login(cx: &mut TestAppContext) {
+    let mut screen = rules_dialog(signed_in(), cx);
+    let offered = vec![group_rules(GroupId::generate(), "Work", false, 38, 4)];
+    found_rules(&mut screen, offered, cx);
+    screen.click("Cancel", cx);
+    let (asked, _answer) = request(screen.asked_one(cx));
+    assert_eq!(asked, Request::CancelSignIn);
+}
+
+#[gpui_kit::test]
+fn escape_leaves_a_running_import_to_runtime(cx: &mut TestAppContext) {
+    let work = GroupId::generate();
+    let mut screen = rules_dialog(signed_in(), cx);
+    let offered = vec![group_rules(work, "Work", false, 38, 4)];
+    found_rules(&mut screen, offered, cx);
+    screen.click("Work", cx);
+    screen.click("Import 38 rules", cx);
+    let (asked, _answer) = request(screen.asked_one(cx));
+    let groups = BTreeSet::from([Some(work)]);
+    assert_eq!(asked, Request::ImportRules { groups });
+
+    screen.press("escape", cx);
+    assert!(screen.asked(cx).is_empty());
+}
+
+#[gpui_kit::test]
+fn an_import_of_chats_does_not_keep_the_rules_from_being_imported(cx: &mut TestAppContext) {
+    let work = GroupId::generate();
+    let status = Status {
+        run: Some(running(86)),
+        ..signed_in()
+    };
+    let mut screen = rules_dialog(status, cx);
+    let offered = vec![group_rules(work, "Work", false, 38, 4)];
+    found_rules(&mut screen, offered, cx);
+    screen.click("Work", cx);
+    screen.click("Import 38 rules", cx);
+    let (asked, _answer) = request(screen.asked_one(cx));
+    let groups = BTreeSet::from([Some(work)]);
+    assert_eq!(asked, Request::ImportRules { groups });
+}
+
+#[gpui_kit::test]
+fn a_small_and_a_wide_window_cut_off_nothing_of_the_import_of_rules(cx: &mut TestAppContext) {
+    for (width, height) in [(760., 480.), (1280., 720.)] {
+        let work = GroupId::generate();
+        let mut screen = page(signed_in(), cx);
+        cx.simulate_window_resize(screen.window, size(px(width), px(height)));
+        let cut_off = |screen: &Screen, labels: &[&'static str], cx: &mut TestAppContext| {
+            screen.act(cx, |window, _| {
+                let is_cut = |label: &&&str| {
+                    let bounds = window.find_by_label(label).bounds();
+                    let is_wide = bounds.left() < px(0.) || bounds.right() > px(width);
+                    is_wide || bounds.top() < px(0.) || bounds.bottom() > px(height)
+                };
+                labels.iter().filter(is_cut).copied().collect::<Vec<_>>()
+            })
+        };
+        screen.click("More to import", cx);
+        assert_eq!(cut_off(&screen, &["Import rules"], cx), [""; 0], "{width}");
+
+        screen.click("Import rules", cx);
+        let name = "Everything for the harbour and its many visitors";
+        let offered = vec![group_rules(work, name, true, 38, 4), our_rules(3)];
+        found_rules(&mut screen, offered, cx);
+        screen.click(name, cx);
+        let choice = [
+            "From: Mycelium, mycelium.example.com",
+            name,
+            "New group, 38 rules, 4 servers",
+            "Cancel",
+            "Import 38 rules",
+        ];
+        assert_eq!(cut_off(&screen, &choice, cx), [""; 0], "{width}");
+
+        screen.click("Import 38 rules", cx);
+        let (_, answer) = request(screen.asked_one(cx));
+        let problem = |number: usize| RuleProblem {
+            place: Place::NoGroup,
+            server: format!("Tracker {number}"),
+            kind: RuleProblemKind::EditedAnswers,
+            rules: 2,
+        };
+        let imported = ImportedRules {
+            total: 38,
+            imported: 38,
+            opened: Vec::new(),
+            problems: (0..20).map(problem).collect(),
+        };
+        answer.send(Ok(Reply::RulesImported(imported))).unwrap();
+        assert!(screen.asked(cx).is_empty());
+        let first = "No Group, Tracker 0: Denied 2 tools: Runtime can't show you a response before the agent gets it";
+        assert_eq!(cut_off(&screen, &[first, "Done"], cx), [""; 0], "{width}");
+    }
 }

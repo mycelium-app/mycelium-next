@@ -12,7 +12,8 @@ use runtime_protocol::{
 
 /// Speaks just enough MCP. Its one tool shows a variable and how often it was
 /// called, and after a call every copy of the server has another tool. With `NEWEST` it speaks the
-/// version without a handshake, where a client has to ask for announcements.
+/// version without a handshake, where a client has to ask for announcements. With `OLDER` it
+/// refuses that version and lists the ones it speaks.
 const SERVER: &str = r#"
 tools='{"name":"show","inputSchema":{"type":"object"}}'
 calls=0
@@ -41,6 +42,10 @@ while IFS= read -r line; do
                 echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"resultType\":\"complete\",\"supportedVersions\":[\"2026-07-28\"],\"capabilities\":{\"tools\":{\"listChanged\":true}},\"ttlMs\":0,\"cacheScope\":\"private\"}}"
                 continue
             fi
+            if [ -n "$OLDER" ]; then
+                echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32022,\"message\":\"Unsupported protocol version\",\"data\":{\"supported\":[\"2025-11-25\",\"2025-06-18\",\"2025-03-26\"],\"requested\":\"2026-07-28\"}}}"
+                continue
+            fi
             echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}"
             continue ;;
         *) continue ;;
@@ -57,6 +62,21 @@ async fn a_program_gets_its_own_variables_and_announces_new_tools() {
 #[tokio::test]
 async fn a_program_of_the_newest_version_does_so_too() {
     runs_and_announces("yes").await;
+}
+
+#[tokio::test]
+async fn a_program_that_refuses_the_newest_version_is_used_with_an_older_one() {
+    let folder = tempfile::tempdir().unwrap();
+    let pid_file = folder.path().join("pid");
+    let variables = [("OLDER", "yes"), ("PID_FILE", pid_file.to_str().unwrap())];
+    let servers = vec![program_server("local", SERVER, &variables)];
+    let mut runtime = Runtime::start(&folder.path().join("calls.db"), servers).await;
+    runtime.rules.insert("show".to_owned(), Rule::Allow);
+    runtime.open_chat().await;
+    runtime.ready("local").await;
+
+    assert_eq!(runtime.list_tools().await, ["local__show"]);
+    assert_eq!(runtime.call("local__show").await, ("//1".to_owned(), false));
 }
 
 fn is_running(pid: &str) -> bool {

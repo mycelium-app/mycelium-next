@@ -27,6 +27,7 @@ use runtime_protocol::{
         Reply as RuntimeReply,
     },
     id::{ChatId, GroupId, MachineId, McpServerId, Tag, Timestamp},
+    import::{SignIn, Status as ImportStatus},
     log::{ChatFolder, Status},
     mcp::{PersonAccess, PersonState, ServerState, ServerStatus},
     notifications::Request as Notification,
@@ -42,7 +43,7 @@ use ui_chat::{chats::Chats, outbox::Outbox, view::SIZES};
 use uuid::Uuid;
 use workspaces_app::window::{self, WorkspacesWindow};
 use workspaces_protocol::{
-    TAG, files, git,
+    TAG, files, git, import,
     message::{Change, FromWindow, Reply, Request, TerminalId, ToWindow},
     record::{Item, Key},
 };
@@ -226,6 +227,10 @@ pub struct World {
     pub refuses: Option<String>,
     /// Why no server can be opened.
     pub closed_for: Option<&'static str>,
+    /// What Runtime says of the sign-in to Mycelium, the last one from then on.
+    pub sign_ins: VecDeque<SignIn>,
+    /// What the server answers about an import, one after the other.
+    pub imports: VecDeque<Result<import::Answer, String>>,
     /// The chats of assistants that the window had started.
     pub starts: Vec<ChatId>,
     /// No request is answered while it is set.
@@ -264,6 +269,8 @@ impl World {
             settings_program: "/nowhere/runtime_app".into(),
             refuses: None,
             closed_for: None,
+            sign_ins: VecDeque::new(),
+            imports: VecDeque::new(),
             starts: Vec::new(),
             is_silent: false,
             asked: Vec::new(),
@@ -359,6 +366,18 @@ impl World {
                 }
 
                 return;
+            }
+            Command::ImportChats(_) => {
+                let sign_in = self.sign_ins.front().cloned().unwrap_or_default();
+                if self.sign_ins.len() > 1 {
+                    self.sign_ins.pop_front();
+                }
+
+                self.commands.push(command);
+                RuntimeReply::ChatImport(ImportStatus {
+                    sign_in,
+                    ..ImportStatus::default()
+                })
             }
             Command::ListMcpServers => RuntimeReply::McpServers(self.artefacts.servers.clone()),
             Command::App(app::Command::OpenPersonChannel { server }) => {
@@ -528,6 +547,11 @@ impl World {
                     return;
                 }
             },
+            Request::FindToImport | Request::Import(_) => {
+                let answer = self.imports.pop_front();
+                let answer = answer.unwrap_or(Err("The test does not answer this".to_owned()));
+                answer.map(Reply::Import)
+            }
             Request::Files { request, .. } => self.read_files(request).map(Reply::Files),
             _ => Err("The test does not answer this".to_owned()),
         };

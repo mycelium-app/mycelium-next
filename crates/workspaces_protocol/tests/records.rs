@@ -10,8 +10,8 @@ use runtime_protocol::{
 use workspaces_protocol::{
     message::SecretValue,
     record::{
-        Assistant, AssistantId, Item, Key, ScheduleId, Step, StepState, Work, Workflow, WorkflowId,
-        WorkflowState,
+        Assistant, AssistantId, Item, Key, Project, ProjectId, Repeats, Schedule, ScheduleId, Step,
+        StepState, Work, Workflow, WorkflowId, WorkflowState,
     },
 };
 
@@ -33,6 +33,7 @@ fn every_key_is_read_back_from_its_address() {
         Key::Schedule(assistant, schedule),
         Key::Run(schedule, Timestamp(1_766_998_800_000)),
         Key::Workflow(WorkflowId::generate()),
+        Key::Project(ProjectId::generate()),
         Key::Artefacts(MachineId::new("a+b/c=")),
     ];
     let group = Some(GroupId::generate());
@@ -111,6 +112,45 @@ fn an_assistant_changes_its_form_only_once_it_has_a_new_chat() {
         !fields.contains_key("name"),
         "an older version cannot read it"
     );
+}
+
+#[test]
+fn an_older_version_cannot_read_a_paused_schedule() {
+    let running = r#"{"name":"Morning check","message":"Look at the queue","repeats":"daily","minute":510,"since":5}"#;
+    let running = RawJson::parse(running.to_owned()).unwrap();
+
+    let schedule: Schedule = running.read().unwrap();
+    assert!(!schedule.is_paused);
+    assert_eq!(schedule.repeats, Repeats::Daily);
+    assert_eq!(RawJson::of(&schedule).unwrap(), running);
+
+    let schedule = Schedule {
+        is_paused: true,
+        ..schedule
+    };
+    let saved = RawJson::of(&schedule).unwrap();
+    assert_eq!(saved.read::<Schedule>().unwrap(), schedule);
+    let fields: BTreeMap<String, RawJson> = saved.read().unwrap();
+    assert!(
+        !fields.contains_key("name"),
+        "an older version cannot read it"
+    );
+}
+
+#[test]
+fn a_project_has_a_folder_for_each_machine() {
+    let project = Project {
+        name: "harbour".to_owned(),
+        folders: BTreeMap::from([
+            (MachineId::new("atlas"), "/home/sam/harbour".to_owned()),
+            (MachineId::new("orion"), "/srv/harbour".to_owned()),
+        ]),
+    };
+    let saved = RawJson::of(&project).unwrap();
+
+    let item = Item::read(&Key::Project(ProjectId::generate()), &saved).unwrap();
+
+    assert_eq!(item, Some(Item::Project(project)));
 }
 
 #[test]

@@ -190,6 +190,7 @@ fn models_that_claude_code_leaves_out_without_usage_data_are_kept() {
         kind: AccountKind::Subscription {
             harness: claude.clone(),
         },
+        monthly_limit: None,
     };
     change(&mut client, SettingId::Account(account), &settings).unwrap();
     let mut offered_with = |model: &str| {

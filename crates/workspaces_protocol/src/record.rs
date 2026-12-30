@@ -41,7 +41,7 @@ macro_rules! ids {
     )+};
 }
 
-ids!(AssistantId, ScheduleId, WorkflowId);
+ids!(AssistantId, ScheduleId, WorkflowId, ProjectId);
 
 impl AssistantId {
     /// The chat of the assistant until that was deleted, the same on every machine and
@@ -69,6 +69,7 @@ pub enum Key {
     /// One run of a schedule, by the time it was due.
     Run(ScheduleId, Timestamp),
     Workflow(WorkflowId),
+    Project(ProjectId),
     /// In No Group. `true` says that this machine had a sign-in to Artefacts of its
     /// own. Any other value is such a sign-in from an older version.
     Artefacts(MachineId),
@@ -102,6 +103,7 @@ impl Key {
                 Self::Run(schedule.parse().ok()?, Timestamp(at.parse().ok()?))
             }
             ["workflows", workflow] => Self::Workflow(workflow.parse().ok()?),
+            ["projects", project] => Self::Project(project.parse().ok()?),
             ["artefacts", _, ..] => Self::Artefacts(MachineId::new(parts[1..].join("/"))),
             _ => return None,
         })
@@ -133,7 +135,7 @@ impl Key {
             | Self::Goal(chat)
             | Self::Flag(chat)
             | Self::Walkthrough(chat) => *chat == its_chat,
-            Self::Run(..) | Self::Workflow(_) | Self::Artefacts(_) => false,
+            Self::Run(..) | Self::Workflow(_) | Self::Project(_) | Self::Artefacts(_) => false,
         }
     }
 }
@@ -155,6 +157,7 @@ impl fmt::Display for Key {
             }
             Self::Run(schedule, at) => write!(formatter, "runs/{schedule}/{}", at.0),
             Self::Workflow(workflow) => write!(formatter, "workflows/{workflow}"),
+            Self::Project(project) => write!(formatter, "projects/{project}"),
             Self::Artefacts(machine) => write!(formatter, "artefacts/{machine}"),
         }
     }
@@ -179,6 +182,7 @@ pub enum Item {
     Secret(Secret),
     Schedule(Schedule),
     Workflow(Workflow),
+    Project(Project),
     HadArtefactsSignIn,
 }
 
@@ -197,6 +201,7 @@ impl Item {
             Key::Secret(..) => Self::Secret(value.read()?),
             Key::Schedule(..) => Self::Schedule(value.read()?),
             Key::Workflow(_) => Self::Workflow(value.read()?),
+            Key::Project(_) => Self::Project(value.read()?),
             Key::Artefacts(_) => {
                 let is_mark = value.read::<bool>().is_ok_and(|mark| mark);
                 return Ok(is_mark.then_some(Self::HadArtefactsSignIn));
@@ -436,6 +441,7 @@ pub enum Secret {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct Schedule {
     pub name: String,
     pub message: String,
@@ -444,6 +450,46 @@ pub struct Schedule {
     pub minute: u16,
     /// Runs due before it do not happen.
     pub since: Timestamp,
+    /// It does not run until a person starts it.
+    #[serde(skip)]
+    pub is_paused: bool,
+}
+
+/// How a schedule is saved. A version that knows only the second form cannot read a
+/// paused one, so it never runs or saves it.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum SavedSchedule {
+    Paused {
+        #[serde(with = "Schedule")]
+        paused: Schedule,
+    },
+    Running(#[serde(with = "Schedule")] Schedule),
+}
+
+impl Serialize for Schedule {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let schedule = self.clone();
+        let saved = if self.is_paused {
+            SavedSchedule::Paused { paused: schedule }
+        } else {
+            SavedSchedule::Running(schedule)
+        };
+        saved.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Schedule {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let saved = SavedSchedule::deserialize(deserializer)?;
+        Ok(match saved {
+            SavedSchedule::Paused { paused } => Self {
+                is_paused: true,
+                ..paused
+            },
+            SavedSchedule::Running(schedule) => schedule,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -469,6 +515,14 @@ pub struct Run {
     /// The message it sends, so that a repeat does not send a second one.
     pub prompt: PromptId,
     pub is_done: bool,
+}
+
+/// A folder that a person works in, on each machine that has it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Project {
+    pub name: String,
+    /// Absolute paths.
+    pub folders: BTreeMap<MachineId, String>,
 }
 
 /// Several agents that work after each other or at the same time.

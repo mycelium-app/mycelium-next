@@ -44,11 +44,14 @@ pub fn title_of(tool: &ToolSummary) -> String {
     tool.title.clone().unwrap_or_else(|| tool.tool.clone())
 }
 
-/// A rule that counts for the tool anyway is not listed.
+/// A rule that counts for the tool anyway is not listed, except a `Deny` that no rule of
+/// the server gives it. That one was chosen, and an import must not replace it.
 fn set_rule(group: &mut Group, server: McpServerId, tool: &str, kind: Option<Kind>, rule: Rule) {
     let mut rules = group.tools.remove(&server).unwrap_or_default();
     rules.remove(tool);
-    if rule != group.tool_rule(server, tool, kind) {
+    let has_server_rule = group.server_rules.contains_key(&server);
+    let is_chosen_deny = rule == Rule::Deny && !has_server_rule;
+    if is_chosen_deny || rule != group.tool_rule(server, tool, kind) {
         rules.insert(tool.to_owned(), rule);
     }
 
@@ -59,14 +62,10 @@ fn set_rule(group: &mut Group, server: McpServerId, tool: &str, kind: Option<Kin
 
 /// Replaces the rules for the tools of a server with one that also covers the
 /// tools it adds later. Without one, the tools of an internal server have the
-/// rules of their kinds, and all others are denied.
-pub fn set_server_rule(group: &mut Group, server: McpServerId, rule: Rule, is_internal: bool) {
+/// rules of their kinds, and all others are denied. A chosen `Deny` is saved too.
+pub fn set_server_rule(group: &mut Group, server: McpServerId, rule: Rule) {
     group.tools.remove(&server);
-    if rule == Rule::Deny && !is_internal {
-        group.server_rules.remove(&server);
-    } else {
-        group.server_rules.insert(server, rule);
-    }
+    group.server_rules.insert(server, rule);
 }
 
 /// Changes what a group may do with the tools of a server.
@@ -227,7 +226,7 @@ pub fn access_row(
     let has_tools = !tools.is_empty();
     let for_all = network.clone();
     let choose = move |rule: Rule, _: &mut Window, cx: &mut App| {
-        let change = move |group: &mut Group| set_server_rule(group, server, rule, is_internal);
+        let change = move |group: &mut Group| set_server_rule(group, server, rule);
         let edit = changing_rules(id, server, is_internal, change);
         for_all.update(cx, |network, cx| {
             network.save(move |network| edit(network), cx);
@@ -392,7 +391,7 @@ impl ToolsForm {
 
         let change = move |group: &mut Group| {
             if let Some(rule) = for_all {
-                set_server_rule(group, server, rule, is_internal);
+                set_server_rule(group, server, rule);
             }
 
             for (tool, rule) in &changed {

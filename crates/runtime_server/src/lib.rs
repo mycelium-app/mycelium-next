@@ -1,5 +1,6 @@
 //! The parts of the `runtime_server` program. See `AGENTS.md`.
 
+mod app_imports;
 mod approvals;
 pub mod apps;
 pub mod backup;

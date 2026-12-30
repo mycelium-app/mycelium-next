@@ -210,7 +210,14 @@ fn a_change_is_refused_if_what_it_is_based_on_was_changed_meanwhile() {
             harness: HarnessId::new("codex"),
         };
         let name = name.to_owned();
-        Some(RawJson::of(&Account { name, kind }).unwrap())
+        Some(
+            RawJson::of(&Account {
+                name,
+                kind,
+                monthly_limit: None,
+            })
+            .unwrap(),
+        )
     };
     let save = |client: &mut Client, name: &str, based_on: Option<RawJson>| {
         client.ask(Command::ChangeSettings {
@@ -1051,6 +1058,46 @@ fn a_chat_moves_by_itself_when_its_machine_disappears_and_the_old_one_stops_firs
     );
     let notes = folder(&at_atlas).join("notes.txt");
     assert_eq!(fs::read_to_string(notes).unwrap(), "from orion");
+}
+
+#[test]
+fn files_that_an_app_put_into_a_chat_before_its_first_agent_outlive_its_machine() {
+    let (at_atlas, at_orion) = (Folders::new(), Folders::new());
+    let atlas = Server::start(&at_atlas);
+    let mut orion = Server::start(&at_orion);
+    let (mut on_atlas, mut on_orion) = (atlas.connect(), orion.connect());
+    on_atlas.wait_at_most(2 * WITHIN);
+    on_orion.wait_at_most(WITHIN);
+    create_network(&mut on_atlas, "atlas");
+    let atlas_id = on_atlas.machines()[0].machine.clone();
+    join(&mut on_atlas, &mut on_orion, "orion", Role::Worker);
+    let chat = on_orion.start_chat();
+    let folder = |folders: &Folders| folders.data().join("folders").join(chat.to_string());
+    let store = at_atlas.data().join("copies").join(chat.to_string());
+    let copies = Copies::new(store, at_atlas.data());
+    let elsewhere = tempfile::tempdir().unwrap();
+    let restored = elsewhere.path().join("folder");
+    for notes in ["first", "second, later", "third, after a restart"] {
+        if notes.starts_with("third") {
+            orion.kill();
+            orion = Server::start(&at_orion);
+        }
+
+        fs::create_dir_all(folder(&at_orion).join("notes")).unwrap();
+        fs::write(folder(&at_orion).join("notes/plan.md"), notes).unwrap();
+        let copied = || {
+            let _ = fs::remove_dir_all(&restored);
+            copies.restore(&restored).ok()?;
+            fs::read_to_string(restored.join("notes/plan.md")).ok()
+        };
+        wait_until(copied, |copied| copied.as_deref() == Some(notes));
+    }
+
+    orion.kill();
+
+    moved(&mut on_atlas, chat, &atlas_id, 0);
+    let notes = fs::read_to_string(folder(&at_atlas).join("notes/plan.md"));
+    assert_eq!(notes.unwrap(), "third, after a restart");
 }
 
 #[test]

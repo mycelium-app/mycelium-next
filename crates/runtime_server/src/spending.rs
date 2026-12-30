@@ -7,7 +7,8 @@ use std::{
     time::Duration,
 };
 
-use runtime_protocol::id::AccountId;
+use jiff::{civil::Date, tz::TimeZone};
+use runtime_protocol::id::{AccountId, Timestamp};
 use runtime_proxy::messages::{Command, KeyCheck, KeyState, Provider, Reply};
 use tokio::time::Instant;
 
@@ -21,6 +22,22 @@ const LONGEST_REQUEST: Duration = Duration::from_mins(10);
 /// When this control plane node last let a request use each account's key.
 #[derive(Default)]
 pub struct UsedKeys(Mutex<HashMap<AccountId, Instant>>);
+
+/// When the calendar month in UTC that `at` is in starts, and when the next one does.
+pub fn month_of(at: Timestamp) -> (Timestamp, Timestamp) {
+    let at = i64::try_from(at.0).ok();
+    let at = at.and_then(|at| jiff::Timestamp::from_millisecond(at).ok());
+    let today = at
+        .unwrap_or_default()
+        .to_zoned_datetime(TimeZone::UTC)
+        .date();
+    let start = |date: Date| {
+        let start = TimeZone::UTC.to_timestamp(date.into()).unwrap_or_default();
+        Timestamp(start.as_millisecond().unsigned_abs())
+    };
+    let next = today.last_of_month().tomorrow().unwrap_or(today);
+    (start(today.first_of_month()), start(next))
+}
 
 impl UsedKeys {
     pub fn note(&self, account: AccountId) {
@@ -51,6 +68,7 @@ impl Chats {
         let Ok(Reply::Key(KeyState {
             mut works,
             spending,
+            counted,
             credits_left,
         })) = proxy.ask(&command).await
         else {
@@ -65,7 +83,7 @@ impl Chats {
 
         let routing = self.network().routing();
         routing
-            .record_spending(account, at, works, spending, credits_left)
+            .record_spending(account, at, works, spending, counted, credits_left)
             .await;
     }
 }
@@ -77,6 +95,18 @@ mod tests {
     use tokio::time::advance;
 
     use super::*;
+
+    #[test]
+    fn a_month_ends_where_the_next_one_starts() {
+        let at = |time: &str| {
+            let time: jiff::Timestamp = time.parse().unwrap();
+            Timestamp(time.as_millisecond().unsigned_abs())
+        };
+        let (december, january) = (at("2026-12-01T00:00:00Z"), at("2027-01-01T00:00:00Z"));
+
+        assert_eq!(month_of(at("2026-12-31T23:59:59Z")), (december, january));
+        assert_eq!(month_of(january).0, january);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_key_is_read_again_only_while_a_request_may_still_cost_something() {

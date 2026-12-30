@@ -17,9 +17,9 @@ use gpui_kit::{
 };
 use support::{act, heard};
 use ui_appearance::{
-    FormDialog, TextBox, busy, confirm_or, delete_button, dialog_footer, focus_line, icon_button,
-    link, list_entry, main_button, palette, quiet_button, select, small_icon_button, text_field,
-    unavailable,
+    FormDialog, TextBox, busy, confirm_or, delete_button, dialog_footer, failure_notice,
+    focus_line, icon_button, link, list_entry, main_button, palette, quiet_button, select,
+    small_icon_button, text_field, unavailable,
 };
 
 const PICTURE: &[u8] = include_bytes!("../icons/down.svg");
@@ -265,6 +265,21 @@ fn a_question_says_what_it_asks_and_starts_on_cancel(cx: &mut TestAppContext) {
         question["description"],
         "Its duty and schedule are deleted. Its chats stay."
     );
+}
+
+#[gpui_kit::test]
+fn a_notice_says_what_did_not_work_and_why(cx: &mut TestAppContext) {
+    let (window, _told, _folder) = open(false, cx);
+    act(window, cx, |window, cx| {
+        let notice = failure_notice("The chat was not archived", "The disk is full");
+        window.push_notification(notice, cx);
+    });
+
+    let nodes = heard(window, cx);
+    let named = |node: &&serde_json::Value| node["label"] == "The chat was not archived";
+    let notice = nodes.values().find(named).unwrap();
+    assert_eq!(notice["role"], "Alert");
+    assert_eq!(notice["description"], "The disk is full");
 }
 
 #[gpui_kit::test]

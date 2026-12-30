@@ -3,7 +3,7 @@
 use std::num::NonZero;
 
 use gpui_kit::{
-    component::{StyledExt, WindowExt, clipboard::Clipboard, input::InputState, spinner::Spinner},
+    component::{StyledExt, WindowExt, input::InputState},
     prelude::FluentBuilder,
     *,
 };
@@ -15,15 +15,10 @@ use runtime_protocol::{
 
 use ui_appearance::{
     USUAL_DIALOG, busy, focus_line_inside, footer, main_button, palette, problem, quiet_button,
-    text_field,
+    sign_in_steps, text_field, working,
 };
 
-use crate::{
-    icons::{self, icon},
-    network::Network,
-    theme,
-    widgets::DialogTitle,
-};
+use crate::{network::Network, theme, widgets::DialogTitle};
 
 const TERMINAL_ROWS: NonZero<u16> = NonZero::new(40).unwrap();
 const TERMINAL_COLUMNS: NonZero<u16> = NonZero::new(120).unwrap();
@@ -230,7 +225,8 @@ impl SignIn {
             return working("starting", "Starting the sign-in", cx).into_any_element();
         };
 
-        steps(page, cx)
+        let code = page.code.as_ref().map(Secret::expose);
+        sign_in_steps(page.address.expose(), code, cx)
             .when(page.gives_code, |this| {
                 let error = self.code_error.as_ref();
                 this.child(text_field(
@@ -375,93 +371,6 @@ impl Render for SignIn {
                     ),
             )
     }
-}
-
-/// Shows that something is done that takes a moment.
-pub fn working(id: &'static str, text: &'static str, cx: &App) -> impl IntoElement + use<> {
-    div()
-        .id(id)
-        .test_support()
-        .role(Role::Status)
-        .aria_label(text)
-        .h_flex()
-        .gap_2()
-        .text_color(palette(cx).muted)
-        .child(Spinner::new())
-        .child(text)
-}
-
-/// What a person does to sign in with their browser.
-pub fn steps(page: &SignInPage, cx: &App) -> Div {
-    let colours = *palette(cx);
-    let address = page.address.expose().to_owned();
-    let open = address.clone();
-    let is_web = ["https://", "http://"]
-        .iter()
-        .any(|scheme| address.starts_with(scheme));
-    let step = |text: &'static str| {
-        div()
-            .text_size(theme::small_text(cx))
-            .text_color(colours.muted)
-            .child(text)
-    };
-    let to_enter = page.code.as_ref().map(|code| {
-        let code = code.expose().to_owned();
-        div()
-            .v_flex()
-            .gap(px(5.))
-            .child(step("2. Enter this code there"))
-            .child(
-                div()
-                    .h_flex()
-                    .gap_2()
-                    .child(
-                        div()
-                            .id("code-to-enter")
-                            .test_support()
-                            .role(Role::Status)
-                            .aria_label(SharedString::from(code.clone()))
-                            .text_size(ui_appearance::text(px(20.), cx))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(code.clone()),
-                    )
-                    .child(
-                        Clipboard::new("copy-code")
-                            .accessibility_label("Copy code")
-                            .value(code),
-                    ),
-            )
-    });
-    div()
-        .v_flex()
-        .gap_4()
-        .child(
-            div()
-                .v_flex()
-                .gap(px(5.))
-                .child(step("1. Open this page and approve"))
-                .child(
-                    div()
-                        .h_flex()
-                        .gap_2()
-                        .when(is_web, |this| {
-                            this.child(
-                                main_button("open-page", "Open sign-in page", cx)
-                                    .icon(icon(icons::OPEN))
-                                    .on_click(move |_, _, cx| cx.open_url(&open)),
-                            )
-                        })
-                        .child(
-                            quiet_button("copy-link", "Copy link", cx)
-                                .icon(icon(icons::COPY))
-                                .on_click(move |_, _, cx| {
-                                    let link = ClipboardItem::new_string(address.clone());
-                                    cx.write_to_clipboard(link);
-                                }),
-                        ),
-                ),
-        )
-        .children(to_enter)
 }
 
 fn row_width(cx: &App) -> Pixels {

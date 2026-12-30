@@ -47,7 +47,7 @@ use crate::{
     chat::{self, Change, Request, read_entries},
     clock::now,
     copying::{LogCopy, SessionFilesCopy},
-    copying_folders::{CopySender, FolderCopy},
+    copying_folders::{CopySender, FolderCopy, may_be_filled},
     desktop::{Tickets, Viewer},
     folders::{make_private, make_private_again},
     follow::Following,
@@ -132,6 +132,7 @@ impl Chats {
                         || state.interrupted.is_some()
                         || !state.queue.is_empty()
                         || !state.open_requests.is_empty()
+                        || may_be_filled(state)
                 })
                 .map(|(chat, state)| (chat, state.has_agent()))
                 .collect();
@@ -648,6 +649,7 @@ impl Chats {
         });
         made.await.map_err(refused)?;
         self.0.changes.publish(chat);
+        self.task(chat);
         Ok(Reply::Done)
     }
 

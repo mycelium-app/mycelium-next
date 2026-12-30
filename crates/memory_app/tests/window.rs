@@ -902,6 +902,7 @@ fn a_question_is_answered_with_one_button(cx: &mut TestAppContext) {
     assert!(screen.sees("Nothing to check", cx));
     let told = screen.act(cx, |window, cx| window.notifications(cx).len());
     assert_eq!(told, 1);
+    assert!(screen.sees("The answer was not saved", cx));
     assert!(!screen.sees("Try again", cx));
 }
 

@@ -861,6 +861,7 @@ impl AgentTools {
                 "message": schedule.message,
                 "repeats": schedule.repeats,
                 "time": format!("{hour:02}:{minute:02} UTC"),
+                "is_paused": schedule.is_paused,
             }))
         });
         say_json(&schedules.collect::<Vec<_>>())
@@ -886,6 +887,7 @@ impl AgentTools {
             minute: minute_of(&add.time)
                 .ok_or_else(|| Problem::other("Write the time in UTC like 09:00"))?,
             since: self.server.now(),
+            is_paused: false,
         };
         let id = ScheduleId::generate();
         self.server

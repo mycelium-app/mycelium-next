@@ -2327,6 +2327,8 @@ fn refuse_archiving(was_archived: bool, cx: &mut TestAppContext) {
     assert_eq!(screen.sees("Restore", cx), was_archived);
     let told = screen.act(cx, |window, cx| window.notifications(cx).len());
     assert_eq!(told, 1);
+    let what = if was_archived { "restored" } else { "archived" };
+    assert!(screen.sees(&format!("The chat was not {what}"), cx));
 
     cx.executor().advance_clock(Duration::from_secs(1));
     screen.click("Try again", cx);

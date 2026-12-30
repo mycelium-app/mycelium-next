@@ -108,6 +108,8 @@ pub struct WebState {
     pub extensions: Value,
     pub subscription_retry: Option<Arc<Notify>>,
     subscriptions: usize,
+    /// It refuses every other version, and says which ones it speaks.
+    pub speaks_only: Option<Vec<&'static str>>,
     /// What its description says about `mycelium/person`.
     pub person: Option<Value>,
     /// A code is exchanged for a token for agents too, which alone opens the MCP
@@ -197,6 +199,7 @@ impl WebServer {
             extensions: json!({}),
             subscription_retry: None,
             subscriptions: 0,
+            speaks_only: None,
             person: None,
             gives_network_token: false,
             ends_older_tokens: false,
@@ -549,6 +552,23 @@ fn respond(shared: &Shared, headers: HeaderMap, body: &str) -> Option<Response> 
         let error = json!({ "code": -32000, "message": text });
         let response = Json(json!({ "jsonrpc": "2.0", "id": id, "error": error }));
         return Some(response.into_response());
+    }
+
+    if let Some(versions) = &state.speaks_only {
+        let requested = match message["method"].as_str() {
+            Some("server/discover") => json!("2026-07-28"),
+            Some("initialize") => message["params"]["protocolVersion"].clone(),
+            _ => Value::Null,
+        };
+        let is_spoken = versions.iter().any(|version| requested == *version);
+        if !requested.is_null() && !is_spoken {
+            let error = json!({
+                "code": -32022, "message": "Unsupported protocol version",
+                "data": { "supported": versions, "requested": requested },
+            });
+            let refused = Json(json!({ "jsonrpc": "2.0", "id": id, "error": error }));
+            return Some((StatusCode::BAD_REQUEST, refused).into_response());
+        }
     }
 
     let result = match message["method"].as_str().unwrap_or_default() {

@@ -190,6 +190,7 @@ impl World {
             usage,
             usage_read_at: None,
             spending: None,
+            through_runtime: None,
             credits_left: None,
         };
         let mut chats = self.chats.lock().unwrap();

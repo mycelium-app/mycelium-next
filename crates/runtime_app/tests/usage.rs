@@ -42,6 +42,7 @@ fn with_usage(usage: Vec<UsageWindow>, cx: &mut TestAppContext) -> Screen {
         usage_read_at: None,
         spending: None,
         credits_left: None,
+        through_runtime: None,
     }];
     screen.read_again(cx);
     screen

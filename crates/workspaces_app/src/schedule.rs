@@ -4,13 +4,14 @@ use gpui_kit::{
     component::{
         StyledExt,
         input::{InputState, TextareaState},
+        switch::Switch,
     },
     *,
 };
 use jiff::{Timestamp as Moment, civil::Date, tz::TimeZone};
 use runtime_protocol::id::{GroupId, Timestamp};
 use ui_appearance::{
-    TextBox, confirm, delete_button, field, main_button, pick, problem, quiet_button, select,
+    TextBox, confirm, delete_button, field, main_button, pick, problem, quiet_button, select, text,
     text_field,
 };
 use workspaces_protocol::{
@@ -33,7 +34,7 @@ const DAYS: [&str; 7] = [
 /// Such as "Weekdays at 09:00 UTC".
 pub fn describe(schedule: &Schedule) -> String {
     let time = shown_time(schedule.minute);
-    match schedule.repeats {
+    let repeats = match schedule.repeats {
         Repeats::Hourly => match schedule.minute % 60 {
             0 => "Every hour".to_owned(),
             1 => "Every hour, 1 minute past".to_owned(),
@@ -48,7 +49,12 @@ pub fn describe(schedule: &Schedule) -> String {
             let day = date(day).map(|day| day.strftime("%-d %B %Y").to_string());
             format!("{} at {time} UTC", day.unwrap_or_default())
         }
+    };
+    if schedule.is_paused {
+        return format!("{repeats}, paused");
     }
+
+    repeats
 }
 
 fn day_name(day: u8) -> &'static str {
@@ -139,6 +145,7 @@ pub struct ScheduleForm {
     assistant: AssistantId,
     /// `None` for a new one.
     schedule: Option<ScheduleId>,
+    is_paused: bool,
     name: Entity<InputState>,
     message: Entity<TextareaState>,
     every: Every,
@@ -171,6 +178,7 @@ impl ScheduleForm {
     ) -> Self {
         let known = schedule.map(|(_, schedule)| schedule.clone());
         let repeats = known.as_ref().map(|known| known.repeats);
+        let is_paused = known.as_ref().is_some_and(|known| known.is_paused);
         let minute = known.as_ref().map_or(9 * 60, |known| known.minute);
         let day = match repeats {
             Some(Repeats::Once(day)) => date(day).map(|day| day.to_string()),
@@ -196,6 +204,7 @@ impl ScheduleForm {
             group,
             assistant,
             schedule: schedule.map(|(id, _)| id),
+            is_paused,
             name,
             message,
             every: repeats.map_or(Every::Weekday, Every::of),
@@ -275,6 +284,7 @@ impl ScheduleForm {
                 repeats,
                 minute,
                 since: Timestamp(now.0),
+                is_paused: self.is_paused,
             },
         };
         let group = self.group;
@@ -321,6 +331,23 @@ impl ScheduleForm {
                 cx.notify();
             });
         })
+    }
+
+    fn pause(&self, cx: &mut Context<Self>) -> Div {
+        let paused = Switch::new("paused")
+            .checked(self.is_paused)
+            .accessibility_label("Paused")
+            .on_click(cx.listener(|this, is_paused: &bool, _, cx| {
+                this.is_paused = *is_paused;
+                cx.notify();
+            }));
+        div()
+            .h_flex()
+            .justify_between()
+            .text_size(text(px(13.), cx))
+            .font_medium()
+            .child("Paused")
+            .child(paused)
     }
 
     /// Which day it is, for what does not repeat each day.
@@ -414,6 +441,7 @@ impl Render for ScheduleForm {
                     .child(time.flex_1()),
             )
             .children(self.day(cx))
+            .child(self.pause(cx))
             .child(
                 div()
                     .h_flex()
@@ -446,6 +474,7 @@ mod tests {
             repeats,
             minute,
             since: Timestamp(0),
+            is_paused: false,
         })
     }
 
@@ -462,6 +491,22 @@ mod tests {
         assert_eq!(
             text(Repeats::Once(day), 540),
             "31 December 2026 at 09:00 UTC"
+        );
+    }
+
+    #[test]
+    fn a_paused_schedule_says_so_after_its_time() {
+        let schedule = Schedule {
+            name: String::new(),
+            message: String::new(),
+            repeats: Repeats::Monthly(1),
+            minute: 540,
+            since: Timestamp(0),
+            is_paused: true,
+        };
+        assert_eq!(
+            describe(&schedule),
+            "First day of each month at 09:00 UTC, paused"
         );
     }
 

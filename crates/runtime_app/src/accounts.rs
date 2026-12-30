@@ -15,7 +15,7 @@ use gpui_kit::{
     *,
 };
 use runtime_protocol::{
-    account::{Login, LoginState, Spending},
+    account::{Login, LoginState, MonthSpending, Spending},
     agents,
     client::RequestError,
     command::{Command, ErrorReason, MachineSummary, SecretChange},
@@ -40,6 +40,7 @@ use crate::{
         Edit, Network, changing, is_free, load_missing_models, set, subscription, without_account,
     },
     origin::Origin,
+    spending_limit::SpendingLimitForm,
     theme,
     usage_words::limit_name,
     widgets::{self, DialogTitle, choice, dollars, header, is_closing, more, state},
@@ -205,19 +206,30 @@ impl AccountsPage {
             })
             .collect();
         let spending = status.as_ref().and_then(|status| status.spending.as_ref());
-        let spending = spending.map(|spending| spent(id, spending, cx));
+        let of_key = spending.and_then(|spending| of_key(id, spending, cx));
+        let month = status
+            .as_ref()
+            .and_then(|status| status.through_runtime.as_ref());
+        let limit = account.monthly_limit;
+        let month_shown = month
+            .filter(|_| limit.is_some() || of_key.is_none())
+            .map(|month| through_runtime(id, month, limit, cx));
+        let is_at_limit = month
+            .zip(limit)
+            .is_some_and(|(month, limit)| month.used >= limit);
         let credits = status.as_ref().and_then(|status| status.credits_left);
         let credits = credits.map(|left| {
             let id = format!("credits-{id}");
             amount(id, "Credits left".to_owned(), left, cx)
         });
         let key_works = status.as_ref().and_then(|status| status.key_works);
+        let key_works = key_works.filter(|works| !(*works && is_at_limit));
         let logins = subscription(account).cloned().map(|harness| {
             let machines = machines.iter();
             let logins = machines.map(|machine| self.machine_chip(id, &harness, machine, cx));
             div().h_flex().flex_wrap().gap(px(6.)).children(logins)
         });
-        let menu = can_change.then(|| self.menu(id, account, &name, cx));
+        let menu = can_change.then(|| self.menu(id, account, &name, month.is_some(), cx));
         div()
             .id(ElementId::Name(format!("account-{id}").into()))
             .test_support()
@@ -253,9 +265,11 @@ impl AccountsPage {
             )
             .children(usage)
             .children(credits)
-            .children(spending)
+            .children(of_key)
+            .children(month_shown)
             .children(logins)
             .children(key_works.map(|works| key_state(id, works, cx)))
+            .children(is_at_limit.then(|| at_limit(id, cx)))
     }
 
     /// Where the account is signed in on one machine, for both kinds of chats.
@@ -364,6 +378,7 @@ impl AccountsPage {
         id: AccountId,
         account: &Account,
         name: &str,
+        has_prices: bool,
         cx: &App,
     ) -> impl IntoElement + use<> {
         let network = self.network.clone();
@@ -371,6 +386,7 @@ impl AccountsPage {
         let id_of = |part: &str| ElementId::Name(format!("{part}-{id}").into());
         more(id_of("more"), name, cx).dropdown_menu(move |menu, _, _| {
             let has_key = subscription(&account).is_none();
+            let can_limit = has_key && (has_prices || account.monthly_limit.is_some());
             let item = |label: &'static str, open: fn(Target, &mut Window, &mut App)| {
                 let target = Target {
                     network: network.clone(),
@@ -382,6 +398,9 @@ impl AccountsPage {
             };
             menu.item(item("Rename", rename))
                 .when(has_key, |menu| menu.item(item("Replace key", replace_key)))
+                .when(can_limit, |menu| {
+                    menu.item(item("Set a spending limit", limit_spending))
+                })
                 .item(item("Delete", confirm_delete).danger())
         })
     }
@@ -463,26 +482,48 @@ fn usage_bar(
     )
 }
 
-fn spent(account: AccountId, spending: &Spending, cx: &App) -> AnyElement {
-    let (used, since) = match spending {
-        Spending::OfLimit {
-            used,
-            limit,
-            resets_at,
-        } => {
-            let label = resets("Used of the key's limit".to_owned(), *resets_at, cx);
-            let percent = used.saturating_mul(100) / (*limit).max(1);
-            let percent = u32::try_from(percent.min(100)).unwrap_or(100);
-            let shown = format!("{} of {}", dollars(*used), dollars(*limit));
-            return bar(format!("spent-{account}"), label, percent, shown, cx);
-        }
-        Spending::ThroughRuntime { used, since } => (used, since),
+/// What the provider says about the key, if that has a limit there.
+fn of_key(account: AccountId, spending: &Spending, cx: &App) -> Option<AnyElement> {
+    let Spending::OfLimit {
+        used,
+        limit,
+        resets_at,
+    } = spending
+    else {
+        return None;
     };
+
+    let label = resets("Used of the key's limit".to_owned(), *resets_at, cx);
+    let id = format!("spent-{account}");
+    Some(of_limit(id, label, *used, *limit, cx))
+}
+
+/// What this month cost so far, and the person's limit for it.
+fn through_runtime(
+    account: AccountId,
+    month: &MonthSpending,
+    limit: Option<u64>,
+    cx: &App,
+) -> AnyElement {
+    let id = format!("month-{account}");
+    let Some(limit) = limit else {
+        let since = absolute(month.since.0, &widgets::now());
+        let label = format!("Spent through Runtime since {since}");
+        return amount(id, label, month.used, cx);
+    };
+
     let label = format!(
-        "Spent through Runtime since {}",
-        absolute(since.0, &widgets::now())
+        "Spent through Runtime, limit {}",
+        reset_time(month.resets_at, cx)
     );
-    amount(format!("spent-{account}"), label, *used, cx)
+    of_limit(id, label, month.used, limit, cx)
+}
+
+fn of_limit(id: String, label: String, used: u64, limit: u64, cx: &App) -> AnyElement {
+    let percent = used.saturating_mul(100) / limit.max(1);
+    let percent = u32::try_from(percent.min(100)).unwrap_or(100);
+    let shown = format!("{} of {}", dollars(used), dollars(limit));
+    bar(id, label, percent, shown, cx)
 }
 
 fn amount(id: String, label: String, amount: u64, cx: &App) -> AnyElement {
@@ -501,6 +542,10 @@ fn resets(label: String, at: Option<Timestamp>, cx: &App) -> String {
         return label;
     };
 
+    format!("{label}, {}", reset_time(at, cx))
+}
+
+fn reset_time(at: Timestamp, cx: &App) -> String {
     let now = widgets::now();
     let verb = if has_passed(at.0, &now) {
         "reset"
@@ -508,7 +553,7 @@ fn resets(label: String, at: Option<Timestamp>, cx: &App) -> String {
         "resets"
     };
     let when = moment(at.0, &now, appearance(cx).times);
-    format!("{label}, {verb} {when}")
+    format!("{verb} {when}")
 }
 
 fn quiet(text: String, cx: &App) -> Div {
@@ -562,6 +607,13 @@ fn key_state(account: AccountId, works: bool, cx: &App) -> ObservedElement<State
     };
     let id = ElementId::Name(format!("key-{account}").into());
     spoken(state(picture, colour, text), id, Role::Label, text)
+}
+
+fn at_limit(account: AccountId, cx: &App) -> ObservedElement<Stateful<Div>> {
+    let text = "Limit reached, not used until it resets";
+    let id = ElementId::Name(format!("at-limit-{account}").into());
+    let shown = state(icons::WARNING, palette(cx).warning, text);
+    spoken(shown, id, Role::Label, text)
 }
 
 #[derive(Clone)]
@@ -622,6 +674,10 @@ fn replace_key(target: Target, window: &mut Window, cx: &mut App) {
         window,
         cx,
     );
+}
+
+fn limit_spending(target: Target, window: &mut Window, cx: &mut App) {
+    SpendingLimitForm::open(target.network, target.id, window, cx);
 }
 
 struct KeyForm {
@@ -1011,7 +1067,11 @@ impl AccountForm {
         self.may_skip_check = false;
         cx.notify();
         let key = matches!(chosen, Chosen::Key(_)).then(|| Secret::new(key));
-        let account = Account { name, kind };
+        let account = Account {
+            name,
+            kind,
+            monthly_limit: None,
+        };
         let Some(checked) = key.clone().filter(|_| !skip_check) else {
             self.save(account, key, window, cx);
             return;

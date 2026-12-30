@@ -17,7 +17,7 @@ use runtime_log::ChatState;
 use runtime_protocol::{
     account::{
         AccountStatus, ChoiceState, ChoiceStatus, Login, LoginState, LoginStatus, ModelList,
-        RouteStatus, Spending,
+        MonthSpending, RouteStatus, Spending,
     },
     command::{CommandError, ErrorReason, HarnessState, HarnessSummary, MachineChat, MachineLink},
     id::{
@@ -29,8 +29,9 @@ use runtime_protocol::{
         Account, AccountKind, ApiFormat, Group, GroupPolicy, Handover, Machine, Role, Route,
         RouteChoice, RouteStep, SettingId, SummaryBy,
     },
-    usage::{UsageReading, UsageRefusal},
+    usage::{RefusalReason, UsageReading, UsageRefusal},
 };
+use runtime_proxy::messages::Counted;
 use runtime_router::{
     Current, MachineState, Obstacle, Placement, Request, Router, RunningChat, Usage, Verdict, Wait,
     When,
@@ -46,6 +47,7 @@ use crate::{
     harness_settings::{cannot_start, usable_settings},
     network::{Network, not_allowed, out_of_contact},
     refusal::refusal,
+    spending::month_of,
 };
 
 /// A machine that was not heard of for this long counts as offline.
@@ -209,9 +211,21 @@ struct KnownKey {
 struct KnownSpending {
     /// `None` if there is nothing to go by.
     spending: Option<Spending>,
+    /// `None` from a version before 0.8.0 too.
+    #[serde(default)]
+    counted: Option<Counted>,
     #[serde(default)]
     credits_left: Option<u64>,
     at: Timestamp,
+}
+
+impl KnownSpending {
+    fn counted(&self) -> Option<Counted> {
+        self.counted.or(match self.spending {
+            Some(Spending::ThroughRuntime { used, since }) => Some(Counted { used, since }),
+            _ => None,
+        })
+    }
 }
 
 /// A model that an agent did not offer when it was started with it.
@@ -533,6 +547,7 @@ impl Routing {
         at: Timestamp,
         works: Option<bool>,
         spending: Option<Spending>,
+        counted: Option<Counted>,
         credits_left: Option<u64>,
     ) {
         self.change_own(|known| {
@@ -542,6 +557,7 @@ impl Routing {
 
             let reading = KnownSpending {
                 spending,
+                counted,
                 credits_left,
                 at,
             };
@@ -551,6 +567,11 @@ impl Routing {
             }
         })
         .await;
+    }
+
+    /// Whether what goes through the account's key can be counted in dollars.
+    pub fn has_prices(&self, account: AccountId) -> bool {
+        self.lock().through_runtime(account, now()).is_some()
     }
 
     /// Says whether an agent of the chat runs here, and how it was started.
@@ -845,6 +866,59 @@ impl Known {
         })
     }
 
+    /// Each control plane node counts only the requests that went through itself.
+    fn through_runtime(&self, account: AccountId, now: Timestamp) -> Option<MonthSpending> {
+        let readings = self.reports().filter_map(|it| it.spending.get(&account));
+        let counted: Vec<_> = readings.filter_map(KnownSpending::counted).collect();
+        if counted.is_empty() {
+            return None;
+        }
+
+        let (since, resets_at) = month_of(now);
+        let of_month = counted.iter().filter(|it| it.since == since);
+        Some(MonthSpending {
+            used: of_month.fold(0, |sum, it| sum.saturating_add(it.used)),
+            since,
+            resets_at,
+        })
+    }
+
+    /// Each account that reached its spending limit, as used up until the month ends.
+    fn reached_limits(
+        &self,
+        settings: &[(SettingId, RawJson)],
+        now: Timestamp,
+    ) -> Vec<UsageRefusal> {
+        let accounts = accounts_in(settings).into_iter();
+        let reached = accounts.filter_map(|(account, settings)| {
+            let limit = settings.monthly_limit?;
+            let month = self.through_runtime(account, now)?;
+            (month.used >= limit).then_some(UsageRefusal {
+                account,
+                model: None,
+                at: now,
+                reason: RefusalReason::UsedUp,
+                until: Some(month.resets_at),
+            })
+        });
+        reached.collect()
+    }
+
+    /// Without the spending limit of `spared`, so that a turn that runs on it may end.
+    fn usage_within_limits(
+        &self,
+        settings: &[(SettingId, RawJson)],
+        spared: Option<AccountId>,
+    ) -> Usage {
+        let mut usage = self.usage.clone();
+        let reached = self.reached_limits(settings, now()).into_iter();
+        for refusal in reached.filter(|it| Some(it.account) != spared) {
+            usage.record_refusal(refusal);
+        }
+
+        usage
+    }
+
     /// As the newest reading of the key that the account has now says.
     fn credits_left(&self, account: AccountId) -> Option<u64> {
         let entered = self.key(account).map(|key| key.at);
@@ -963,7 +1037,7 @@ struct Question {
 
 impl Network {
     pub fn next_turn(&self, wanted: &Wanted) -> Result<Next, CommandError> {
-        let Some(question) = self.question(wanted)? else {
+        let Some(question) = self.question(wanted, false)? else {
             let elsewhere = wanted
                 .only
                 .clone()
@@ -1021,7 +1095,7 @@ impl Network {
     /// its current step is done. `None` if it carries on, as it does after its route was
     /// changed.
     pub fn after_this_step(&self, wanted: &Wanted) -> Option<Placement> {
-        let question = self.question(wanted).ok()??;
+        let question = self.question(wanted, true).ok()??;
         if wanted.is_route_new || question.ran_as.is_none() {
             return None;
         }
@@ -1044,7 +1118,7 @@ impl Network {
 
     /// The best other machine for a chat that a person wants moved.
     pub fn another_machine(&self, wanted: &Wanted) -> Result<MachineId, CommandError> {
-        let question = self.question(wanted)?.ok_or_else(|| {
+        let question = self.question(wanted, false)?.ok_or_else(|| {
             refusal(
                 ErrorReason::InvalidRequest,
                 "This chat has no route to choose a machine from. Name the machine",
@@ -1067,7 +1141,7 @@ impl Network {
 
     /// The choice that an agent was started with, if its route still has it.
     pub fn choice_of(&self, wanted: &Wanted) -> Option<RouteChoice> {
-        self.question(wanted).ok()??.ran_as
+        self.question(wanted, false).ok()??.ran_as
     }
 
     /// The accounts of the network, with what each machine reported about them.
@@ -1126,6 +1200,7 @@ impl Network {
                 usage: newest.map_or_else(Vec::new, |newest| newest.windows.clone()),
                 usage_read_at: newest.map(|newest| newest.at),
                 spending: known.spending(id),
+                through_runtime: known.through_runtime(id, now()),
                 credits_left: known.credits_left(id),
             }
         });
@@ -1144,6 +1219,7 @@ impl Network {
         });
         let cannot_enforce =
             [false, true].map(|has_policy| known.cannot_enforce(&me, &settings, has_policy, None));
+        let usage = known.usage_within_limits(&settings, None);
         let state_for = |choice: &RouteChoice, has_policy: bool| {
             let mut machines = machines.clone();
             machines.retain(|machine| {
@@ -1152,7 +1228,7 @@ impl Network {
             });
             let router = Router {
                 network: &networks[usize::from(has_policy)],
-                usage: &known.usage,
+                usage: &usage,
                 handover: handover_in(&settings),
             };
             router.state_of(choice, &machines, now())
@@ -1361,7 +1437,7 @@ impl Network {
     }
 
     /// `None` for a chat that uses the login a harness has.
-    fn question(&self, wanted: &Wanted) -> Result<Option<Question>, CommandError> {
+    fn question(&self, wanted: &Wanted, has_turn: bool) -> Result<Option<Question>, CommandError> {
         let steps = self.steps(wanted)?;
         let (Some(steps), Some(me)) = (steps, self.machine()) else {
             return Ok(None);
@@ -1432,13 +1508,15 @@ impl Network {
         let running = wanted.started.as_ref().filter(|_| wanted.is_running_here);
         let running = running.map(|started| &started.harness);
         let cannot_enforce = known.cannot_enforce(&me, &settings, wanted.has_policy, running);
+        let spared = ran_as.as_ref().filter(|_| has_turn);
+        let spared = spared.map(|choice| choice.account);
         Ok(Some(Question {
             cannot_enforce,
             me,
             machines,
             are_agents_known,
             network,
-            usage: known.usage.clone(),
+            usage: known.usage_within_limits(&settings, spared),
             handover: handover_in(&settings),
             steps,
             ran_as,
@@ -1818,7 +1896,7 @@ mod tests {
             let at = Timestamp(at);
             let works = Some(true);
             routing
-                .record_spending(account, at, works, None, left)
+                .record_spending(account, at, works, None, None, left)
                 .await;
             assert_eq!(credits(), left);
         }
@@ -2041,5 +2119,47 @@ mod tests {
         assert!(known.not_logged(&machine, first.clone()).is_empty());
         let another = MachineId::new("willow");
         assert_eq!(known.not_logged(&another, first), ["harnesses"]);
+    }
+
+    #[tokio::test]
+    async fn an_account_is_used_up_from_its_spending_limit_until_the_month_ends() {
+        let folder = tempfile::tempdir().unwrap();
+        let routing = Routing::open(folder.path().join("usage.json")).await;
+        let account = AccountId::generate();
+        let at = |time: &str| {
+            let time: jiff::Timestamp = time.parse().unwrap();
+            Timestamp(time.as_millisecond().unsigned_abs())
+        };
+        let since = at("2026-12-01T00:00:00Z");
+        let january = at("2027-01-01T00:00:00Z");
+        let limited = Account {
+            name: "Provider".to_owned(),
+            kind: AccountKind::ApiKey {
+                address: "https://api.example.com/v1".to_owned(),
+                formats: BTreeSet::new(),
+            },
+            monthly_limit: Some(500),
+        };
+        let settings = [(SettingId::Account(account), RawJson::of(&limited).unwrap())];
+        let of_key = Spending::OfLimit {
+            used: 9_000,
+            limit: 9_000,
+            resets_at: None,
+        };
+        let until = |now: Timestamp| -> Vec<_> {
+            let reached = routing.lock().reached_limits(&settings, now);
+            reached.into_iter().map(|it| it.until).collect()
+        };
+        for (used, reached) in [(499, vec![]), (500, vec![Some(january)])] {
+            let counted = Some(Counted { used, since });
+            routing
+                .record_spending(account, now(), None, Some(of_key.clone()), counted, None)
+                .await;
+            assert_eq!(until(at("2026-12-31T23:59:59Z")), reached);
+        }
+
+        assert_eq!(until(january), []);
+        let month = routing.lock().through_runtime(account, january).unwrap();
+        assert_eq!((month.used, month.since), (0, january));
     }
 }

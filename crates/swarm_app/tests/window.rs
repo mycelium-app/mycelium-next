@@ -141,12 +141,10 @@ fn the_last_choice_at_the_foot_of_a_low_dialog_can_be_reached(cx: &mut TestAppCo
     let mut screen = Screen::sized(NARROW, px(480.), cx);
     screen.connect(cx);
     screen.click_id("first-agent", cx);
-    for _dialog_then_fields in 0..2 {
-        screen.act(cx, |window, cx| {
-            let down = ScrollDelta::Pixels(point(px(0.), px(-2000.)));
-            window.scroll("duty-form", down, cx);
-        });
-    }
+    screen.act(cx, |window, cx| {
+        let down = ScrollDelta::Pixels(point(px(0.), px(-2000.)));
+        window.scroll("duty-form", down, cx);
+    });
 
     screen.click("Tokens a day: 20 million", cx);
     screen.click("100 million", cx);
@@ -211,6 +209,7 @@ fn an_action_shows_at_once_and_is_taken_back_if_the_server_refuses(cx: &mut Test
 
     let refused = screen.refuse("Other machines changed this. Try again.", cx);
     assert_eq!(refused, Action::Pause { agent });
+    assert!(screen.sees("Not paused", cx));
     assert!(screen.sees("Disk keeper, Waits for a message", cx));
 
     cx.executor().advance_clock(Duration::from_secs(1));

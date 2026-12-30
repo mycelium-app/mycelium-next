@@ -234,6 +234,7 @@ fn a_schedule_is_made_and_changed(cx: &mut TestAppContext) {
         repeats: Repeats::Monthly(1),
         minute: 540,
         since: Timestamp(NOW),
+        is_paused: true,
     };
     let known = ScheduleId::generate();
     let key = Key::Schedule(id, known);
@@ -256,7 +257,7 @@ fn a_schedule_is_made_and_changed(cx: &mut TestAppContext) {
     assert!(world.sees("Check what is left, Weekdays at 09:00 UTC", cx));
 
     world.click(
-        "Draft release notes, First day of each month at 09:00 UTC",
+        "Draft release notes, First day of each month at 09:00 UTC, paused",
         cx,
     );
     world.click("Save", cx);
@@ -266,6 +267,16 @@ fn a_schedule_is_made_and_changed(cx: &mut TestAppContext) {
     };
     assert_eq!(schedule, known);
     assert_eq!(to.message, "Draft the notes");
+    assert!(to.is_paused, "a change does not start it");
+
+    world.click(
+        "Draft release notes, First day of each month at 09:00 UTC, paused",
+        cx,
+    );
+    world.click("Paused", cx);
+    world.click("Save", cx);
+    let started = "Draft release notes, First day of each month at 09:00 UTC";
+    assert!(world.sees(started, cx));
 }
 
 #[gpui_kit::test]

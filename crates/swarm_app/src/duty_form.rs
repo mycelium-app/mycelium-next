@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use gpui_kit::{
     component::{
         StyledExt, WindowExt,
+        button::Button,
         input::{InputState, TextareaState},
         menu::{DropdownMenu, PopupMenuItem},
     },
@@ -20,10 +21,12 @@ use swarm_protocol::{
 };
 
 use ui_appearance::{
-    FormDialog, TextBox, dialog_footer, field, main_button, pick, problem, select, text_field,
+    FormDialog, TextBox, dialog_footer, field, link, main_button, pick, problem, select, text,
+    text_field,
 };
 
 use crate::{
+    import::ImportDialog,
     parts::MENU,
     shown::{Page, Shown},
     swarm::Swarm,
@@ -282,6 +285,28 @@ impl DutyForm {
             self.shown
                 .update(cx, |shown, cx| shown.go(Page::Agent(agent), cx));
         }
+    }
+
+    fn foot(&self, main: Button, is_new: bool, cx: &Context<Self>) -> Div {
+        if !is_new {
+            return dialog_footer(main, cx);
+        }
+
+        let swarm = self.swarm.clone();
+        let import = link("import", "Import from Mycelium", cx)
+            .text_size(text(px(13.), cx))
+            .child("Import from Mycelium")
+            .on_click(move |_, window, cx| {
+                window.close_dialog(cx);
+                ImportDialog::open(swarm.clone(), window, cx);
+            });
+        div()
+            .h_flex()
+            .flex_wrap()
+            .justify_between()
+            .gap(px(8.))
+            .child(import)
+            .child(dialog_footer(main, cx))
     }
 
     fn change(&mut self, change: impl FnOnce(&mut Self), cx: &mut Context<Self>) {
@@ -628,7 +653,7 @@ fn pair(one: Div, other: Div) -> Div {
 }
 
 impl Render for DutyForm {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_new = matches!(self.target, Target::New(_));
         let runs = self.runs_control(cx).into_any_element();
         let group = self.group_control(cx).into_any_element();
@@ -654,45 +679,37 @@ impl Render for DutyForm {
         let has_details = self.runs.needs_a_time() || self.on_push;
         let main = main_button("submit", if is_new { "Create agent" } else { "Save" }, cx)
             .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)));
-        let most = window.viewport_size().height * 0.7;
         div()
+            .id("duty-form")
+            .test_support()
             .v_flex()
             .gap(px(14.))
-            .child(
-                div()
-                    .id("duty-form")
-                    .v_flex()
-                    .gap(px(14.))
-                    .max_h(most)
-                    .overflow_y_scroll()
-                    .test_support()
-                    .when(is_new, |this| {
-                        this.child(text_field("Name", &self.name, None, cx))
-                    })
-                    .child(field(
-                        "Duty",
-                        TextBox::of_lines("Duty", &self.duty).height(DUTY_HEIGHT),
-                        cx,
-                    ))
-                    .child(pair(field("Runs", runs, cx), field("Group", group, cx)))
-                    .when(has_details, |this| {
-                        this.child(div().flex().gap_3().children(details))
-                    })
-                    .child(pair(
-                        field("Works on", works_on, cx),
-                        field("Route", route, cx),
-                    ))
-                    .children(added_folder)
-                    .child(pair(
-                        field("May start", may_start, cx),
-                        field("Tokens a day", tokens, cx),
-                    )),
-            )
+            .when(is_new, |this| {
+                this.child(text_field("Name", &self.name, None, cx))
+            })
+            .child(field(
+                "Duty",
+                TextBox::of_lines("Duty", &self.duty).height(DUTY_HEIGHT),
+                cx,
+            ))
+            .child(pair(field("Runs", runs, cx), field("Group", group, cx)))
+            .when(has_details, |this| {
+                this.child(div().flex().gap_3().children(details))
+            })
+            .child(pair(
+                field("Works on", works_on, cx),
+                field("Route", route, cx),
+            ))
+            .children(added_folder)
+            .child(pair(
+                field("May start", may_start, cx),
+                field("Tokens a day", tokens, cx),
+            ))
             .children(
                 self.problem
                     .clone()
                     .map(|text| problem("duty-form", text, cx)),
             )
-            .child(dialog_footer(main, cx))
+            .child(self.foot(main, is_new, cx))
     }
 }

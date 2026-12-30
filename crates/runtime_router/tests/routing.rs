@@ -39,6 +39,7 @@ impl World {
             kind: AccountKind::Subscription {
                 harness: HarnessId::new(harness),
             },
+            monthly_limit: None,
         };
         let accounts = BTreeMap::from([
             (work, subscription("Work", "claude")),
@@ -52,6 +53,7 @@ impl World {
                         address: "https://api.example.com/v1".to_owned(),
                         formats: [ApiFormat::OpenaiChatCompletions].into(),
                     },
+                    monthly_limit: None,
                 },
             ),
         ]);

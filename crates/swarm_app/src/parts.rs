@@ -4,13 +4,11 @@ use std::{os::unix::process::CommandExt, process::Stdio, thread};
 
 use gpui_kit::{
     base::ObservedElement,
-    component::{
-        ActiveTheme, Sizable, StyledExt, WindowExt, notification::Notification, spinner::Spinner,
-    },
+    component::{ActiveTheme, Sizable, StyledExt, WindowExt, spinner::Spinner},
     *,
 };
 use swarm_protocol::{agent::Agent, book::Kept, id::AgentId};
-use ui_appearance::{list_entry, palette, text};
+use ui_appearance::{failure_notice, list_entry, palette, text};
 
 use crate::{
     icons::{self, icon},
@@ -184,10 +182,7 @@ pub fn open_app(
         Ok(mut app) => drop(thread::spawn(move || app.wait())),
         Err(error) => {
             let message = format!("{} could not start: {error}", program.display());
-            let notification = Notification::error(message)
-                .title(failure)
-                .border_0()
-                .autohide(false);
+            let notification = failure_notice(failure, message).autohide(false);
             window.push_notification(notification, cx);
         }
     }

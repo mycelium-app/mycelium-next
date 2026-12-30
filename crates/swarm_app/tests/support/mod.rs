@@ -21,6 +21,7 @@ use runtime_protocol::{
     client::RequestError,
     command::{ChatSummary, Command, CommandError, ErrorReason, FromServer, MachineSummary, Reply},
     id::{AccountId, ChatId, GroupId, HarnessId, MachineId, ModelId, RouteId, Tag, Timestamp},
+    import::{self, SignIn},
     log::{ChatFolder, Status},
     notifications::Request as Notification,
     raw::RawJson,
@@ -37,8 +38,9 @@ use swarm_protocol::{
     agent::{Agent, Duty},
     book::Book,
     id::{AgentId, MessageId, TalkId},
+    import::Found,
     time::{DAY, HOUR},
-    window::{self, FromWindow, Reach},
+    window::{self, FromWindow, Needs, Reach},
 };
 use tempfile::TempDir;
 use tokio::sync::{mpsc, oneshot};
@@ -49,6 +51,7 @@ pub const NOW: Timestamp = Timestamp(20_815 * DAY + 14 * HOUR);
 pub const WIDE: Pixels = px(1280.);
 pub const NARROW: Pixels = px(360.);
 const MEMORIES: ChannelId = ChannelId(1000);
+const IMPORTS: u64 = 2000;
 
 type Settings = Vec<(SettingId, Option<RawJson>)>;
 
@@ -85,6 +88,14 @@ pub struct Screen {
     /// What the server of Memories has.
     pub memories: Everything,
     pub is_open: bool,
+    /// How many channels were opened for an import, beside that of the window.
+    imports: u64,
+    /// How far a person is with the sign-in to Mycelium.
+    pub sign_in: SignIn,
+    /// What Runtime was asked about that sign-in, but for reading it.
+    pub sign_ins: Vec<import::Request>,
+    /// What the server finds in Mycelium.
+    pub in_mycelium: Result<Vec<Found>, Needs>,
     /// Why no channel can be opened.
     pub closed_for: Option<&'static str>,
     /// How often Runtime was to be replaced by the one of this app.
@@ -161,6 +172,10 @@ impl Screen {
             channel: 0,
             memories: Everything::default(),
             is_open: false,
+            imports: 0,
+            sign_in: SignIn::SignedOut,
+            sign_ins: Vec::new(),
+            in_mycelium: Ok(Vec::new()),
             closed_for: None,
             restarts: 0,
             told: Vec::new(),
@@ -247,6 +262,26 @@ impl Screen {
 
                 Ok(Reply::Done)
             }
+            Command::App(app::Command::OpenChannel { machine, .. }) if self.is_open => {
+                assert_eq!(machine, None, "only this machine is signed in");
+                self.imports += 1;
+                let channel = ChannelId(IMPORTS + self.imports);
+                Ok(Reply::App(app::Reply::ChannelOpened { channel }))
+            }
+            Command::App(app::Command::Send { channel, message })
+                if channel == ChannelId(IMPORTS + self.imports) =>
+            {
+                self.find_in_mycelium(channel, &message.read().unwrap());
+                Ok(Reply::Done)
+            }
+            Command::ImportChats(request) => {
+                self.answer_import(request);
+                Ok(Reply::ChatImport(import::Status {
+                    agents: Vec::new(),
+                    sign_in: self.sign_in.clone(),
+                    run: None,
+                }))
+            }
             Command::App(app::Command::OpenChannel { app, .. }) => {
                 assert_eq!(app.to_string(), TAG);
                 match self.closed_for {
@@ -273,6 +308,39 @@ impl Screen {
         let _ = answer.send(reply);
     }
 
+    fn answer_import(&mut self, request: import::Request) {
+        match &request {
+            import::Request::Read => return,
+            import::Request::CancelSignIn => self.sign_in = SignIn::SignedOut,
+            _ => {}
+        }
+
+        self.sign_ins.push(request);
+    }
+
+    fn find_in_mycelium(&self, channel: ChannelId, message: &FromWindow) {
+        let FromWindow::FindInMycelium { request } = *message else {
+            panic!("{message:?} is not about an import");
+        };
+        match &self.in_mycelium {
+            Ok(agents) => {
+                for found in agents {
+                    let found = Box::new(found.clone());
+                    self.say_on(channel, &window::FromServer::InMycelium { request, found });
+                }
+
+                self.say_on(channel, &window::FromServer::Done { request });
+            }
+            Err(needs) => {
+                let needs = *needs;
+                self.say_on(
+                    channel,
+                    &window::FromServer::MyceliumNeeds { request, needs },
+                );
+            }
+        }
+    }
+
     fn hear(&mut self, message: FromWindow) {
         match message {
             FromWindow::Open => {
@@ -280,7 +348,10 @@ impl Screen {
                 self.send_records(Vec::new());
             }
             FromWindow::Act { request, action } => self.asked.push((request, action)),
-            FromWindow::Next | FromWindow::ListFiles { .. } | FromWindow::ReadFile { .. } => {}
+            FromWindow::Next
+            | FromWindow::ListFiles { .. }
+            | FromWindow::ReadFile { .. }
+            | FromWindow::FindInMycelium { .. } => {}
         }
     }
 

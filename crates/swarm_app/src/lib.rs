@@ -7,6 +7,7 @@ pub mod files;
 pub mod groups;
 pub mod history;
 pub mod icons;
+pub mod import;
 pub mod layout;
 pub mod map;
 pub mod memories;

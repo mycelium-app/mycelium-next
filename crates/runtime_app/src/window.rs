@@ -5,8 +5,7 @@ use std::str::FromStr;
 use anyhow::Context as _;
 use gpui_kit::{
     component::{
-        StyledExt, TitleBar, WindowExt, button::Button, notification::Notification,
-        spinner::Spinner, tooltip::Tooltip,
+        StyledExt, TitleBar, WindowExt, button::Button, spinner::Spinner, tooltip::Tooltip,
     },
     prelude::FluentBuilder,
     *,
@@ -16,7 +15,9 @@ use runtime_protocol::{
     account::Login,
     id::{McpServerId, PolicyId},
 };
-use ui_appearance::{AppearanceForm, focus_line_inside, main_button, palette, quiet_button};
+use ui_appearance::{
+    AppearanceForm, failure_notice, focus_line_inside, main_button, palette, quiet_button,
+};
 
 use crate::{
     accounts::AccountsPage,
@@ -193,23 +194,7 @@ impl SettingsWindow {
                 let network = network.downgrade();
                 let again = refused.again.clone();
                 let (title, message) = (refused.title.clone(), refused.message.clone());
-                let heard =
-                    move |_: &mut Notification, _: &mut Window, _: &mut Context<Notification>| {
-                        div()
-                            .id("refusal")
-                            .test_support()
-                            .role(Role::Alert)
-                            .aria_label(title.clone())
-                            .aria_description(message.clone())
-                            .absolute()
-                            .size_0()
-                            .into_any_element()
-                    };
-                let notification = Notification::error(refused.message.clone())
-                    .title(refused.title.clone())
-                    .content(heard)
-                    .border_0()
-                    .autohide(false);
+                let notification = failure_notice(title, message).autohide(false);
                 let notification = match again {
                     None => notification,
                     Some(again) => notification.action(move |_, _, cx| {

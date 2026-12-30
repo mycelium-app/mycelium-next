@@ -162,10 +162,18 @@ Depends on: all libraries.
   off leaves the machine in no network, and can be repeated.
 - A chat goes on after a restore only if its folder was in the backup. Others can be read.
 - `import.rs` imports chats in the background, one import at a time, and `mycelium.rs` reads
-  them from Mycelium as its `docs/CHATS-EXPORT.md` says. That login can only read chats. It
-  is only in memory, goes to no address but the one the person entered, and ends in
-  Mycelium with the import. `import.json` in the data folder holds IDs, titles and counts,
+  them from Mycelium as its `docs/CHATS-EXPORT.md` says. The login can only read what is
+  imported, or only chats if Mycelium is older. It is only in memory, goes to no address but
+  the one the person entered, and serves every import until half an hour after its last use. `import.json` in the data folder holds IDs, titles and counts,
   so that a restart can say how far an import came.
+- `import/rules.rs` saves Mycelium's rules for tools, all at once and only for the groups that
+  a person chose. A rule that is set here is kept, also a server's rule for its tools. A
+  control plane node says which of Mycelium's addresses belong to servers here, so their own
+  addresses never reach a worker. A chosen Deny is saved like any other rule.
+- `app_imports.rs` lets an app's server read assistants, schedules, projects and duties with
+  that login, for a window on this machine. The server names the channel of the window, and
+  Runtime knows who opened it, so a tool of an agent cannot read them. The app gets lists
+  that Runtime picked, never the login or an address of its choice.
 - Copies of an agent's sessions are in `import` in the data folder. An import removes its
   own, and the server removes what is left there when it starts.
 - A group that an import makes allows what a group that a person has just made does, but is

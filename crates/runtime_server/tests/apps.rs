@@ -17,9 +17,7 @@ use std::{
 use runtime_protocol::{
     app::{self, ChannelId, Event, OpenedBy, Started, Terminal},
     client::RUNTIME_FOLDER_VARIABLE,
-    command::{
-        Command, CommandError, ErrorReason, FromClient, FromServer, Reply, StartChat, VERSION,
-    },
+    command::{Command, ErrorReason, FromClient, FromServer, Reply, StartChat, VERSION},
     id::{AppId, ChatId, Mark, McpServerId, PromptId},
     log::{AcpSide, ChatFolder, Event as LogEvent, Status, TurnOutcome},
     raw::RawJson,
@@ -30,6 +28,7 @@ use serde_json::{Value, json};
 use crate::server::{
     Client, DISPLAY_OF_MACHINE, Folders, Server, Transcript,
     agent::{FINISHES, agent},
+    app::{App, answers, passes_on, received, send},
     mock_agent,
     network::{WITHIN, create_network, finished_turns, join, prompt, start_in, wait_until},
     policy::{free_throwaway_chats, isolated, limit_all_chats},
@@ -104,78 +103,6 @@ while IFS= read -r line; do
 done
 "
     )
-}
-
-/// Sends each message of a channel to Runtime as a request of its own, and keeps what it gets.
-fn passes_on() -> String {
-    let hello = serde_json::to_string(&FromClient::Hello { version: VERSION }).unwrap();
-    format!(
-        "#!/bin/sh
-trap 'exit 0' TERM
-printf '%s\\n' '{hello}'
-while IFS= read -r line; do
-  printf '%s\\n' \"$line\" >> received
-  case \"$line\" in '{{\"app\":{{\"message\":'*)
-    rest=${{line#*'\"channel\":'}}
-    message=${{rest#*'\"message\":'}}
-    printf '%s\\n' \"${{message%???}}\"
-  esac
-done
-"
-    )
-}
-
-/// An app whose server a test speaks through.
-struct App {
-    folder: PathBuf,
-    channel: ChannelId,
-    asked: u64,
-}
-
-impl App {
-    fn open(folder: PathBuf, window: &mut Client) -> Self {
-        let open = Command::App(app::Command::OpenChannel {
-            app: AppId::new("notes"),
-            machine: None,
-        });
-        let opened = wait_until(|| window.ask(open.clone()), Result::is_ok);
-        let Ok(Reply::App(app::Reply::ChannelOpened { channel })) = opened else {
-            panic!("{opened:?} is not a channel");
-        };
-        Self {
-            folder,
-            channel,
-            asked: 0,
-        }
-    }
-
-    fn prepare(
-        &mut self,
-        window: &mut Client,
-        chat: ChatId,
-        command: Option<&[&str]>,
-    ) -> Result<Terminal, ErrorReason> {
-        let command = command.map(|it| it.iter().copied().map(str::to_owned).collect());
-        let command = Command::App(app::Command::PrepareTerminal { chat, command });
-        match self.ask(window, command) {
-            Ok(Reply::App(app::Reply::Terminal(terminal))) => Ok(terminal),
-            Ok(other) => panic!("{other:?} is not a program"),
-            Err(error) => Err(error.reason),
-        }
-    }
-
-    fn ask(&mut self, window: &mut Client, command: Command) -> Result<Reply, CommandError> {
-        self.asked += 1;
-        let request = FromClient::Request {
-            id: self.asked,
-            command,
-        };
-        let request = serde_json::to_string(&request).unwrap();
-        send(window, self.channel, request).unwrap();
-        let wanted = self.asked as usize;
-        let got = received(&self.folder, |got| answers(got).len() == wanted);
-        answers(&got).remove(wanted - 1)
-    }
 }
 
 fn program(terminal: Terminal) -> Program {
@@ -276,31 +203,6 @@ fn sandboxes_for_apps(folders: &Folders) -> Vec<PathBuf> {
                 .starts_with("app-")
         })
         .collect()
-}
-
-/// What the app's server got, once `is_enough`.
-fn received(folder: &Path, is_enough: impl Fn(&[FromServer]) -> bool) -> Vec<FromServer> {
-    let read = || {
-        let text = fs::read_to_string(folder.join("received")).unwrap_or_default();
-        let whole = text
-            .split_inclusive('\n')
-            .filter(|line| line.ends_with('\n'));
-        let messages = whole.map(|line| serde_json::from_str(line).unwrap());
-        messages.collect::<Vec<_>>()
-    };
-    wait_until(read, |messages| is_enough(messages))
-}
-
-fn answers(messages: &[FromServer]) -> Vec<Result<Reply, CommandError>> {
-    let mut answers: Vec<_> = messages
-        .iter()
-        .filter_map(|message| match message {
-            FromServer::Answer { id, result } => Some((*id, result.clone())),
-            _ => None,
-        })
-        .collect();
-    answers.sort_by_key(|(id, _)| *id);
-    answers.into_iter().map(|(_, result)| result).collect()
 }
 
 fn started(messages: &[FromServer]) -> Vec<Started> {
@@ -574,11 +476,6 @@ fn a_description_that_cannot_be_used_does_not_keep_runtime_from_starting() {
 
     received(&good, |got| started(got).len() == 1);
     assert_eq!(fs::read_dir(good.parent().unwrap()).unwrap().count(), 1);
-}
-
-fn send(client: &mut Client, channel: ChannelId, message: String) -> Result<Reply, CommandError> {
-    let message = RawJson::parse(message).unwrap();
-    client.ask(Command::App(app::Command::Send { channel, message }))
 }
 
 fn next_event(client: &mut Client) -> Event {

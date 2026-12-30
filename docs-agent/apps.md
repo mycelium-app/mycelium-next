@@ -105,6 +105,14 @@ To change either, write the record. It counts from the next turn. These are the 
 
 A command under a policy asks as an agent does. If the policy asks about other sites, the question is Runtime's ordinary approval card in that chat, also while no turn runs and no agent has started. "Allow for this chat" then covers the chat's agent and its commands alike. If nobody answers in time, or the policy refuses the site, the filter answers `CONNECT` with 403. SSH does not go through this filter: under a policy that limits sites it reaches only what the policy's rule for the command `ssh` lists, and nobody is asked. Show what `ssh` prints.
 
+**Importing from Mycelium.** A person signs in to Mycelium on the import page of the settings. The app's window then asks its server to import, and the server sends `Mycelium { channel, question }`, with the channel of that window. Runtime refuses it for a window on another machine, for another server and for the tools of agents.
+
+- `Read { reading, from }` gives a document or a file in parts of at most 512 KiB, in base64. Start with `from: 0`, then send the number of bytes you have, until it is `total`. One reading at a time for each channel. Runtime forgets it after the last part.
+- `Assistants` has `groups`, `machines`, `assistants`, `schedules` and `projects`. `Duties` has `groups`, `machines`, `duties` and `projects`. The lists are those of Mycelium's setup export. Each machine also has `runtime_machine`, the ID of the one machine here with the same name or host name, or null.
+- `MakeGroup { group }` makes a group of Mycelium here under its ID. A group that is here already stays as it is.
+- One sign-in serves every import: chats, rules, assistants and duties. It ends half an hour after it was last used, when a person gives it up, when Mycelium refuses it, and when Runtime stops. A running import is never cut off.
+- `SignedOut` and `MyceliumIsTooOld` are answers, not errors: lead the person to the import page, or say that Mycelium has to be updated.
+
 **Opening a chat.** `chats_app --chat <ChatId>` opens that chat in a window. Use it for a link to a chat. `runtime_app policies <PolicyId>` opens one policy in the settings, and `runtime_app policies` all of them. `runtime_app mcp <McpServerId>` and `runtime_app mcp` do the same for MCP servers.
 
 ## Store

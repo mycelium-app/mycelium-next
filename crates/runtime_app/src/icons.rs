@@ -18,6 +18,7 @@ pub const EDIT: &[u8] = include_bytes!("../icons/edit.svg");
 pub const GRIP: &[u8] = include_bytes!("../icons/grip.svg");
 pub const GROUPS: &[u8] = include_bytes!("../icons/groups.svg");
 pub const HARNESSES: &[u8] = ui_appearance::AGENT_PICTURE;
+pub const IMPORT: &[u8] = include_bytes!("../icons/import.svg");
 pub const MACHINE: &[u8] = include_bytes!("../icons/machine.svg");
 pub const MCP: &[u8] = include_bytes!("../icons/mcp.svg");
 pub const MORE: &[u8] = include_bytes!("../icons/more.svg");

@@ -46,6 +46,10 @@ impl Actor {
 #[serde(rename_all = "snake_case")]
 pub enum Action {
     Start(Box<Start>),
+    /// Takes an agent over from Mycelium, under the ID it has there. It is paused,
+    /// because Mycelium may still run it. One that is here already, or was deleted
+    /// here, stays as it is.
+    Import(Box<Start>),
     /// `chat` is used if the agent has to go on in a new chat, because its folder
     /// or group is another one.
     ChangeDuty {
@@ -131,6 +135,7 @@ impl Action {
                 start.flat_map(|new| new.members.iter().copied()).collect()
             }
             Self::Start(_)
+            | Self::Import(_)
             | Self::PauseEveryAgent
             | Self::EndTalk { .. }
             | Self::DeleteTalk { .. }
@@ -223,6 +228,7 @@ impl Acting<'_> {
     fn carry_out(&mut self, action: &Action) -> Result<(), Refusal> {
         match action {
             Action::Start(start) => self.start(start),
+            Action::Import(start) => self.import(start),
             Action::ChangeDuty {
                 agent,
                 duty,
@@ -300,14 +306,11 @@ impl Acting<'_> {
             return Ok(());
         }
 
-        let name = line("a name", &start.name, LONGEST_NAME)?;
-        let duty = checked(&start.duty)?;
-        let instructions = instructions(&start.instructions)?;
         let mut group = start.group;
         if let Actor::Agent(starter) = self.by {
             group = self.group_of(starter)?;
             self.has_room_for_another(starter)?;
-            self.within_own_limits(&duty)?;
+            self.within_own_limits(&start.duty)?;
             self.myself()?.watching.insert(start.agent);
         }
 
@@ -315,6 +318,27 @@ impl Acting<'_> {
             return refuse("Agents are off for this group. A person can switch them on in Groups.");
         }
 
+        self.add(start, group, false)
+    }
+
+    fn import(&mut self, start: &Start) -> Result<(), Refusal> {
+        self.only_a_person()?;
+        if self.book.name(start.agent).is_some() {
+            return Ok(());
+        }
+
+        self.add(start, start.group, true)
+    }
+
+    fn add(&mut self, start: &Start, group: Option<GroupId>, is_held: bool) -> Result<(), Refusal> {
+        let name = line("a name", &start.name, LONGEST_NAME)?;
+        let duty = checked(&start.duty)?;
+        let instructions = instructions(&start.instructions)?;
+        let waiting = if is_held {
+            Vec::new()
+        } else {
+            vec![Wake::Started]
+        };
         let agent = Agent {
             name,
             chat: start.chat,
@@ -325,10 +349,10 @@ impl Acting<'_> {
             duty,
             started_by: self.by.agent(),
             started_at: self.now,
-            paused: false,
-            held: false,
+            paused: is_held,
+            held: is_held,
             stopping: false,
-            waiting: vec![Wake::Started],
+            waiting,
             asked: None,
             wake_ups: Vec::new(),
             watching: BTreeSet::new(),

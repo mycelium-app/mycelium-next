@@ -16,7 +16,7 @@ use runtime_protocol::{
     account::Spending,
     id::{AccountId, ModelId, Timestamp},
 };
-use runtime_proxy::messages::{KeyState, Provider};
+use runtime_proxy::messages::{Counted, KeyState, Provider};
 use serde::{Deserialize, Serialize};
 use tokio::{join, task::spawn_blocking};
 
@@ -97,16 +97,6 @@ impl Book {
             provider::credits_left(client, provider),
         );
         let about = about?;
-        if let Some(about) = &about
-            && about.limit.is_some()
-        {
-            return Ok(KeyState {
-                works: Some(about.works),
-                spending: about.limit.clone(),
-                credits_left,
-            });
-        }
-
         let month = Month::now();
         let file = month.file(&self.folder, account);
         let requests = spawn_blocking(move || requests(&file)).await;
@@ -132,15 +122,21 @@ impl Book {
         } else {
             !costs.is_empty()
         };
+        let counted = is_known.then(|| Counted {
+            used: millionths(costs.iter().sum()),
+            since: month.start,
+        });
+        let limit = about.as_ref().and_then(|about| about.limit.clone());
         let answers = self.answers.lock().unwrap_or_else(PoisonError::into_inner);
         let last = answers.get(&account).filter(|(used, _)| used == provider);
 
         Ok(KeyState {
             works: about.map(|about| about.works).or(last.map(|last| last.1)),
-            spending: is_known.then(|| Spending::ThroughRuntime {
-                used: millionths(costs.iter().sum()),
-                since: month.start,
-            }),
+            spending:
+                limit
+                    .or(counted
+                        .map(|Counted { used, since }| Spending::ThroughRuntime { used, since })),
+            counted,
             credits_left,
         })
     }

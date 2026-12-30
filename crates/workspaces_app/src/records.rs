@@ -250,6 +250,20 @@ impl Records {
             })
     }
 
+    /// The folders of projects on a machine, by the names of the projects.
+    pub fn project_folders(&self, machine: &MachineId) -> Vec<String> {
+        let projects = self.shown.values().filter_map(|item| match item {
+            Item::Project(project) => Some((&project.name, project.folders.get(machine)?)),
+            _ => None,
+        });
+        let mut folders: Vec<(&String, &String)> = projects.collect();
+        folders.sort();
+        folders
+            .into_iter()
+            .map(|(_, folder)| folder.clone())
+            .collect()
+    }
+
     pub fn schedules(
         &self,
         assistant: AssistantId,

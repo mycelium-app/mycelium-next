@@ -236,7 +236,7 @@ pub enum Command {
     Mcp(mcp::Request),
     /// Sets up backup, or restores from one.
     Backup(backup::Request),
-    /// Imports chats from Mycelium, or from the agents on this machine.
+    /// Imports chats and rules from Mycelium, or chats from the agents on this machine.
     ImportChats(import::Request),
     /// The store of an app, and the channels between its windows and servers.
     App(app::Command),
@@ -430,6 +430,8 @@ pub enum Reply {
     Snapshots(Vec<backup::Snapshot>),
     ChatImport(import::Status),
     ChatsToImport(Vec<import::Collection>),
+    RulesToImport(Vec<import::RuleCollection>),
+    RulesImported(import::ImportedRules),
     /// Answers `app`.
     App(app::Reply),
 }

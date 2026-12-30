@@ -12,6 +12,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use futures_util::future::join_all;
+use runtime_import::{KnownServer, is_same_server};
 use runtime_ledger::{Facts, Ledger, LedgerError, Refusal};
 use runtime_protocol::{
     app::{ChannelId, OpenedBy},
@@ -54,6 +55,7 @@ mod person;
 pub(super) const TOOLS: &str = "tools";
 pub(super) const LOCK_LOGIN: &str = "lock_login";
 pub(super) const LIST_MCP_SERVERS: &str = "list_mcp_servers";
+pub(super) const FIND_ADDRESSES: &str = "find_addresses";
 pub(super) const MCP: &str = "mcp";
 pub(super) const PERSON_CHANNEL: &str = "person_channel";
 const MOST_PERSONS_OF_A_MACHINE: usize = 16;
@@ -166,6 +168,47 @@ impl Network {
             }
             answer => answer,
         }
+    }
+
+    /// Every MCP server and account of a router that groups can have rules for, with its
+    /// name. A server has an address here only if it is one of these: what a person entered
+    /// for it never leaves the control plane.
+    pub async fn servers_at(&self, addresses: Vec<Secret>) -> Answer<Vec<(String, KnownServer)>> {
+        let servers = self.mcp_servers().await?;
+        let names = self
+            .settings()?
+            .into_iter()
+            .filter_map(|(id, value)| match id {
+                SettingId::McpServer(id) => {
+                    Some((id, value.read::<settings::McpServer>().ok()?.name))
+                }
+                _ => None,
+            });
+        let mut names: BTreeMap<_, _> = names.collect();
+        let place = self.place()?;
+        let found = match place.find_addresses(&addresses) {
+            Err(error) if is_worth_asking_another(&error) => {
+                place.ask_control_plane(FIND_ADDRESSES, &addresses).await
+            }
+            answer => answer,
+        };
+        let mut found = found?;
+        let servers = servers.into_iter();
+        let servers = servers.filter(|it| it.app.is_none() && it.router.is_none());
+        let servers = servers.map(|it| {
+            let name = match &it.account {
+                Some(account) if account.name.trim().is_empty() => account.service.clone(),
+                Some(account) => account.name.clone(),
+                None => names.remove(&it.server).unwrap_or_default(),
+            };
+            let known = KnownServer {
+                id: it.server,
+                address: found.remove(&it.server),
+                service: it.account.map(|account| account.service),
+            };
+            (name, known)
+        });
+        Ok(servers.collect())
     }
 
     pub async fn mcp(&self, request: mcp::Request) -> Answer<mcp::Reply> {
@@ -1222,6 +1265,24 @@ impl Place {
             })
             .chain(apps)
             .collect())
+    }
+
+    /// The servers that are at one of these addresses, each with that address.
+    pub(super) fn find_addresses(
+        &self,
+        addresses: &[Secret],
+    ) -> Answer<BTreeMap<McpServerId, Secret>> {
+        let facts = self.facts()?;
+        let servers = facts.settings.keys().filter_map(|id| match id {
+            SettingId::McpServer(id) => Some(*id),
+            _ => None,
+        });
+        let found = servers.filter_map(|id| {
+            let own = entered(&facts, id).ok()??.address?;
+            let found = addresses.iter().find(|it| is_same_server(it, &own))?;
+            Some((id, found.clone()))
+        });
+        Ok(found.collect())
     }
 
     /// Signs in to a server or lists its calls for `caller`, the machine that asks.

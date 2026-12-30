@@ -70,11 +70,13 @@ impl Window {
                 | Request::StartAssistant { .. }
                 | Request::WriteToAssistant { .. }
                 | Request::StartWorkspace(_)
+                | Request::FindToImport
+                | Request::Import(_)
                 | Request::RunOnDesktop { .. } => {
                     let (server, by, channel) =
                         (self.server.clone(), self.by.clone(), self.channel);
                     tokio::spawn(async move {
-                        let result = answer_apart(&server, &by, request).await;
+                        let result = answer_apart(&server, channel, &by, request).await;
                         reply(&server, channel, id, result);
                     });
                     continue;
@@ -156,7 +158,12 @@ fn reply(server: &Server, channel: ChannelId, id: u64, result: Result<Reply, Pro
 }
 
 /// Requests that can take long, and do not wait for each other.
-async fn answer_apart(server: &Server, by: &OpenedBy, request: Request) -> Result<Reply, Problem> {
+async fn answer_apart(
+    server: &Server,
+    channel: ChannelId,
+    by: &OpenedBy,
+    request: Request,
+) -> Result<Reply, Problem> {
     match request {
         Request::Git { chat, request } => {
             server.learn_folder(chat).await;
@@ -199,6 +206,12 @@ async fn answer_apart(server: &Server, by: &OpenedBy, request: Request) -> Resul
                 .write_to_assistant(group, assistant, prompt, content)
                 .await?;
             Ok(Reply::Started { chat })
+        }
+        Request::FindToImport if matches!(by, OpenedBy::Window(_)) => {
+            Ok(Reply::Import(server.find_to_import(channel).await?))
+        }
+        Request::Import(choice) if matches!(by, OpenedBy::Window(_)) => {
+            Ok(Reply::Import(server.import(channel, by, &choice).await?))
         }
         Request::StartWorkspace(start) if matches!(by, OpenedBy::Server(_)) => {
             check_group(server, by, start.group).await?;

@@ -19,7 +19,7 @@ use runtime_protocol::{
     id::{ChatId, GroupId, MachineId},
 };
 use ui_appearance::{
-    FormDialog, dialog_footer, icon_button, main_button, palette, text, text_field,
+    FormDialog, dialog_footer, failure_notice, icon_button, main_button, palette, text, text_field,
 };
 use ui_chat::{chats::Action, menus::with_submenu, rows};
 use uuid::Uuid;
@@ -307,18 +307,15 @@ fn failure(
     again: impl Fn(&mut Window, &mut App) + 'static,
 ) -> Notification {
     let again = Rc::new(again);
-    Notification::error(message)
-        .title(title)
-        .border_0()
-        .action(move |_, _, cx| {
-            let again = again.clone();
-            Button::new("try-again")
-                .label("Try again")
-                .on_click(cx.listener(move |notification, _, window, cx| {
-                    again(window, cx);
-                    notification.dismiss(window, cx);
-                }))
-        })
+    failure_notice(title, message).action(move |_, _, cx| {
+        let again = again.clone();
+        Button::new("try-again")
+            .label("Try again")
+            .on_click(cx.listener(move |notification, _, window, cx| {
+                again(window, cx);
+                notification.dismiss(window, cx);
+            }))
+    })
 }
 
 /// Offers to try again what did not work.
@@ -352,10 +349,7 @@ pub fn show_error(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let notification = Notification::error(message)
-        .title(title)
-        .border_0()
-        .autohide(false);
+    let notification = failure_notice(title, message).autohide(false);
     window.push_notification(notification, cx);
 }
 

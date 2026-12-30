@@ -12,7 +12,7 @@ use runtime_protocol::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    files, git,
+    files, git, import,
     record::{AssistantId, GoalLimits, Item, Key, Schedule, ScheduleId, WorkflowId},
 };
 
@@ -134,6 +134,10 @@ pub enum Request {
         terminal: TerminalId,
         bytes: u64,
     },
+    /// What Mycelium has. Only from a window on this machine, which has to be signed in to
+    /// Mycelium. Answered by [`Reply::Import`], as `Import` is.
+    FindToImport,
+    Import(import::Choice),
     /// Only from a server, for a tool that an agent called there. Starts a
     /// workspace in a folder of this machine, answered by [`Reply::Started`].
     StartWorkspace(StartWorkspace),
@@ -287,4 +291,5 @@ pub enum Reply {
     Git(git::Reply),
     Files(files::Reply),
     Terminal(TerminalId),
+    Import(import::Answer),
 }

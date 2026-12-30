@@ -9,7 +9,10 @@ use std::{
 
 use gpui_kit::{
     component::{
-        Icon, StyledExt, WindowExt, button::Button, checkbox::Checkbox, input::InputState,
+        Icon, StyledExt, WindowExt,
+        checkbox::Checkbox,
+        input::InputState,
+        menu::{PopupMenu, PopupMenuItem},
         progress::Progress,
     },
     prelude::FluentBuilder,
@@ -19,34 +22,38 @@ use runtime_protocol::{
     command::{Command, Reply},
     id::GroupId,
     import::{
-        Collection, FILES, Found, PICTURES, Place, Problem, ProblemKind, QUEUED_MESSAGES, Request,
-        Run, RunState, SignIn, Source, Start, Status, TOOL_OUTPUTS, UNKNOWN_QUEUE,
+        Collection, FILES, Found, PICTURES, Place, ProblemKind, QUEUED_MESSAGES, Request, Run,
+        RunState, SignIn, Source, Start, Status, TOOL_OUTPUTS, UNKNOWN_QUEUE,
     },
+    mcp::Secret,
 };
 use ui_appearance::{
     GROUP_COLOURS, GROUP_ICONS, WIDE_DIALOG, busy, field, footer, group_symbol, icon_button,
-    main_button, no_group_symbol, palette, pick, problem, quiet_button, select, spoken, text_field,
-    times::day,
+    main_button, no_group_symbol, palette, pick, problem, quiet_button, select, sign_in_steps,
+    split_button, spoken, text_field, times::day, working,
 };
 
 use crate::{
     icons::{self, icon},
+    import_rules::RulesDialog,
     network::Network,
-    sign_in::{steps, working},
     theme,
     widgets::{DialogTitle, is_closing, now, row},
 };
 
 /// The space that a dialog has on its left and right, which its rows go through.
-const PADDING: Pixels = px(16.);
+pub(crate) const PADDING: Pixels = px(16.);
 const LONGEST_LIST: Pixels = px(380.);
+/// What a dialog with a list has above and below it, and the edges of the window.
+const AROUND_LIST: Pixels = px(256.);
 const READ_AGAIN: Duration = Duration::from_secs(10);
 const READ_AGAIN_SOON: Duration = Duration::from_secs(1);
-const UNKNOWN_ANSWER: &str = "Runtime gave an answer this app does not know. Update this app";
+pub(crate) const UNKNOWN_ANSWER: &str =
+    "Runtime gave an answer this app does not know. Update this app";
 
 /// The import of this machine, as Runtime last said. It goes on without this app.
 pub struct Import {
-    network: Entity<Network>,
+    pub(crate) network: Entity<Network>,
     /// `None` until Runtime has said.
     status: Option<Status>,
     /// Reads the status and then waits. The page starts it again while it shows.
@@ -98,7 +105,7 @@ impl Import {
         is_waiting || self.run().is_some_and(is_running)
     }
 
-    fn sign_in(&self) -> &SignIn {
+    pub(crate) fn sign_in(&self) -> &SignIn {
         let status = self.status.as_ref();
         status.map_or(&SignIn::SignedOut, |status| &status.sign_in)
     }
@@ -108,7 +115,11 @@ impl Import {
     }
 
     /// Returns what went wrong, for a person to read.
-    fn ask(&mut self, request: Request, cx: &mut Context<Self>) -> Task<Result<(), SharedString>> {
+    pub(crate) fn ask(
+        &mut self,
+        request: Request,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<(), SharedString>> {
         let answer = self.network.read(cx).request(Command::ImportChats(request));
         cx.spawn(async move |this, cx| {
             let answer = answer.await;
@@ -127,22 +138,123 @@ impl Import {
         })
     }
 
-    /// Opens the dialog. Missing until Runtime has said that it can import.
-    pub fn button(import: &Entity<Self>, cx: &App) -> Option<Button> {
+    /// Opens the dialogs that import. Missing until Runtime has said that it can import.
+    pub fn button(import: &Entity<Self>, cx: &App) -> Option<Div> {
         let status = import.read(cx).status.as_ref()?;
         let running = status.run.as_ref().filter(|run| is_running(run));
         let label = running.map_or_else(
             || "Import chats".to_owned(),
             |run| format!("Importing {} of {}", run.done, run.total),
         );
-        let import = import.clone();
-        let button = quiet_button("import-chats", label, cx);
-        Some(button.on_click(move |_, window, cx| ImportDialog::open(import.clone(), window, cx)))
+        let chats = import.clone();
+        let button = quiet_button("import-chats", label, cx)
+            .on_click(move |_, window, cx| ImportDialog::open(chats.clone(), window, cx));
+        let rules = import.clone();
+        let menu = move |menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
+            let rules = rules.clone();
+            menu.item(
+                PopupMenuItem::new("Import rules")
+                    .icon(icon(icons::IMPORT))
+                    .on_click(move |_, window, cx| RulesDialog::open(rules.clone(), window, cx)),
+            )
+        };
+        let more = quiet_button("more-to-import", "", cx);
+        Some(split_button(button, more, "More to import", menu, cx))
     }
 }
 
 fn is_running(run: &Run) -> bool {
     run.state == RunState::Running
+}
+
+/// The sign-in to Mycelium, which every dialog that imports from it shares.
+pub(crate) struct SignInForm {
+    import: Entity<Import>,
+    address: Entity<InputState>,
+    error: Option<SharedString>,
+    asking: Option<Task<()>>,
+    pub(crate) is_busy: bool,
+}
+
+impl SignInForm {
+    /// Creates it, and has it show what the sign-in of `import` becomes.
+    pub(crate) fn new(import: Entity<Import>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let address =
+            cx.new(|cx| InputState::new(window, cx).placeholder("https://mycelium.example.com"));
+        cx.observe(&import, |_, _, cx| cx.notify()).detach();
+        Self {
+            import,
+            address,
+            error: None,
+            asking: None,
+            is_busy: false,
+        }
+    }
+
+    /// Whether the person has to give the address of Mycelium.
+    pub(crate) fn needs_address(&self, cx: &App) -> bool {
+        let import = self.import.read(cx);
+        matches!(import.sign_in(), SignIn::SignedOut | SignIn::Failed(_))
+    }
+
+    /// Puts the keyboard in the address.
+    pub(crate) fn focus(&self, window: &mut Window, cx: &mut App) {
+        self.address
+            .update(cx, |address, cx| address.focus(window, cx));
+    }
+
+    /// Signs in to the address that was typed, unless it is being asked already.
+    pub(crate) fn submit(&mut self, cx: &mut Context<Self>) {
+        if self.is_busy {
+            return;
+        }
+
+        let address = self.address.read(cx).value().trim().to_owned();
+        if address.is_empty() {
+            self.error = Some("Enter the address of Mycelium".into());
+            cx.notify();
+            return;
+        }
+
+        self.error = None;
+        self.is_busy = true;
+        let asked = self
+            .import
+            .update(cx, |import, cx| import.ask(Request::SignIn { address }, cx));
+        self.asking = Some(cx.spawn(async move |this, cx| {
+            let asked = asked.await;
+            let _ = this.update(cx, |this, cx| {
+                this.is_busy = false;
+                this.error = asked.err();
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// What the person does for the sign-in while it needs them: the steps of the
+    /// browser, or the address.
+    pub(crate) fn content(&self, cx: &App) -> Option<AnyElement> {
+        let import = self.import.read(cx);
+        match import.sign_in() {
+            SignIn::Waiting(page) => {
+                let code = page.code.as_ref().map(Secret::expose);
+                let steps = sign_in_steps(page.address.expose(), code, cx);
+                Some(steps.into_any_element())
+            }
+            SignIn::SignedOut | SignIn::Failed(_) => Some(self.address_field(cx)),
+            SignIn::SignedIn { .. } => None,
+        }
+    }
+
+    fn address_field(&self, cx: &App) -> AnyElement {
+        let failed = match self.import.read(cx).sign_in() {
+            SignIn::Failed(reason) => Some(SharedString::from(reason.clone())),
+            _ => None,
+        };
+        let error = self.error.clone().or(failed);
+        text_field("Address", &self.address, error.as_ref(), cx).into_any_element()
+    }
 }
 
 /// What Runtime found at the chosen source.
@@ -157,8 +269,7 @@ struct ImportDialog {
     import: Entity<Import>,
     network: Entity<Network>,
     source: Source,
-    address: Entity<InputState>,
-    address_error: Option<SharedString>,
+    sign_in: Entity<SignInForm>,
     offer: Offer,
     /// The IDs of the ticked chats.
     chosen: BTreeSet<String>,
@@ -175,17 +286,17 @@ struct ImportDialog {
 impl ImportDialog {
     fn open(import: Entity<Import>, window: &mut Window, cx: &mut App) {
         let network = import.read(cx).network.clone();
+        let followed = import.clone();
         let view = cx.new(|cx| {
+            let sign_in = cx.new(|cx| SignInForm::new(followed, window, cx));
             cx.observe(&import, |this: &mut Self, _, cx| this.follow(cx))
                 .detach();
-            let address = cx
-                .new(|cx| InputState::new(window, cx).placeholder("https://mycelium.example.com"));
+            cx.observe(&sign_in, |_, _, cx| cx.notify()).detach();
             let mut dialog = Self {
                 import,
                 network,
                 source: Source::Mycelium,
-                address,
-                address_error: None,
+                sign_in,
                 offer: Offer::NotAsked,
                 chosen: BTreeSet::new(),
                 inside: None,
@@ -199,8 +310,8 @@ impl ImportDialog {
         });
         let (titled, submit, closed) = (view.downgrade(), view.clone(), view.clone());
         let named = view.downgrade();
-        let address = view.read(cx).address.clone();
-        let needs_address = view.read(cx).needs_address(cx);
+        let sign_in = view.read(cx).sign_in.clone();
+        let needs_address = view.read(cx).sign_in.read(cx).needs_address(cx);
         let title = move |cx: &App| {
             let dialog = titled.upgrade();
             dialog.map_or_else(div, |dialog| dialog.read(cx).title(&dialog, cx))
@@ -222,14 +333,14 @@ impl ImportDialog {
                 cx,
             );
         if needs_address {
-            address.update(cx, |address, cx| address.focus(window, cx));
+            sign_in.update(cx, |form, cx| form.focus(window, cx));
         }
     }
 
     fn needs_address(&self, cx: &App) -> bool {
         let import = self.import.read(cx);
-        let is_signed_out = matches!(import.sign_in(), SignIn::SignedOut | SignIn::Failed(_));
-        self.source == Source::Mycelium && import.run().is_none() && is_signed_out
+        let is_mycelium = self.source == Source::Mycelium;
+        is_mycelium && import.run().is_none() && self.sign_in.read(cx).needs_address(cx)
     }
 
     /// Looks for chats as soon as the person has signed in.
@@ -325,20 +436,6 @@ impl ImportDialog {
         cx.notify();
     }
 
-    fn sign_in(&mut self, cx: &mut Context<Self>) {
-        let address = self.address.read(cx).value().trim().to_owned();
-        if address.is_empty() {
-            self.address_error = Some("Enter the address of Mycelium".into());
-            cx.notify();
-            return;
-        }
-
-        self.address_error = None;
-        self.ask(Request::SignIn { address }, cx, |this, asked, _| {
-            this.address_error = asked.err();
-        });
-    }
-
     fn start(&mut self, cx: &mut Context<Self>) {
         if self.chosen.is_empty() {
             self.error = Some("Choose at least one chat".into());
@@ -394,7 +491,7 @@ impl ImportDialog {
 
         let needs_address = self.needs_address(cx);
         match self.offer {
-            _ if needs_address => self.sign_in(cx),
+            _ if needs_address => self.sign_in.update(cx, |form, cx| form.submit(cx)),
             Offer::Chats(ref collections) if !collections.is_empty() => self.start(cx),
             Offer::Failed(_) => self.look(cx),
             Offer::NotAsked | Offer::Looking | Offer::Chats(_) => {}
@@ -455,7 +552,7 @@ impl ImportDialog {
             .w_full()
             .gap_2()
             .child(back)
-            .child(self.name(&collection.place, cx).flex_1())
+            .child(name(&collection.place, self.network.read(cx), cx).flex_1())
             .child(
                 div()
                     .flex_none()
@@ -466,66 +563,22 @@ impl ImportDialog {
             )
     }
 
-    fn name(&self, place: &Place, cx: &App) -> Div {
-        let name = place_name(place);
-        let picture = match place {
-            Place::NoGroup => Some(self.group_picture(None, cx)),
-            Place::Group { group, .. } => Some(self.group_picture(Some(*group), cx)),
-            Place::Folder(_) => None,
-        };
-        let is_folder = picture.is_none();
-        div()
-            .h_flex()
-            .gap(px(7.))
-            .min_w_0()
-            .children(picture)
-            .child(div().min_w_0().child(name))
-            .when(is_folder, |this| this.font_family(theme::code_font(cx)))
-    }
-
-    /// A group that is not here yet looks as an import makes it.
-    fn group_picture(&self, group: Option<GroupId>, cx: &App) -> Icon {
-        if group.is_none() {
-            return no_group_symbol(cx);
-        }
-
-        let groups = self.network.read(cx).groups();
-        let known = groups.iter().find(|(id, _)| *id == group);
-        match known {
-            Some((_, known)) => group_symbol(&known.icon, &known.colour, cx),
-            None => group_symbol(GROUP_ICONS[0].0, GROUP_COLOURS[0].0, cx),
-        }
-    }
-
-    fn source_name(&self, source: &Source, cx: &App) -> SharedString {
-        let network = self.network.read(cx);
-        match source {
-            Source::Mycelium => match self.import.read(cx).sign_in() {
-                SignIn::SignedIn { address } => {
-                    let host = address
-                        .split_once("://")
-                        .map_or(&**address, |(_, host)| host);
-                    format!("Mycelium, {host}").into()
-                }
-                _ => "Mycelium".into(),
-            },
-            Source::Agent(harness) => {
-                let machine = network.this_machine();
-                let machine = machine.map_or("this computer", |machine| machine.name.as_str());
-                format!("{} on {machine}", network.harness_name(harness)).into()
-            }
-        }
-    }
-
     fn sources(&self, cx: &mut Context<Self>) -> Div {
-        let agents = self.import.read(cx).status.iter();
-        let agents = agents.flat_map(|status| status.agents.clone());
-        let sources = std::iter::once(Source::Mycelium).chain(agents.map(Source::Agent));
-        let options = sources.map(|source| (self.source_name(&source, cx), source));
-        let options: Vec<(SharedString, Source, bool)> = options
-            .map(|(name, source)| (name, source.clone(), source == self.source))
-            .collect();
-        let button = select("from", "From", None, self.source_name(&self.source, cx), cx);
+        let (options, current) = {
+            let network = self.network.read(cx);
+            let import = self.import.read(cx);
+            let agents = import
+                .status
+                .iter()
+                .flat_map(|status| status.agents.clone());
+            let sources = std::iter::once(Source::Mycelium).chain(agents.map(Source::Agent));
+            let options = sources.map(|source| (source_name(&source, import, network), source));
+            let options: Vec<(SharedString, Source, bool)> = options
+                .map(|(name, source)| (name, source.clone(), source == self.source))
+                .collect();
+            (options, source_name(&self.source, import, network))
+        };
+        let button = select("from", "From", None, current, cx);
         let choose = cx.listener(|this, source: &Source, _, cx| {
             this.choose_source(source.clone(), cx);
         });
@@ -548,7 +601,7 @@ impl ImportDialog {
             .collect();
         let name = options.iter().find(|(_, _, is_chosen)| *is_chosen);
         let name = name.map(|(name, ..)| name.clone()).unwrap_or_default();
-        let picture = Some(self.group_picture(self.into, cx));
+        let picture = Some(group_picture(self.into, self.network.read(cx), cx));
         let button = select("into", "Into group", picture, name, cx);
         let choose = cx.listener(|this, group: &Option<GroupId>, _, cx| {
             this.into = *group;
@@ -560,7 +613,12 @@ impl ImportDialog {
         field("Into group", menu, cx).flex_1().min_w_0()
     }
 
-    fn collections(&self, collections: &[Collection], cx: &mut Context<Self>) -> AnyElement {
+    fn collections(
+        &self,
+        collections: &[Collection],
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let colours = *palette(cx);
         if collections.is_empty() {
             let text = "There are no chats here";
@@ -569,12 +627,12 @@ impl ImportDialog {
         }
 
         let rows = collections.iter().enumerate().map(|(place, collection)| {
-            let name = place_name(&collection.place);
+            let label = place_name(&collection.place);
             let ids: Vec<String> = collection.chats.iter().map(|it| it.id.clone()).collect();
             let ticked = ids.iter().filter(|id| self.chosen.contains(*id)).count();
             let is_new = matches!(collection.place, Place::Group { is_new: true, .. });
             let tick = Checkbox::new(("collection", place))
-                .accessibility_label(name.clone())
+                .accessibility_label(label.clone())
                 .checked(ticked == ids.len())
                 .indeterminate(ticked > 0 && ticked < ids.len())
                 .on_change(cx.listener(move |this, on: &bool, _, cx| {
@@ -583,7 +641,7 @@ impl ImportDialog {
             let open = icon_button(
                 ("open", place),
                 icons::RIGHT,
-                format!("Choose single chats of {name}"),
+                format!("Choose single chats of {label}"),
                 cx,
             );
             let open = open.on_click(cx.listener(move |this, _, _, cx| {
@@ -593,7 +651,7 @@ impl ImportDialog {
             }));
             let quiet = |text: String| div().flex_none().text_color(colours.muted).child(text);
             let is_group = !matches!(collection.place, Place::Folder(_));
-            let shown = self.name(&collection.place, cx).flex_1();
+            let shown = name(&collection.place, self.network.read(cx), cx).flex_1();
             row(cx)
                 .px(PADDING)
                 .child(tick)
@@ -603,10 +661,10 @@ impl ImportDialog {
                 .child(open)
         });
         let rows: Vec<Div> = rows.collect();
-        list("collections", rows, cx).into_any_element()
+        list("collections", rows, window, cx).into_any_element()
     }
 
-    fn single_chats(&self, found: &[Found], cx: &mut Context<Self>) -> AnyElement {
+    fn single_chats(&self, found: &[Found], window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let colours = *palette(cx);
         let rows = found.iter().enumerate().map(|(place, chat)| {
             let title = chat_title(&chat.title);
@@ -627,7 +685,7 @@ impl ImportDialog {
                 )
         });
         let rows: Vec<Div> = rows.collect();
-        list("chats", rows, cx).into_any_element()
+        list("chats", rows, window, cx).into_any_element()
     }
 
     fn progress(&self, run: &Run, cx: &mut Context<Self>) -> Div {
@@ -665,16 +723,33 @@ impl ImportDialog {
             )
     }
 
-    fn result(&self, run: &Run, cx: &mut Context<Self>) -> Div {
+    fn result(&self, run: &Run, window: &Window, cx: &mut Context<Self>) -> Div {
         let reason = match &run.state {
             RunState::Failed(reason) => Some(problem("import", reason.clone(), cx)),
             _ => None,
         };
+        let colours = *palette(cx);
+        let width = ui_appearance::text(px(240.), cx);
         let problems = run.problems.iter().enumerate();
         let rows: Vec<Div> = problems
-            .map(|(place, problem)| shown_problem(place, problem, cx))
+            .map(|(place, problem)| {
+                let title = chat_title(&problem.title);
+                let (text, picture, colour) = match &problem.kind {
+                    ProblemKind::AlreadyHereAndDifferent => (
+                        "Already here and different".to_owned(),
+                        colours.bad,
+                        colours.bad,
+                    ),
+                    ProblemKind::Failed(reason) => (reason.clone(), colours.bad, colours.bad),
+                    ProblemKind::LeftOut(counts) => {
+                        (left_out(counts), colours.warning, colours.muted)
+                    }
+                };
+                let named = ("problem", place);
+                problem_row(title, text, picture, colour, width, named, cx)
+            })
             .collect();
-        let rows = (!rows.is_empty()).then(|| list("problems", rows, cx));
+        let rows = (!rows.is_empty()).then(|| list("problems", rows, window, cx));
         let done = main_button("done", "Done", cx)
             .on_click(cx.listener(|this, _, window, cx| this.dismiss(window, cx)));
         div()
@@ -685,55 +760,56 @@ impl ImportDialog {
             .child(footer().mt(px(2.)).child(done))
     }
 
-    fn choice(&self, cx: &mut Context<Self>) -> Div {
-        let submit = |id: &'static str, label: String, cx: &mut Context<Self>| {
+    fn choice(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let submit = |id: &'static str, label: String, is_busy: bool, cx: &mut Context<Self>| {
             let button = main_button(id, label, cx)
                 .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)));
-            busy(button, self.is_busy)
+            busy(button, is_busy)
         };
         if let Some(collection) = self.collection() {
-            let use_these = submit("use", "Use these chats".to_owned(), cx);
+            let use_these = submit("use", "Use these chats".to_owned(), self.is_busy, cx);
             return div()
                 .v_flex()
                 .gap(px(14.))
-                .child(self.single_chats(&collection.chats, cx))
+                .child(self.single_chats(&collection.chats, window, cx))
                 .child(footer().mt(px(2.)).child(use_these));
         }
 
-        let sign_in = match self.source {
-            Source::Mycelium => self.import.read(cx).sign_in().clone(),
-            Source::Agent(_) => SignIn::SignedOut,
+        let is_mycelium = self.source == Source::Mycelium;
+        let (signing_in, needs_address, is_signing_in) = {
+            let form = self.sign_in.read(cx);
+            let content = match is_mycelium {
+                true => form.content(cx),
+                false => None,
+            };
+            (content, form.needs_address(cx), form.is_busy)
         };
-        let is_agent = matches!(self.source, Source::Agent(_));
-        let (content, action) = match (&sign_in, &self.offer) {
-            (SignIn::Waiting(page), _) => (steps(page, cx).into_any_element(), None),
-            (SignIn::SignedOut | SignIn::Failed(_), _) if !is_agent => {
-                let failed = match &sign_in {
-                    SignIn::Failed(reason) => Some(SharedString::from(reason.clone())),
-                    _ => None,
-                };
-                let error = self.address_error.clone().or(failed);
-                let address = text_field("Address", &self.address, error.as_ref(), cx);
-                let action = submit("sign-in", "Sign in".to_owned(), cx);
-                (address.into_any_element(), Some(action))
+        let (content, action) = match signing_in {
+            Some(content) => {
+                let action = needs_address
+                    .then(|| submit("sign-in", "Sign in".to_owned(), is_signing_in, cx));
+                (content, action)
             }
-            (_, Offer::NotAsked | Offer::Looking) => {
-                let looking = working("looking", "Looking for chats", cx);
-                (looking.into_any_element(), None)
-            }
-            (_, Offer::Failed(reason)) => {
-                let reason = problem("offer", reason.clone(), cx);
-                let action = submit("again", "Try again".to_owned(), cx);
-                (reason.into_any_element(), Some(action))
-            }
-            (_, Offer::Chats(collections)) => {
-                let label = match self.chosen.len() {
-                    0 => "Import chats".to_owned(),
-                    count => format!("Import {}", chats(count)),
-                };
-                let action = (!collections.is_empty()).then(|| submit("start", label, cx));
-                (self.collections(collections, cx), action)
-            }
+            None => match &self.offer {
+                Offer::NotAsked | Offer::Looking => {
+                    let looking = working("looking", "Looking for chats", cx);
+                    (looking.into_any_element(), None)
+                }
+                Offer::Failed(reason) => {
+                    let reason = problem("offer", reason.clone(), cx);
+                    let action = submit("again", "Try again".to_owned(), self.is_busy, cx);
+                    (reason.into_any_element(), Some(action))
+                }
+                Offer::Chats(collections) => {
+                    let label = match self.chosen.len() {
+                        0 => "Import chats".to_owned(),
+                        count => format!("Import {}", chats(count)),
+                    };
+                    let action =
+                        (!collections.is_empty()).then(|| submit("start", label, self.is_busy, cx));
+                    (self.collections(collections, window, cx), action)
+                }
+            },
         };
         let error = self.error.clone().map(|it| problem("choice", it, cx));
         let has_nothing = matches!(&self.offer, Offer::Chats(found) if found.is_empty());
@@ -756,54 +832,57 @@ impl ImportDialog {
 }
 
 impl Render for ImportDialog {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let run = self.import.read(cx).run().cloned();
         let content = match run {
             Some(run) if is_running(&run) => self.progress(&run, cx),
-            Some(run) => self.result(&run, cx),
-            None => self.choice(cx),
+            Some(run) => self.result(&run, window, cx),
+            None => self.choice(window, cx),
         };
 
         spoken(content, "import-dialog", Role::Group, self.heading(cx))
     }
 }
 
-/// Rows from one side of the dialog to the other.
-fn list(id: &'static str, rows: Vec<Div>, cx: &App) -> Stateful<Div> {
+/// Rows from one side of the dialog to the other. They scroll before the buttons under
+/// them leave the window.
+pub(crate) fn list(id: &'static str, rows: Vec<Div>, window: &Window, cx: &App) -> Stateful<Div> {
+    let room = window.viewport_size().height - ui_appearance::text(AROUND_LIST, cx);
     div()
         .id(id)
         .v_flex()
         .mx(-PADDING)
-        .max_h(LONGEST_LIST)
+        .max_h(room.clamp(px(120.), LONGEST_LIST))
         .overflow_y_scroll()
         .border_b_1()
         .border_color(palette(cx).line)
         .children(rows)
 }
 
-fn shown_problem(place: usize, problem: &Problem, cx: &App) -> Div {
-    let colours = *palette(cx);
-    let title = chat_title(&problem.title);
-    let (text, picture_colour, colour) = match &problem.kind {
-        ProblemKind::AlreadyHereAndDifferent => (
-            "Already here and different".to_owned(),
-            colours.bad,
-            colours.bad,
-        ),
-        ProblemKind::Failed(reason) => (reason.clone(), colours.bad, colours.bad),
-        ProblemKind::LeftOut(counts) => (left_out(counts), colours.warning, colours.muted),
-    };
+/// One row of what became of something: what it is about on the left, and what
+/// happened on the right. `named` identifies the row, and the whole of it is what a
+/// screen reader says.
+pub(crate) fn problem_row(
+    title: String,
+    text: String,
+    picture_colour: Hsla,
+    colour: Hsla,
+    width: Pixels,
+    named: impl Into<ElementId>,
+    cx: &App,
+) -> Div {
     let label = format!("{title}: {text}");
     let result = div()
         .flex()
         .items_start()
         .gap(px(7.))
-        .w(ui_appearance::text(px(240.), cx))
+        .w(width)
         .flex_none()
         .text_color(colour)
         .child(
             icon(icons::WARNING)
                 .size_4()
+                .mt(px(2.))
                 .flex_none()
                 .text_color(picture_colour),
         )
@@ -812,7 +891,7 @@ fn shown_problem(place: usize, problem: &Problem, cx: &App) -> Div {
         .px(PADDING)
         .py(px(6.))
         .child(div().flex_1().min_w_0().child(title))
-        .child(spoken(result, ("problem", place), Role::Label, label))
+        .child(spoken(result, named, Role::Label, label))
 }
 
 /// "Left out 2 queued messages, 31 tool outputs".
@@ -839,7 +918,7 @@ fn chats(count: usize) -> String {
     counted(count, "chat")
 }
 
-fn counted(count: usize, name: &str) -> String {
+pub(crate) fn counted(count: usize, name: &str) -> String {
     let end = if count == 1 { "" } else { "s" };
     format!("{count} {name}{end}")
 }
@@ -853,11 +932,62 @@ fn chat_title(title: &str) -> String {
     title.to_owned()
 }
 
-fn place_name(place: &Place) -> String {
+pub(crate) fn place_name(place: &Place) -> String {
     match place {
         Place::NoGroup => "No Group".to_owned(),
         Place::Group { name, .. } => name.clone(),
         Place::Folder(folder) => from_home(folder),
+    }
+}
+
+/// A place with its picture. A group that is not here yet looks as an import makes it.
+pub(crate) fn name(place: &Place, network: &Network, cx: &App) -> Div {
+    let name = place_name(place);
+    let picture = match place {
+        Place::NoGroup => Some(group_picture(None, network, cx)),
+        Place::Group { group, .. } => Some(group_picture(Some(*group), network, cx)),
+        Place::Folder(_) => None,
+    };
+    let is_folder = picture.is_none();
+    div()
+        .h_flex()
+        .gap(px(7.))
+        .min_w_0()
+        .children(picture)
+        .child(div().min_w_0().child(name))
+        .when(is_folder, |this| this.font_family(theme::code_font(cx)))
+}
+
+pub(crate) fn group_picture(group: Option<GroupId>, network: &Network, cx: &App) -> Icon {
+    if group.is_none() {
+        return no_group_symbol(cx);
+    }
+
+    let groups = network.groups();
+    let known = groups.iter().find(|(id, _)| *id == group);
+    match known {
+        Some((_, known)) => group_symbol(&known.icon, &known.colour, cx),
+        None => group_symbol(GROUP_ICONS[0].0, GROUP_COLOURS[0].0, cx),
+    }
+}
+
+/// "Mycelium, mycelium.example.com", or "Mycelium" while no one is signed in.
+pub(crate) fn source_name(source: &Source, import: &Import, network: &Network) -> SharedString {
+    match source {
+        Source::Mycelium => match import.sign_in() {
+            SignIn::SignedIn { address } => {
+                let host = address
+                    .split_once("://")
+                    .map_or(&**address, |(_, host)| host);
+                format!("Mycelium, {host}").into()
+            }
+            _ => "Mycelium".into(),
+        },
+        Source::Agent(harness) => {
+            let machine = network.this_machine();
+            let machine = machine.map_or("this computer", |machine| machine.name.as_str());
+            format!("{} on {machine}", network.harness_name(harness)).into()
+        }
     }
 }
 

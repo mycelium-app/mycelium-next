@@ -112,6 +112,8 @@ pub struct Server {
     login: Option<LoginStore>,
     /// Where the server last was, which can differ from the address entered.
     found: Mutex<Option<Url>>,
+    /// Set for a server that said it speaks only versions that start with `initialize`.
+    older_version: Mutex<Option<ProtocolVersion>>,
     now: watch::Sender<Now>,
     sign_in: tokio::sync::Mutex<Option<SignIn>>,
     /// A sign-in that waits for a person to say whether it may replace the one in use,
@@ -385,6 +387,7 @@ impl Server {
             owners,
             login,
             found: Mutex::default(),
+            older_version: Mutex::default(),
             now: watch::Sender::new(Now {
                 state: ServerState::Connecting,
                 tools: Arc::default(),
@@ -2180,11 +2183,28 @@ impl Server {
     }
 
     async fn open(&self) -> Result<Connected, ServerState> {
+        let knew_older_version = self.older_version().is_some();
+        let opened = self.open_once().await;
+        let learnt_older_version = !knew_older_version && self.older_version().is_some();
+        if opened.is_err() && learnt_older_version {
+            return self.open_once().await;
+        }
+
+        opened
+    }
+
+    async fn open_once(&self) -> Result<Connected, ServerState> {
         match &self.config.kind {
             ServerKind::Http(http) => self.connect_http(http).await,
             ServerKind::Program(program) => self.connect_program(program).await,
             ServerKind::App(app) => self.connect_app(app).await,
         }
+    }
+
+    fn older_version(&self) -> MutexGuard<'_, Option<ProtocolVersion>> {
+        self.older_version
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     async fn connect_http(&self, http: &HttpServer) -> Result<Connected, ServerState> {
@@ -2341,7 +2361,17 @@ impl Server {
         E: std::error::Error + Send + Sync + 'static,
     {
         let (listen_again, retries) = mpsc::channel(1);
+        let older_version = self.older_version().clone();
+        let lifecycle = match older_version {
+            Some(_) => ClientLifecycleMode::Initialize,
+            None => ClientLifecycleMode::Auto {
+                preferred_versions: vec![ProtocolVersion::LATEST],
+                legacy_version: Some(ProtocolVersion::LATEST_WITH_INITIALIZE),
+            },
+        };
+        let was_older = older_version.is_some();
         let handler = Handler {
+            older_version,
             audience,
             listen_again,
             tools_changed: Arc::clone(&self.recheck),
@@ -2349,16 +2379,17 @@ impl Server {
             sent: sent.clone(),
             is_listening: Arc::default(),
         };
-        let lifecycle = ClientLifecycleMode::Auto {
-            preferred_versions: vec![ProtocolVersion::LATEST],
-            legacy_version: Some(ProtocolVersion::LATEST_WITH_INITIALIZE),
-        };
         let connected = handler.serve_with_lifecycle(transport, lifecycle).await;
         let connected = connected.map_err(|error: ClientInitializeError| {
             let error = match error {
                 ClientInitializeError::LegacyFallbackFailed { fallback, .. } => *fallback,
                 error => error,
             };
+            let offered = newest_with_initialize(&error).filter(|_| !was_older);
+            if was_older || offered.is_some() {
+                *self.older_version() = offered;
+            }
+
             let refusal = Refusal::of(&error);
             let state = if refusal == Refusal::NoMcpServer {
                 no_mcp_server()
@@ -2606,6 +2637,21 @@ fn read_headers(http: &HttpServer) -> Result<HashMap<HeaderName, HeaderValue>, S
     Ok(headers)
 }
 
+/// The newest version with `initialize` that both sides speak, after a server refused
+/// the version without it.
+fn newest_with_initialize(error: &ClientInitializeError) -> Option<ProtocolVersion> {
+    let ClientInitializeError::NoCompatibleProtocolVersion {
+        server_supported, ..
+    } = error
+    else {
+        return None;
+    };
+    let mut newest_first = ProtocolVersion::KNOWN_VERSIONS.iter().rev();
+    let shared =
+        newest_first.find(|version| version.has_initialize() && server_supported.contains(version));
+    shared.cloned()
+}
+
 fn no_mcp_server() -> ServerState {
     ServerState::Invalid(NO_MCP_SERVER.to_owned())
 }
@@ -2751,6 +2797,7 @@ async fn read_last_words(mut output: ChildStderr) -> String {
 /// Runtime's side of the conversation with a server.
 #[derive(Clone)]
 struct Handler {
+    older_version: Option<ProtocolVersion>,
     audience: Audience,
     tools_changed: Arc<Notify>,
     progress: ProgressRoutes,
@@ -2773,6 +2820,10 @@ impl ClientHandler for Handler {
         ]
         .map(|name| (name.to_owned(), JsonObject::new()));
         config.capabilities.extensions = Some(supported.into());
+        if let Some(version) = &self.older_version {
+            config.protocol_version = version.clone();
+        }
+
         config
     }
 

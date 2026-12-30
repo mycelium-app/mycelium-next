@@ -8,6 +8,8 @@ mod files;
 mod folders;
 pub mod git;
 mod goals;
+mod import;
+pub mod mycelium;
 mod problem;
 mod schedules;
 mod server;

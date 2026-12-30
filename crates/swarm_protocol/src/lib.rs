@@ -6,6 +6,7 @@ pub mod book;
 pub mod draft;
 pub mod history;
 pub mod id;
+pub mod import;
 pub mod key;
 pub mod settings;
 pub mod talk;

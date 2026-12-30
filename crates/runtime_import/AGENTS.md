@@ -2,12 +2,13 @@
 
 Owns: turning a chat of Mycelium into the log entries it would have in Runtime,
 with the same chat ID, group ID, messages and times, and the same for a session that
-an agent keeps on this machine.
+an agent keeps on this machine. And turning the rules of Mycelium's tool servers into
+the rules of each group, with the same group ID.
 
 Refuses: reading Mycelium itself (`runtime_server` gives it the JSON), reading an
-agent's sessions (`runtime_harness`),
-saving a chat and noticing that its ID is taken (`runtime_log`), and deciding
-whether its group exists here (`runtime_server`).
+agent's sessions (`runtime_harness`), saving rules and noticing that a person changed
+one (`runtime_server`), saving a chat and noticing that its ID is taken (`runtime_log`),
+and deciding whether its group exists here (`runtime_server`).
 
 Depends on: `runtime_harness`, for its translator of ACP version 1 and for the
 summary, and `runtime_protocol`.
@@ -39,3 +40,23 @@ summary, and `runtime_protocol`.
   again finds the same chat. The agents give no time for each message, so all entries
   have the time of the session's last change. A session that went on is another chat's
   content under the same ID, and `runtime_server` refuses it.
+- The rules come from `integrations` and `groups` of what Mycelium 0.34.225 serves at
+  `/api/v1/export/setup`, which names every field. An answer that lacks one that decides a
+  rule is refused, because the rules would then allow too much.
+- A limit on a field makes the rules of the tools that take it stricter. A tool whose
+  `fields` are missing or empty counts as one that takes it, because Mycelium also sends an
+  empty list if it does not know. So do all tools without a rule of their own.
+- No tool may do more here than in Mycelium. Limits on fields, answers that a person edits
+  and blocks by kind of model do not exist here, so such a rule is one step stricter: Ask
+  instead of Allow, Deny instead of Ask. Several of these are still one step.
+- A server that is turned off in Mycelium, or blocked for every kind of model, is denied.
+- Runtime has one rule for all tools without their own and does not know whether they write.
+  So that rule is the stricter one of Mycelium's for reading and for writing. The same goes
+  for the tool `api` of FreeAgent and Paperless, which does both. Routers offer its reading
+  calls as `api_read` too, which gets the rules of `api` for reading.
+- A tool that names other fields only keeps its rule. Mycelium would still refuse a
+  call that has the field although the tool does not name it.
+- A server that is missing here is not listed for a group that could not use it. With any
+  other reason it is listed, because a server that is here may be allowed.
+- An account of a router is found by the name of its service, which is only made to be
+  shown. If the router renames a service, its rules are left out until `SERVICES` follows.

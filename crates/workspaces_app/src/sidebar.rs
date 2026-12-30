@@ -16,6 +16,7 @@ use workspaces_protocol::record::Key;
 
 use crate::{
     icons::{self, icon},
+    import::open_import,
     listing::{Entry, Stage, short_age},
     widgets::{entry as item, heading, one_line, sign, symbol},
     window::{Page, WorkspacesWindow},
@@ -64,6 +65,7 @@ impl WorkspacesWindow {
             format!("Needs you, {needed}")
         };
         let view = self.view.clone();
+        let importing = (self.chats.clone(), self.servers.clone());
         div()
             .id("rail")
             .role(Role::Navigation)
@@ -150,7 +152,7 @@ impl WorkspacesWindow {
             .child(
                 button("settings", icons::SETTINGS, "Settings".to_owned(), false)
                     .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
-                        let view = view.clone();
+                        let (view, importing) = (view.clone(), importing.clone());
                         menu.item(item("Appearance", icons::APPEARANCE, |window, cx| {
                             Self::show_appearance(window, cx);
                         }))
@@ -161,6 +163,14 @@ impl WorkspacesWindow {
                                 view.update(cx, |view, cx| {
                                     view.open_settings("accounts", window, cx);
                                 });
+                            },
+                        ))
+                        .item(item(
+                            "Import from Mycelium",
+                            icons::IMPORT,
+                            move |window, cx| {
+                                let (chats, servers) = importing.clone();
+                                open_import(chats, servers, window, cx);
                             },
                         ))
                     }),

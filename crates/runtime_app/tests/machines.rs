@@ -208,6 +208,7 @@ fn a_node_page_offers_the_sign_ins_that_are_missing(cx: &mut TestAppContext) {
         usage_read_at: None,
         spending: None,
         credits_left: None,
+        through_runtime: None,
     }];
     screen.read_again(cx);
     assert!(screen.sees("claude, Personal, Uses willow's claude login", cx));

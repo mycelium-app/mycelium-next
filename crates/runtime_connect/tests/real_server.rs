@@ -110,6 +110,7 @@ impl Server {
             kind: AccountKind::Subscription {
                 harness: harness.clone(),
             },
+            monthly_limit: None,
         };
         let choice = RouteChoice {
             harness,

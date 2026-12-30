@@ -576,8 +576,8 @@ impl<R: AsyncBufRead + Unpin> Connection<R> {
         command: app::Command,
     ) -> Option<Result<Reply, CommandError>> {
         use app::Command::{
-            AttachDesktop, CloseChannel, Follow, List, OpenChannel, OpenDesktop, OpenPersonChannel,
-            PrepareTerminal, Read, Send, Unfollow, Write,
+            AttachDesktop, CloseChannel, Follow, List, Mycelium, OpenChannel, OpenDesktop,
+            OpenPersonChannel, PrepareTerminal, Read, Send, Unfollow, Write,
         };
 
         match (command, self.app.clone()) {
@@ -625,6 +625,12 @@ impl<R: AsyncBufRead + Unpin> Connection<R> {
                 let query = Query { scope, prefix };
                 self.change_followed(StoreRequest::Unfollow { id, query })
                     .await
+            }
+            (Mycelium { channel, question }, Some(_)) => {
+                let (chats, channels) = (self.chats.clone(), self.channels.clone());
+                self.answer_later(id, async move {
+                    chats.ask_mycelium(&channels, channel, question).await
+                })
             }
             (PrepareTerminal { chat, command }, Some(_)) => {
                 let chats = self.chats.clone();

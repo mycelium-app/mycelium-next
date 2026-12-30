@@ -16,19 +16,20 @@ use runtime_import::{ImportedChat, Session, images, read, read_session};
 use runtime_log::Log;
 use runtime_protocol::{
     command::{CommandError, ErrorReason, FollowFrom, Reply},
-    id::{ChatId, GroupId, HarnessId, SessionId, Timestamp},
+    id::{ChatId, GroupId, HarnessId, MachineId, SessionId, Timestamp},
     import::{
         Collection, FILES, Found, PICTURES, Place, Problem, ProblemKind, QUEUED_MESSAGES, Request,
         Run, RunState, SignIn, Source, Start, Status, TOOL_OUTPUTS, UNKNOWN_QUEUE,
     },
     log::Event,
+    mycelium::Answer as ToApp,
     raw::RawJson,
     settings::{Group, GroupPolicy, SettingId},
 };
 use serde::{Deserialize, Serialize};
 use tokio::{
     sync::Mutex as AsyncMutex,
-    time::{sleep, timeout},
+    time::{Instant, sleep_until, timeout},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
@@ -42,6 +43,8 @@ use crate::{
     refusal::{refusal, refused},
 };
 
+mod rules;
+
 /// What a person is told about. Everything else that is left out, such as how many tokens
 /// an answer took, is not part of what was said.
 const REPORTED: [&str; 5] = [
@@ -54,9 +57,9 @@ const REPORTED: [&str; 5] = [
 /// How a group looks until a person chooses.
 const NEW_GROUP_LOOK: (&str, &str) = ("house", "pink");
 
-/// Another machine made the group, and this one is about to hear of it.
+/// Another machine made or changed the group, and this one is about to hear of it.
 const LOOK_FOR_GROUP_EVERY: Duration = Duration::from_secs(1);
-/// How long Runtime keeps a login that no import uses, such as after the app was closed.
+/// How long Runtime keeps a login after it was last used.
 const KEEP_UNUSED: Duration = Duration::from_secs(30 * 60);
 /// How long a stop of the server waits for the chat that is being saved.
 const SAVE_WITHIN: Duration = Duration::from_secs(10);
@@ -80,6 +83,7 @@ pub struct Imports {
 struct State {
     sign_in: SignIn,
     login: Option<Login>,
+    login_used_at: Option<Instant>,
     /// Cancelled when the sign-in that waits is given up.
     waiting: CancellationToken,
     /// Cancelled when nobody waits for the list of chats any more.
@@ -121,7 +125,18 @@ enum Work {
 /// Why an import ended before every chat was tried.
 enum Ended {
     Stopped,
+    /// Mycelium does not take the login any more.
+    SignedOut,
     Failed(String),
+}
+
+impl From<mycelium::Problem> for Ended {
+    fn from(problem: mycelium::Problem) -> Self {
+        match problem {
+            mycelium::Problem::SignedOut => Self::SignedOut,
+            _ => Self::Failed(problem.to_string()),
+        }
+    }
 }
 
 impl Imports {
@@ -225,7 +240,23 @@ impl Imports {
     }
 
     fn login(&self) -> Answer<Login> {
-        self.state().login.clone().ok_or_else(signed_out)
+        self.login_if_signed_in().ok_or_else(signed_out)
+    }
+
+    pub fn login_if_signed_in(&self) -> Option<Login> {
+        let mut state = self.state();
+        state.login_used_at = Some(Instant::now());
+        state.login.clone()
+    }
+
+    /// What an app hears of a problem. An error is for a person to read.
+    pub fn answer_problem(&self, problem: &mycelium::Problem) -> Answer<ToApp> {
+        let refused = self.refuse(problem);
+        match problem {
+            mycelium::Problem::SignedOut => Ok(ToApp::SignedOut),
+            mycelium::Problem::TooOld => Ok(ToApp::MyceliumIsTooOld),
+            _ => Err(refused),
+        }
     }
 
     /// Refuses with the problem, and forgets a login that Mycelium does not take any more.
@@ -255,6 +286,12 @@ impl State {
             .as_ref()
             .is_some_and(|running| running.uses_login)
     }
+
+    /// Never while an import uses it.
+    fn login_ends_at(&self) -> Instant {
+        let used_at = self.login_used_at.filter(|_| !self.login_is_used());
+        used_at.unwrap_or_else(Instant::now) + KEEP_UNUSED
+    }
 }
 
 impl Chats {
@@ -266,15 +303,15 @@ impl Chats {
             Request::SignIn { address } => self.sign_in_to_mycelium(&address).await?,
             Request::CancelSignIn => self.imports().forget_login(),
             Request::Find(source) => {
-                let wanted = CancellationToken::new();
-                let earlier = mem::replace(&mut self.imports().state().finding, wanted.clone());
-                earlier.cancel();
-                let found = unless_stopped(&wanted, self.find_chats(source)).await;
-                let found = found.unwrap_or_else(|_| {
-                    let ended = "Nobody waits for this list of chats any more";
-                    Err(refusal(ErrorReason::Conflict, ended))
-                });
+                let found = self.while_wanted(self.find_chats(source)).await;
                 return found.map(Reply::ChatsToImport);
+            }
+            Request::FindRules => {
+                let found = self.while_wanted(self.find_rules()).await;
+                return found.map(Reply::RulesToImport);
+            }
+            Request::ImportRules { groups } => {
+                return self.import_rules(groups).await.map(Reply::RulesImported);
             }
             Request::Start(start) => self.start_import(start)?,
             Request::Stop => {
@@ -341,6 +378,7 @@ impl Chats {
                     Ok(login) => {
                         let address = login.address().to_owned();
                         state.sign_in = SignIn::SignedIn { address };
+                        state.login_used_at = Some(Instant::now());
                         state.login.replace(login)
                     }
                     Err(problem) => {
@@ -353,12 +391,30 @@ impl Chats {
                 }
             };
             chats.imports().end(unwanted);
-            tokio::select! {
-                () = given_up.cancelled() => {}
-                () = sleep(KEEP_UNUSED) => chats.imports().forget_login(),
+            let mut ends_at = Instant::now() + KEEP_UNUSED;
+            while ends_at > Instant::now() {
+                tokio::select! {
+                    () = given_up.cancelled() => return,
+                    () = sleep_until(ends_at) => {}
+                }
+                ends_at = chats.imports().state().login_ends_at();
             }
+
+            chats.imports().forget_login();
         });
         Ok(())
+    }
+
+    /// Ends the list that was asked for before, and is ended by the next one.
+    async fn while_wanted<T>(&self, finding: impl Future<Output = Answer<T>>) -> Answer<T> {
+        let wanted = CancellationToken::new();
+        let earlier = mem::replace(&mut self.imports().state().finding, wanted.clone());
+        earlier.cancel();
+        let found = unless_stopped(&wanted, finding).await;
+        found.unwrap_or_else(|_| {
+            let ended = "Nobody waits for this list any more";
+            Err(refusal(ErrorReason::Conflict, ended))
+        })
     }
 
     async fn find_chats(&self, source: Source) -> Answer<Vec<Collection>> {
@@ -384,14 +440,6 @@ impl Chats {
         groups: Vec<ListedGroup>,
         chats: Vec<mycelium::ListedChat>,
     ) -> Vec<Collection> {
-        let known = self.network().settings().unwrap_or_default();
-        let known: BTreeSet<GroupId> = known
-            .into_iter()
-            .filter_map(|(id, _)| match id {
-                SettingId::Group(group) => group,
-                _ => None,
-            })
-            .collect();
         let named: BTreeSet<GroupId> = groups.iter().map(|group| group.id).collect();
         let mut by_group: BTreeMap<Option<GroupId>, Vec<Found>> = BTreeMap::new();
         for chat in chats {
@@ -403,6 +451,24 @@ impl Chats {
             });
         }
 
+        let places = self.places_of(groups).into_iter();
+        let collections = places.filter_map(|(group, place)| {
+            let chats = by_group.remove(&group)?;
+            Some(Collection { place, chats })
+        });
+        collections.collect()
+    }
+
+    /// These groups of Mycelium, and No Group last.
+    fn places_of(&self, groups: Vec<ListedGroup>) -> Vec<(Option<GroupId>, Place)> {
+        let known = self.network().settings().unwrap_or_default();
+        let known: BTreeSet<GroupId> = known
+            .into_iter()
+            .filter_map(|(id, _)| match id {
+                SettingId::Group(group) => group,
+                _ => None,
+            })
+            .collect();
         let places = groups.into_iter().map(|group| {
             let place = Place::Group {
                 group: group.id,
@@ -411,13 +477,7 @@ impl Chats {
             };
             (Some(group.id), place)
         });
-        places
-            .chain([(None, Place::NoGroup)])
-            .filter_map(|(group, place)| {
-                let chats = by_group.remove(&group)?;
-                Some(Collection { place, chats })
-            })
-            .collect()
+        places.chain([(None, Place::NoGroup)]).collect()
     }
 
     async fn open_sessions(&self, harness: &HarnessId) -> Answer<StoredSessions> {
@@ -507,32 +567,31 @@ impl Chats {
         });
         state.running = Some(running.clone());
         state.finding.cancel();
-        if !running.uses_login {
-            state.waiting.cancel();
-            state.sign_in = SignIn::SignedOut;
-            self.imports().end(state.login.take());
-        }
-
         drop(state);
         let chats = self.clone();
         tokio::spawn(async move {
             let (importing, stop) = (chats.clone(), running.stop.clone());
             let ended = tokio::spawn(async move { importing.run_import(work, &stop).await });
-            let ended = match ended.await {
+            let ended = ended.await;
+            let is_signed_out = matches!(ended, Ok(Err(Ended::SignedOut)));
+            let ended = match ended {
                 Ok(Ok(())) => RunState::Finished,
                 Ok(Err(Ended::Stopped)) => RunState::Stopped,
+                Ok(Err(Ended::SignedOut)) => {
+                    RunState::Failed(mycelium::Problem::SignedOut.to_string())
+                }
                 Ok(Err(Ended::Failed(reason))) => RunState::Failed(reason),
                 Err(_) => {
                     let reason = "The import ended because of an error in Mycelium Runtime. The chats that were imported are kept";
                     RunState::Failed(reason.to_owned())
                 }
             };
-            chats.end_import(&running, ended).await;
+            chats.end_import(&running, ended, is_signed_out).await;
         });
         Ok(())
     }
 
-    async fn end_import(&self, running: &Running, ended: RunState) {
+    async fn end_import(&self, running: &Running, ended: RunState, is_signed_out: bool) {
         let login = {
             let mut state = self.imports().state();
             if let Some(run) = &mut state.run {
@@ -541,7 +600,11 @@ impl Chats {
 
             state.running = None;
             if running.uses_login {
-                state.sign_in = SignIn::SignedOut;
+                state.login_used_at = Some(Instant::now());
+            }
+
+            if is_signed_out {
+                state.sign_in = SignIn::Failed(mycelium::Problem::SignedOut.to_string());
                 state.login.take()
             } else {
                 None
@@ -603,7 +666,7 @@ impl Chats {
     ) -> Result<(), Ended> {
         let found = async { tokio::try_join!(login.groups(), login.chats()) };
         let found = unless_stopped(stop, found).await?;
-        let (groups, found) = found.map_err(|problem| Ended::Failed(problem.to_string()))?;
+        let (groups, found) = found?;
         let groups: HashMap<GroupId, String> =
             groups.into_iter().map(|it| (it.id, it.name)).collect();
         let mut titles: HashMap<ChatId, String> =
@@ -616,7 +679,7 @@ impl Chats {
                     Some(ProblemKind::Failed(moved.to_owned()))
                 }
                 Ok(imported) => self.keep(imported, &groups).await,
-                Err(Unread::All(reason)) => return Err(Ended::Failed(reason)),
+                Err(Unread::All(problem)) => return Err(problem.into()),
                 Err(Unread::One(reason)) => Some(ProblemKind::Failed(reason)),
             };
             let title = titles.remove(&chat).unwrap_or_default();
@@ -711,15 +774,29 @@ impl Chats {
         }
     }
 
-    /// Makes the group if it does not exist here. It allows its agents what a group
-    /// that a person has just made does, and can be on this machine. Returns whether it
-    /// was made.
+    /// Returns what was in the way, or nothing once the group is here. Refuses a group
+    /// that Mycelium does not have.
+    pub async fn make_group_of_mycelium(&self, group: GroupId) -> Answer<Option<ToApp>> {
+        let Some(login) = self.imports().login_if_signed_in() else {
+            return Ok(Some(ToApp::SignedOut));
+        };
+        let groups = match login.groups().await {
+            Ok(groups) => groups,
+            Err(problem) => return self.imports().answer_problem(&problem).map(Some),
+        };
+        let found = groups.into_iter().find(|it| it.id == group);
+        let found = found.ok_or_else(|| {
+            let unknown = "Mycelium does not have this group any more";
+            refusal(ErrorReason::InvalidRequest, unknown)
+        })?;
+        self.make_group(group, Some(&found.name)).await?;
+        Ok(None)
+    }
+
+    /// Makes the group if it does not exist here. Returns whether it was made.
     async fn make_group(&self, group: GroupId, name: Option<&String>) -> Answer<bool> {
         let network = self.network();
-        let machine = network.machine().ok_or_else(|| {
-            let no_network = "This machine is in no network yet, so it has no groups. Create or join a network first";
-            refusal(ErrorReason::Unavailable, no_network)
-        })?;
+        let machine = network.machine().ok_or_else(no_groups)?;
         let id = SettingId::Group(Some(group));
         let is_known = || -> Result<bool, CommandError> {
             let known = network.settings()?;
@@ -733,21 +810,7 @@ impl Chats {
             let nameless = "Mycelium does not name the group of this chat";
             refusal(ErrorReason::InvalidRequest, nameless)
         })?;
-        let (icon, colour) = NEW_GROUP_LOOK;
-        let settings = RawJson::of(&Group {
-            name,
-            icon: icon.to_owned(),
-            colour: colour.to_owned(),
-            machines: [machine].into(),
-            move_when_offline: false,
-            folder_policy: GroupPolicy::None,
-            throwaway_policy: GroupPolicy::Isolated,
-            routes: BTreeSet::new(),
-            default_route: None,
-            tools: BTreeMap::new(),
-            server_rules: BTreeMap::new(),
-            readers: [Some(group)].into(),
-        });
+        let settings = RawJson::of(&new_group(group, name, machine));
         let settings =
             settings.map_err(|error| refusal(ErrorReason::Internal, error.to_string()))?;
         let mut news = network.follow_settings();
@@ -793,13 +856,13 @@ impl Chats {
 /// How far the problem of one chat reaches.
 enum Unread {
     One(String),
-    All(String),
+    All(mycelium::Problem),
 }
 
 impl From<mycelium::Problem> for Unread {
     fn from(problem: mycelium::Problem) -> Self {
         if problem.is_general() {
-            Self::All(problem.to_string())
+            Self::All(problem)
         } else {
             Self::One(problem.to_string())
         }
@@ -830,6 +893,25 @@ async fn unless_stopped<T>(
         biased;
         () = stop.cancelled() => Err(Ended::Stopped),
         done = work => Ok(done),
+    }
+}
+
+/// Allows its agents what a group that a person has just made does, on this machine.
+fn new_group(group: GroupId, name: String, machine: MachineId) -> Group {
+    let (icon, colour) = NEW_GROUP_LOOK;
+    Group {
+        name,
+        icon: icon.to_owned(),
+        colour: colour.to_owned(),
+        machines: [machine].into(),
+        move_when_offline: false,
+        folder_policy: GroupPolicy::None,
+        throwaway_policy: GroupPolicy::Isolated,
+        routes: BTreeSet::new(),
+        default_route: None,
+        tools: BTreeMap::new(),
+        server_rules: BTreeMap::new(),
+        readers: [Some(group)].into(),
     }
 }
 
@@ -892,9 +974,46 @@ fn signed_out() -> CommandError {
     refusal(ErrorReason::NotAllowed, "Sign in to Mycelium first")
 }
 
+fn no_groups() -> CommandError {
+    let no_network =
+        "This machine is in no network yet, so it has no groups. Create or join a network first";
+    refusal(ErrorReason::Unavailable, no_network)
+}
+
 fn another_import() -> CommandError {
     refusal(
         ErrorReason::Conflict,
         "An import is running. Wait until it ends, or stop it",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::time::advance;
+
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_login_ends_half_an_hour_after_its_last_use_and_never_during_an_import() {
+        let mut state = State {
+            login_used_at: Some(Instant::now()),
+            ..State::default()
+        };
+        let first_end = Instant::now() + KEEP_UNUSED;
+        advance(KEEP_UNUSED / 2).await;
+        assert_eq!(state.login_ends_at(), first_end);
+
+        state.login_used_at = Some(Instant::now());
+
+        assert_eq!(state.login_ends_at(), first_end + KEEP_UNUSED / 2);
+        state.running = Some(Running {
+            uses_login: true,
+            stop: CancellationToken::new(),
+            has_ended: CancellationToken::new(),
+        });
+        advance(KEEP_UNUSED * 2).await;
+        assert!(state.login_ends_at() > Instant::now());
+        state.running = None;
+        assert!(state.login_ends_at() < Instant::now());
+    }
 }

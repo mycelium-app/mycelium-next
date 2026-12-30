@@ -3,7 +3,7 @@
 use runtime_protocol::app::{Address, Record};
 use serde::{Deserialize, Serialize};
 
-use crate::{action::Action, id::AgentId};
+use crate::{action::Action, id::AgentId, import::Found};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -29,6 +29,10 @@ pub enum FromWindow {
         agent: AgentId,
         path: String,
     },
+    /// Which agents Mycelium has, with the login of this machine. Answered by
+    /// [`FromServer::InMycelium`] for each and then [`FromServer::Done`], or by
+    /// [`FromServer::MyceliumNeeds`].
+    FindInMycelium { request: u64 },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,6 +63,23 @@ pub enum FromServer {
         /// `None` if it is not text, or too long to show.
         text: Option<String>,
     },
+    InMycelium {
+        request: u64,
+        found: Box<Found>,
+    },
+    MyceliumNeeds {
+        request: u64,
+        needs: Needs,
+    },
+}
+
+/// What a person has to do before the agents of Mycelium can be read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Needs {
+    SignIn,
+    /// Mycelium is too old to give its agents.
+    Update,
 }
 
 /// Whether anything can be changed at the moment.

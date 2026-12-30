@@ -113,7 +113,7 @@ fn a_refused_change_is_taken_back_and_can_be_tried_again(cx: &mut TestAppContext
 
     world.refuses = None;
     cx.executor().advance_clock(Duration::from_secs(1));
-    assert!(world.sees("Try again", cx));
+    assert!(world.sees("The goal was not paused", cx));
     world.click("Try again", cx);
     assert!(world.sees("Resume", cx));
     let paused = What::PauseGoal { chat };

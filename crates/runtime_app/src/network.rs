@@ -915,11 +915,10 @@ impl Network {
         let (server, rules) = (new.server.clone(), new.rules.clone());
         let add = move |network: &Self| {
             let mut changes = vec![set(SettingId::McpServer(new.id), &server)];
-            let rules = rules.iter().filter(|(_, rule)| **rule != Rule::Deny);
-            for (id, rule) in rules {
+            for (id, rule) in &rules {
                 let id = SettingId::Group(*id);
                 if let Some(mut group) = network.setting::<Group>(&id) {
-                    set_server_rule(&mut group, new.id, *rule, false);
+                    set_server_rule(&mut group, new.id, *rule);
                     changes.push(set(id, &group));
                 }
             }

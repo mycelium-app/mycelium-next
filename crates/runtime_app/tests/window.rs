@@ -64,6 +64,7 @@ fn logins(account: AccountId, states: [LoginState; 2]) -> AccountStatus {
         usage_read_at: None,
         spending: None,
         credits_left: None,
+        through_runtime: None,
     }
 }
 

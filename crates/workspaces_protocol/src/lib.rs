@@ -3,6 +3,7 @@
 
 pub mod files;
 pub mod git;
+pub mod import;
 pub mod keysyms;
 pub mod message;
 pub mod record;

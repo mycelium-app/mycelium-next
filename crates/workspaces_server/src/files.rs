@@ -2,13 +2,18 @@
 
 use std::{
     fs::File,
-    io::{self, Read, Seek, SeekFrom},
-    path::Path,
+    io::{self, Read, Seek, SeekFrom, Write},
+    os::fd::OwnedFd,
+    path::{Component, Path},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use runtime_client::app::folder::Place;
+use rustix::{
+    fs::{AtFlags, Mode, OFlags, mkdirat, open, openat, unlinkat},
+    io::Errno,
+};
 use workspaces_protocol::files::{Entry, Preview, Reply, Request};
 
 use crate::problem::Problem;
@@ -17,6 +22,45 @@ const LARGEST_PREVIEW: u64 = 256 * 1024;
 /// In base64 it still fits in one message.
 const PART: u64 = 512 * 1024;
 const MOST_ENTRIES: usize = 5_000;
+
+/// Makes a file and the folders on its way, without following links. One that is there
+/// already stays as it is.
+pub fn create(folder: &Path, path: &str, bytes: &[u8]) -> Result<(), Problem> {
+    let mut parts = Vec::new();
+    for part in Path::new(path).components() {
+        let Component::Normal(name) = part else {
+            return Err(Problem::Outside);
+        };
+        parts.push(name);
+    }
+
+    let name = parts.pop().ok_or(Problem::Outside)?;
+    let failed = |error: Errno| Problem::File(error.into());
+    let way = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut inside: OwnedFd = open(folder, way, Mode::empty()).map_err(failed)?;
+    for part in parts {
+        match mkdirat(&inside, part, Mode::from_raw_mode(0o755)) {
+            Ok(()) | Err(Errno::EXIST) => {}
+            Err(error) => return Err(failed(error)),
+        }
+
+        inside = openat(&inside, part, way, Mode::empty()).map_err(failed)?;
+    }
+
+    let how = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let made = match openat(&inside, name, how, Mode::from_raw_mode(0o644)) {
+        Ok(made) => made,
+        Err(Errno::EXIST) => return Ok(()),
+        Err(error) => return Err(failed(error)),
+    };
+    let written = File::from(made).write_all(bytes);
+    if let Err(error) = written {
+        let _ = unlinkat(&inside, name, AtFlags::empty());
+        return Err(Problem::File(error));
+    }
+
+    Ok(())
+}
 
 pub fn answer(folder: &Path, request: &Request) -> Result<Reply, Problem> {
     match request {

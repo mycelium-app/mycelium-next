@@ -14,6 +14,7 @@ pub mod import;
 pub mod log;
 pub mod mcp;
 pub mod mentions;
+pub mod mycelium;
 pub mod notifications;
 pub mod person;
 pub mod providers;

@@ -5,10 +5,12 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
 };
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use runtime_protocol::{
-    app::{self, ChannelId, Event},
+    app::{self, ChannelId, Event, OpenedBy},
     command::{CommandError, ErrorReason, FromServer, Reply},
     id::{AppId, MachineId, McpServerId},
+    mycelium::{Part, Reading},
     raw::RawJson,
 };
 use tokio::sync::mpsc;
@@ -20,6 +22,9 @@ use crate::{
 };
 
 const TOO_SLOW: &str = "The other end is too slow: more than 4 MiB of messages waited for it";
+
+/// In base64 and with what an app adds, it still fits in one message of a channel.
+const LARGEST_PART: usize = 512 * 1024;
 
 type Open = Mutex<HashMap<ChannelId, OpenChannel>>;
 
@@ -36,6 +41,10 @@ pub struct Channels {
 struct OpenChannel {
     to_other: ToOther,
     delivery: AbortOnDropHandle<()>,
+    /// Whether a window on this machine opened it to the client, which is a server.
+    is_for_window_here: bool,
+    /// What was read from Mycelium for it, until the client has the last part.
+    reading: Option<(Reading, Vec<u8>)>,
 }
 
 impl OpenChannel {
@@ -73,7 +82,7 @@ impl Channels {
 
     async fn answer_opened(&self, id: u64, opened: Result<ChannelEnd, CommandError>) {
         match opened {
-            Ok(end) => self.begin(end, |channel| FromServer::Answer {
+            Ok(end) => self.begin(end, false, |channel| FromServer::Answer {
                 id,
                 result: Ok(Reply::App(app::Reply::ChannelOpened { channel })),
             }),
@@ -87,14 +96,20 @@ impl Channels {
     /// Tells the client, which is a server, of each channel that is opened to it.
     pub async fn accept(self, mut arriving: mpsc::Receiver<ChannelArriving>) {
         while let Some(ChannelArriving { by, end }) = arriving.recv().await {
-            self.begin(end, |channel| {
+            let is_for_window_here = is_window_here(&by, self.network.machine().as_ref());
+            self.begin(end, is_for_window_here, |channel| {
                 FromServer::App(Event::ChannelOpened { channel, by })
             });
         }
     }
 
     /// The client hears `first` before any message of the channel.
-    fn begin(&self, end: ChannelEnd, first: impl FnOnce(ChannelId) -> FromServer) {
+    fn begin(
+        &self,
+        end: ChannelEnd,
+        is_for_window_here: bool,
+        first: impl FnOnce(ChannelId) -> FromServer,
+    ) {
         let channel = self.network.next_channel();
         let ChannelEnd {
             to_other,
@@ -108,7 +123,13 @@ impl Channels {
             Arc::downgrade(&self.open),
             self.to_client.clone(),
         )));
-        open.insert(channel, OpenChannel { to_other, delivery });
+        let opened = OpenChannel {
+            to_other,
+            delivery,
+            is_for_window_here,
+            reading: None,
+        };
+        open.insert(channel, opened);
     }
 
     pub async fn send(&self, channel: ChannelId, message: RawJson) -> Result<Reply, CommandError> {
@@ -136,6 +157,63 @@ impl Channels {
         let end = lock(&self.open).remove(&channel);
         end.ok_or_else(not_open)?.close(None).await;
         Ok(Reply::Done)
+    }
+
+    /// Refuses if no person at this machine is at the other end.
+    pub fn check_window_here(&self, channel: ChannelId) -> Result<(), CommandError> {
+        let open = lock(&self.open);
+        let end = open.get(&channel).ok_or_else(not_open)?;
+        if end.is_for_window_here {
+            return Ok(());
+        }
+
+        Err(refusal(
+            ErrorReason::NotAllowed,
+            "Only a window on the machine that is signed in to Mycelium can import. Open the app there",
+        ))
+    }
+
+    /// Keeps it in place of what the channel read before.
+    pub fn keep_reading(
+        &self,
+        channel: ChannelId,
+        reading: Reading,
+        bytes: Vec<u8>,
+    ) -> Result<(), CommandError> {
+        let mut open = lock(&self.open);
+        let end = open.get_mut(&channel).ok_or_else(not_open)?;
+        end.reading = Some((reading, bytes));
+        Ok(())
+    }
+
+    /// Forgets the reading with its last part.
+    pub fn part_of_reading(
+        &self,
+        channel: ChannelId,
+        reading: &Reading,
+        from: u64,
+    ) -> Result<Part, CommandError> {
+        let mut open = lock(&self.open);
+        let end = open.get_mut(&channel).ok_or_else(not_open)?;
+        let kept = end.reading.as_ref().filter(|(it, _)| it == reading);
+        let rest = kept.and_then(|(_, bytes)| bytes.get(usize::try_from(from).ok()?..));
+        let (Some((_, bytes)), Some(rest)) = (kept, rest) else {
+            return Err(refusal(
+                ErrorReason::Conflict,
+                "Runtime does not have this part. Read it from the start",
+            ));
+        };
+        let part = &rest[..rest.len().min(LARGEST_PART)];
+        let is_last = part.len() == rest.len();
+        let part = Part {
+            data: STANDARD.encode(part),
+            total: bytes.len() as u64,
+        };
+        if is_last {
+            end.reading = None;
+        }
+
+        Ok(part)
     }
 }
 
@@ -169,10 +247,40 @@ async fn deliver(
     }
 }
 
+/// `here` is this machine, unless it is in no network.
+fn is_window_here(by: &OpenedBy, here: Option<&MachineId>) -> bool {
+    match by {
+        OpenedBy::Window(None) => true,
+        OpenedBy::Window(Some(machine)) => Some(machine) == here,
+        OpenedBy::Server(_) | OpenedBy::Mcp => false,
+    }
+}
+
 fn lock(open: &Open) -> MutexGuard<'_, HashMap<ChannelId, OpenChannel>> {
     open.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn not_open() -> CommandError {
     refusal(ErrorReason::InvalidRequest, "This channel is not open")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_window_on_this_machine_counts_as_one_here() {
+        let [atlas, orion] = ["atlas", "orion"].map(MachineId::new);
+        let is_here = |by| is_window_here(&by, Some(&atlas));
+
+        assert!(is_here(OpenedBy::Window(None)));
+        assert!(is_here(OpenedBy::Window(Some(atlas.clone()))));
+        assert!(!is_here(OpenedBy::Window(Some(orion))));
+        assert!(!is_here(OpenedBy::Server(atlas.clone())));
+        assert!(!is_here(OpenedBy::Mcp));
+        assert!(!is_window_here(
+            &OpenedBy::Window(Some(atlas.clone())),
+            None
+        ));
+    }
 }

@@ -12,7 +12,9 @@ mod form;
 mod group;
 mod makers;
 mod names;
+mod notice;
 mod palette;
+mod sign_in;
 mod spoken;
 mod system;
 mod theme;
@@ -41,6 +43,8 @@ pub use makers::{
     AGENT_PICTURE, agent_colours, agent_icon, agent_picture, provider_colour, provider_icon,
 };
 pub use names::short_model_name;
+pub use notice::failure_notice;
 pub use palette::{Palette, Syntax};
+pub use sign_in::{sign_in_steps, working};
 pub use spoken::spoken;
 pub use theme::{Sizes, appearance, change, code_size, init, palette, row, text};

@@ -18,6 +18,7 @@ use runtime_protocol::{
     command::{Command, CommandError, ErrorReason, FromServer, Reply},
     id::{AppId, ChatId, GroupId, MachineId},
     mcp::{self, Secret},
+    mycelium::{self, Part, Question, Reading},
     raw::RawJson,
     settings::{Group, GroupPolicy, LimitChoices, PlaceChoice, Role, SettingId},
     signed_call::{self, Origin, PrivateKey, audience_of},
@@ -26,7 +27,7 @@ use serde_json::{Value, json};
 use tokio::{sync::mpsc, time::timeout};
 
 use super::{
-    Caller, Delivery, RequestError, Runtime, Shared, ToolError, ToolOutput, lock,
+    Caller, Delivery, FromMycelium, RequestError, Runtime, Shared, ToolError, ToolOutput, lock,
     tools::{ASK_FIRST_KEY, MCP_VERSION, NOTE_KEY, now},
 };
 use crate::desktop::{Desktop, Served};
@@ -39,19 +40,21 @@ const NETWORK: &str = "harbour";
 const LONGEST_MESSAGE: usize = 1024 * 1024;
 const LONGEST_NOTE: usize = 200;
 const ANSWER_WITHIN: Duration = Duration::from_secs(45);
+const PART_OF_MYCELIUM: usize = 64 * 1024;
 const SHELL: &str = "/bin/sh";
 const MACHINE_LOST: &str = "The connection to the other machine was lost";
 const SERVER_STOPPED: &str = "The app's server stopped";
 
 type Answer = Result<Reply, CommandError>;
 type Answerer = Arc<dyn Fn(&MachineId, &Command) -> Answer + Send + Sync>;
+type OfMycelium = Arc<dyn Fn(&Reading) -> FromMycelium<Vec<u8>> + Send + Sync>;
 type Messages = mpsc::UnboundedReceiver<FromServer>;
 
 /// A Runtime in memory: one network with its groups, and on each machine the
 /// servers and windows that the test starts there. Clones share it.
 ///
 /// It has the store, the channels, `prepare_terminal` without a sandbox,
-/// `read_settings` and `follow_network`. Every
+/// `read_settings`, `follow_network` and what an app imports from Mycelium. Every
 /// other command goes to [`PretendRuntime::answer_with`]. Everything a command
 /// causes has been sent when its answer arrives. It does not close a channel whose
 /// reader is slow.
@@ -95,6 +98,7 @@ struct State {
     folders: BTreeMap<(MachineId, ChatId), String>,
     answerer: Option<Answerer>,
     desktops: Option<mpsc::UnboundedSender<Served>>,
+    mycelium: Option<OfMycelium>,
 }
 
 struct Machine {
@@ -290,6 +294,15 @@ impl PretendRuntime {
         answer: impl Fn(&MachineId, &Command) -> Result<Reply, CommandError> + Send + Sync + 'static,
     ) {
         lock(&self.0).answerer = Some(Arc::new(answer));
+    }
+
+    /// What a server reads from Mycelium. Before this, nobody is signed in to it. While
+    /// somebody is, a group that is missing here is made on the machine that asks.
+    pub fn answer_mycelium_with(
+        &self,
+        answer: impl Fn(&Reading) -> FromMycelium<Vec<u8>> + Send + Sync + 'static,
+    ) {
+        lock(&self.0).mycelium = Some(Arc::new(answer));
     }
 
     /// The desktops that servers open from now on, for the test to play. Before that none
@@ -635,8 +648,52 @@ impl State {
             app::Command::PrepareTerminal { chat, command } => {
                 self.prepare_terminal(connection, chat, command)
             }
+            app::Command::Mycelium { channel, question } => {
+                self.answer_mycelium(connection, channel, question)
+            }
             command => self.answer_store(connection, command),
         }
+    }
+
+    fn answer_mycelium(
+        &mut self,
+        connection: u64,
+        channel: ChannelId,
+        question: Question,
+    ) -> Answer {
+        let window = self.own_end(connection, channel)?.other;
+        let here = self.connection_mut(connection).machine.clone();
+        let asking = self.channels.get(&window).map(|end| end.connection);
+        let asking = asking.and_then(|asking| self.connections.get(&asking));
+        let is_window_here = asking
+            .is_some_and(|asking| asking.kind == ConnectionKind::Window && asking.machine == here);
+        if !is_window_here {
+            let message = "Only a window on the machine that is signed in to Mycelium can import";
+            return Err(refusal(ErrorReason::NotAllowed, message));
+        }
+
+        let answer = match (self.mycelium.clone(), question) {
+            (None, _) => mycelium::Answer::SignedOut,
+            (Some(answer), Question::Read { reading, from }) => match answer(&reading) {
+                FromMycelium::Gave(bytes) => {
+                    let from = usize::try_from(from).unwrap_or(usize::MAX).min(bytes.len());
+                    let to = bytes.len().min(from + PART_OF_MYCELIUM);
+                    mycelium::Answer::Part(Part {
+                        data: STANDARD.encode(&bytes[from..to]),
+                        total: bytes.len() as u64,
+                    })
+                }
+                FromMycelium::SignedOut => mycelium::Answer::SignedOut,
+                FromMycelium::TooOld => mycelium::Answer::MyceliumIsTooOld,
+            },
+            (Some(_), Question::MakeGroup { group: id }) => {
+                let made = self.groups.entry(Some(id));
+                made.or_insert_with(|| group("From Mycelium", [&here]));
+                self.report_network();
+                mycelium::Answer::GroupIsHere
+            }
+        };
+        Ok(Reply::App(app::Reply::Mycelium(answer)))
     }
 
     fn prepare_terminal(

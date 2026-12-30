@@ -105,7 +105,11 @@ impl Files {
                 }
             }
             Heard::Said(
-                FromServer::Records { .. } | FromServer::Reach(_) | FromServer::Done { .. },
+                FromServer::Records { .. }
+                | FromServer::Reach(_)
+                | FromServer::Done { .. }
+                | FromServer::InMycelium { .. }
+                | FromServer::MyceliumNeeds { .. },
             ) => {}
         }
 

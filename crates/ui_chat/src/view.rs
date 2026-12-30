@@ -17,7 +17,6 @@ use gpui_kit::{
         live_region::LiveRegion,
         menu::{DropdownMenu, PopupMenu, PopupMenuItem},
         message_scroller::{MessageScroller, MessageScrollerState},
-        notification::Notification,
         spinner::Spinner,
     },
     prelude::FluentBuilder,
@@ -35,8 +34,8 @@ use runtime_protocol::{
     settings::{Group, GroupPolicy, LimitChoices, PlaceChoice},
 };
 use ui_appearance::{
-    AppearanceForm, FormDialog, Sizes, appearance, confirm, group_tile, main_button, no_group_tile,
-    palette, quiet_button, text, times::has_passed, typing_edge,
+    AppearanceForm, FormDialog, Sizes, appearance, confirm, failure_notice, group_tile,
+    main_button, no_group_tile, palette, quiet_button, text, times::has_passed, typing_edge,
 };
 
 use crate::{
@@ -1048,19 +1047,16 @@ impl ChatView {
         };
         let view = cx.entity();
         let action = refused.action;
-        let notification = Notification::error(refused.message)
-            .title(title)
-            .border_0()
-            .action(move |_, _, cx| {
-                let view = view.clone();
-                let action = action.clone();
-                quiet_button("try-again", "Try again", cx).on_click(cx.listener(
-                    move |notification, _, window, cx| {
-                        view.update(cx, |view, cx| view.act(action.clone(), window, cx));
-                        notification.dismiss(window, cx);
-                    },
-                ))
-            });
+        let notification = failure_notice(title, refused.message).action(move |_, _, cx| {
+            let view = view.clone();
+            let action = action.clone();
+            quiet_button("try-again", "Try again", cx).on_click(cx.listener(
+                move |notification, _, window, cx| {
+                    view.update(cx, |view, cx| view.act(action.clone(), window, cx));
+                    notification.dismiss(window, cx);
+                },
+            ))
+        });
         window.push_notification(notification, cx);
     }
 
@@ -1910,10 +1906,7 @@ fn login_of(agent: &AgentStarting) -> Login {
 }
 
 pub fn show_problem(problem: Problem, window: &mut Window, cx: &mut App) {
-    let notification = Notification::error(problem.message)
-        .title(problem.title)
-        .border_0()
-        .autohide(false);
+    let notification = failure_notice(problem.title, problem.message).autohide(false);
     window.push_notification(notification, cx);
 }
 

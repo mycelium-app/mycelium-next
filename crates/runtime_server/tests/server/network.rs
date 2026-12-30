@@ -368,6 +368,7 @@ pub fn route(client: &mut Client) -> RouteId {
         kind: AccountKind::Subscription {
             harness: harness.clone(),
         },
+        monthly_limit: None,
     };
     change(client, SettingId::Account(account), &settings).unwrap();
     let id = RouteId::generate();

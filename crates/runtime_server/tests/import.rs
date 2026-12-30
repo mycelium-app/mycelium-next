@@ -12,28 +12,36 @@ use std::{
     thread,
 };
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use runtime_log::Log;
 use runtime_protocol::{
-    command::{Command, CommandError, ErrorReason, FollowFrom, Reply},
-    id::{ChatId, GroupId, HarnessId},
+    app,
+    command::{Command, CommandError, ErrorReason, FollowFrom, Reply, SecretChange},
+    id::{ChatId, GroupId, HarnessId, McpServerId},
     import::{
-        Collection, PICTURES, Place, ProblemKind, QUEUED_MESSAGES, Request, Run, RunState, SignIn,
-        Source, Start, Status, TOOL_OUTPUTS,
+        Collection, ImportedRules, OpenedTools, PICTURES, Place, ProblemKind, QUEUED_MESSAGES,
+        Request, RuleCollection, RuleProblem, RuleProblemKind, Run, RunState, SignIn, Source,
+        Start, Status, TOOL_OUTPUTS,
     },
     log::{ChatCreated, ChatFolder, Event},
-    settings::{Group, Role, SettingId},
+    mcp::{McpSecrets, Secret},
+    mycelium::{Answer, Question, Reading},
+    settings::{Group, McpServer, McpServerKind, Role, Rule, SettingId},
 };
 use serde_json::{Value, json};
 
 use crate::server::{
-    Client, Folders, Server, Transcript, mock_agent,
+    Client, Folders, Server, Transcript,
+    app::{App, passes_on},
+    mock_agent,
     network::{
-        WITHIN, change, create_network, finished_turns, join, no_group, paused, prompt, reason,
-        settings, wait_until,
+        WITHIN, change, create_network, finished_turns, join, machine_settings, mcp_servers,
+        no_group, paused, prompt, reason, settings, wait_until,
     },
 };
 
 const GROUP: &str = "3f0c9a52-77aa-4be1-8d15-51b0c6a4de10";
+const ASSISTANT: &str = "5a1d6a0e-2f7f-4c55-9a43-0c6f5d1b7e21";
 const TOKEN: &str = "made-up-chats-token-0123456789";
 /// Few, so that a chat takes several questions.
 const EVENTS_AT_ONCE: usize = 2;
@@ -68,8 +76,16 @@ fn events_of(conversation: &Value, events: &[(&str, Value)]) -> Vec<Value> {
 struct Site {
     groups: Vec<Value>,
     chats: Vec<(Value, Vec<Value>)>,
+    /// Its setup export.
+    setup: Value,
+    /// The files of every assistant.
+    files: BTreeMap<String, String>,
     /// Is older than the login that can only read chats.
     is_old: bool,
+    /// Is older than the login that also reads the setup export.
+    knows_only_chats: bool,
+    /// The kind of login that it was last asked for.
+    kind: String,
     /// What it says instead of giving a token.
     refuses_with: Option<&'static str>,
     /// Takes the token no longer.
@@ -182,7 +198,10 @@ impl Mycelium {
         let body = serde_json::from_slice(&body).unwrap_or_default();
         let (question, _) = first.trim().rsplit_once(' ').unwrap();
         let (status, answer) = self.answer_to(question, &body, token.as_deref());
-        let answer = answer.to_string();
+        let answer = match answer {
+            Value::String(file) => file,
+            answer => answer.to_string(),
+        };
         let trouble = self.site.lock().unwrap().trouble.clone();
         let trouble = trouble.filter(|_| question.starts_with("GET "));
         let (status, missing, place) = match trouble {
@@ -205,10 +224,11 @@ impl Mycelium {
         site.asked.push(question.to_owned());
         match question {
             "POST /api/v1/device" => {
-                assert_eq!(body["kind"], "chats");
+                site.kind = body["kind"].as_str().unwrap().to_owned();
+                assert!(["setup", "chats"].contains(&site.kind.as_str()));
                 let is_held = |site: &mut Site| site.holds_sign_in;
                 site = self.changed.wait_while(site, is_held).unwrap();
-                return if site.is_old {
+                return if site.is_old || (site.knows_only_chats && site.kind == "setup") {
                     error(422, "unknown_kind")
                 } else {
                     let device = json!({
@@ -224,7 +244,7 @@ impl Mycelium {
                 assert_eq!(body["device_code"], "made-up-device");
                 return match site.refuses_with {
                     Some(reason) => error(400, reason),
-                    None => (200, json!({ "kind": "chats", "id": "1", "token": TOKEN })),
+                    None => (200, json!({ "kind": site.kind, "id": "1", "token": TOKEN })),
                 };
             }
             _ => {}
@@ -243,6 +263,17 @@ impl Mycelium {
             let is_held = |site: &mut Site| site.holds_groups;
             site = self.changed.wait_while(site, is_held).unwrap();
             return (200, json!(site.groups));
+        }
+
+        if path == "export/setup" {
+            return (200, site.setup.clone());
+        }
+
+        if let Some(path) =
+            path.strip_prefix(&format!("export/setup/assistants/{ASSISTANT}/files/"))
+        {
+            let file = site.files.get(path);
+            return file.map_or_else(|| error(404, "not_found"), |file| (200, json!(file)));
         }
 
         let is_archived = |chat: &&(Value, Vec<Value>)| !chat.0["archived_at"].is_null();
@@ -331,12 +362,15 @@ fn begin(client: &mut Client, mycelium: &Mycelium, chats: &[ChatId]) {
 }
 
 fn ended(client: &mut Client) -> Run {
-    let run = wait_until(
+    wait_until(
         || status(client, Request::Read).run.unwrap(),
         |run| run.state != RunState::Running,
-    );
-    assert_eq!(status(client, Request::Read).sign_in, SignIn::SignedOut);
-    run
+    )
+}
+
+fn is_signed_in(client: &mut Client) -> bool {
+    let now = status(client, Request::Read).sign_in;
+    matches!(now, SignIn::SignedIn { .. })
 }
 
 /// Imports the one chat, and returns what a person is told about it.
@@ -653,12 +687,11 @@ fn a_new_group_is_made_and_chats_that_were_not_chosen_stay_in_mycelium() {
     assert_eq!(created(&transcript).group, Some(group));
     assert_eq!(client.list(Default::default()), [wanted]);
 
-    sign_in(&mut client, &mycelium);
     assert_eq!(find(&mut client, Source::Mycelium)[0].place, place(false));
 }
 
 #[test]
-fn stopping_keeps_what_is_imported_and_ends_the_sign_in() {
+fn stopping_keeps_what_is_imported_and_the_sign_in_until_it_is_given_up() {
     let folders = Folders::new();
     let server = Server::start(&folders);
     let mut client = server.connect();
@@ -675,6 +708,9 @@ fn stopping_keeps_what_is_imported_and_ends_the_sign_in() {
     assert_eq!(run.state, RunState::Stopped);
     assert_eq!((run.total, run.done, run.imported), (3, 1, 1));
     assert_eq!(client.list(Default::default()), [chats[0]]);
+    assert!(is_signed_in(&mut client));
+    assert_eq!(mycelium.was_asked("POST /auth/logout"), 0);
+    status(&mut client, Request::CancelSignIn);
     wait_until(|| mycelium.was_asked("POST /auth/logout"), |it| *it == 1);
     let refused = ask(&mut client, Request::Find(Source::Mycelium));
     assert_eq!(reason(refused), ErrorReason::NotAllowed);
@@ -964,6 +1000,8 @@ fn a_login_that_expires_ends_the_import() {
         panic!("expected a failure, got {run:?}");
     };
     assert!(why.contains("Sign in again"), "{why}");
+    let now = status(&mut client, Request::Read).sign_in;
+    assert_eq!(now, SignIn::Failed(why));
     assert_eq!(client.list(Default::default()), [chats[0]]);
 }
 
@@ -1086,7 +1124,7 @@ fn chats_of_an_agent_are_imported_by_folder_without_a_change_to_its_files() {
         assert_eq!((run.imported, run.problems.len()), (1, 0));
     }
 
-    wait_until(|| mycelium.was_asked("POST /auth/logout"), |it| *it == 1);
+    assert!(is_signed_in(&mut client));
     let chats = client.list(Default::default());
     assert_eq!(chats.len(), 1);
     assert_eq!(finished_turns(&mut client, chats[0], 1).spoken(), "Welcome");
@@ -1095,4 +1133,379 @@ fn chats_of_an_agent_are_imported_by_folder_without_a_change_to_its_files() {
     assert_eq!(fs::read_to_string(file).unwrap(), format!("{list}\n"));
     let copies = folders.data().join("import");
     assert_eq!(fs::read_dir(copies).unwrap().count(), 0);
+}
+
+fn ask_for_app(
+    app: &mut App,
+    window: &mut Client,
+    question: Question,
+) -> Result<Answer, ErrorReason> {
+    let channel = app.channel_of_server();
+    let command = Command::App(app::Command::Mycelium { channel, question });
+    match app.ask(window, command) {
+        Ok(Reply::App(app::Reply::Mycelium(answer))) => Ok(answer),
+        Ok(other) => panic!("{other:?} is not about Mycelium"),
+        Err(error) => Err(error.reason),
+    }
+}
+
+/// Reads part after part, and returns how many there were too.
+fn read_for_app(app: &mut App, window: &mut Client, reading: &Reading) -> (Vec<u8>, usize) {
+    let (mut read, mut parts) = (Vec::new(), 0);
+    loop {
+        let question = Question::Read {
+            reading: reading.clone(),
+            from: read.len() as u64,
+        };
+        let answer = ask_for_app(app, window, question).unwrap();
+        let Answer::Part(part) = answer else {
+            panic!("{answer:?} is not a part");
+        };
+        read.extend(STANDARD.decode(part.data).unwrap());
+        parts += 1;
+        if read.len() as u64 == part.total {
+            return (read, parts);
+        }
+    }
+}
+
+fn setup() -> Value {
+    json!({
+        "groups": [{ "id": GROUP, "name": "Harbour" }],
+        "machines": [
+            { "id": "1", "name": "Old name", "hostname": "Atlas" },
+            { "id": "2", "name": "willow", "hostname": "willow" },
+        ],
+        "assistants": [{ "id": ASSISTANT, "name": "Planner" }],
+        "schedules": [], "duties": [{ "text": "Review" }], "projects": [],
+        "integrations": [{ "name": "Zulip" }],
+    })
+}
+
+#[test]
+fn an_app_reads_what_it_imports_for_a_window_with_the_sign_in_of_this_machine() {
+    let folders = Folders::new();
+    let folder = folders.install_app("notes", &passes_on());
+    let server = Server::start(&folders);
+    let mut window = server.connect();
+    window.wait_at_most(WITHIN);
+    create_network(&mut window, "atlas");
+    let atlas = window.machines()[0].machine.clone();
+    let mycelium = Mycelium::start();
+    let long = "long ".repeat(130_000);
+    mycelium.change(|site| {
+        site.setup = setup();
+        site.groups = vec![json!({ "id": GROUP, "name": "Harbour" })];
+        site.files = [("notes/my%20plan%3F.md".to_owned(), long.clone())].into();
+    });
+    let mut app = App::open(folder, &mut window);
+    let start = |reading| Question::Read { reading, from: 0 };
+    let make = |group: GroupId| Question::MakeGroup { group };
+    let group: GroupId = GROUP.parse().unwrap();
+    for question in [start(Reading::Duties), make(group)] {
+        let answer = ask_for_app(&mut app, &mut window, question);
+        assert_eq!(answer, Ok(Answer::SignedOut));
+    }
+
+    sign_in(&mut window, &mycelium);
+
+    let (assistants, _) = read_for_app(&mut app, &mut window, &Reading::Assistants);
+    let assistants: Value = serde_json::from_slice(&assistants).unwrap();
+    let machines = json!([
+        { "id": "1", "name": "Old name", "hostname": "Atlas", "runtime_machine": atlas },
+        { "id": "2", "name": "willow", "hostname": "willow", "runtime_machine": null },
+    ]);
+    let wanted = json!({
+        "groups": setup()["groups"], "machines": machines,
+        "assistants": setup()["assistants"], "schedules": [], "projects": [],
+    });
+    assert_eq!(assistants, wanted);
+    let (duties, _) = read_for_app(&mut app, &mut window, &Reading::Duties);
+    let duties: Value = serde_json::from_slice(&duties).unwrap();
+    assert_eq!(duties["duties"], setup()["duties"]);
+    assert_eq!(duties.get("assistants"), None);
+    let file = |path: &str| Reading::AssistantFile {
+        assistant: ASSISTANT.parse().unwrap(),
+        path: path.to_owned(),
+    };
+    let read = read_for_app(&mut app, &mut window, &file("notes/my plan?.md"));
+    assert_eq!(read, (long.into_bytes(), 2));
+
+    let later = Question::Read {
+        reading: file("notes/my plan?.md"),
+        from: 5,
+    };
+    let answer = ask_for_app(&mut app, &mut window, later);
+    assert_eq!(answer, Err(ErrorReason::Conflict));
+    let asked = mycelium.site.lock().unwrap().asked.len();
+    let elsewhere = start(file("../../../../conversations"));
+    assert!(ask_for_app(&mut app, &mut window, elsewhere).is_err());
+    assert_eq!(mycelium.site.lock().unwrap().asked.len(), asked);
+
+    let unknown = ask_for_app(&mut app, &mut window, make(GroupId::generate()));
+    assert_eq!(unknown, Err(ErrorReason::InvalidRequest));
+    for _ in 0..2 {
+        let made = ask_for_app(&mut app, &mut window, make(group));
+        assert_eq!(made, Ok(Answer::GroupIsHere));
+    }
+    let id = SettingId::Group(Some(group));
+    let made = settings(&mut window).into_iter().find(|(it, _)| *it == id);
+    assert_eq!(made.unwrap().1.read::<Group>().unwrap().name, "Harbour");
+}
+
+#[test]
+fn an_app_hears_that_mycelium_is_too_old_while_its_chats_can_be_imported() {
+    let folders = Folders::new();
+    let folder = folders.install_app("notes", &passes_on());
+    let server = Server::start(&folders);
+    let mut window = server.connect();
+    window.wait_at_most(WITHIN);
+    let chat = ChatId::generate();
+    let mycelium = Mycelium::with_chats(&[(&conversation(chat, None), "Hello")]);
+    mycelium.change(|site| site.knows_only_chats = true);
+    sign_in(&mut window, &mycelium);
+    let mut app = App::open(folder, &mut window);
+
+    let reading = Reading::Assistants;
+    let question = Question::Read { reading, from: 0 };
+    let answer = ask_for_app(&mut app, &mut window, question);
+
+    assert_eq!(answer, Ok(Answer::MyceliumIsTooOld));
+    let found = find(&mut window, Source::Mycelium);
+    assert_eq!(found[0].chats[0].id, chat.to_string());
+}
+
+#[test]
+fn a_window_on_another_machine_cannot_use_the_sign_in_of_this_one() {
+    let (at_atlas, at_orion) = (Folders::new(), Folders::new());
+    let folder = at_atlas.install_app("notes", &passes_on());
+    let [atlas, orion] = [&at_atlas, &at_orion].map(Server::start);
+    let (mut on_atlas, mut on_orion) = (atlas.connect(), orion.connect());
+    on_atlas.wait_at_most(WITHIN);
+    on_orion.wait_at_most(WITHIN);
+    create_network(&mut on_atlas, "atlas");
+    let atlas_id = on_atlas.machines()[0].machine.clone();
+    join(&mut on_atlas, &mut on_orion, "orion", Role::Worker);
+    let mycelium = Mycelium::start();
+    mycelium.change(|site| site.setup = setup());
+    sign_in(&mut on_atlas, &mycelium);
+    let mut app = App::open_on(Some(atlas_id), folder, &mut on_orion);
+
+    let reading = Reading::Assistants;
+    let question = Question::Read { reading, from: 0 };
+    let answer = ask_for_app(&mut app, &mut on_orion, question);
+
+    assert_eq!(answer, Err(ErrorReason::NotAllowed));
+    assert_eq!(mycelium.was_asked("GET /api/v1/export/setup"), 0);
+}
+
+/// Nothing answers there.
+const NOTES_ADDRESS: &str = "http://127.0.0.1:9/mcp";
+
+/// An integration of Mycelium whose reading tool is allowed, and whose writing tool asks.
+fn integration(name: &str, address: &str) -> Value {
+    json!({
+        "name": name, "kind": "mcp", "address": address, "address_shortened": false,
+        "enabled": true, "preset": "ask_writes",
+        "ask": { "read": null, "write": null, "tools": {} },
+        "edit": { "read": null, "write": null, "tools": {} },
+        "tools": [
+            { "name": "read", "kind": "read", "asks": false, "edits": false },
+            { "name": "write", "kind": "write", "asks": true, "edits": false },
+        ],
+        "blocks": {
+            "cloud": false, "zero_retention": false, "eu": false, "local": false,
+            "blocked_groups": [], "only_groups": null, "limits": [],
+        },
+    })
+}
+
+fn has_rules(mycelium: &Mycelium, integrations: &[Value]) {
+    mycelium.change(|site| {
+        site.setup = setup();
+        site.setup["integrations"] = json!(integrations);
+    });
+}
+
+fn add_notes(client: &mut Client) -> McpServerId {
+    let server = McpServerId::generate();
+    let kind = McpServerKind::Http {
+        allow_private_addresses: true,
+        client_id: None,
+        mentions: false,
+    };
+    let name = "My notes".to_owned();
+    change(
+        client,
+        SettingId::McpServer(server),
+        &McpServer { name, kind },
+    )
+    .unwrap();
+    let secrets = McpSecrets {
+        address: Some(Secret::new(NOTES_ADDRESS)),
+        ..McpSecrets::default()
+    };
+    let secrets = SecretChange::McpServer {
+        server,
+        secrets: Some(secrets),
+    };
+    client.ask(Command::SetSecret(secrets)).unwrap();
+    wait_until(|| mcp_servers(client), Result::is_ok).unwrap();
+    server
+}
+
+fn find_rules(client: &mut Client) -> Vec<RuleCollection> {
+    match ask(client, Request::FindRules).unwrap() {
+        Reply::RulesToImport(found) => found,
+        reply => panic!("expected rules, got {reply:?}"),
+    }
+}
+
+fn import_rules(
+    client: &mut Client,
+    groups: &[Option<GroupId>],
+) -> Result<ImportedRules, CommandError> {
+    let groups = groups.iter().copied().collect();
+    match ask(client, Request::ImportRules { groups })? {
+        Reply::RulesImported(imported) => Ok(imported),
+        reply => panic!("expected imported rules, got {reply:?}"),
+    }
+}
+
+fn group(client: &mut Client, group: GroupId) -> Option<Group> {
+    let id = SettingId::Group(Some(group));
+    let found = settings(client).into_iter().find(|(it, _)| *it == id);
+    found.map(|(_, group)| group.read().unwrap())
+}
+
+#[test]
+fn rules_are_imported_for_the_chosen_groups_and_what_is_set_here_is_kept() {
+    let folders = Folders::new().with_mcp();
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    create_network(&mut client, "atlas");
+    let notes = add_notes(&mut client);
+    let mycelium = Mycelium::start();
+    let missing = integration("Weather", "https://weather.example.com/mcp");
+    let known = integration("Notes", NOTES_ADDRESS);
+    has_rules(&mycelium, &[known.clone(), missing]);
+    let harbour: GroupId = GROUP.parse().unwrap();
+    let mut before = no_group(&mut client);
+    before.tools = [(notes, [("read".to_owned(), Rule::Deny)].into())].into();
+    change(&mut client, SettingId::Group(None), &before).unwrap();
+    assert!(ask(&mut client, Request::FindRules).is_err());
+    sign_in(&mut client, &mycelium);
+
+    let found = find_rules(&mut client);
+
+    let place = |is_new| Place::Group {
+        group: harbour,
+        name: "Harbour".to_owned(),
+        is_new,
+    };
+    let collection = |place| RuleCollection {
+        place,
+        rules: 6,
+        servers: 2,
+    };
+    assert_eq!(found, [collection(place(true)), collection(Place::NoGroup)]);
+
+    let imported = import_rules(&mut client, &[Some(harbour)]).unwrap();
+
+    let problem = |place, server: &str, kind, rules| RuleProblem {
+        place,
+        server: server.to_owned(),
+        kind,
+        rules,
+    };
+    let no_server = |place| problem(place, "Weather", RuleProblemKind::NoServer, 3);
+    let wanted = ImportedRules {
+        total: 6,
+        imported: 3,
+        opened: Vec::new(),
+        problems: vec![no_server(place(true))],
+    };
+    assert_eq!(imported, wanted);
+    let made = group(&mut client, harbour).unwrap();
+    assert_eq!(made.name, "Harbour");
+    assert_eq!(made.server_rules, [(notes, Rule::Ask)].into());
+    let read = [("read".to_owned(), Rule::Allow)];
+    assert_eq!(made.tools, [(notes, read.into())].into());
+    assert_eq!(no_group(&mut client), before);
+    assert!(is_signed_in(&mut client));
+
+    let mut looser = known;
+    looser["preset"] = json!("dont_ask");
+    looser["tools"][1]["asks"] = json!(false);
+    has_rules(&mycelium, &[looser]);
+
+    let again = import_rules(&mut client, &[Some(harbour), None]).unwrap();
+
+    let kept = |place, rules| problem(place, "Notes", RuleProblemKind::KeptHere, rules);
+    let wanted = ImportedRules {
+        total: 6,
+        imported: 3,
+        opened: vec![OpenedTools {
+            place: Place::NoGroup,
+            server: "My notes".to_owned(),
+            tools: vec!["write".to_owned()],
+            other_tools: true,
+        }],
+        problems: vec![kept(place(false), 2), kept(Place::NoGroup, 1)],
+    };
+    assert_eq!(again, wanted);
+    assert_eq!(group(&mut client, harbour).unwrap(), made);
+    let after = no_group(&mut client);
+    assert_eq!(after.tools, before.tools);
+    assert_eq!(after.server_rules, [(notes, Rule::Allow)].into());
+
+    let repeated = import_rules(&mut client, &[Some(harbour), None]).unwrap();
+
+    let nothing_new = ImportedRules {
+        opened: Vec::new(),
+        ..wanted
+    };
+    assert_eq!(repeated, nothing_new);
+    assert_eq!(no_group(&mut client), after);
+}
+
+#[test]
+fn a_refused_import_of_rules_saves_nothing_and_keeps_the_sign_in() {
+    let (at_atlas, at_orion) = (Folders::new().with_mcp(), Folders::new());
+    let (atlas, orion) = (Server::start(&at_atlas), Server::start(&at_orion));
+    let (mut on_atlas, mut on_orion) = (atlas.connect(), orion.connect());
+    on_atlas.wait_at_most(WITHIN);
+    on_orion.wait_at_most(WITHIN);
+    create_network(&mut on_atlas, "atlas");
+    add_notes(&mut on_atlas);
+    let worker = join(&mut on_atlas, &mut on_orion, "orion", Role::Worker);
+    let mut machine = machine_settings(&mut on_atlas, &worker);
+    machine.can_change_settings = false;
+    change(&mut on_atlas, SettingId::Machine(worker.clone()), &machine).unwrap();
+    let mycelium = Mycelium::start();
+    let mut limited = integration("Notes", NOTES_ADDRESS);
+    limited["blocks"]["cloud"] = json!(true);
+    has_rules(&mycelium, &[limited]);
+    let harbour: GroupId = GROUP.parse().unwrap();
+    sign_in(&mut on_orion, &mycelium);
+    assert_eq!(find_rules(&mut on_orion)[0].rules, 3);
+
+    let refused = import_rules(&mut on_orion, &[Some(harbour)]);
+
+    assert!(refused.is_err());
+    assert_eq!(group(&mut on_atlas, harbour), None);
+    let state = status(&mut on_orion, Request::Read);
+    assert!(matches!(state.sign_in, SignIn::SignedIn { .. }));
+    let unknown = import_rules(&mut on_orion, &[Some(GroupId::generate())]);
+    assert_eq!(unknown.unwrap_err().reason, ErrorReason::InvalidRequest);
+    machine.can_change_settings = true;
+    change(&mut on_atlas, SettingId::Machine(worker), &machine).unwrap();
+
+    let imported = import_rules(&mut on_orion, &[Some(harbour)]).unwrap();
+
+    let stricter = (RuleProblemKind::KindsOfModel, 3);
+    let problems = imported.problems.iter().map(|it| (it.kind, it.rules));
+    assert_eq!(problems.collect::<Vec<_>>(), [stricter]);
+    assert_eq!((imported.total, imported.imported), (3, 3));
 }

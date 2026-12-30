@@ -21,6 +21,7 @@ pub mod goal;
 pub mod header;
 pub mod history;
 pub mod icons;
+pub mod import;
 pub mod keys;
 pub mod keysyms;
 pub mod lanes;

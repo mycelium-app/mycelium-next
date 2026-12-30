@@ -155,6 +155,7 @@ fn free_account() -> Account {
         kind: AccountKind::Free {
             harness: HarnessId::new("opencode"),
         },
+        monthly_limit: None,
     }
 }
 

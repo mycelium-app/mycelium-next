@@ -1,6 +1,7 @@
 #![allow(dead_code, clippy::unwrap_used)]
 
 pub mod agent;
+pub mod app;
 pub mod network;
 pub mod policy;
 

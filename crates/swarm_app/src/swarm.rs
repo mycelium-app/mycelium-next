@@ -286,7 +286,12 @@ impl Swarm {
                     cx.emit(Refused { deed, message });
                 }
             }
-            Heard::Said(FromServer::Files { .. } | FromServer::File { .. }) => {}
+            Heard::Said(
+                FromServer::Files { .. }
+                | FromServer::File { .. }
+                | FromServer::InMycelium { .. }
+                | FromServer::MyceliumNeeds { .. },
+            ) => {}
         }
 
         cx.notify();

@@ -25,6 +25,7 @@ pub const FLAG: &[u8] = include_bytes!("../icons/flag.svg");
 pub const FOLDER: &[u8] = ui_chat::rows::FOLDER;
 pub const GOAL: &[u8] = include_bytes!("../icons/goal.svg");
 pub const HISTORY: &[u8] = include_bytes!("../icons/history.svg");
+pub const IMPORT: &[u8] = include_bytes!("../icons/import.svg");
 pub const KEY: &[u8] = include_bytes!("../icons/key.svg");
 pub const LAPTOP: &[u8] = include_bytes!("../icons/laptop.svg");
 pub const LEFT: &[u8] = include_bytes!("../icons/left.svg");
@@ -57,6 +58,7 @@ pub const TAKE_OVER: &[u8] = include_bytes!("../icons/take_over.svg");
 pub const TODO: &[u8] = include_bytes!("../icons/todo.svg");
 pub const UP: &[u8] = include_bytes!("../icons/up.svg");
 pub const UPLOAD: &[u8] = include_bytes!("../icons/upload.svg");
+pub const WARNING: &[u8] = include_bytes!("../icons/warning.svg");
 pub const WORKING: &[u8] = include_bytes!("../icons/working.svg");
 
 pub fn icon(picture: &[u8]) -> Icon {

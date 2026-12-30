@@ -5,7 +5,7 @@ use std::{collections::BTreeSet, fmt, io};
 
 use runtime_protocol::{
     account::{OfferedModel, Spending},
-    id::{AccountId, ChatId, MachineId, ModelId},
+    id::{AccountId, ChatId, MachineId, ModelId, Timestamp},
     settings::ApiFormat,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -122,14 +122,26 @@ pub enum KeyCheck {
     },
 }
 
+/// What the calls of one machine cost since the start of a calendar month in UTC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Counted {
+    /// In millionths of a US dollar.
+    pub used: u64,
+    pub since: Timestamp,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyState {
     /// What the provider said last. `None` until this proxy has made a request
     /// with the key.
     pub works: Option<bool>,
-    /// [`Spending::ThroughRuntime`] counts this machine's calls since the start of
-    /// the month in UTC. `None` if there is nothing to go by.
+    /// [`Spending::ThroughRuntime`] is the same as `counted`. `None` if there is nothing
+    /// to go by.
     pub spending: Option<Spending>,
+    /// This machine's calls, also if the provider says what the key has spent. `None`
+    /// if no price is known.
+    #[serde(default)]
+    pub counted: Option<Counted>,
     /// In millionths of a US dollar. `None` if the provider does not tell this key, or
     /// not in time.
     pub credits_left: Option<u64>,

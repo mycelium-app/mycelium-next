@@ -13,7 +13,7 @@ use workspaces_protocol::record::Key;
 use crate::{problem::Problem, server::Server};
 
 const MOST_ATTEMPTS: usize = 8;
-const MOST_CHANGES: usize = 100;
+pub const MOST_CHANGES: usize = 100;
 
 pub type Place = (Option<GroupId>, Key);
 

@@ -1,9 +1,9 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
-    path::PathBuf,
+    fs, io,
+    path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use anyhow::ensure;
@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use tokio::{
     fs::File,
     io::{AsyncSeekExt, AsyncWrite, AsyncWriteExt},
-    time::{Instant, sleep},
+    time::{Instant, sleep, timeout},
 };
 use tokio_util::io::SyncIoBridge;
 
@@ -32,6 +32,8 @@ use crate::{
 };
 
 const LOOK_AGAIN: Duration = Duration::from_secs(2);
+/// How often a folder is looked at that an app may fill before the first agent starts.
+const LOOK_FOR_FILES_EVERY: Duration = Duration::from_secs(10);
 /// Copying takes at most one part in this many of the time an agent works.
 const SHARE_OF_TIME: u32 = 5;
 
@@ -181,6 +183,43 @@ impl CopySender {
     }
 }
 
+/// Whether an app may put files into the chat's folder, which no entry in the log tells.
+/// An imported chat has no agent either, but its turns are over.
+pub fn may_be_filled(state: &ChatState) -> bool {
+    let waits_for_agent = state.title().is_none() || !state.queue.is_empty();
+    state.folder == ChatFolder::Throwaway && state.agent.is_none() && waits_for_agent
+}
+
+/// Enough to see that files were added, changed or removed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Files {
+    count: u64,
+    bytes: u64,
+    changed_at: Option<SystemTime>,
+}
+
+impl Files {
+    /// Follows no links.
+    fn of(folder: &Path) -> io::Result<Self> {
+        let mut files = Self::default();
+        let mut folders = vec![folder.to_owned()];
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(folder)? {
+                let entry = entry?;
+                let about = entry.metadata()?;
+                files.count += 1;
+                files.bytes += about.len();
+                files.changed_at = files.changed_at.max(about.modified().ok());
+                if about.is_dir() {
+                    folders.push(entry.path());
+                }
+            }
+        }
+
+        Ok(files)
+    }
+}
+
 /// The folder of one chat that this machine owns in `term`.
 pub struct FolderCopying {
     pub network: Network,
@@ -192,9 +231,9 @@ pub struct FolderCopying {
 }
 
 impl FolderCopying {
-    /// Copies the folder while an agent works in it and after each turn, and
-    /// sends each copy to every control plane node that may have it. Runs until
-    /// it is dropped, or the chat is deleted.
+    /// Copies the folder while an agent works in it, after each turn, and when its
+    /// files change before the first agent starts. Sends each copy to every control
+    /// plane node that may have it. Runs until it is dropped, or the chat is deleted.
     pub async fn run(self) {
         if let Err(error) = self.keep().await {
             eprintln!(
@@ -209,6 +248,7 @@ impl FolderCopying {
         let mut follower = blocking(move || log.follow(chat)).await.map_err(refused)?;
         let mut newest_copy: Option<String> = None;
         let mut copied_at: Option<Mark> = None;
+        let mut copied_files = None;
         let mut held = BTreeMap::new();
         let mut told = String::new();
         loop {
@@ -217,11 +257,14 @@ impl FolderCopying {
             let targets = self.targets();
             let is_working = state.turn.is_some();
             let started = Instant::now();
-            if !targets.is_empty() && (is_working || copied_at != Some(state.newest)) {
+            let files = self.files_before_agent(&state).await;
+            let is_changed = copied_at != Some(state.newest) || files != copied_files;
+            if !targets.is_empty() && (is_working || is_changed) {
                 match self.take(&state).await {
                     Ok(copy) => {
                         newest_copy = copy;
                         copied_at = Some(state.newest);
+                        copied_files = files;
                         told.clear();
                     }
                     Err(problem) if problem != told => {
@@ -237,16 +280,36 @@ impl FolderCopying {
                 Some(copy) => self.send(copy, &state, &targets, &mut held).await,
                 None => true,
             };
-            let is_settled = targets.is_empty() || copied_at == Some(state.newest);
+            let is_settled =
+                targets.is_empty() || (copied_at == Some(state.newest) && copied_files == files);
             if is_working || !is_everywhere || !is_settled {
                 sleep(pause).await;
                 continue;
             }
 
-            if follower.changed(Some(state.newest)).await != Change::Entries {
+            let changed = follower.changed(Some(state.newest));
+            let changed = if may_be_filled(&state) && !targets.is_empty() {
+                let look_again = pause.max(LOOK_FOR_FILES_EVERY);
+                timeout(look_again, changed)
+                    .await
+                    .unwrap_or(Change::Entries)
+            } else {
+                changed.await
+            };
+            if changed != Change::Entries {
                 return Ok(());
             }
         }
+    }
+
+    /// `None` once an agent was started, and while there is no folder.
+    async fn files_before_agent(&self, state: &ChatState) -> Option<Files> {
+        if !may_be_filled(state) {
+            return None;
+        }
+
+        let folder = self.setup.folder(self.chat, &state.folder);
+        blocking(move || Files::of(&folder)).await.ok()
     }
 
     /// Copies the folder as it is now, and returns once every control plane node

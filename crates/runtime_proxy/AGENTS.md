@@ -58,6 +58,7 @@ A provider's own words are never passed on: OpenAI's repeat the key.
 `ReadKey` says whether an account's key works and what it spent.
 
 - `OfLimit` is what OpenRouter's `/key` says, if the key has a limit there.
+- `counted` is there as well, for a spending limit of Runtime's own.
 - Otherwise `ThroughRuntime` adds up the calls of this machine since the start of the
   month in UTC. A reply that states its cost, as OpenRouter's and xAI's do, counts as that. The
   others cost their tokens at the prices in the provider's list. Requests without a

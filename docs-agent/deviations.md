@@ -83,6 +83,7 @@ Where the build differs from the design, and problems that cost time. Kept by th
 | `openraft` 0.10.2 | `shutdown` returns while its storage is still in use and hides a storage error | `runtime_ledger` waits for the file and reports the error |
 | `openraft` 0.10.2 | A write on a leader that has lost its majority never returns | `runtime_ledger` gives up on the answer after 10 seconds |
 | `rmcp` 3.17.0 | Follows proxy variables when it signs in, which bypasses our address checks | `runtime_server` starts `runtime_mcp` without them |
+| `rmcp` 3.17.0 | `Auto` does not fall back to `initialize` when a server refuses the version and lists only older ones | `runtime_mcp` connects once more with the newest version both speak |
 | `rmcp` 3.17.0 | Refreshes a login again after waiting for the lock, even if another machine has just done so | It uses the newest login, so nothing is lost |
 | `rmcp` 3.17.0 | `AuthClient` refreshes for each refused request, without checking whether a newer token is already saved | `runtime_mcp` sends the requests of a router through its own client (`login_client.rs`) |
 | `gpui-kit` 1.1.0 | Its test driver cannot take pictures on Wayland | `grim` takes them |
@@ -377,6 +378,11 @@ Where the build differs from the design, and problems that cost time. Kept by th
 - **The result of an import names only pictures, files, queued messages and tool outputs.** Other things that are left out, such as how many tokens an answer took, are not named.
 - **A group that an import makes** is on the machine that imports. Its icon and colour are the first ones, because Mycelium's are not read.
 - **A chat whose group Mycelium does not list** shows under No Group, but is not imported.
+- **Files that an app puts into a chat before its first turn** are copied to the control plane nodes within about ten seconds, or longer for many files. If the chat's machine is lost before that, the chat goes on elsewhere without them.
+- **A Deny that was chosen before Mycelium Runtime 0.8.0** was saved as no rule at all. An import of rules cannot tell it from a server that nobody set, and gives it Mycelium's rule. The result names every tool that is no longer denied.
+- **An API account with a spending limit** cannot be read by Mycelium Runtime before 0.8.0. Such a machine does not use the account until it is updated.
+- **A spending limit is noticed up to a minute late,** because the cost of an account is read at most once a minute. A turn that runs then goes on to its end, so an account can spend more than its limit. Requests without a known price are not counted.
+- **An app imports from Mycelium only in a window on the machine that is signed in.** The login never leaves that machine, so a window on a viewer, whose app runs elsewhere, is refused with the reason.
 - **An import holds one whole chat in memory,** pictures included, and there is no limit to its size.
 - **A login for an import can live on for up to a day** in Mycelium if Runtime is killed, or if Mycelium does not answer when the login is ended.
 - **A token count is what the agent says, and can be too low.** Claude Code gives none for a turn that failed, and OpenCode and Vibe give none for a turn that ended with an error. OpenCode leaves out its subagents, and so does Codex. Claude Code leaves out its subagents in the first turn of a resumed session. Such a turn counts as not reported, or with the part that is known.
@@ -411,3 +417,5 @@ Where the build differs from the design, and problems that cost time. Kept by th
 - **The channel to Artefacts in Workspaces** (`workspaces_app/src/shelf.rs`) does not use `runtime_client::channel`. `artefacts_client` sends on the channel by itself and needs its ID, and each new attempt depends on the list of MCP servers and the sign-in, which are read again first.
 - **A mention of an account that the ledger does not hold** is tried for a minute, because an account that was just added takes a moment to get there. After that the router sends it again only on its next connection.
 - **Two control plane nodes that get different lists of accounts from one router** each record their own, so what shows while a router is out of reach is the list that was recorded last.
+- **Imported rules can be stricter than Mycelium's.** Limits on fields, answers that a person edits first and blocks by kind of model do not exist in Runtime, so such a rule becomes Ask instead of Allow, and Deny instead of Ask. Mycelium starts a Zulip integration with "ask for all and edit the answers", so its tools are all denied after the import until a person allows them.
+- **An imported rule ignores a limit on a field that the tool does not name,** if it names others. Mycelium still refuses a call that has the field with another value.

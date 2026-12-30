@@ -448,6 +448,7 @@ pub fn subscription(name: &str) -> (AccountId, Changes) {
         kind: AccountKind::Subscription {
             harness: HarnessId::new("claude"),
         },
+        monthly_limit: None,
     };
     (id, vec![set(SettingId::Account(id), &account)])
 }

@@ -7,7 +7,7 @@ use std::{
 };
 
 use runtime_client::app::{
-    Caller, Runtime, ToolError,
+    Caller, FromMycelium, Runtime, ToolError,
     testing::{PretendRuntime, group, pretend},
 };
 use runtime_protocol::{
@@ -18,6 +18,7 @@ use runtime_protocol::{
         AcpMessage, AcpSide, Entry, Event, PromptAccepted, PromptQueued, Status, TurnEnded,
         TurnOutcome,
     },
+    mycelium::Reading,
     raw::RawJson,
     settings::{PlaceChoice, Role},
 };
@@ -862,4 +863,70 @@ async fn a_machine_that_is_cut_off_says_so_and_goes_on_afterwards() {
         .start("Disk keeper", Some(network.work), duty())
         .await;
     network.prompt().await;
+}
+
+/// What Mycelium exports about one agent on duty in this group.
+fn export(agent: AgentId, group: GroupId) -> Vec<u8> {
+    let document = json!({
+        "groups": [{ "id": group, "name": "Garden" }],
+        "machines": [],
+        "projects": [],
+        "duties": [{
+            "holder": { "id": agent, "name": "Gardener", "group_id": group },
+            "text": "Water the beans.",
+            "role": null,
+            "paused": false,
+            "overseer": false,
+            "wake_every_seconds": 7200,
+            "wake_on": [],
+            "five_hour_limit": 80.0,
+            "weekly_limit": 80.0,
+            "daily_token_cap": 5_000_000,
+            "project_ids": [],
+            "branch_prefix": "",
+            "comment_write_up": false,
+            "post_digest": false,
+            "docker": false,
+        }],
+    });
+    serde_json::to_vec(&document).unwrap()
+}
+
+#[tokio::test]
+async fn a_window_imports_an_agent_whose_group_is_made_and_it_does_not_start() {
+    let mut network = Network::new();
+    network.start_servers();
+    let mut window = network.window(&network.atlas).await;
+    let find = FromWindow::FindInMycelium { request: 1 };
+    window.say(&find).await;
+    let needs = window::FromServer::MyceliumNeeds {
+        request: 1,
+        needs: window::Needs::SignIn,
+    };
+    assert_eq!(window.hear().await, Some(needs));
+
+    let (agent, garden) = (AgentId::generate(), GroupId::generate());
+    let runtime = network.runtime.clone();
+    runtime.answer_mycelium_with(move |reading| {
+        assert_eq!(*reading, Reading::Duties);
+        FromMycelium::Gave(export(agent, garden))
+    });
+    window.say(&find).await;
+    let Some(window::FromServer::InMycelium { found, .. }) = window.hear().await else {
+        panic!("no agent was found");
+    };
+    let done = window::FromServer::Done { request: 1 };
+    assert_eq!(window.hear().await, Some(done));
+
+    let import = Action::Import(Box::new(found.start));
+    window.act(import).await.unwrap();
+    window
+        .until(|window| window.book.agent(agent).is_some())
+        .await;
+    assert_eq!(window.book.group_of(agent), Some(Some(garden)));
+    assert!(window.book.agent(agent).unwrap().held);
+
+    let other = window.start("Reviewer", Some(network.work), duty()).await;
+    let first = network.prompt().await;
+    assert_eq!(first.chat, window.book.agent(other).unwrap().chat);
 }

@@ -54,6 +54,7 @@ fn daily(message: &str) -> Schedule {
         repeats: Repeats::Daily,
         minute: 8 * 60 + 30,
         since: Timestamp(START),
+        is_paused: false,
     }
 }
 
@@ -814,6 +815,31 @@ async fn a_run_taken_over_keeps_what_a_newer_version_added_to_it() {
     assert_eq!(done["is_done"], true);
     assert_eq!(done["machine"], json!(world.atlas));
     assert_eq!(done["added"], "kept");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_paused_schedule_runs_only_once_a_person_starts_it() {
+    let world = World::new();
+    let mut window = world.window().await;
+    let (assistant, chat) = assistant_with_chat(&world, &mut window).await;
+    world.finish_turn(chat, "Hello", None);
+    let schedule = ScheduleId::generate();
+    let save = |is_paused| What::SaveSchedule {
+        assistant,
+        schedule,
+        to: Schedule {
+            is_paused,
+            ..daily("Check the release")
+        },
+    };
+    window.change(save(true)).await.unwrap();
+
+    advance(31 * MINUTE).await;
+    assert_eq!(world.prompts().len(), 1);
+
+    window.change(save(false)).await.unwrap();
+    let prompts = world.prompts_after(2).await;
+    assert!(prompts[1].1.ends_with("Check the release"));
 }
 
 #[tokio::test(start_paused = true)]

@@ -57,9 +57,24 @@ pub struct AccountStatus {
     pub usage_read_at: Option<Timestamp>,
     /// Only for an API key.
     pub spending: Option<Spending>,
+    /// What went through Runtime this month, also if `spending` is about the key's own
+    /// limit. `None` for an account without known prices, which can have no
+    /// [`monthly_limit`](crate::settings::Account::monthly_limit).
+    #[serde(default)]
+    pub through_runtime: Option<MonthSpending>,
     /// What the provider says is left to spend, in millionths of a US dollar. `None`
     /// if it does not tell this key.
     pub credits_left: Option<u64>,
+}
+
+/// What all control plane nodes together let through in a calendar month in UTC, at the
+/// prices in the list of models. Requests without a known price are left out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MonthSpending {
+    /// In millionths of a US dollar.
+    pub used: u64,
+    pub since: Timestamp,
+    pub resets_at: Timestamp,
 }
 
 /// Amounts are in millionths of a US dollar.

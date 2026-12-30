@@ -133,6 +133,13 @@ pub fn choices(place: &Entity<Place>, cx: &mut App) -> Vec<AnyElement> {
         .to_owned();
     let mut folders = known_folders(chats, on.as_ref());
     folders.truncate(8);
+    if let Some(machine) = &on {
+        let records = this.servers.read(cx).records();
+        let mut projects = records.project_folders(machine);
+        projects.retain(|folder| !folders.contains(folder));
+        folders.extend(projects);
+    }
+
     let known: Vec<_> = folders
         .into_iter()
         .map(|path| (this.shown_path(&path, cx), path))

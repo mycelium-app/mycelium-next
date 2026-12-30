@@ -7,7 +7,7 @@ use gpui_kit::{
         ActiveTheme, StyledExt, Theme, TitleBar, WindowExt,
         button::Button,
         menu::{DropdownMenu, PopupMenuItem},
-        notification::{Notification, NotificationSettings},
+        notification::NotificationSettings,
         spinner::Spinner,
     },
     prelude::FluentBuilder,
@@ -17,7 +17,7 @@ use jiff::ZonedDateTime;
 use runtime_client::Remedy;
 use runtime_protocol::id::ChatId;
 use swarm_protocol::{action::Action, id::AgentId, window::Reach};
-use ui_appearance::{icon_button, main_button, palette, problem, text};
+use ui_appearance::{failure_notice, icon_button, main_button, palette, problem, text};
 use ui_chat::{
     chats::{Chats, Link},
     transcript::Delivery,
@@ -211,10 +211,8 @@ impl SwarmWindow {
             Deed::Act(action) => refusal_title(action),
         };
         let (swarm, deed) = (self.swarm.clone(), refused.deed.clone());
-        let notification = Notification::error(refused.message.clone())
-            .title(title)
-            .border_0()
-            .action(move |_, _, cx| {
+        let notification =
+            failure_notice(title, refused.message.clone()).action(move |_, _, cx| {
                 let (swarm, deed) = (swarm.clone(), deed.clone());
                 Button::new("try-again")
                     .label("Try again")
@@ -501,7 +499,7 @@ impl SwarmWindow {
 
 fn is_about(action: &Action, agent: AgentId) -> bool {
     match action {
-        Action::Start(start) => start.agent == agent,
+        Action::Start(start) | Action::Import(start) => start.agent == agent,
         Action::ChangeDuty { agent: of, .. }
         | Action::ChangeInstructions { agent: of, .. }
         | Action::Pause { agent: of }
@@ -524,6 +522,7 @@ fn fit_notifications(window: &Window, cx: &mut App) {
 fn refusal_title(action: &Action) -> &'static str {
     match action {
         Action::Start(_) => "The agent was not started",
+        Action::Import(_) => "The agent was not imported",
         Action::ChangeDuty { .. } => "The duty was not changed",
         Action::ChangeInstructions { .. } => "The instructions were not saved",
         Action::Pause { .. } | Action::PauseEveryAgent => "Not paused",

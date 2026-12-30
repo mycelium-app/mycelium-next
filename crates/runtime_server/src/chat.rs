@@ -57,7 +57,7 @@ use crate::{
     chats::login_spec,
     clock::now,
     copying::{Copied, keep_copies, send_session},
-    copying_folders::FolderCopying,
+    copying_folders::{FolderCopying, may_be_filled},
     desktop::{DesktopAccess, RunningDesktop, Viewer},
     files::write_private,
     folders::{make_private, make_private_again},
@@ -286,7 +286,7 @@ pub async fn run(
         chat.tell_agent().await;
         chat.keep_asking().await;
         chat.notify().await;
-        if chat.agent.is_some() {
+        if chat.agent.is_some() || may_be_filled(&chat.state) {
             chat.keep_copies();
         }
 

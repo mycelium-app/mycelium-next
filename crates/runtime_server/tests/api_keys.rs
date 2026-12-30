@@ -17,7 +17,7 @@ use std::{
 };
 
 use runtime_protocol::{
-    account::{AccountModels, ChoiceState, Spending},
+    account::{AccountModels, ChoiceState, MonthSpending, Spending},
     command::{Command, CommandError, ErrorReason, Reply, SecretChange},
     id::{AccountId, ChatId, HarnessId, ModelId, RouteId},
     log::Event,
@@ -42,12 +42,14 @@ const KEY: &str = "sk-0123456789-made-up";
 /// How the head of a request for the models of a provider begins, in lower case.
 const ASKS_FOR_MODELS: &str = "get /api/v1/models ";
 
-/// Shows the test what it was given, and would work for ever.
+/// Shows the test what it was given, and works until it is stopped.
 const SHOWS_ITS_PROVIDER: &str = r#"answer '"messageId":"m1"'
       state '"running"'
       printf '%s' "$MYCELIUM_RUNTIME_KEY" > "$HOME/pass"
       printf '%s' "$CODEX_CONFIG" > "$HOME/config"
-      say "ready""#;
+      say "ready" ;;
+    *'"session/cancel"'*)
+      state '"idle","stopReason":"cancelled"'"#;
 
 /// Asks its provider itself and says the status of the reply.
 const ASKS_ITS_PROVIDER: &str = r#"answer '"messageId":"m1"'
@@ -169,6 +171,7 @@ fn api_account(address: &str) -> Account {
             address: address.to_owned(),
             formats: BTreeSet::from([ApiFormat::OpenaiResponses]),
         },
+        monthly_limit: None,
     }
 }
 
@@ -194,6 +197,34 @@ fn account_at(client: &mut Client, address: &str) -> AccountId {
     group.default_route = Some(id);
     change(client, SettingId::Group(None), &group).unwrap();
     account
+}
+
+/// An account with a key at the same provider, for when the first one of the route cannot
+/// be used.
+fn add_spare(client: &mut Client, address: &str) -> AccountId {
+    let spare = AccountId::generate();
+    change(client, SettingId::Account(spare), &api_account(address)).unwrap();
+    let id = SettingId::Route(no_group(client).default_route.unwrap());
+    let all = settings(client);
+    let (_, route) = all.iter().find(|(it, _)| *it == id).unwrap();
+    let mut route: Route = route.read().unwrap();
+    let mut next = route.steps[0].clone();
+    next.choices[0].account = spare;
+    route.steps.push(next);
+    change(client, id, &route).unwrap();
+    client.ask(set_key(spare, Some(KEY))).unwrap();
+    spare
+}
+
+/// The accounts that a new chat on the route starts its agent with.
+fn runs_on(client: &mut Client) -> Vec<AccountId> {
+    let chat = client.start_chat_on_route();
+    prompt(client, chat, "work");
+    let transcript = client.follow_until(chat, |it| it.spoken() == "ready");
+    transcript.pick(|event| match event {
+        Event::AgentStarting(starting) => starting.account,
+        _ => None,
+    })
 }
 
 fn set_key(account: AccountId, key: Option<&str>) -> Command {
@@ -620,35 +651,10 @@ fn a_chat_skips_an_account_whose_key_was_refused_until_its_key_works() {
     create_network(&mut client, "atlas");
     let (address, _requests) = provider();
     let account = account_at(&mut client, &address);
-    let spare = AccountId::generate();
-    change(
-        &mut client,
-        SettingId::Account(spare),
-        &api_account(&address),
-    )
-    .unwrap();
-    let id = SettingId::Route(no_group(&mut client).default_route.unwrap());
-    let all = settings(&mut client);
-    let (_, route) = all.iter().find(|(it, _)| *it == id).unwrap();
-    let mut route: Route = route.read().unwrap();
-    let mut next = route.steps[0].clone();
-    next.choices[0].account = spare;
-    route.steps.push(next);
-    change(&mut client, id, &route).unwrap();
-    client.ask(set_key(spare, Some(KEY))).unwrap();
+    let spare = add_spare(&mut client, &address);
     client.ask(set_key(account, Some("sk-wrong"))).unwrap();
     wait_until(|| key_works(&mut client, account), |it| *it == Some(false));
     assert_eq!(state_of_route(&mut client), ChoiceState::SignedOut);
-    let runs_on = |client: &mut Client| {
-        let chat = client.start_chat_on_route();
-        prompt(client, chat, "work");
-        let transcript = client.follow_until(chat, |it| it.spoken() == "ready");
-        transcript.pick(|event| match event {
-            Event::AgentStarting(starting) => starting.account,
-            _ => None,
-        })
-    };
-
     assert_eq!(runs_on(&mut client), [spare]);
 
     client.ask(set_key(account, Some(KEY))).unwrap();
@@ -692,6 +698,66 @@ fn every_machine_hears_what_the_requests_with_a_key_cost() {
     for client in [&mut on_atlas, &mut on_orion] {
         wait_until(|| spent(client, account), |it| *it == Some(400));
     }
+}
+
+#[test]
+fn an_account_that_reached_its_spending_limit_is_left_for_the_next_step_of_the_route() {
+    let folders = folders();
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    create_network(&mut client, "atlas");
+    let (address, _requests) = provider();
+    let account = account_at(&mut client, &address);
+    let spare = add_spare(&mut client, &address);
+    let set_limit = |client: &mut Client, limit: u64| {
+        let limited = Account {
+            monthly_limit: Some(limit),
+            ..api_account(&address)
+        };
+        change(client, SettingId::Account(account), &limited)
+    };
+    let without_prices = set_limit(&mut client, 300);
+    assert_eq!(reason(without_prices), ErrorReason::InvalidRequest);
+    client.ask(set_key(account, Some(KEY))).unwrap();
+    wait_until(|| month(&mut client, account), Option::is_some);
+    assert_eq!(
+        reason(set_limit(&mut client, 0)),
+        ErrorReason::InvalidRequest
+    );
+    set_limit(&mut client, 300).unwrap();
+    assert_eq!(runs_on(&mut client), [account]);
+
+    let chat = client.start_chat_on_route();
+    let agent = Provided::to(&mut client, chat, &folders);
+    for _ in 0..2 {
+        assert!(is_answered(&agent.ask("large")));
+    }
+
+    for chat in client.list(Default::default()) {
+        let transcript = client.follow_until(chat, |it| it.spoken() == "ready");
+        let accepted = transcript.pick(|event| match event {
+            Event::PromptAccepted(accepted) => Some(accepted.prompt),
+            _ => None,
+        });
+        let prompt = accepted[0];
+        client.ask(Command::StopTurn { chat, prompt }).unwrap();
+        finished_turns(&mut client, chat, 1);
+    }
+
+    drop(client);
+    server.kill();
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    let spent = |month: &Option<MonthSpending>| month.is_some_and(|month| month.used == 400);
+    wait_until(|| month(&mut client, account), spent);
+    assert_eq!(state_of_route(&mut client), ChoiceState::UsedUp);
+    assert_eq!(runs_on(&mut client), [spare]);
+
+    set_limit(&mut client, 500).unwrap();
+    assert_eq!(state_of_route(&mut client), ChoiceState::Available);
+    assert_eq!(runs_on(&mut client), [account]);
 }
 
 #[test]
@@ -780,6 +846,14 @@ fn spent(client: &mut Client, account: AccountId) -> Option<u64> {
         Spending::ThroughRuntime { used, .. } => Some(used),
         limit => panic!("the provider named no limit, but got {limit:?}"),
     }
+}
+
+fn month(client: &mut Client, account: AccountId) -> Option<MonthSpending> {
+    let Reply::Accounts(accounts) = client.ask(Command::ListAccounts).unwrap() else {
+        panic!("expected accounts");
+    };
+    let mut accounts = accounts.into_iter();
+    accounts.find(|it| it.account == account)?.through_runtime
 }
 
 fn state_of_route(client: &mut Client) -> ChoiceState {

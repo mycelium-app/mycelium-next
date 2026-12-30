@@ -222,6 +222,12 @@ pub struct RouteChoice {
 pub struct Account {
     pub name: String,
     pub kind: AccountKind,
+    /// The most that Runtime spends with an API key in a calendar month in UTC, in
+    /// millionths of a US dollar and never 0. From there on the account counts as used
+    /// up until the next month. An account that has one is unreadable to versions
+    /// before 0.8.0, which then do not use it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monthly_limit: Option<u64>,
 }
 
 impl Account {
@@ -232,6 +238,7 @@ impl Account {
         Self {
             name: agents::OPENCODE.name.to_owned(),
             kind: AccountKind::Free { harness },
+            monthly_limit: None,
         }
     }
 }

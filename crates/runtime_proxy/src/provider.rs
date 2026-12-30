@@ -377,7 +377,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::spending::Book;
+    use crate::spending::{Book, Spent};
 
     fn openrouter(place: SocketAddr) -> (Client, Provider) {
         resolved("openrouter.ai", "/api/v1", place)
@@ -495,6 +495,11 @@ mod tests {
 
     /// What is known about a key with a limit. `None` never answers to `/credits`.
     async fn read_with_credits(credits: Option<(&str, &str)>) -> KeyState {
+        read_after(credits, None).await
+    }
+
+    /// The same, after a request that cost this many dollars.
+    async fn read_after(credits: Option<(&str, &str)>, dollars: Option<f64>) -> KeyState {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let (client, provider) = openrouter(listener.local_addr().unwrap());
         let folder = tempfile::tempdir().unwrap();
@@ -527,6 +532,17 @@ mod tests {
             }
         };
         let account = AccountId::generate();
+        if dollars.is_some() {
+            let spent = Spent {
+                models: Vec::new(),
+                input: 1,
+                cached: 0,
+                written: 0,
+                output: 1,
+                dollars,
+            };
+            book.count(account, &spent);
+        }
 
         tokio::select! {
             state = book.read_key(&client, account, &provider) => state.unwrap(),
@@ -542,8 +558,19 @@ mod tests {
                 limit: 50_000_000,
                 resets_at: None,
             }),
+            counted: None,
             credits_left,
         }
+    }
+
+    #[tokio::test]
+    async fn what_a_key_with_a_limit_of_its_own_cost_is_counted_too() {
+        let refused = Some(("403 Forbidden", "{}"));
+
+        let state = read_after(refused, Some(1.5)).await;
+
+        assert_eq!(state.counted.unwrap().used, 1_500_000);
+        assert_eq!(state.spending, known(None).spending);
     }
 
     #[tokio::test]

@@ -38,6 +38,7 @@ icons! {
     SERVER = "server",
     SWARM = "swarm",
     USAGE = "usage",
+    WARNING = "warning",
 }
 
 const OF_AGENTS: [&[u8]; 6] = [ROCKET, FLAG, BRANCH, SERVER, NOTEBOOK, LEAF];

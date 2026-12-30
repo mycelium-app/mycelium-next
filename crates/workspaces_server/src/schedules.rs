@@ -270,8 +270,13 @@ fn latest_run(schedule: &Schedule, since: Timestamp, now: Timestamp) -> Option<T
     latest
 }
 
-/// The first run after a moment. `None` once a schedule for one day is over.
+/// The first run after a moment. `None` once a schedule for one day is over, and for
+/// one that is paused.
 fn next_run(schedule: &Schedule, after: Timestamp) -> Option<Timestamp> {
+    if schedule.is_paused {
+        return None;
+    }
+
     let after = after.max(schedule.since);
     let minute = u64::from(schedule.minute) * MINUTE_MS;
     let (start, every) = match schedule.repeats {
@@ -327,6 +332,7 @@ mod tests {
             repeats,
             minute,
             since: Timestamp(NEW_YEAR),
+            is_paused: false,
         };
         let mut at = Timestamp(NEW_YEAR);
         let mut runs = Vec::new();

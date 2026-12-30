@@ -6,23 +6,25 @@ use std::{
     sync::Arc,
 };
 
-use runtime_client::app::refuse_unread;
+use runtime_client::app::{FromMycelium, refuse_unread};
 use runtime_protocol::{
     app::{self, Address, Change, ChannelId, Record, Scope},
     client::RequestError,
     command::Command,
     id::{GroupId, MachineId},
+    mycelium::Reading,
     raw::RawJson,
 };
 use swarm_protocol::{
     action::{Action, Actor, Refusal},
     id::AgentId,
-    window::{FromServer, FromWindow, Reach},
+    window::{FromServer, FromWindow, Needs, Reach},
 };
 use tokio::sync::mpsc;
 
 use crate::{
     files,
+    import::Mycelium,
     keeper::{Keeper, Written},
 };
 
@@ -150,6 +152,7 @@ impl Window {
                 }
                 Err(Refusal(message)) => self.send(&FromServer::Refused { request, message }).await,
             },
+            FromWindow::FindInMycelium { request } => self.find_in_mycelium(request).await,
             FromWindow::ListFiles {
                 request,
                 agent,
@@ -183,7 +186,71 @@ impl Window {
         }
     }
 
+    async fn find_in_mycelium(&self, request: u64) -> Result<(), Closed> {
+        let runtime = &self.keeper.runtime;
+        let read = runtime.read_mycelium(self.channel, Reading::Duties).await;
+        let needs = match read {
+            Ok(FromMycelium::Gave(document)) => {
+                return match serde_json::from_slice::<Mycelium>(&document) {
+                    Ok(mycelium) => self.send_found(request, &mycelium).await,
+                    Err(_) => {
+                        let message = "Mycelium gave its agents in a form that this version does \
+                                       not know. Update Mycelium Runtime, then try again.";
+                        self.refuse(request, message.to_owned()).await
+                    }
+                };
+            }
+            Ok(FromMycelium::SignedOut) => Needs::SignIn,
+            Ok(FromMycelium::TooOld) => Needs::Update,
+            Err(error) => return self.refuse(request, error.to_string()).await,
+        };
+        self.send(&FromServer::MyceliumNeeds { request, needs })
+            .await
+    }
+
+    async fn send_found(&self, request: u64, mycelium: &Mycelium) -> Result<(), Closed> {
+        let found = mycelium.found(&self.keeper.book());
+        for found in found {
+            let found = Box::new(found);
+            self.send(&FromServer::InMycelium { request, found })
+                .await?;
+        }
+
+        self.send(&FromServer::Done { request }).await
+    }
+
+    async fn refuse(&self, request: u64, message: String) -> Result<(), Closed> {
+        self.send(&FromServer::Refused { request, message }).await
+    }
+
+    /// An imported agent keeps its group, which may not be here yet.
+    async fn make_group(&mut self, group: Option<GroupId>) -> Result<(), Refusal> {
+        let sees = self.sees(group).await.unwrap_or(false);
+        let Some(missing) = group.filter(|_| !sees) else {
+            return Ok(());
+        };
+
+        let runtime = &self.keeper.runtime;
+        let made = runtime.make_group_of_mycelium(self.channel, missing);
+        match made.await {
+            Ok(FromMycelium::Gave(())) => {
+                self.groups.remove(&group);
+                Ok(())
+            }
+            Ok(FromMycelium::SignedOut | FromMycelium::TooOld) => Err(Refusal(
+                "Its group is not here, and the sign-in to Mycelium has ended. Import it again \
+                 from New agent."
+                    .into(),
+            )),
+            Err(error) => Err(Refusal(error.to_string())),
+        }
+    }
+
     async fn act(&mut self, action: &Action) -> Result<Written, Refusal> {
+        if let Action::Import(start) = action {
+            self.make_group(start.group).await?;
+        }
+
         self.may_use(self.groups_about(action)).await?;
         let planned = {
             let book = self.keeper.book();

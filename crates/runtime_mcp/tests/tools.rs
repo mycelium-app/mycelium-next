@@ -214,6 +214,44 @@ async fn the_agent_can_start_with_or_without_a_handshake() {
 }
 
 #[tokio::test]
+async fn a_server_that_refuses_the_newest_version_is_used_with_an_older_one() {
+    let folder = tempfile::tempdir().unwrap();
+    let web = WebServer::start(vec![tool("read")]).await;
+    web.state().speaks_only = Some(vec!["2025-06-18", "2025-03-26"]);
+    let servers = vec![http_server("docs", &web.mcp_address())];
+    let mut runtime = Runtime::start(&folder.path().join("calls.db"), servers).await;
+    runtime.rules.insert("read".to_owned(), Rule::Allow);
+    runtime.open_chat().await;
+    runtime.ready("docs").await;
+
+    assert_eq!(runtime.list_tools().await, ["docs__read"]);
+    let called = runtime.call("docs__read").await;
+    assert_eq!(called, ("read ran".to_owned(), false));
+}
+
+#[tokio::test]
+async fn a_server_without_a_version_in_common_says_which_ones_it_speaks() {
+    let folder = tempfile::tempdir().unwrap();
+    let web = WebServer::start(vec![tool("read")]).await;
+    web.state().speaks_only = Some(vec!["2024-01-01"]);
+    let servers = vec![http_server("docs", &web.mcp_address())];
+    let mut runtime = Runtime::start(&folder.path().join("calls.db"), servers).await;
+
+    let is_unreachable = |state: &ServerState| matches!(state, ServerState::Unreachable(_));
+    let status = runtime.status("docs", is_unreachable).await;
+
+    let ServerState::Unreachable(reason) = status.state else {
+        unreachable!();
+    };
+    assert!(
+        reason.contains("no compatible protocol version"),
+        "{reason}"
+    );
+    assert!(reason.contains("2024-01-01"), "{reason}");
+    assert_eq!(web.state().handshakes, 0);
+}
+
+#[tokio::test]
 async fn a_call_waits_for_the_person_and_is_recorded() {
     let (mut runtime, web, _folder) = runtime_with("read", Rule::Ask).await;
 

@@ -18,7 +18,6 @@ use gpui_kit::{
         button::Button,
         input::{InputEvent, InputState},
         menu::{DropdownMenu, PopupMenuItem},
-        notification::Notification,
         spinner::Spinner,
     },
     prelude::FluentBuilder,
@@ -33,7 +32,7 @@ use memory_protocol::{
 use runtime_client::Remedy;
 use runtime_protocol::id::{ChatId, Timestamp};
 use ui_appearance::{
-    Sizes, icon_button, list_entry, main_button, palette, quiet_button, row, text,
+    Sizes, failure_notice, icon_button, list_entry, main_button, palette, quiet_button, row, text,
 };
 
 use crate::{
@@ -326,7 +325,7 @@ impl MemoriesWindow {
         let is_settled =
             matches!(&again, Request::Answer { question, .. } if !questions.contains_key(question));
         let view = cx.entity();
-        let notification = Notification::error(refused.message).title(title).border_0();
+        let notification = failure_notice(title, refused.message);
         let notification = match is_settled {
             true => notification,
             false => notification.action(move |_, _, cx| {
@@ -831,10 +830,8 @@ fn start(program: &Path, arguments: &[&OsStr], window: &mut Window, cx: &mut App
         Ok(mut app) => drop(thread::spawn(move || app.wait())),
         Err(error) => {
             let message = format!("{} could not start: {error}", program.display());
-            let notification = Notification::error(message)
-                .title("The other app did not open")
-                .border_0()
-                .autohide(false);
+            let notification = failure_notice("The other app did not open", message);
+            let notification = notification.autohide(false);
             window.push_notification(notification, cx);
         }
     }

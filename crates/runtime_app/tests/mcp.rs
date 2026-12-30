@@ -161,7 +161,8 @@ fn a_rule_is_changed_for_one_tool_and_one_group(cx: &mut TestAppContext) {
     screen.click("Save", cx);
     let changes = screen.saved(cx);
     let group: Group = read(&changes, &SettingId::Group(Some(personal)));
-    assert!(group.tools.is_empty());
+    let rules = BTreeMap::from([("edit".to_owned(), Rule::Deny)]);
+    assert_eq!(group.tools, BTreeMap::from([(notes, rules)]));
 }
 
 #[gpui_kit::test]
@@ -1252,6 +1253,43 @@ fn tools_with_the_same_rule_make_no_rule_for_the_server(cx: &mut TestAppContext)
     let rules = [("edit", Rule::Ask), ("search", Rule::Allow)];
     let rules = rules.map(|(tool, rule)| (tool.to_owned(), rule));
     assert_eq!(group.tools[&notes], BTreeMap::from(rules));
+    assert!(group.server_rules.is_empty());
+}
+
+#[gpui_kit::test]
+fn a_server_that_a_person_denies_is_saved_as_denied(cx: &mut TestAppContext) {
+    let (notes, saved) = server("Notes");
+    let mut group = no_group();
+    group.server_rules.insert(notes, Rule::Ask);
+    let group = vec![set(SettingId::Group(None), &group)];
+    let settings = [new_network(), saved, group].concat();
+    let mut screen = Screen::open(Page::Groups, settings, cx);
+    tell(&mut screen, status(notes, ServerState::Ready));
+    screen.asked(cx);
+
+    screen.choose("Notes: Ask", "Deny", cx);
+    let group: Group = read(&screen.saved(cx), &SettingId::Group(None));
+    assert_only_server_rule(&group, notes, Rule::Deny);
+}
+
+#[gpui_kit::test]
+fn a_tool_that_a_person_denies_is_saved_as_denied(cx: &mut TestAppContext) {
+    let (notes, saved) = server("Notes");
+    let mut group = no_group();
+    let rules = BTreeMap::from([("search".to_owned(), Rule::Allow)]);
+    group.tools.insert(notes, rules);
+    let group = vec![set(SettingId::Group(None), &group)];
+    let settings = [new_network(), saved, group].concat();
+    let mut screen = Screen::open(Page::Groups, settings, cx);
+    tell(&mut screen, status(notes, ServerState::Ready));
+    screen.asked(cx);
+
+    screen.click("Choose Notes tools", cx);
+    screen.choose("Search notes: Always allow", "Deny", cx);
+    screen.click("Save", cx);
+    let group: Group = read(&screen.saved(cx), &SettingId::Group(None));
+    let rules = BTreeMap::from([("search".to_owned(), Rule::Deny)]);
+    assert_eq!(group.tools, BTreeMap::from([(notes, rules)]));
     assert!(group.server_rules.is_empty());
 }
 

@@ -9,7 +9,7 @@ use runtime_protocol::{
     raw::RawJson,
 };
 use swarm_protocol::{
-    action::{Action, Actor, act},
+    action::{Action, Actor, Start, act},
     agent::{Claim, Duty, Place, Used, Wake, WakeUp},
     history::{Outcome, Round, What},
     id::{AgentId, WakeUpId},
@@ -53,6 +53,64 @@ fn a_new_agent_starts_at_once_and_then_by_its_timer() {
         world.agent(agent).next_at,
         Some(Timestamp(NOW.0 + 2 * HOUR))
     );
+}
+
+fn from_mycelium(agent: AgentId, name: &str) -> Action {
+    Action::Import(Box::new(Start {
+        agent,
+        chat: ChatId::generate(),
+        name: name.into(),
+        group: None,
+        duty: Duty {
+            timer: Some(Timer::Every { minutes: 120 }),
+            ..duty()
+        },
+        instructions: "Read the logs first.".into(),
+    }))
+}
+
+#[test]
+fn an_agent_from_mycelium_is_paused_until_a_person_lets_it_go_on() {
+    let mut world = world();
+    let agent = AgentId::generate();
+    world.person(from_mycelium(agent, "Disk keeper"));
+
+    assert!(world.agent(agent).paused);
+    assert!(world.agent(agent).waiting.is_empty());
+    assert_eq!(world.book.instructions(agent), "Read the logs first.");
+    let other = world.start("Reviewer", None, may_start(1));
+    world
+        .act(Actor::Agent(other), Action::Resume { agent })
+        .unwrap_err();
+
+    world.person(Action::Resume { agent });
+    assert!(!world.agent(agent).paused);
+    assert_eq!(world.agent(agent).waiting, [Wake::Resumed]);
+}
+
+#[test]
+fn an_agent_from_mycelium_that_is_here_or_was_deleted_stays_so() {
+    let mut world = world();
+    let agent = AgentId::generate();
+    world.person(from_mycelium(agent, "Disk keeper"));
+    let before = world.agent(agent).clone();
+    let again = world.act(Actor::Person, from_mycelium(agent, "Gardener"));
+    assert_eq!(again, Ok(0));
+    assert_eq!(*world.agent(agent), before);
+
+    world.person(Action::Delete { agent });
+    let again = world.act(Actor::Person, from_mycelium(agent, "Disk keeper"));
+    assert_eq!(again, Ok(0));
+    assert!(world.book.agent(agent).is_none());
+}
+
+#[test]
+fn an_agent_cannot_import_another() {
+    let mut world = world();
+    let agent = world.start("Project lead", None, may_start(1));
+    let import = from_mycelium(AgentId::generate(), "Disk keeper");
+    let refusal = world.refusal(Actor::Agent(agent), import);
+    assert_eq!(refusal, "Only a person can do this, in the Swarm window.");
 }
 
 #[test]

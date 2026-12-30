@@ -92,7 +92,7 @@ pub fn runs(duty: &Duty) -> String {
     }
 }
 
-fn on_timer(timer: Timer) -> String {
+pub fn on_timer(timer: Timer) -> String {
     match timer {
         Timer::Every { minutes: 60 } => "Every hour".to_owned(),
         Timer::Every { minutes } if minutes % 60 == 0 => format!("Every {} hours", minutes / 60),

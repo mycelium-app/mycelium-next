@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     id::{AppId, ChatId, GroupId, MachineId, McpServerId},
     mcp::Secret,
+    mycelium,
     raw::RawJson,
     settings::Rule,
 };
@@ -85,6 +86,13 @@ pub enum Command {
     OpenPersonChannel {
         server: McpServerId,
     },
+    /// Asks for something of the Mycelium that a person signed in to, answered by
+    /// [`Reply::Mycelium`]. `channel` is the open one of the window where the person
+    /// asked for it. Refused unless that window is on this machine.
+    Mycelium {
+        channel: ChannelId,
+        question: mycelium::Question,
+    },
     Send {
         channel: ChannelId,
         message: RawJson,
@@ -109,6 +117,7 @@ pub enum Reply {
         version: u64,
     },
     Terminal(Terminal),
+    Mycelium(mycelium::Answer),
     ChannelOpened {
         channel: ChannelId,
     },
