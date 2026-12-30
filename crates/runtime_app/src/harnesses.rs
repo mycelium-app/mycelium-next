@@ -7,7 +7,7 @@ use gpui_kit::{
     component::{
         Disableable, StyledExt,
         button::{Button, ButtonVariants},
-        input::{Input, InputState, Textarea, TextareaState},
+        input::{Input, InputState, TextareaState},
         menu::{DropdownMenu, PopupMenuItem},
         spinner::Spinner,
     },
@@ -23,7 +23,10 @@ use runtime_protocol::{
 };
 use serde_json::{Map, Value};
 
-use ui_appearance::{agent_icon, palette, spoken};
+use ui_appearance::{
+    TextBox, agent_icon, dialog_footer, list_entry, main_button, palette, problem, quiet_button,
+    select, spoken, text_field, unavailable,
+};
 
 use crate::{
     icons::{self, icon},
@@ -32,8 +35,8 @@ use crate::{
     origin::Origin,
     theme,
     widgets::{
-        DIALOG_WIDTH, cancel, cell, dialog_footer, header, is_closing, list_entry, list_of, listed,
-        open_dialog, problem, row, section, segments, select, switch, text_field,
+        DialogTitle, cell, header, is_closing, list_of, listed, row, section, segments, switch,
+        whole,
     },
 };
 
@@ -180,11 +183,13 @@ impl HarnessesPage {
             let is_shown = self.shown == shown;
             let picture = picture.size_4().flex_none();
             let id = format!("harness-{name}");
-            list_entry(id, name, Some(picture.into_any_element()), is_shown, cx).on_click(
-                cx.listener(move |this, _, window, cx| {
+            list_entry(id, name.clone(), is_shown, cx)
+                .gap_2()
+                .child(picture)
+                .child(whole("name", name))
+                .on_click(cx.listener(move |this, _, window, cx| {
                     this.show(shown.clone(), window, cx);
-                }),
-            )
+                }))
         });
         let entries: Vec<_> = entries.collect();
         list_of("Harnesses", None, entries, window, cx)
@@ -420,6 +425,8 @@ impl HarnessesPage {
             "Show",
             &filters,
             self.filter,
+            None,
+            true,
             move |filter, _, cx| {
                 page.update(cx, |page, cx| {
                     page.filter = filter;
@@ -595,19 +602,21 @@ impl HarnessesPage {
         };
         let at = |label: &'static str, chosen: Percent, change: fn(&mut Handover, u32)| {
             let save = save.clone();
-            let menu = select(label, label, percent(chosen.0), cx)
-                .disabled(!can_change)
-                .dropdown_menu(move |menu, _, _| {
-                    HANDOVER_AT.into_iter().fold(menu, |menu, value| {
-                        let value = Percent::whole(value).0;
-                        let save = save.clone();
-                        menu.item(
-                            PopupMenuItem::new(percent(value))
-                                .checked(value == chosen.0)
-                                .on_click(move |_, _, cx| save(change, value, cx)),
-                        )
-                    })
-                });
+            let menu = unavailable(
+                select(label, label, None, percent(chosen.0), cx),
+                !can_change,
+            )
+            .dropdown_menu(move |menu, _, _| {
+                HANDOVER_AT.into_iter().fold(menu, |menu, value| {
+                    let value = Percent::whole(value).0;
+                    let save = save.clone();
+                    menu.item(
+                        PopupMenuItem::new(percent(value))
+                            .checked(value == chosen.0)
+                            .on_click(move |_, _, cx| save(change, value, cx)),
+                    )
+                })
+            });
             fills_cell(menu)
         };
         let five_hours = "Hand over when 5-hour usage reaches";
@@ -668,11 +677,11 @@ impl HarnessesPage {
             .px(px(20.))
             .child(problem("harness", reason, cx))
             .child(
-                Button::new("read-again")
-                    .label("Try again")
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                quiet_button("read-again", "Try again", cx).on_click(cx.listener(
+                    move |this, _, _, cx| {
                         this.read_again(harnesses.clone(), cx);
-                    })),
+                    },
+                )),
             )
             .into_any_element()
     }
@@ -704,6 +713,8 @@ impl Render for HarnessesPage {
                     "Settings",
                     &parts,
                     self.part,
+                    None,
+                    true,
                     move |part, _, cx| {
                         page.update(cx, |page, cx| {
                             page.part = part;
@@ -792,11 +803,9 @@ fn main_control(
             .into_any_element(),
         Control::Instructions => {
             let name = setting.name;
-            Button::new(label)
+            unavailable(quiet_button(label, "Edit", cx), !can_change)
                 .min_w(ui_appearance::text(px(78.), cx))
-                .label("Edit")
                 .accessibility_label(format!("Edit: {label}"))
-                .disabled(!can_change)
                 .on_click(move |_, window, cx| {
                     InstructionsForm::open(label, name, change.clone(), window, cx);
                 })
@@ -815,8 +824,7 @@ fn main_control(
             }
 
             let value = value.cloned().unwrap_or_default();
-            let menu = select(label, label, shown, cx)
-                .disabled(!can_change)
+            let menu = unavailable(select(label, label, None, shown, cx), !can_change)
                 .dropdown_menu(move |menu, _, _| {
                     let menu = menu.scrollable(true);
                     values.iter().cloned().fold(menu, |menu, choice| {
@@ -871,9 +879,9 @@ impl InstructionsForm {
 
     fn show(view: Entity<Self>, window: &mut Window, cx: &mut App) {
         let label = view.read(cx).label;
-        let text = view.read(cx).text.clone();
-        open_dialog(label, DIALOG_WIDTH, view, |_, _| {}, |_| {}, window, cx);
-        text.update(cx, |text, cx| text.focus(window, cx));
+        DialogTitle::from(label)
+            .form()
+            .open(view, |_, _| {}, window, cx);
     }
 
     fn submit(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -891,32 +899,14 @@ impl InstructionsForm {
 
 impl Render for InstructionsForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let colours = *palette(cx);
-        let save = Button::new("save")
-            .primary()
-            .label("Save")
+        let save = main_button("save", "Save", cx)
             .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)));
         div()
             .v_flex()
-            .gap_4()
-            .child(
-                div()
-                    .bg(colours.raised)
-                    .border_b_1()
-                    .border_color(colours.control)
-                    .child(
-                        Textarea::new(&self.text)
-                            .appearance(false)
-                            .h(px(200.))
-                            .aria_label(self.label),
-                    ),
-            )
+            .gap(px(14.))
+            .child(TextBox::of_lines(self.label, &self.text).height(px(200.)))
             .children(self.origin.read(cx).problem(cx))
-            .child(
-                dialog_footer()
-                    .child(cancel(cx))
-                    .child(self.origin.read(cx).button(save)),
-            )
+            .child(dialog_footer(self.origin.read(cx).button(save, cx), cx))
     }
 }
 
@@ -977,17 +967,12 @@ impl ValueForm {
     fn show(view: Entity<Self>, window: &mut Window, cx: &mut App) {
         let name = view.read(cx).setting.name.clone();
         let submit = view.clone();
-        let value = view.read(cx).value.clone();
-        open_dialog(
-            name,
-            DIALOG_WIDTH,
+        DialogTitle::from(name).form().open(
             view,
             move |window, cx| submit.update(cx, |this, cx| this.submit(window, cx)),
-            |_| {},
             window,
             cx,
         );
-        value.update(cx, |value, cx| value.focus(window, cx));
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1017,20 +1002,14 @@ impl Render for ValueForm {
         } else {
             "Value"
         };
-        let save = Button::new("save")
-            .primary()
-            .label("Save")
+        let save = main_button("save", "Save", cx)
             .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)));
         div()
             .v_flex()
-            .gap_4()
+            .gap(px(14.))
             .child(self.setting.description.clone())
             .child(text_field(label, &self.value, self.error.as_ref(), cx))
             .children(self.origin.read(cx).problem(cx))
-            .child(
-                dialog_footer()
-                    .child(cancel(cx))
-                    .child(self.origin.read(cx).button(save)),
-            )
+            .child(dialog_footer(self.origin.read(cx).button(save, cx), cx))
     }
 }

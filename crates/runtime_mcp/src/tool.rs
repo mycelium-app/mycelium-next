@@ -10,6 +10,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
+use crate::router::Account;
+
 /// Agents put their own prefix in front, and models accept 64 characters in all.
 const LONGEST_NAME: usize = 48;
 const LONGEST_SERVER_NAME: usize = 20;
@@ -20,6 +22,10 @@ const LONGEST_QUOTED_NAME: usize = 60;
 const LONGEST_PROPERTY_NAME: usize = 64;
 const SEPARATOR: &str = "__";
 const LONGEST_APP_TOOL_NAME: usize = 40;
+/// In the `_meta` of a router's tool: the account that it belongs to.
+const ACCOUNT_KEY: &str = "mycelium/account";
+/// In the `_meta` of a router's tool: the inputs that hold another account's ID.
+const ACCOUNTS_KEY: &str = "mycelium/accounts";
 
 /// A tool whose definition every agent can load.
 #[derive(Clone, Debug, PartialEq)]
@@ -29,6 +35,12 @@ pub struct KnownTool {
     pub exposed_name: String,
     /// What a tool of an app does, in the app's own words.
     pub kind: Option<Kind>,
+    /// The server or the account that it belongs to, as a person named it.
+    pub server_name: String,
+    /// The name to call it by at the server.
+    pub offered_name: String,
+    /// The inputs that can name another account of the same router.
+    pub account_arguments: Vec<String>,
     /// The tags a chat must all have to be offered a tool of an app.
     only_for: BTreeSet<Tag>,
     /// The server's typed name, if agents cannot tell it from the tool's.
@@ -39,8 +51,33 @@ pub struct KnownTool {
 #[derive(Debug, Default)]
 pub struct ReadTools {
     pub tools: Vec<KnownTool>,
+    /// In the order of the list, each as its first tool describes it.
+    pub accounts: Vec<Account>,
     /// What was left out, and why.
     pub skipped: Vec<String>,
+}
+
+/// The server or the account that a tool belongs to.
+struct Owner {
+    id: McpServerId,
+    name: String,
+    /// Starts what agents call its tools.
+    prefix: String,
+    /// The typed name, if agents cannot tell it from the tool's.
+    quoted_name: Option<String>,
+}
+
+impl Owner {
+    fn new(id: McpServerId, name: &str, name_for_agents: &str) -> Self {
+        Self {
+            id,
+            name: name.to_owned(),
+            prefix: format!("{name_for_agents}{SEPARATOR}"),
+            quoted_name: (name != name_for_agents)
+                .then(|| quote_for_agents(name))
+                .flatten(),
+        }
+    }
 }
 
 impl ReadTools {
@@ -51,14 +88,13 @@ impl ReadTools {
         definitions: Vec<Value>,
     ) -> Self {
         let is_app = matches!(server.kind, ServerKind::App(_));
-        let prefix = if is_app {
-            format!("{name_for_agents}_")
-        } else {
-            format!("{name_for_agents}{SEPARATOR}")
-        };
-        let quoted_server = (!is_app && server.name != name_for_agents)
-            .then(|| quote_for_agents(&server.name))
-            .flatten();
+        let is_http = matches!(server.kind, ServerKind::Http(_));
+        let mut of_server = Owner::new(server.id, &server.name, name_for_agents);
+        if is_app {
+            of_server.prefix = format!("{name_for_agents}_");
+            of_server.quoted_name = None;
+        }
+
         let mut read = Self::default();
         let mut seen = HashSet::new();
         for definition in definitions {
@@ -68,7 +104,10 @@ impl ReadTools {
                 serde_json::from_value(kind).unwrap_or(Kind::Unknown)
             });
             let only_for = is_app.then(|| definition["_meta"][ONLY_FOR_KEY].clone());
-            let result = read_definition(definition).and_then(|tool| {
+            let meta = definition.get("_meta").filter(|_| is_http);
+            let named = meta.and_then(|meta| meta.get(ACCOUNT_KEY)).cloned();
+            let others = meta.and_then(|meta| meta.get(ACCOUNTS_KEY)).cloned();
+            let result = read_definition(definition).and_then(|mut tool| {
                 let only_for: Option<BTreeSet<Tag>> =
                     serde_json::from_value(only_for.unwrap_or_default())
                         .map_err(|_| format!("its {ONLY_FOR_KEY} is not a list of tags"))?;
@@ -80,31 +119,64 @@ impl ReadTools {
                     ));
                 }
 
+                let account = named.as_ref().map(Account::read).transpose()?;
+                let offered_name = tool.name.to_string();
+                let (of_account, name, account_arguments) = match account {
+                    Some((account, _)) if account.id == server.id => {
+                        return Err("its account has the ID of the router itself".to_owned());
+                    }
+                    Some((account, name)) => {
+                        let others = others.unwrap_or_else(|| Value::Array(Vec::new()));
+                        let others: Vec<String> = serde_json::from_value(others)
+                            .map_err(|_| format!("its {ACCOUNTS_KEY} is not a list of texts"))?;
+                        tool.meta = None;
+                        (Some(account), name, others)
+                    }
+                    None => (None, offered_name.clone(), Vec::new()),
+                };
+                let owner = of_account.as_ref().map(|account| {
+                    let name_for_agents = coded_server_name(&account.name, &account.id);
+                    Owner::new(account.id, &account.name, &name_for_agents)
+                });
+                let owner = owner.as_ref().unwrap_or(&of_server);
+
                 let is_ambiguous =
                     is_app && (name_for_agents.contains('_') || tool.name.contains(SEPARATOR));
                 let exposed_name = if is_ambiguous {
-                    coded_name(&server.id, &prefix, &tool.name)
+                    coded_name(&owner.id, &owner.prefix, &name)
                 } else {
-                    exposed_name(&server.id, &prefix, &tool.name)
+                    exposed_name(&owner.id, &owner.prefix, &name)
                 };
-                if seen.insert(exposed_name.clone()) {
-                    Ok((exposed_name, tool, only_for.unwrap_or_default()))
-                } else {
-                    Err("another tool of this server has the same name".to_owned())
+                if !seen.insert(exposed_name.clone()) {
+                    return Err("another tool of this server has the same name".to_owned());
                 }
-            });
-            match result {
-                Ok((exposed_name, definition, only_for)) => read.tools.push(KnownTool {
+
+                let tool = KnownTool {
                     exposed_name,
                     kind,
-                    only_for,
-                    quoted_server: quoted_server.clone(),
+                    server_name: owner.name.clone(),
+                    offered_name,
+                    account_arguments,
+                    only_for: only_for.unwrap_or_default(),
+                    quoted_server: owner.quoted_name.clone(),
                     id: ToolId {
-                        server: server.id,
-                        tool: definition.name.to_string(),
+                        server: owner.id,
+                        tool: name,
                     },
-                    definition,
-                }),
+                    definition: tool,
+                };
+                Ok((tool, of_account))
+            });
+            match result {
+                Ok((tool, account)) => {
+                    if let Some(account) = account
+                        && !read.accounts.iter().any(|known| known.id == account.id)
+                    {
+                        read.accounts.push(account);
+                    }
+
+                    read.tools.push(tool);
+                }
                 Err(reason) => read.skipped.push(format!("{label}: {reason}")),
             }
         }
@@ -258,8 +330,12 @@ fn name_for_agents(server: &McpServer) -> String {
         return server.name.clone();
     }
 
-    let without_accents = server
-        .name
+    coded_server_name(&server.name, &server.id)
+}
+
+/// Plain, short, and ending in a code made from the ID.
+fn coded_server_name(typed: &str, id: &McpServerId) -> String {
+    let without_accents = typed
         .nfd()
         .filter(|character| !is_combining_mark(*character));
     let plain = only_plain(without_accents);
@@ -271,7 +347,7 @@ fn name_for_agents(server: &McpServer) -> String {
     } else {
         UNNAMED_SERVER
     };
-    format!("{kept}_{}", code_of(&server.id.to_string()))
+    format!("{kept}_{}", code_of(&id.to_string()))
 }
 
 /// Anyone who may change settings chose the name, so it must not read as part

@@ -10,7 +10,9 @@ use runtime_client::app::{Runtime, Tools};
 use runtime_protocol::{
     app::{self, Address, AgentInputs, ChannelId, OpenedBy, Scope, Started},
     client::RequestError,
-    command::{ChatSummary, Command, ErrorReason, FollowFrom, FromServer, Reply, StartChat},
+    command::{
+        ChatSummary, Command, ErrorReason, FollowFrom, FromServer, Reply, RunningTurn, StartChat,
+    },
     id::{ChatId, GroupId, MachineId, Position, PromptId, Tag},
     log::{ChatFolder, Entry, Status},
     raw::RawJson,
@@ -421,12 +423,10 @@ impl Server {
 
     async fn stop(&self, agent: &Agent) {
         let reader = self.followed.get(&agent.chat);
-        let claimed = agent.claim.as_ref().map(|claim| claim.prompt);
-        let prompt = reader.and_then(Reader::open_prompt).or(claimed);
-        if let Some(prompt) = prompt {
-            let chat = agent.chat;
-            let stop = Command::StopTurn { chat, prompt };
-            let _ = self.keeper.runtime.request(stop).await;
+        let claim = agent.claim.as_ref();
+        let claimed = claim.map(|claim| RunningTurn::Prompt(claim.prompt));
+        if let Some(turn) = reader.and_then(Reader::running).or(claimed) {
+            let _ = self.keeper.runtime.request(turn.stop(agent.chat)).await;
         }
     }
 

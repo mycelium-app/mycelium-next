@@ -5,7 +5,7 @@ use std::rc::Rc;
 use gpui_kit::{component::StyledExt, prelude::FluentBuilder, *};
 use runtime_protocol::id::GroupId;
 use swarm_protocol::id::AgentId;
-use ui_appearance::{palette, text};
+use ui_appearance::{focus_line_inside, palette, text};
 
 use crate::{
     icons::{self, icon},
@@ -192,7 +192,7 @@ fn node_view(
                     .text_color(colours.warning),
             )
     });
-    div()
+    let card = div()
         .id(ElementId::Name(format!("node-{agent}").into()))
         .test_support()
         .role(Role::Button)
@@ -212,7 +212,6 @@ fn node_view(
         .rounded(px(12.))
         .cursor_pointer()
         .hover(|style| style.bg(colours.raised))
-        .focus_visible(|style| style.bg(colours.raised))
         .when(is_picked, |this| this.bg(colours.raised))
         .child(
             div()
@@ -241,7 +240,8 @@ fn node_view(
                         .child(node.detail),
                 ),
         )
-        .on_click(move |_, _, cx| pick(agent, cx))
+        .on_click(move |_, _, cx| pick(agent, cx));
+    focus_line_inside(card, cx)
 }
 
 fn bubble(
@@ -255,7 +255,7 @@ fn bubble(
     let from = swarm.book().name(said.from).unwrap_or_default();
     let shown = shown.clone();
     let talk = said.talk;
-    div()
+    let card = div()
         .id(ElementId::Name(format!("said-{talk}").into()))
         .test_support()
         .role(Role::Link)
@@ -273,11 +273,11 @@ fn bubble(
         .cursor_pointer()
         .bg(colours.selected)
         .hover(|style| style.bg(colours.hover))
-        .focus_visible(|style| style.bg(colours.hover))
         .text_size(px(12.5))
         .line_height(px(17.))
         .child(div().line_clamp(3).text_ellipsis().child(said.text))
         .on_click(move |_, _, cx| {
             shown.update(cx, |shown, cx| shown.go(Page::Talk(talk), cx));
-        })
+        });
+    focus_line_inside(card, cx)
 }

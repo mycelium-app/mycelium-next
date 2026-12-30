@@ -13,7 +13,9 @@ use gpui_kit::{
     *,
 };
 use runtime_protocol::id::{ChatId, GroupId};
-use ui_appearance::{palette, row, text};
+use ui_appearance::{
+    confirm, icon_button, list_entry, main_button, palette, quiet_button, row, text, typing_edge,
+};
 use ui_chat::chats::{Chats, Membership};
 use workspaces_protocol::{
     message::What,
@@ -31,10 +33,7 @@ use crate::{
     reach::Reach,
     schedule::{Done, ScheduleForm, describe},
     secret_form::open_secret,
-    widgets::{
-        confirm, entry as item, heading, link, main_button, one_line, picture_button, quiet, sign,
-        stage_sign, symbol,
-    },
+    widgets::{entry as item, heading, one_line, sign, stage_sign, symbol},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,9 +175,8 @@ impl AssistantPanel {
             .into_iter()
             .map(|(id, name, when)| {
                 let key = ElementId::Name(format!("schedule-{id}").into());
-                link(key, format!("{name}, {when}"), false, cx)
+                list_entry(key, format!("{name}, {when}"), false, cx)
                     .mx(px(6.))
-                    .px(px(14.))
                     .py(px(9.))
                     .text_size(text(px(13.), cx))
                     .child(
@@ -194,7 +192,7 @@ impl AssistantPanel {
                     }))
             })
             .collect();
-        let new = quiet("new-schedule", "New schedule", cx)
+        let new = quiet_button("new-schedule", "New schedule", cx)
             .icon(icon(icons::ADD).size_4())
             .on_click(cx.listener(|this, _, window, cx| this.open_schedule(None, window, cx)));
         rows_and_button("schedules", rows, new)
@@ -212,7 +210,7 @@ impl AssistantPanel {
             .collect();
         let servers = self.reach.servers.clone();
         let (group, assistant) = (self.group, self.assistant);
-        let new = quiet("new-secret", "New secret", cx)
+        let new = quiet_button("new-secret", "New secret", cx)
             .icon(icon(icons::ADD).size_4())
             .on_click(move |_, window, cx| {
                 open_secret(servers.clone(), group, assistant, None, window, cx);
@@ -231,10 +229,11 @@ impl AssistantPanel {
         };
         let this = cx.entity();
         let known = name.clone();
-        let menu = picture_button(
+        let menu = icon_button(
             ElementId::Name(format!("secret-menu-{name}").into()),
             icons::MORE,
             format!("More for {name}"),
+            cx,
         )
         .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
             let (panel, name) = (this.clone(), known.clone());
@@ -289,11 +288,12 @@ impl AssistantPanel {
             .child(menu)
     }
 
-    fn write(&self, cx: &mut Context<Self>) -> AnyElement {
-        let cancel = quiet("cancel-instructions", "Cancel", cx)
+    fn write(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let cancel = quiet_button("cancel-instructions", "Cancel", cx)
             .on_click(cx.listener(|this, _, window, cx| this.cancel_instructions(window, cx)));
-        let save = main_button("save-instructions", "Save")
+        let save = main_button("save-instructions", "Save", cx)
             .on_click(cx.listener(|this, _, _, cx| this.save_instructions(cx)));
+        let is_typing = self.instructions.focus_handle(cx).is_focused(window);
         div()
             .v_flex()
             .size_full()
@@ -301,7 +301,7 @@ impl AssistantPanel {
             .px(px(12.))
             .pt(px(4.))
             .pb(px(12.))
-            .child(
+            .child(typing_edge(
                 div()
                     .flex_1()
                     .min_h_0()
@@ -314,7 +314,10 @@ impl AssistantPanel {
                             .h_full()
                             .aria_label("Instructions"),
                     ),
-            )
+                is_typing,
+                false,
+                cx,
+            ))
             .child(
                 div()
                     .h_flex()
@@ -494,7 +497,7 @@ impl AssistantPanel {
             );
         let key = ElementId::Name(format!("step-{id}-{}", step.key).into());
         match chat {
-            Some(chat) => link(key, label, false, cx)
+            Some(chat) => list_entry(key, label, false, cx)
                 .mx(px(6.))
                 .child(content)
                 .on_click(cx.listener(move |_, _, _, cx| cx.emit(OpenChat(chat))))
@@ -582,7 +585,7 @@ pub fn started_row(
     });
     let name = one_line(entry.name.clone()).when(!is_in_chat, |this| this.font_medium());
     let id = ElementId::Name(format!("{place}-{}", entry.chat).into());
-    link(id, label, false, cx)
+    list_entry(id, label, false, cx)
         .gap(px(9.))
         .child(symbol(group, px(16.), cx))
         .map(|this| {
@@ -613,12 +616,12 @@ fn rows_and_button(
 }
 
 impl Render for AssistantPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         match self.part {
             Part::Work => self.work(cx),
             Part::Schedules => self.schedules(cx),
             Part::Secrets => self.secrets(cx),
-            Part::Instructions => self.write(cx),
+            Part::Instructions => self.write(window, cx),
         }
     }
 }

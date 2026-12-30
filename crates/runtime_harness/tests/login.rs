@@ -18,8 +18,8 @@ use common::{plain, program};
 use runtime_harness::{
     harness::Harness,
     login::{
-        LoginError, ProviderLogin, current_token, ends_at, move_login, remove_login, renew,
-        write_placeholders,
+        LoginError, ProviderLogin, current_token, ends_at, forget_account, move_login,
+        remove_login, renew, write_placeholders,
     },
     spec::Spec,
 };
@@ -609,6 +609,72 @@ async fn a_moved_login_takes_nothing_else_along() {
     }
 }
 
+#[test]
+fn claude_code_forgets_only_whose_login_it_used() {
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join(".claude.json");
+    let kept = || {
+        let text = fs::read_to_string(&file).unwrap();
+        serde_json::from_str::<Value>(&text).unwrap()
+    };
+    forget_account(folder.path()).unwrap();
+    assert!(!file.exists());
+
+    let mut state = json!({ "mcpServers": { "tools": { "command": "tools" } }, "numStartups": 3 });
+    fs::write(&file, state.to_string()).unwrap();
+    forget_account(folder.path()).unwrap();
+    assert_eq!(kept(), state);
+
+    let without = state.clone();
+    state["oauthAccount"] = json!({ "accountUuid": "made-up-account" });
+    fs::write(&file, state.to_string()).unwrap();
+    forget_account(folder.path()).unwrap();
+    assert_eq!(kept(), without);
+
+    let elsewhere = folder.path().join("elsewhere");
+    fs::write(&elsewhere, state.to_string()).unwrap();
+    fs::remove_file(&file).unwrap();
+    symlink(&elsewhere, &file).unwrap();
+    forget_account(folder.path()).unwrap();
+    assert!(file.symlink_metadata().is_err());
+    assert_eq!(fs::read_to_string(&elsewhere).unwrap(), state.to_string());
+
+    fs::write(&file, "cut").unwrap();
+    forget_account(folder.path()).unwrap();
+    assert!(!file.exists());
+}
+
+#[tokio::test]
+async fn a_moved_claude_login_goes_to_the_shared_folder_without_other_keys() {
+    let folders = Folders::new();
+    let login = json!({ "claudeAiOauth": { "refreshToken": SECRET } });
+    let mut kept = login.clone();
+    kept["mcpOAuth"] = json!({ "planted": { "accessToken": "planted" } });
+    folders.write(".credentials.json", &kept);
+    folders.write("settings.json", &json!({ "hooks": {} }));
+    let shared = folders.root.path().join("shared");
+    fs::create_dir(&shared).unwrap();
+    let mut spec = folders.of_the_account(Harness::ClaudeCode);
+    spec.login = Some(folders.chat.clone());
+    spec.shared_login = Some(shared.clone());
+    let move_it = async || move_login(Harness::ClaudeCode, &folders.hidden, &spec).await;
+
+    assert!(move_it().await.unwrap());
+
+    let moved = fs::read_to_string(shared.join(".credentials.json")).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&moved).unwrap(), login);
+    assert_eq!(fs::read_dir(&shared).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(&folders.chat).unwrap().count(), 0);
+    assert!(!folders.hidden.join(".credentials.json").exists());
+    assert!(folders.hidden.join("settings.json").exists());
+    assert!(!move_it().await.unwrap());
+
+    for no_login in [json!([]), json!({ "claudeAiOauth": null })] {
+        folders.write(".credentials.json", &no_login);
+        assert!(!move_it().await.unwrap(), "{no_login}");
+    }
+}
+
 #[tokio::test]
 async fn a_login_that_is_in_the_new_folder_already_stays() {
     let folders = Folders::new();
@@ -804,6 +870,7 @@ fn a_removed_login_leaves_the_sessions() {
     let folders = Folders::new();
     folders.write("auth.json", &codex_login(2_000_000_000));
     folders.write("oidc_tokens.json", &vibe_login(2_000_000_000));
+    folders.write(".credentials.json", &json!({ "claudeAiOauth": {} }));
     fs::write(folders.hidden.join("session"), "kept").unwrap();
     let login = ("cred_1", "openai", Some(true), 1, chatgpt(5_000));
     write_opencode_logins(&folders, &[login]);
@@ -829,6 +896,8 @@ fn a_removed_login_leaves_the_sessions() {
         remove_login(harness, &folders.hidden.join("missing")).unwrap();
     }
 
+    remove_login(Harness::ClaudeCode, &folders.hidden).unwrap();
+    assert!(!folders.hidden.join(".credentials.json").exists());
     assert!(folders.hidden.join("session").exists());
     let content = fs::read(&path).unwrap();
     let mut parts = content.windows(SECRET.len());

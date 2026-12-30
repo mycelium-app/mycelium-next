@@ -9,13 +9,16 @@ use gpui_kit::{
     component::{
         Icon, StyledExt, TitleBar, WindowExt,
         dialog::DialogId,
-        input::{InputEvent, InputState},
+        input::{Input, InputEvent, InputState},
         menu::{DropdownMenu, PopupMenu, PopupMenuItem},
     },
     prelude::FluentBuilder,
     *,
 };
-use ui_appearance::{group_symbol, palette, row, text};
+use ui_appearance::{
+    confirm, group_symbol, icon_button, list_entry, main_button, palette, problem, quiet_button,
+    row, text, typing_edge,
+};
 use ui_artefacts::{
     draw::{Shown, kind_icon},
     library::{BranchOf, Entry, Filter},
@@ -33,10 +36,7 @@ use crate::{
     reader::{Below, Reader, artefact_line, edited},
     sharing::open_sharing,
     shelf::{AnotherPerson, Forgotten, Made, Notice, Shelf, Status},
-    widgets::{
-        PAGE_WIDTH, confirm, entry as item, heading, link, main_button, note, one_line, page,
-        picture_button, problem, quiet, text_box, title, with_items,
-    },
+    widgets::{PAGE_WIDTH, entry as item, heading, note, one_line, page, title, with_items},
     window::WorkspacesWindow,
 };
 
@@ -148,11 +148,11 @@ impl ArtefactsPage {
             .sentence
             .map(|sentence| note("artefacts-sentence", sentence).text_color(soft));
         let button = notice.button.map(|button| {
-            main_button("artefacts-notice", button.label())
-                .h(row(px(32.), cx))
-                .on_click(cx.listener(move |this, _, _, cx| {
+            main_button("artefacts-notice", button.label(), cx).on_click(cx.listener(
+                move |this, _, _, cx| {
                     this.shelf.update(cx, |shelf, cx| shelf.press(&button, cx));
-                }))
+                },
+            ))
         });
         div()
             .v_flex()
@@ -179,7 +179,7 @@ impl ArtefactsPage {
             .into_any_element()
     }
 
-    fn sidebar(&self, is_alone: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn sidebar(&self, is_alone: bool, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let colours = *palette(cx);
         let filters = [
             ("All artefacts", Filter::All, icons::ARTEFACTS),
@@ -194,6 +194,27 @@ impl ArtefactsPage {
                 .child(one_line(name))
                 .on_click(cx.listener(move |this, _, window, cx| this.list(filter, window, cx)))
         });
+        let is_typing = self.search.focus_handle(cx).is_focused(window);
+        let search = div()
+            .h_flex()
+            .flex_none()
+            .min_h(row(px(34.), cx))
+            .pl(px(10.))
+            .rounded(px(8.))
+            .bg(colours.raised)
+            .child(
+                icon(icons::SEARCH)
+                    .size_4()
+                    .flex_none()
+                    .text_color(colours.muted),
+            )
+            .child(
+                div().flex_1().min_w_0().child(
+                    Input::new(&self.search)
+                        .appearance(false)
+                        .aria_label("Search artefacts and pages"),
+                ),
+            );
         div()
             .id("artefacts-list")
             .role(Role::Navigation)
@@ -233,25 +254,7 @@ impl ArtefactsPage {
                     .overflow_y_scroll()
                     .px_2()
                     .pb_3()
-                    .child(
-                        div()
-                            .h_flex()
-                            .flex_none()
-                            .pl(px(10.))
-                            .rounded(px(8.))
-                            .bg(colours.raised)
-                            .child(
-                                icon(icons::SEARCH)
-                                    .size_4()
-                                    .flex_none()
-                                    .text_color(colours.muted),
-                            )
-                            .child(
-                                text_box("Search artefacts and pages", &self.search, cx)
-                                    .flex_1()
-                                    .min_w_0(),
-                            ),
-                    )
+                    .child(typing_edge(search, is_typing, false, cx))
                     .child(heading("Artefacts", cx).px_2().pt(px(14.)).pb(px(5.)))
                     .children(filters)
                     .child(heading("Pages", cx).px_2().pt(px(14.)).pb(px(5.)))
@@ -270,12 +273,10 @@ impl ArtefactsPage {
         cx: &App,
     ) -> ObservedElement<Stateful<Div>> {
         let id: SharedString = id.into();
-        link(ElementId::Name(id), label, is_shown, cx)
+        list_entry(ElementId::Name(id), label, is_shown, cx)
             .w_full()
             .gap(px(9.))
-            .min_h(row(px(31.), cx))
             .pl(indent)
-            .pr_2()
             .text_size(text(px(13.5), cx))
     }
 
@@ -360,7 +361,7 @@ impl ArtefactsPage {
     }
 
     fn back(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        picture_button("back-to-list", icons::LEFT, "Back to the list").on_click(cx.listener(
+        icon_button("back-to-list", icons::LEFT, "Back to the list", cx).on_click(cx.listener(
             |this, _, _, cx| {
                 this.is_at_list = true;
                 cx.notify();
@@ -422,9 +423,8 @@ impl ArtefactsPage {
         let target = entry.target;
         let (label, line) = artefact_line(entry, &self.reach, cx);
         let id = ElementId::Name(format!("entry-{target:?}").into());
-        link(id, label, false, cx)
+        list_entry(id, label, false, cx)
             .min_h(row(px(46.), cx))
-            .px(px(10.))
             .child(line)
             .on_click(cx.listener(move |this, _, window, cx| this.open(target, window, cx)))
             .into_any_element()
@@ -470,7 +470,7 @@ impl ArtefactsPage {
                 .separator()
                 .item(upload.disabled(is_making))
         };
-        picture_button("new-artefact", icons::ADD, "New page or artefact")
+        icon_button("new-artefact", icons::ADD, "New page or artefact", cx)
             .dropdown_menu_with_anchor(Anchor::TopLeft, menu)
     }
 
@@ -567,7 +567,7 @@ impl ArtefactsPage {
             Target::Page(_) => "More for this page",
             Target::Artefact(_) => "More for this artefact",
         };
-        picture_button("more-artefact", icons::MORE, label)
+        icon_button("more-artefact", icons::MORE, label, cx)
             .dropdown_menu_with_anchor(Anchor::TopRight, menu)
     }
 
@@ -658,7 +658,7 @@ impl ArtefactsPage {
         let star = known.as_ref().filter(|_| !is_small).map(|entry| {
             let is_starred = entry.is_starred;
             let (picture, label) = star_look(is_starred);
-            picture_button("star", picture, label).on_click(cx.listener(move |this, _, _, cx| {
+            icon_button("star", picture, label, cx).on_click(cx.listener(move |this, _, _, cx| {
                 this.shelf
                     .update(cx, |shelf, cx| shelf.star(target, !is_starred, cx));
             }))
@@ -668,7 +668,7 @@ impl ArtefactsPage {
         let has_history = is_known && !is_small;
         let history = has_history.then(|| Reader::below_button(reader, Below::History, cx));
         let share = known.as_ref().map(|_| {
-            quiet("share", "Share", cx).on_click(cx.listener(move |this, _, window, cx| {
+            quiet_button("share", "Share", cx).on_click(cx.listener(move |this, _, window, cx| {
                 open_sharing(this.shelf.clone(), target, window, cx);
             }))
         });
@@ -732,10 +732,11 @@ impl Render for ArtefactsPage {
             Status::Unreadable(message) => Some(message),
         };
         if let Some(message) = failed {
-            let again =
-                quiet("read-again", "Try again", cx).on_click(cx.listener(|this, _, _, cx| {
+            let again = quiet_button("read-again", "Try again", cx).on_click(cx.listener(
+                |this, _, _, cx| {
                     this.shelf.update(cx, Shelf::read);
-                }));
+                },
+            ));
             let page = div()
                 .v_flex()
                 .max_w(px(380.))
@@ -770,7 +771,9 @@ impl Render for ArtefactsPage {
         div()
             .flex()
             .size_full()
-            .when(shows_list, |this| this.child(self.sidebar(!fits, cx)))
+            .when(shows_list, |this| {
+                this.child(self.sidebar(!fits, window, cx))
+            })
             .children(page.map(|page| div().flex_1().min_w_0().h_full().child(page)))
             .into_any_element()
     }

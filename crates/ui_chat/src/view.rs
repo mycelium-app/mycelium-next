@@ -12,7 +12,7 @@ use std::{
 use gpui_kit::{
     component::{
         ActiveTheme, Icon, IconName, Sizable, Size, StyledExt, WindowExt,
-        button::{Button, ButtonVariant, ButtonVariants},
+        button::{Button, ButtonVariants},
         input::{InputEvent, Textarea, TextareaState},
         live_region::LiveRegion,
         menu::{DropdownMenu, PopupMenu, PopupMenuItem},
@@ -30,11 +30,13 @@ use runtime_protocol::{
     command::{ChatSummary, HarnessState},
     id::{ChatId, GroupId, Mark, McpServerId, PolicyId, PromptId, RouteId},
     log::{AgentChoice, AgentStarting, ChatFolder, RouteChanged, Status},
+    notifications::Request,
     raw::RawJson,
     settings::{Group, GroupPolicy, LimitChoices, PlaceChoice},
 };
 use ui_appearance::{
-    AppearanceForm, Sizes, appearance, group_tile, no_group_tile, palette, text, times::has_passed,
+    AppearanceForm, FormDialog, Sizes, appearance, confirm, group_tile, main_button, no_group_tile,
+    palette, quiet_button, text, times::has_passed, typing_edge,
 };
 
 use crate::{
@@ -106,6 +108,12 @@ pub trait Host: 'static {
     fn only_turn(&self, _: ChatId, _: &App) -> Option<PromptId> {
         None
     }
+
+    /// The chat this window has in front, which is none while the app shows
+    /// something that is no chat.
+    fn in_front(&self, chat: Option<ChatId>, _: &App) -> Option<ChatId> {
+        chat
+    }
 }
 
 /// How a row shows its part of what an agent did between two messages.
@@ -137,6 +145,12 @@ pub struct ChatView {
     attached: Entity<Attached>,
     scroller: Entity<MessageScrollerState>,
     shown: Option<ChatId>,
+    sought: Option<(ChatId, Mark)>,
+    /// Whether the window is in front, as the platform last said.
+    in_front: bool,
+    /// What the server was last told: whether the connection was there, whether
+    /// this window was in front, and the chat it showed.
+    told: Option<(bool, bool, Option<ChatId>)>,
     /// The turn that the shown messages were last limited to.
     only_turn: Option<PromptId>,
     drafts: HashMap<Option<ChatId>, (SharedString, Entity<Attached>)>,
@@ -218,9 +232,12 @@ impl ChatView {
         input.update(cx, |input, cx| input.focus(window, cx));
 
         cx.observe_window_activation(window, |this, window, cx| {
-            if window.is_window_active() {
+            this.in_front = window.is_window_active();
+            if this.in_front {
                 this.chats.update(cx, Chats::check_agents_again);
             }
+
+            this.tell_in_front(cx);
         })
         .detach();
 
@@ -232,6 +249,9 @@ impl ChatView {
             attached,
             scroller: cx.new(|cx| MessageScrollerState::new(0, cx)),
             shown: None,
+            sought: None,
+            in_front: window.is_window_active(),
+            told: None,
             only_turn: None,
             drafts: HashMap::new(),
             group: None,
@@ -343,6 +363,20 @@ impl ChatView {
         self.input.update(cx, |input, cx| input.focus(window, cx));
     }
 
+    /// Opens a chat with the message that began in this entry at the top. A chat
+    /// that does not have it stays at its end.
+    pub fn open_at(
+        &mut self,
+        chat: ChatId,
+        entry: Mark,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sought = Some((chat, entry));
+        self.chats.update(cx, |chats, cx| chats.open(chat, cx));
+        self.write(window, cx);
+    }
+
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.input.read(cx).value().trim().to_owned();
         let attached = self.attached.read(cx);
@@ -383,6 +417,7 @@ impl ChatView {
         }
 
         self.held = false;
+        self.sought = None;
         let none = cx.new(|_| Attached::default());
         self.set_draft(("".into(), none), window, cx);
         self.scroller
@@ -781,6 +816,7 @@ impl ChatView {
             });
         }
 
+        self.seek(cx);
         let network = self.network(cx);
         if network.is_some_and(|network| network.group(self.group).is_none()) {
             self.group = None;
@@ -789,7 +825,62 @@ impl ChatView {
         }
 
         self.send_held(window, cx);
+        self.tell_in_front(cx);
         cx.notify();
+    }
+
+    fn seek(&mut self, cx: &mut Context<Self>) {
+        let Some((sought, entry)) = self.sought else {
+            return;
+        };
+
+        let chats = self.chats.read(cx);
+        let chat = chats.chat(sought).filter(|_| self.shown == Some(sought));
+        let Some(chat) = chat else {
+            self.sought = None;
+            return;
+        };
+
+        let row = chat.transcript.row_of(entry);
+        if chat.has_history() {
+            self.sought = None;
+        }
+
+        if let Some(row) = row {
+            self.scroller.update(cx, |scroller, cx| {
+                scroller.scroll_to_item(row, cx);
+            });
+        }
+    }
+
+    /// Tells the server what this window has in front, so that it does not tell
+    /// the person about that chat. Says it again once the connection is back,
+    /// because the server keeps nothing of a connection that ended. A chat that
+    /// was just opened is told once this view shows it.
+    pub fn tell_in_front(&mut self, cx: &mut Context<Self>) {
+        if self.chats.read(cx).current() != self.shown {
+            return;
+        }
+
+        let chat = self.host.in_front(self.shown, cx);
+        let is_connected = *self.chats.read(cx).link() == Link::Connected;
+        let told = (is_connected, self.in_front, chat);
+        if self.told == Some(told) {
+            return;
+        }
+
+        let was_in_front = matches!(self.told, Some((true, true, _)));
+        self.told = Some(told);
+        if !is_connected || !(self.in_front || was_in_front) {
+            return;
+        }
+
+        let request = match self.in_front {
+            true => Request::InFront { chat },
+            false => Request::NotInFront,
+        };
+        let command = runtime_protocol::command::Command::Notifications(request);
+        drop(self.chats.read(cx).connection().request(command));
     }
 
     fn item_count(&self, cx: &App) -> usize {
@@ -963,12 +1054,12 @@ impl ChatView {
             .action(move |_, _, cx| {
                 let view = view.clone();
                 let action = action.clone();
-                Button::new("try-again")
-                    .label("Try again")
-                    .on_click(cx.listener(move |notification, _, window, cx| {
+                quiet_button("try-again", "Try again", cx).on_click(cx.listener(
+                    move |notification, _, window, cx| {
                         view.update(cx, |view, cx| view.act(action.clone(), window, cx));
                         notification.dismiss(window, cx);
-                    }))
+                    },
+                ))
             });
         window.push_notification(notification, cx);
     }
@@ -976,20 +1067,14 @@ impl ChatView {
     pub fn confirm_delete(&mut self, chat: ChatId, window: &mut Window, cx: &mut Context<Self>) {
         let title = self.title(chat, cx);
         let chats = self.chats.clone();
-        window.open_alert_dialog(cx, move |dialog, _, _| {
-            let chats = chats.clone();
-            dialog
-                .title(format!("Delete “{title}”?"))
-                .description("It is deleted from all your machines. This cannot be undone.")
-                .ok_text("Delete")
-                .ok_variant(ButtonVariant::Danger)
-                .cancel_text("Cancel")
-                .show_cancel(true)
-                .on_ok(move |_, _, cx| {
-                    chats.update(cx, |chats, cx| chats.act(Action::Delete(chat), cx));
-                    true
-                })
-        });
+        confirm(
+            format!("Delete “{title}”?"),
+            "It is deleted from all your machines. This cannot be undone.",
+            "Delete",
+            window,
+            cx,
+            move |_, cx| chats.update(cx, |chats, cx| chats.act(Action::Delete(chat), cx)),
+        );
     }
 
     pub fn title(&self, chat: ChatId, cx: &App) -> SharedString {
@@ -1100,13 +1185,14 @@ impl ChatView {
             Some(chat) => self.chat_choices(chat, cx),
             None => self.new_chat_choices(window, cx),
         };
-        div()
+        let is_typing = self.input.focus_handle(cx).is_focused(window);
+        let content = div()
             .v_flex()
             .gap_3()
-            .pt(px(13.))
-            .pr(px(10.))
-            .pb(px(10.))
-            .pl_4()
+            .pt(px(12.))
+            .pr(px(9.))
+            .pb(px(9.))
+            .pl(px(15.))
             .rounded(px(14.))
             .bg(palette(cx).raised)
             .when(has_images, |this| this.child(self.attached.clone()))
@@ -1154,7 +1240,7 @@ impl ChatView {
                                 this.choose_images(window, cx);
                             })),
                     )
-                    .when_some(stoppable.filter(|_| working), |this, (chat, prompt)| {
+                    .when_some(stoppable.filter(|_| working), |this, (chat, turn)| {
                         this.child(
                             Button::new("stop")
                                 .border_0()
@@ -1170,7 +1256,7 @@ impl ChatView {
                                 .tooltip("Stop")
                                 .loading(stopping)
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.act(Action::Stop(chat, prompt), window, cx);
+                                    this.act(Action::Stop(chat, turn), window, cx);
                                 })),
                         )
                     })
@@ -1188,7 +1274,8 @@ impl ChatView {
                                 })),
                         )
                     }),
-            )
+            );
+        typing_edge(content, is_typing, false, cx)
     }
 
     /// What the person can choose for a new chat.
@@ -1440,11 +1527,9 @@ impl ChatView {
             || "There are no routes yet".to_owned(),
             |group| format!("{} has no routes yet", group.name),
         );
-        let set_up = Button::new("set-up-routes")
+        let set_up = main_button("set-up-routes", "Set up routes", cx)
             .track_focus(&self.route_focus)
-            .primary()
             .icon(IconName::ExternalLink)
-            .label("Set up routes")
             .on_click(cx.listener(|this, _, window, cx| {
                 this.open_settings("routes", window, cx);
             }));
@@ -1482,12 +1567,9 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let retry = retry.map(|retry| {
-            Button::new("send-again")
-                .primary()
-                .label("Send again")
-                .on_click(
-                    cx.listener(move |this, _, window, cx| this.act(retry.clone(), window, cx)),
-                )
+            main_button("send-again", "Send again", cx).on_click(
+                cx.listener(move |this, _, window, cx| this.act(retry.clone(), window, cx)),
+            )
         });
         div()
             .v_flex()
@@ -1543,17 +1625,17 @@ impl ChatView {
 
     fn lost(&self, lost: Lost, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let remedy = lost.remedy.map(|remedy| {
-            Button::new("bring-back-runtime")
-                .primary()
-                .label(match remedy {
-                    Remedy::Start => "Start Runtime",
-                    Remedy::Restart => "Restart Runtime",
-                })
-                .on_click(cx.listener(move |this, _, window, cx| {
+            let name = match remedy {
+                Remedy::Start => "Start Runtime",
+                Remedy::Restart => "Restart Runtime",
+            };
+            main_button("bring-back-runtime", name, cx).on_click(cx.listener(
+                move |this, _, window, cx| {
                     this.chats
                         .update(cx, |chats, cx| chats.bring_back_runtime(remedy, cx));
                     this.write(window, cx);
-                }))
+                },
+            ))
         });
         div()
             .id("lost")
@@ -1670,14 +1752,19 @@ pub fn tile(id: Option<GroupId>, group: &Group, cx: &App) -> AnyElement {
 
 /// Changes how the desktop apps look.
 pub fn show_appearance(window: &mut Window, cx: &mut App) {
-    window.open_dialog(cx, |dialog, _, cx| {
-        dialog
-            .title("Appearance")
-            .w(px(800.))
-            .border_0()
-            .text_size(text(TEXT, cx))
-            .child(AppearanceForm::in_dialog())
-    });
+    let view = cx.new(|_| AppearanceDialog);
+    let dialog = FormDialog::new("Appearance")
+        .width(px(800.))
+        .that_closes_easily();
+    dialog.open(view, |_, _| (), window, cx);
+}
+
+struct AppearanceDialog;
+
+impl Render for AppearanceDialog {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        AppearanceForm::in_dialog()
+    }
 }
 
 /// What can be done with a chat. `archived` is `None` if Runtime does not have it.
@@ -1846,10 +1933,8 @@ fn harness_problem(
 fn signed_out(name: &str, login: Login, cx: &mut Context<ChatView>) -> Div {
     let id = login.harness.clone();
     let label = "Open Runtime settings";
-    let sign_in = Button::new(ElementId::Name(format!("sign-in-{id}").into()))
-        .primary()
+    let sign_in = main_button(SharedString::from(format!("sign-in-{id}")), label, cx)
         .icon(IconName::ExternalLink)
-        .label(label)
         .accessibility_label(format!("{label} to sign in to {name}"))
         .on_click(cx.listener(move |this, _, window, cx| this.sign_in(&login, window, cx)));
     let text = format!("{name} is signed out");

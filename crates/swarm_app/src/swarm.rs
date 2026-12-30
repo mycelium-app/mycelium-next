@@ -218,8 +218,7 @@ impl Swarm {
                 request,
                 action: asked.action.clone(),
             };
-            self.channel
-                .update(cx, |channel, cx| channel.send(&message, cx));
+            self.channel.read(cx).send(&message);
         }
     }
 
@@ -246,8 +245,7 @@ impl Swarm {
                 self.unreachable = None;
                 self.linked.retain(|_, known| known.is_some());
                 self.arriving = Some(Book::default());
-                self.channel
-                    .update(cx, |channel, cx| channel.send(&FromWindow::Open, cx));
+                self.channel.read(cx).send(&FromWindow::Open);
                 let requests: Vec<u64> = self.asked.iter().map(|asked| asked.request).collect();
                 for request in requests {
                     self.send(request, cx);
@@ -269,8 +267,7 @@ impl Swarm {
                 }
 
                 if more {
-                    self.channel
-                        .update(cx, |channel, cx| channel.send(&FromWindow::Next, cx));
+                    self.channel.read(cx).send(&FromWindow::Next);
                 } else if let Some(book) = self.arriving.take() {
                     self.confirmed = book;
                     self.has_arrived = true;

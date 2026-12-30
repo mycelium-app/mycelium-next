@@ -101,6 +101,7 @@ async fn unread_agent() {
         port: None,
         login: None,
         hidden_login: None,
+        shared_login: None,
         only_free_models: false,
         provider: None,
         web_search: true,
@@ -445,7 +446,7 @@ impl OneChat {
             inputs: Default::default(),
             agent: Some(mock_agent()),
         };
-        chats.start(start, None).await.unwrap();
+        chats.start(start, None, false).await.unwrap();
         Self { chats, chat }
     }
 

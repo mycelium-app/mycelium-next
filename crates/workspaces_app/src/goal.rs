@@ -8,7 +8,10 @@ use gpui_kit::{
     *,
 };
 use runtime_protocol::id::{ChatId, GroupId};
-use ui_appearance::{palette, row, text};
+use ui_appearance::{
+    FormDialog, dialog_footer, icon_button, list_entry, main_button, palette, quiet_button, row,
+    text, text_field,
+};
 use workspaces_protocol::{
     message::What,
     record::{Goal, GoalLimits, GoalState, Todo, TodoState},
@@ -18,10 +21,7 @@ use crate::{
     icons::{self, icon},
     limits::{read_percent, read_time, read_tokens, shown_time, typed_time, typed_tokens},
     servers::{Servers, now},
-    widgets::{
-        DIALOG_WIDTH, cancel, dialog_footer, entry, link, main_button, one_line, open_dialog,
-        picture_button, quiet, sign, text_field,
-    },
+    widgets::{entry, one_line, sign},
 };
 
 /// The time that a goal used fits beside its text.
@@ -128,13 +128,13 @@ pub fn goal_card(
     let is_note_below = is_note_long || window.viewport_size().width < FITS_NOTE;
     let button = act.map(|(name, what)| {
         let servers = servers.clone();
-        quiet("goal-state", name, cx).on_click(move |_, _, cx| {
+        quiet_button("goal-state", name, cx).on_click(move |_, _, cx| {
             let what = what.clone();
             servers.update(cx, |servers, cx| servers.change(group, what, cx));
         })
     });
     let (known, more) = (goal.clone(), servers.clone());
-    let menu = picture_button("goal-menu", icons::MORE, "More for this goal")
+    let menu = icon_button("goal-menu", icons::MORE, "More for this goal", cx)
         .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
             let (servers, goal) = (more.clone(), known.clone());
             let edit = entry("Edit goal", icons::EDIT, move |window, cx| {
@@ -207,12 +207,10 @@ pub fn todo_card(
         _ => "To do".to_owned(),
     };
     let label = format!("To do, {count}");
-    let head = link("todo", label, false, cx)
+    let head = list_entry("todo", label, false, cx)
         .role(Role::Button)
         .aria_expanded(is_open)
         .gap(px(10.))
-        .min_h(row(px(34.), cx))
-        .px(px(9.))
         .text_color(colours.text)
         .child(icon(icons::TODO).size_4().flex_none())
         .child(one_line(title).flex_1().font_medium())
@@ -304,7 +302,6 @@ pub fn open_goal(
                 .default_value(value.unwrap_or_default())
         })
     });
-    fields[0].update(cx, |input, cx| input.focus(window, cx));
     let servers = servers.clone();
     let is_new = goal.is_none();
     let view = cx.new(|_| GoalForm {
@@ -316,9 +313,7 @@ pub fn open_goal(
         problems: [const { None }; 5],
     });
     let submit = view.clone();
-    open_dialog(
-        title,
-        DIALOG_WIDTH,
+    FormDialog::new(title).open(
         view,
         move |window, cx| submit.update(cx, |form, cx| form.submit(window, cx)),
         window,
@@ -387,7 +382,7 @@ impl Render for GoalForm {
         let action = if self.is_new { "Set goal" } else { "Save" };
         div()
             .v_flex()
-            .gap_4()
+            .gap(px(14.))
             .child(field("Goal", 0))
             .child(pair(
                 field("Stop after (time)", 1),
@@ -397,11 +392,10 @@ impl Render for GoalForm {
                 field("Stop at 5-hour limit", 3),
                 field("Stop at weekly limit", 4),
             ))
-            .child(
-                dialog_footer().child(cancel(cx)).child(
-                    main_button("set-goal", action)
-                        .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
-                ),
-            )
+            .child(dialog_footer(
+                main_button("set-goal", action, cx)
+                    .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
+                cx,
+            ))
     }
 }

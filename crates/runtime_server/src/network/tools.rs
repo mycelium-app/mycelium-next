@@ -19,13 +19,13 @@ use runtime_protocol::{
     id::{AppId, ChatId, MachineId, McpServerId, Tag, Term, Timestamp},
     mcp::{
         self, Answer as ToolAnswer, AppServer, CallFilter, CallPages, CallPosition, ChatOpened,
-        CheckedTool, ConnectionId, EarlierLogin, FromMcp, HttpServer, InternalApp,
+        CheckedTool, ConnectionId, EarlierLogin, ForRouters, FromMcp, HttpServer, InternalApp,
         MOST_CALLS_AT_ONCE, McpSecrets, McpServer, MissingCalls, MissingReason, PersonAnswer,
         PersonState, ProgramServer, Question, RecordedCall, RegisteredClient, RemainingSignIn,
-        Secret, ServerKind, ServerState, ServerStatus, ToMcp, ToolCall,
+        RouterStatus, Secret, ServerKind, ServerState, ServerStatus, ToMcp, ToolCall,
     },
     raw::RawJson,
-    settings::{self, McpServerKind, Rule, SettingId},
+    settings::{self, McpServerKind, Role, Rule, SettingId},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -42,7 +42,7 @@ use uuid::Uuid;
 
 use super::{
     ASK_AGAIN, Answer, ChannelEnd, Network, Place, Priority, Stream, TAKE_REQUEST_WITHIN, ToOther,
-    ask,
+    accounts, ask,
     instructions::{named_groups, proven_name},
     internal, is_worth_asking_another, not_allowed, not_changed, out_of_contact, owned_chat,
     read_message, rules, write_message,
@@ -60,12 +60,19 @@ const MOST_PERSONS_OF_A_MACHINE: usize = 16;
 const MOST_PERSONS: usize = 64;
 const SERVERS_STOPPED: &str = "The MCP servers stopped on the control plane";
 /// How often a secret is read again after another change came first.
-const CHANGE_AGAIN: u32 = 5;
+pub(super) const CHANGE_AGAIN: u32 = 5;
+/// A router sends a mention again only on its next connection, and an account that was just
+/// added takes a moment to reach the ledger.
+const STORE_MENTION_AGAIN: u32 = 60;
 const MESSAGES_WAITING: usize = 256;
 const LOCAL_BUFFER: usize = 64 * 1024;
 /// `runtime_mcp` takes up to ten seconds for programs that do not want to stop.
 const TOOLS_STOP_WITHIN: Duration = Duration::from_secs(15);
 const NODE_LISTS_CALLS_WITHIN: Duration = Duration::from_secs(3);
+const NODE_TRIES_AGAIN_WITHIN: Duration = Duration::from_secs(3);
+/// What a router is told about the machines that reach it.
+const MOST_MACHINES_NAMED: usize = 20;
+const LONGEST_MACHINE_NAME: usize = 100;
 /// Another node can become the ledger's leader without a change to the ledger.
 const LOOK_WHO_LEADS_EVERY: Duration = Duration::from_secs(10);
 /// `runtime_mcp` would send its requests, with the logins in them, there.
@@ -251,6 +258,10 @@ struct State {
     locking: HashMap<u64, AbortHandle>,
     /// The newest instructions of each server, until the ledger has them.
     keeping: HashMap<McpServerId, AbortHandle>,
+    /// The newest list of accounts of each router that gave one.
+    accounts: BTreeMap<McpServerId, Vec<ServerStatus>>,
+    /// Records the newest list of each router in the ledger.
+    recording: HashMap<McpServerId, AbortHandle>,
     /// What was entered and saved for each server when a person disconnected Runtime there.
     disconnected: HashMap<McpServerId, (McpSecrets, Option<String>)>,
     /// The logins that the program may change now.
@@ -468,6 +479,7 @@ impl Place {
             ended = self.hear_tools(output, &to_process) => ended,
             ended = self.tell_servers(ledger, &to_process) => ended,
         };
+        self.routing.tell_reached_servers(Vec::new());
         if let Some(process) = running.0.take() {
             wait_for_end(process).await;
         }
@@ -479,11 +491,22 @@ impl Place {
     async fn tell_servers(&self, ledger: &Ledger, to_process: &mpsc::Sender<ToMcp>) -> Result<()> {
         let mut changes = ledger.changes();
         let mut installed = self.servers.installed();
+        let mut routing = self.routing.follow();
+        let mut own = self.routing.follow_own();
+        let mut links = self.mesh.links();
+        let mut told_routers = None;
         let mut told = None;
         let mut told_settings = None;
         let mut told_groups = None;
         loop {
             let facts = ledger.facts()?;
+            let for_routers = self.for_routers(&facts);
+            if told_routers.as_ref() != Some(&for_routers) {
+                let message = ToMcp::ForRouters(for_routers.clone());
+                to_process.send(message).await?;
+                told_routers = Some(for_routers);
+            }
+
             let mut servers = usable_servers(&facts);
             self.sign_calls(&facts, &mut servers);
             servers.extend(self.app_servers(&installed.borrow_and_update()));
@@ -515,8 +538,64 @@ impl Place {
                     }
                 }
                 _ = installed.changed() => {}
+                _ = routing.changed() => {}
+                _ = own.changed() => {}
+                _ = links.changed() => {}
             }
         }
+    }
+
+    fn for_routers(&self, facts: &Facts) -> ForRouters {
+        let state = self.tools.state();
+        let mut for_routers = ForRouters {
+            groups: named_groups(facts),
+            ..ForRouters::default()
+        };
+        for (id, setting) in &facts.settings {
+            let SettingId::McpServer(id) = id else {
+                continue;
+            };
+            let kind = setting.read::<settings::McpServer>().ok();
+            let Some(McpServerKind::Http { mentions, .. }) = kind.map(|setting| setting.kind)
+            else {
+                continue;
+            };
+            if mentions {
+                for_routers.mentions.insert(*id);
+            }
+
+            let names = self.reached_through(facts, *id, &state.servers);
+            for_routers.machines.insert(*id, names);
+        }
+
+        for_routers
+    }
+
+    /// The names of the control plane nodes that reach the server, as far as this one knows.
+    fn reached_through(
+        &self,
+        facts: &Facts,
+        server: McpServerId,
+        own: &BTreeMap<McpServerId, ServerStatus>,
+    ) -> Vec<String> {
+        let links = self.mesh.links().borrow().clone();
+        let nodes = facts.machines().filter_map(|(id, machine)| {
+            let machine = machine.filter(|machine| machine.role == Role::ControlPlane)?;
+            Some((id, machine.name))
+        });
+        let reaching = nodes.filter(|(node, _)| {
+            if *node == self.mesh.machine() {
+                own.get(&server).is_some_and(|it| is_reached(&it.state))
+            } else {
+                links.contains_key(*node) && self.routing.reaches(node, server)
+            }
+        });
+        let mut names: Vec<String> = reaching
+            .map(|(_, name)| name.chars().take(LONGEST_MACHINE_NAME).collect())
+            .collect();
+        names.sort();
+        names.truncate(MOST_MACHINES_NAMED);
+        names
     }
 
     /// The installed apps, each as a server whose calls are signed.
@@ -557,7 +636,7 @@ impl Place {
         }
     }
 
-    fn hear_tool_message(
+    pub(super) fn hear_tool_message(
         self: &Arc<Self>,
         message: FromMcp,
         to_process: &mpsc::Sender<ToMcp>,
@@ -573,6 +652,7 @@ impl Place {
             }
             FromMcp::Ask { id, question } => {
                 if let Question::AskPerson { connection, call } = question {
+                    let call = for_any_version(call);
                     if state.send_to_chat(connection, ToChat::Ask { id, call }) {
                         state.asked.insert(id, connection);
                         return;
@@ -680,9 +760,58 @@ impl Place {
             } => {
                 state.send_to_chat(connection, ToChat::Noted { app, text });
             }
+            FromMcp::AccountsChanged { router, accounts } => {
+                state.accounts.insert(router, accounts.clone());
+                let place = self.clone();
+                let recording = answering.spawn(async move {
+                    loop {
+                        let status = place.tools.state().servers.get(&router).cloned();
+                        let status = status.and_then(|status| status.router);
+                        let recorded = place.record_accounts(router, &accounts, status);
+                        if recorded.await.is_ok() {
+                            return;
+                        }
+
+                        sleep(ASK_AGAIN).await;
+                    }
+                });
+                if let Some(earlier) = state.recording.insert(router, recording) {
+                    earlier.abort();
+                }
+
+                drop(state);
+                self.routing.server_changed();
+            }
+            FromMcp::Mentioned { router, mention } => {
+                let (place, to_process) = (self.clone(), to_process.clone());
+                answering.spawn(async move {
+                    let mut attempts = 0;
+                    while let Err(error) = place.store_mention(router, &mention).await {
+                        attempts += 1;
+                        let is_out_of_contact = error.reason == ErrorReason::Unavailable;
+                        if !is_out_of_contact && attempts >= STORE_MENTION_AGAIN {
+                            eprintln!(
+                                "A mention was not stored and comes again: {}",
+                                error.message
+                            );
+                            return;
+                        }
+
+                        sleep(ASK_AGAIN).await;
+                    }
+
+                    let mention = mention.id;
+                    let stored = ToMcp::MentionStored { router, mention };
+                    let _ = to_process.send(stored).await;
+                });
+            }
             FromMcp::ServerChanged(status) => {
                 state.servers.insert(status.server, status);
+                let reached = state.servers.values();
+                let reached = reached.filter(|it| is_reached(&it.state));
+                let reached = reached.map(|it| it.server).collect();
                 drop(state);
+                self.routing.tell_reached_servers(reached);
                 self.routing.server_changed();
             }
         }
@@ -775,7 +904,11 @@ impl Place {
         (answer, None)
     }
 
-    fn check_tools(&self, connection: ConnectionId, tools: &[CheckedTool]) -> Answer<Vec<Rule>> {
+    pub(super) fn check_tools(
+        &self,
+        connection: ConnectionId,
+        tools: &[CheckedTool],
+    ) -> Answer<Vec<Rule>> {
         let (machine, open) = {
             let state = self.tools.state();
             let connected = state.chats.get(&connection).ok_or_else(starting)?;
@@ -788,7 +921,17 @@ impl Place {
         let access = access.map_err(not_allowed)?;
         let tools = tools.iter();
         Ok(tools
-            .map(|CheckedTool { tool, kind }| access.tool(tool.server, &tool.tool, *kind, false))
+            .map(|CheckedTool { tool, kind }| {
+                let server = SettingId::McpServer(tool.server);
+                let is_known = kind.is_some()
+                    || facts.settings.contains_key(&server)
+                    || accounts::is_account(&facts, tool.server);
+                if !is_known {
+                    return Rule::Deny;
+                }
+
+                access.tool(tool.server, &tool.tool, *kind, false)
+            })
             .collect())
     }
 
@@ -1011,6 +1154,7 @@ impl Place {
     pub(super) fn mcp_servers(&self) -> Answer<Vec<ServerStatus>> {
         let facts = self.facts()?;
         self.tools.process()?;
+        let mut lost = self.lost_mentions().unwrap_or_default();
         let state = self.tools.state();
         let servers = facts.settings.keys().filter_map(|id| match id {
             SettingId::McpServer(id) => Some(*id),
@@ -1030,7 +1174,7 @@ impl Place {
             })
         });
         Ok(servers
-            .map(|id| {
+            .flat_map(|id| {
                 let now = entered_and_login(&facts, id);
                 let mut status = match server(&facts, id) {
                     Ok(_) => {
@@ -1051,7 +1195,30 @@ impl Place {
                 });
                 status.has_client_secret = now.is_some_and(|(it, _)| it.client_secret.is_some());
                 status.old_sign_in_remains = earlier_of(&facts, id).remains;
-                status
+                let kept = accounts::kept_of(&facts, id);
+                let heard = state.accounts.get(&id).map(Vec::as_slice);
+                if heard.is_none() && status.router.is_none() {
+                    status.router = kept.as_ref().map(|kept| RouterStatus {
+                        page: kept.page.clone(),
+                        offers_mentions: kept.offers_mentions,
+                        mentions_need_sign_in: false,
+                        last_answered_at: None,
+                        reached_through: Vec::new(),
+                    });
+                }
+
+                if let Some(router) = &mut status.router {
+                    router.reached_through = self.reached_through(&facts, id, &state.servers);
+                }
+
+                let mut of_accounts = kept.map_or_else(Vec::new, |kept| {
+                    accounts::account_statuses(id, &kept, heard, &status.state)
+                });
+                for account in &mut of_accounts {
+                    account.lost_mentions = lost.remove(&account.server);
+                }
+
+                std::iter::once(status).chain(of_accounts)
             })
             .chain(apps)
             .collect())
@@ -1063,10 +1230,19 @@ impl Place {
         caller: &MachineId,
         request: mcp::Request,
     ) -> Answer<mcp::Reply> {
+        let is_try_again = matches!(request, mcp::Request::TryAgain { .. });
+        if is_try_again && caller != self.mesh.machine() && self.control_plane().contains(caller) {
+            return self.ask_tools(request).await;
+        }
+
         if !(is_for_one_node(&request) && self.control_plane().contains(caller)) {
             rules(&self.facts()?.settings)
                 .may_change_settings(caller)
                 .map_err(not_allowed)?;
+        }
+
+        if is_try_again {
+            return self.try_again_on_every_node(request).await;
         }
 
         if let mcp::Request::CloseSignInNotice { server } = request {
@@ -1083,6 +1259,38 @@ impl Place {
         }
 
         self.ask_tools(request).await
+    }
+
+    /// Has every control plane node in reach try the server again, because each has a
+    /// connection of its own. Fails only if none did.
+    async fn try_again_on_every_node(&self, request: mcp::Request) -> Answer<mcp::Reply> {
+        let links = self.mesh.links().borrow().clone();
+        let mut nodes = self.control_plane();
+        nodes.retain(|node| node == self.mesh.machine() || links.contains_key(node));
+        let asked = nodes.into_iter().map(|node| {
+            let request = request.clone();
+            async move {
+                let answer = async {
+                    if node == *self.mesh.machine() {
+                        return Some(self.ask_tools(request).await);
+                    }
+
+                    ask(&self.mesh, &node, MCP, &request).await
+                };
+                let answer = timeout(NODE_TRIES_AGAIN_WITHIN, answer).await;
+                answer.ok().flatten()
+            }
+        });
+        let answers: Vec<Answer<mcp::Reply>> =
+            join_all(asked).await.into_iter().flatten().collect();
+        if answers.contains(&Ok(mcp::Reply::Done)) {
+            return Ok(mcp::Reply::Done);
+        }
+
+        answers
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| Err(out_of_contact()))
     }
 
     /// Asks the control plane nodes one after another for the calls of the network.
@@ -1426,7 +1634,7 @@ impl Place {
         ended
     }
 
-    fn connect_chat(
+    pub(super) fn connect_chat(
         &self,
         machine: &MachineId,
         open: OpenTools,
@@ -1598,6 +1806,7 @@ fn server(facts: &Facts, id: McpServerId) -> Answer<McpServer> {
         McpServerKind::Http {
             allow_private_addresses,
             client_id,
+            mentions: _,
         } => {
             let address = address.ok_or_else(|| {
                 refusal(
@@ -1621,6 +1830,9 @@ fn server(facts: &Facts, id: McpServerId) -> Answer<McpServer> {
                 signing: None,
                 network: None,
                 earlier_logins: logins_to_end(facts, id),
+                accounts: accounts::kept_of(facts, id)
+                    .map(|kept| kept.accounts.into_keys().collect())
+                    .unwrap_or_default(),
             })
         }
         McpServerKind::Program { command, arguments } => ServerKind::Program(ProgramServer {
@@ -1632,7 +1844,15 @@ fn server(facts: &Facts, id: McpServerId) -> Answer<McpServer> {
     Ok(McpServer { id, name, kind })
 }
 
-fn status(server: McpServerId, state: ServerState) -> ServerStatus {
+/// Whether a server in this state answers this node.
+fn is_reached(state: &ServerState) -> bool {
+    matches!(
+        state,
+        ServerState::Ready | ServerState::NeedsLogin | ServerState::NeedsPermissions { .. }
+    )
+}
+
+pub(super) fn status(server: McpServerId, state: ServerState) -> ServerStatus {
     ServerStatus {
         server,
         app: None,
@@ -1647,6 +1867,9 @@ fn status(server: McpServerId, state: ServerState) -> ServerStatus {
         signed_in_for: None,
         person: None,
         old_sign_in_remains: None,
+        router: None,
+        account: None,
+        lost_mentions: None,
     }
 }
 
@@ -1662,6 +1885,13 @@ fn starting() -> CommandError {
         ErrorReason::Unavailable,
         "The MCP servers are starting. Try again in a moment",
     )
+}
+
+/// A machine with Mycelium Runtime 0.5.0 does not know of other accounts, but it does ask
+/// again for each call that an app asks about.
+fn for_any_version(mut call: ToolCall) -> ToolCall {
+    call.app_asks |= !call.other_accounts.is_empty();
+    call
 }
 
 #[cfg(test)]
@@ -1686,13 +1916,28 @@ pub(super) mod tests {
     pub async fn atlas_and_orion(role: Role) -> [(Network, TempDir); 2] {
         let (atlas, orion) = (open().await, open().await);
         atlas.0.create("atlas".to_owned()).await.unwrap();
-        let mut invitation = atlas.0.invite().unwrap();
+        atlas_and_another(&atlas.0, &orion.0, "orion", role).await;
+        [atlas, orion]
+    }
+
+    async fn atlas_and_another(atlas: &Network, other: &Network, name: &str, role: Role) {
+        let mut invitation = atlas.invite().unwrap();
         let code = invitation.code().to_string();
         let joining = async { Ok(invitation.next().await.unwrap()) };
-        let (found, joining) = tokio::try_join!(orion.0.find(&code, None), joining).unwrap();
-        let admitted = atlas.0.admit(joining, "orion".to_owned(), role);
-        tokio::try_join!(admitted, orion.0.join(found)).unwrap();
-        [atlas, orion]
+        let (found, joining) = tokio::try_join!(other.find(&code, None), joining).unwrap();
+        let admitted = atlas.admit(joining, name.to_owned(), role);
+        tokio::try_join!(admitted, other.join(found)).unwrap();
+    }
+
+    async fn allow_to_change_settings(atlas: &Network, other: &Network) {
+        let machine = other.machine().unwrap();
+        let id = SettingId::Machine(machine);
+        let settings = atlas.settings().unwrap();
+        let (_, value) = settings.iter().find(|(it, _)| *it == id).unwrap();
+        let mut value: settings::Machine = value.read().unwrap();
+        value.can_change_settings = true;
+        let changes = vec![(id, Some(RawJson::of(&value).unwrap()))];
+        atlas.change_settings(changes, Vec::new()).await.unwrap();
     }
 
     /// An MCP server without an address.
@@ -1703,6 +1948,7 @@ pub(super) mod tests {
             kind: McpServerKind::Http {
                 allow_private_addresses: false,
                 client_id: None,
+                mentions: false,
             },
         };
         let setting = RawJson::of(&setting).unwrap();
@@ -1792,6 +2038,189 @@ pub(super) mod tests {
             }
         };
         timeout(LONG_ENOUGH, locking).await.unwrap()
+    }
+
+    async fn hear(heard: &mut mpsc::Receiver<ToMcp>) -> ToMcp {
+        timeout(LONG_ENOUGH, heard.recv()).await.unwrap().unwrap()
+    }
+
+    async fn next_for_routers(
+        heard: &mut mpsc::Receiver<ToMcp>,
+        is_wanted: impl Fn(&ForRouters) -> bool,
+    ) -> ForRouters {
+        loop {
+            if let ToMcp::ForRouters(told) = hear(heard).await
+                && is_wanted(&told)
+            {
+                return told;
+            }
+        }
+    }
+
+    fn server_status(server: McpServerId, state: ServerState) -> FromMcp {
+        FromMcp::ServerChanged(status(server, state))
+    }
+
+    #[test]
+    fn an_older_machine_asks_again_for_each_call_that_acts_on_other_accounts() {
+        let call = |other_accounts| ToolCall {
+            tool: mcp::ToolId {
+                server: McpServerId::generate(),
+                tool: "move_message".to_owned(),
+            },
+            server_name: "Studio mail".to_owned(),
+            title: None,
+            description: None,
+            arguments: RawJson::of(&json!({})).unwrap(),
+            app_asks: false,
+            other_accounts,
+        };
+
+        assert!(for_any_version(call(vec!["Sam mail".to_owned()])).app_asks);
+        assert!(!for_any_version(call(Vec::new())).app_asks);
+    }
+
+    #[tokio::test]
+    async fn routers_are_told_before_the_servers_and_again_after_each_change() {
+        let ([atlas, _orion], server) = two_nodes().await;
+        let place = atlas.0.place().unwrap();
+        let (to_mcp, mut heard) = mpsc::channel(MESSAGES_WAITING);
+        let telling = (place.clone(), to_mcp.clone());
+        let telling = tokio::spawn(async move {
+            let (place, to_mcp) = telling;
+            let ledger = place.ledger.as_ref().unwrap();
+            place.tell_servers(ledger, &to_mcp).await
+        });
+
+        let ToMcp::ForRouters(first) = hear(&mut heard).await else {
+            panic!("the routers were not told first");
+        };
+        assert!(first.groups.is_empty() && first.mentions.is_empty());
+        assert_eq!(first.machines, BTreeMap::from([(server, Vec::new())]));
+        assert!(matches!(hear(&mut heard).await, ToMcp::Servers(_)));
+
+        accounts::tests::set_router(&atlas.0, server, true).await;
+        next_for_routers(&mut heard, |told| told.mentions.contains(&server)).await;
+
+        let group = settings::Group {
+            name: "Work".to_owned(),
+            ..super::super::no_group(BTreeSet::new())
+        };
+        let id = SettingId::Group(Some(runtime_protocol::id::GroupId::generate()));
+        let changes = vec![(id, Some(RawJson::of(&group).unwrap()))];
+        atlas.0.change_settings(changes, Vec::new()).await.unwrap();
+        let told = next_for_routers(&mut heard, |told| !told.groups.is_empty()).await;
+        assert_eq!(told.groups.len(), 1);
+        assert_eq!(told.groups[0].name, "Work");
+
+        let mut answering = JoinSet::new();
+        let ready = server_status(server, ServerState::Ready);
+        place.hear_tool_message(ready, &to_mcp, &mut answering);
+        let names = |told: &ForRouters| told.machines.get(&server).cloned();
+        next_for_routers(&mut heard, |told| {
+            names(told) == Some(vec!["atlas".to_owned()])
+        })
+        .await;
+
+        let gone = server_status(server, ServerState::Connecting);
+        place.hear_tool_message(gone, &to_mcp, &mut answering);
+        next_for_routers(&mut heard, |told| names(told) == Some(Vec::new())).await;
+        telling.abort();
+    }
+
+    #[tokio::test]
+    async fn a_mention_that_comes_before_its_account_is_stored_once_the_account_is_known() {
+        let (atlas, _folder) = open().await;
+        atlas.create("atlas".to_owned()).await.unwrap();
+        let router = accounts::tests::add_router(&atlas, true).await;
+        let group = settings::Group {
+            name: "Work".to_owned(),
+            ..super::super::no_group(BTreeSet::new())
+        };
+        let group_id = runtime_protocol::id::GroupId::generate();
+        let id = SettingId::Group(Some(group_id));
+        let changes = vec![(id, Some(RawJson::of(&group).unwrap()))];
+        atlas.change_settings(changes, Vec::new()).await.unwrap();
+        let account = McpServerId::generate();
+        let mention = crate::mentions::tests::mention(account, group_id, "beans?");
+        let place = atlas.place().unwrap();
+        let (to_mcp, mut heard) = mpsc::channel(MESSAGES_WAITING);
+        let mut answering = JoinSet::new();
+        assert!(place.store_mention(router, &mention).await.is_err());
+
+        let mentioned = FromMcp::Mentioned {
+            router,
+            mention: Box::new(mention.clone()),
+        };
+        place.hear_tool_message(mentioned, &to_mcp, &mut answering);
+        tokio::task::yield_now().await;
+        accounts::tests::record(&atlas, router, &[account]).await;
+
+        let ToMcp::MentionStored {
+            mention: stored, ..
+        } = hear(&mut heard).await
+        else {
+            panic!("the mention was not accepted");
+        };
+        assert_eq!(stored, mention.id);
+    }
+
+    /// Answers the request that the program of this node gets.
+    async fn answer_request(place: &Place, heard: &mut mpsc::Receiver<ToMcp>) {
+        let ToMcp::Request { id, request } = hear(heard).await else {
+            panic!("expected a request");
+        };
+        assert!(matches!(request, mcp::Request::TryAgain { .. }));
+        let waiting = place.tools.state().requests.remove(&id).unwrap();
+        waiting.send(Ok(mcp::Reply::Done)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn trying_again_at_a_worker_reaches_both_control_plane_nodes_once() {
+        let [atlas, orion] = atlas_and_orion(Role::ControlPlane).await;
+        let willow = open().await;
+        atlas_and_another(&atlas.0, &willow.0, "willow", Role::Worker).await;
+        let server = add_server(&atlas.0).await;
+        let places = [&atlas.0, &orion.0].map(|node| node.place().unwrap());
+        let mut heard = places.each_ref().map(|place| stand_in(place).1);
+        let request = mcp::Request::TryAgain { server };
+        let ask = async || {
+            loop {
+                match willow.0.mcp(request.clone()).await {
+                    Err(error) if error.reason == ErrorReason::Unavailable => {
+                        tokio::task::yield_now().await;
+                    }
+                    answer => return answer,
+                }
+            }
+        };
+
+        let refused = timeout(LONG_ENOUGH, ask()).await.unwrap();
+
+        assert_eq!(refused.unwrap_err().reason, ErrorReason::NotAllowed);
+        assert!(heard.iter_mut().all(|heard| heard.try_recv().is_err()));
+        allow_to_change_settings(&atlas.0, &willow.0).await;
+        let [first, second] = &mut heard;
+        let answering = async {
+            tokio::join!(
+                answer_request(&places[0], first),
+                answer_request(&places[1], second)
+            )
+        };
+        let asked = async {
+            loop {
+                if let Ok(reply) = ask().await {
+                    return reply;
+                }
+
+                tokio::task::yield_now().await;
+            }
+        };
+        let both = async { tokio::join!(asked, answering) };
+        let (reply, _) = timeout(LONG_ENOUGH, both).await.unwrap();
+
+        assert_eq!(reply, mcp::Reply::Done);
+        assert!(heard.iter_mut().all(|heard| heard.try_recv().is_err()));
     }
 
     #[tokio::test]

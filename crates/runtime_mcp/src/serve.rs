@@ -8,7 +8,7 @@ use std::{
 use anyhow::Context;
 use runtime_protocol::{
     id::McpServerId,
-    mcp::{ConnectionId, FromMcp, McpServer, NamedGroup, Reply, Request, ToMcp},
+    mcp::{ConnectionId, ForRouters, FromMcp, McpServer, NamedGroup, Reply, Request, ToMcp},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
@@ -43,14 +43,17 @@ pub async fn serve(
         link: Arc::new(Link::new(out)),
         audit,
         servers: RwLock::default(),
+        owners: Arc::default(),
         configuring: watch::Sender::new(0),
     });
     let (tools_changed, mut changes) = watch::channel(0);
+    let (for_routers, _) = watch::channel::<Option<ForRouters>>(None);
     let (configure, configurations) = mpsc::unbounded_channel();
     let stopping = tokio::spawn(apply_configurations(
         configurations,
         Arc::clone(&shared),
         tools_changed,
+        for_routers.clone(),
         waits,
     ));
 
@@ -61,7 +64,7 @@ pub async fn serve(
         let line = tokio::select! {
             line = lines.next_line() => line,
             Ok(()) = changes.changed() => {
-                chats.values().for_each(|chat| chat.tools_changed());
+                chats.values().for_each(|chat| chat.check_tools());
                 continue;
             }
             _ = &mut writing => break Ok(()),
@@ -83,6 +86,14 @@ pub async fn serve(
             ToMcp::Servers(servers) => {
                 shared.configuring.send_modify(|waiting| *waiting += 1);
                 let _ = configure.send(Configuration::Servers(servers));
+            }
+            ToMcp::ForRouters(told) => {
+                for_routers.send_replace(Some(told));
+            }
+            ToMcp::MentionStored { router, mention } => {
+                if let Some(server) = shared.server(&router) {
+                    server.mention_stored(mention);
+                }
             }
             ToMcp::FollowInstructions(groups) => {
                 let _ = configure.send(Configuration::Groups(groups));
@@ -112,7 +123,7 @@ pub async fn serve(
             ToMcp::PersonOpened { channel, server } => windows.open(channel, server, &shared),
             ToMcp::FromPerson { channel, message } => windows.receive(channel, message),
             ToMcp::PersonClosed { channel } => windows.close(channel),
-            ToMcp::RulesChanged => chats.values().for_each(|chat| chat.tools_changed()),
+            ToMcp::RulesChanged => chats.values().for_each(|chat| chat.check_tools()),
             ToMcp::Answer { id, answer } => shared.link.answer(id, answer),
             ToMcp::Request { id, request } => {
                 let shared = Arc::clone(&shared);
@@ -176,6 +187,7 @@ async fn apply_configurations(
     mut configurations: mpsc::UnboundedReceiver<Configuration>,
     shared: Arc<Shared>,
     tools_changed: watch::Sender<u64>,
+    for_routers: watch::Sender<Option<ForRouters>>,
     waits: Waits,
 ) {
     let mut tasks = JoinSet::new();
@@ -197,6 +209,7 @@ async fn apply_configurations(
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
+        shared.owners.set(&configs);
         let mut next = BTreeMap::new();
         for (config, name) in with_names_for_agents(configs) {
             let id = config.id;
@@ -208,8 +221,11 @@ async fn apply_configurations(
                     }
 
                     let link = Arc::clone(&shared.link);
+                    let owners = Arc::clone(&shared.owners);
+                    let changed = tools_changed.clone();
+                    let routers = for_routers.subscribe();
                     let (server, task) =
-                        Server::start(config, name, link, tools_changed.clone(), waits);
+                        Server::start(config, name, link, owners, changed, routers, waits);
                     tasks.spawn(task);
                     server
                 }
@@ -319,6 +335,10 @@ async fn handle(request: Request, shared: &Shared) -> Result<Reply, String> {
         Request::EndSignIn { server } => find(&server)?.end_sign_in().await,
         Request::CloseSignInNotice { .. } => {
             Err("Only the server of Mycelium Runtime closes this notice".to_owned())
+        }
+        Request::TryAgain { server } => {
+            find(&server)?.try_again();
+            Ok(Reply::Done)
         }
         Request::ListCalls(filter) => {
             let is_paged = filter.pages.is_some();

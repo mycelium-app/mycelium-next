@@ -1,17 +1,13 @@
 //! What happened in an agent's chat, worked out from its log.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
-use agent_client_protocol::{
-    schema::MaybeUndefined,
-    v2::schema::{ContentBlock, SessionUpdate, UpdateSessionNotification},
-};
+use runtime_client::app::answer::LastAnswer;
 use runtime_protocol::{
+    command::RunningTurn,
     id::{Mark, Position, PromptId, Timestamp},
-    log::{AcpMessage, AcpSide, Entry, Event, TurnOutcome, WithdrawnBy},
+    log::{Entry, Event, TurnOutcome, WithdrawnBy},
 };
-use serde::Deserialize;
-use serde_json::value::RawValue;
 
 /// From a prompt until the chat came to rest. An agent that goes on by itself
 /// with another account is still in the same turn.
@@ -52,6 +48,8 @@ pub struct Reader {
     awaited: Option<Position>,
     seen: BTreeSet<PromptId>,
     open: Option<Open>,
+    /// The entry that says the agent started a turn by itself, until that turn is over.
+    own_turn: Option<Mark>,
     ended: Vec<Turn>,
     newest: Option<Mark>,
 }
@@ -63,8 +61,7 @@ struct Open {
     end: Option<(Ending, Timestamp)>,
     /// Why the agent program went away, if it did.
     exit: Option<(String, Timestamp)>,
-    messages: HashMap<String, String>,
-    last_message: Option<String>,
+    answer: LastAnswer,
     tokens: Option<u64>,
 }
 
@@ -118,8 +115,14 @@ impl Reader {
                 });
             }
             Event::PromptAccepted(accepted) => self.accept(accepted.prompt, entry.at),
-            Event::AcpMessage(message) => self.message(&message),
+            Event::TurnStarted(_) => self.own_turn = Some(entry.mark()),
+            Event::AcpMessage(message) => {
+                if let Some(open) = &mut self.open {
+                    open.answer.hear(&message);
+                }
+            }
             Event::TurnEnded(ended) => {
+                self.own_turn = None;
                 if let Some(open) = &mut self.open {
                     open.end = Some((ending(ended.outcome), entry.at));
                     open.exit = None;
@@ -130,6 +133,7 @@ impl Reader {
                 }
             }
             Event::AgentExited(exited) => {
+                self.own_turn = None;
                 if let Some(open) = &mut self.open {
                     open.exit = Some((exited.detail, entry.at));
                 }
@@ -143,9 +147,13 @@ impl Reader {
         self.seen.contains(&prompt)
     }
 
-    /// The prompt of the turn the chat is in.
-    pub fn open_prompt(&self) -> Option<PromptId> {
-        self.open.as_ref()?.prompts.first().copied()
+    /// The turn the chat is in.
+    pub fn running(&self) -> Option<RunningTurn> {
+        let own = self.own_turn.map(RunningTurn::Own);
+        own.or_else(|| {
+            let prompt = self.open.as_ref()?.prompts.first()?;
+            Some(RunningTurn::Prompt(*prompt))
+        })
     }
 
     /// The turns that ended, and the last entry read. Only right while the chat
@@ -173,8 +181,7 @@ impl Reader {
                 started_at: at,
                 end: None,
                 exit: None,
-                messages: HashMap::new(),
-                last_message: None,
+                answer: LastAnswer::default(),
                 tokens: None,
             });
         }
@@ -195,72 +202,14 @@ impl Reader {
             return;
         };
 
-        let last = open.last_message.and_then(|id| open.messages.remove(&id));
         self.ended.push(Turn {
             prompts: open.prompts,
             started_at: open.started_at,
             ended_at,
             ending,
-            answer: last.unwrap_or_default(),
+            answer: open.answer.text().to_owned(),
             tokens: open.tokens,
         });
-    }
-
-    fn message(&mut self, message: &AcpMessage) {
-        let Some(open) = &mut self.open else {
-            return;
-        };
-
-        let is_from_agent = message.from == AcpSide::Agent;
-        let Some(update) = update(message).filter(|_| is_from_agent) else {
-            return;
-        };
-
-        match update {
-            SessionUpdate::AgentMessageChunk(chunk) => {
-                let id = chunk.message_id.to_string();
-                let shown = open.messages.entry(id.clone()).or_default();
-                push(shown, &chunk.content);
-                open.last_message = Some(id);
-            }
-            SessionUpdate::AgentMessage(message) => {
-                let MaybeUndefined::Value(blocks) = message.content else {
-                    return;
-                };
-
-                let id = message.message_id.to_string();
-                let mut text = String::new();
-                for block in &blocks {
-                    push(&mut text, block);
-                }
-
-                open.messages.insert(id.clone(), text);
-                open.last_message = Some(id);
-            }
-            _ => {}
-        }
-    }
-}
-
-#[derive(Deserialize)]
-struct Envelope<'a> {
-    method: Option<&'a str>,
-    #[serde(borrow)]
-    params: Option<&'a RawValue>,
-}
-
-fn update(message: &AcpMessage) -> Option<SessionUpdate> {
-    let envelope: Envelope<'_> = serde_json::from_str(message.message.as_str()).ok()?;
-    let params = envelope
-        .params
-        .filter(|_| envelope.method == Some("session/update"))?;
-    let notification: UpdateSessionNotification = serde_json::from_str(params.get()).ok()?;
-    Some(notification.update)
-}
-
-fn push(text: &mut String, block: &ContentBlock) {
-    if let ContentBlock::Text(block) = block {
-        text.push_str(&block.text);
     }
 }
 

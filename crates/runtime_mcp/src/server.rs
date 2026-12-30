@@ -21,18 +21,20 @@ use rmcp::{
     service::{ClientInitializeError, NotificationContext, PeerRequestOptions, RunningService},
     transport::{
         StreamableHttpClientTransport, TokioChildProcess,
-        auth::{AuthClient, AuthError, WWWAuthenticateParams},
+        auth::{AuthError, WWWAuthenticateParams},
         child_process::process_wrap::tokio::CommandWrap,
         streamable_http_client::{StreamableHttpClientTransportConfig, StreamableHttpError},
     },
 };
 use runtime_protocol::{
-    id::GroupId,
+    id::{GroupId, McpServerId, Timestamp},
     mcp::{
-        Answer, AppServer, ChatOpened, EarlierLogin, FromMcp, HttpServer, InternalApp, McpServer,
-        NamedGroup, PersonAccess, PersonState, ProgramServer, Question, RemainingSignIn, Reply,
-        Secret, ServerKind, ServerState, ServerStatus, SignInFor, Signing,
+        AccountStatus, Answer, AppServer, ChatOpened, EarlierLogin, ForRouters, FromMcp,
+        HttpServer, InternalApp, McpServer, NamedGroup, PersonAccess, PersonState, ProgramServer,
+        Question, RemainingSignIn, Reply, RouterStatus, Secret, ServerKind, ServerState,
+        ServerStatus, SignInFor, Signing, ToolSummary,
     },
+    mentions::Mention,
     raw::RawJson,
     signed_call::{self, Call, Origin, PrivateKey},
 };
@@ -57,10 +59,17 @@ use crate::{
     error_text::{describe, hide, hide_address},
     extensions::{
         self, AddressRefused, Declared, InstructionsAddresses, Offers, PersonDeclaration,
+        RouterDeclaration,
     },
-    instructions::{self, End},
+    instructions::{self, End, Retry},
     link::Link,
-    login::{self, Adopted, Login, LoginLock, LoginStore, SignIn, SignInAs, SignInError, Summary},
+    login::{
+        self, Adopted, Login, LoginLock, LoginStore, Refreshed, SignIn, SignInAs, SignInError,
+        Summary,
+    },
+    login_client::{LoginClient, SentToken},
+    mentions::{self, Listener},
+    router::{Account, Owners},
     tool::{KnownTool, NameError, ReadTools},
 };
 
@@ -98,6 +107,8 @@ pub struct Server {
     /// Starts the name of each of its tools.
     name_for_agents: Result<String, NameError>,
     link: Arc<Link>,
+    /// Shared by all servers.
+    owners: Arc<Owners>,
     login: Option<LoginStore>,
     /// Where the server last was, which can differ from the address entered.
     found: Mutex<Option<Url>>,
@@ -119,6 +130,12 @@ pub struct Server {
     tasks: TaskTracker,
     /// The token for all groups, or the entered one, that the server last refused.
     refused_token: Mutex<Option<Secret>>,
+    /// What this node tells each router. `None` until the server sends it.
+    for_routers: watch::Receiver<Option<ForRouters>>,
+    /// Tells the router's live connection that the ledger holds a mention.
+    mentions_stored: mpsc::UnboundedSender<String>,
+    /// What that connection takes, so that one after it carries on with it.
+    mentions_to_accept: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<String>>>,
     stop: CancellationToken,
 }
 
@@ -129,6 +146,8 @@ pub struct Waits {
     pub answer: Duration,
     /// When to try again for earlier sign-ins that could not be handled.
     pub earlier: Duration,
+    /// When to read the list of a router again that cannot say that it changed.
+    pub reread: Duration,
 }
 
 /// What a channel of a window uses, as long as it stays open.
@@ -147,11 +166,21 @@ pub struct PersonUse {
 #[derive(Clone)]
 pub struct Now {
     pub state: ServerState,
+    /// Also those of accounts that belong to another server.
     pub tools: Arc<Vec<KnownTool>>,
+    pub accounts: Arc<Vec<Account>>,
+    /// As the server last declared that it is a router. `None` without that extension.
+    router: Option<RouterDeclaration>,
+    /// Its description before a sign-in says that it is a router.
+    described_router: bool,
+    /// When the list of tools was last read, or the connection lost after that.
+    answered_at: Option<Timestamp>,
     skipped: Vec<String>,
     is_connected: bool,
     /// What the server sent when it refused a request for lack of a login.
     challenge: Option<String>,
+    /// The router answered 403 to the opening request of its live connection.
+    mentions_need_sign_in: bool,
     offers_instructions: bool,
     /// As the server last declared them. `None` until then.
     instructions: Option<Result<InstructionsAddresses, AddressRefused>>,
@@ -185,7 +214,14 @@ impl Now {
         let person_refused = person_refused.iter();
         skipped.extend(person_refused.map(|refused| format!("person: {refused}")));
 
+        let router_refused = self.router.iter().flat_map(|router| &router.left_out);
+        skipped.extend(router_refused.map(|refused| format!("router: {refused}")));
+
         skipped
+    }
+
+    fn is_router(&self) -> bool {
+        self.router.is_some() || self.described_router || !self.accounts.is_empty()
     }
 
     fn instructions_addresses(&self) -> Option<&InstructionsAddresses> {
@@ -236,11 +272,18 @@ struct Following {
     /// The groups of the network, if this node follows instructions.
     groups: Option<Vec<NamedGroup>>,
     follower: Option<Follower>,
+    /// The router's live connection, for as long as it uses this token.
+    mentions: Option<Mentions>,
 }
 
 struct Follower {
     token: Secret,
     groups: watch::Sender<Vec<NamedGroup>>,
+    _task: AbortOnDropHandle<()>,
+}
+
+struct Mentions {
+    token: Secret,
     _task: AbortOnDropHandle<()>,
 }
 
@@ -302,7 +345,9 @@ impl Server {
         config: McpServer,
         name_for_agents: Result<String, NameError>,
         link: Arc<Link>,
+        owners: Arc<Owners>,
         tools_changed: watch::Sender<u64>,
+        for_routers: watch::Receiver<Option<ForRouters>>,
         waits: Waits,
     ) -> (Arc<Self>, JoinHandle<()>) {
         let login = match &config.kind {
@@ -326,6 +371,7 @@ impl Server {
             }),
             ServerKind::Program(_) => None,
         };
+        let (mentions_stored, mentions_to_accept) = mpsc::unbounded_channel();
         let server = Arc::new(Self {
             waits,
             refused_token: Mutex::default(),
@@ -336,14 +382,20 @@ impl Server {
             config,
             name_for_agents,
             link,
+            owners,
             login,
             found: Mutex::default(),
             now: watch::Sender::new(Now {
                 state: ServerState::Connecting,
                 tools: Arc::default(),
+                accounts: Arc::default(),
+                router: None,
+                described_router: false,
+                answered_at: None,
                 skipped: Vec::new(),
                 is_connected: false,
                 challenge: None,
+                mentions_need_sign_in: false,
                 offers_instructions: false,
                 instructions: None,
                 person_declaration: None,
@@ -359,6 +411,9 @@ impl Server {
             reconnect: Notify::new(),
             groups: Mutex::default(),
             tasks: TaskTracker::new(),
+            for_routers,
+            mentions_stored,
+            mentions_to_accept: Arc::new(tokio::sync::Mutex::new(mentions_to_accept)),
             stop: CancellationToken::new(),
         });
         server.tasks.spawn(Arc::clone(&server).end_earlier_logins());
@@ -373,23 +428,36 @@ impl Server {
         self.update_following().await;
     }
 
+    /// The names of the machines that reach this router, as it may show them.
+    fn machines(&self, all: &ForRouters) -> Vec<String> {
+        let named = all.machines.get(&self.config.id);
+
+        mentions::machines(named.map(Vec::as_slice).unwrap_or_default())
+    }
+
     /// Starts, changes or stops following to match the groups and the token.
     async fn update_following(self: &Arc<Self>) {
-        let ServerKind::Http(http) = &self.config.kind else {
+        if !matches!(self.config.kind, ServerKind::Http(_)) {
             return;
-        };
+        }
+
         let _turn = self.following_turn.lock().await;
-        let token = match (&http.token, &self.login) {
-            (Some(token), _) => Some(token.clone()),
-            (None, Some(store)) => {
-                let login = store.current().await;
-                login.and_then(|login| login.network_token())
-            }
-            (None, None) => None,
+        let token = self.token_for_all_groups().await;
+        let is_older_sign_in = match &self.login {
+            Some(store) => token.is_none() && store.current().await.is_some(),
+            None => false,
         };
         let mut following = self.following();
         let is_over = self.stop.is_cancelled() || self.disconnected.load(Ordering::SeqCst);
         let token = token.filter(|_| !is_over);
+        match &token {
+            Some(token) => self.update_mentions(&mut following, token),
+            None => {
+                following.mentions = None;
+                self.set_mentions_need_sign_in(is_older_sign_in);
+            }
+        }
+
         let (Some(groups), Some(token)) = (following.groups.clone(), token) else {
             following.follower = None;
             return;
@@ -415,6 +483,203 @@ impl Server {
         });
     }
 
+    /// Starts the live connection for this token, unless one already has it.
+    fn update_mentions(self: &Arc<Self>, following: &mut Following, token: &Secret) {
+        let is_running = following
+            .mentions
+            .as_ref()
+            .is_some_and(|mentions| mentions.token == *token);
+        if is_running {
+            return;
+        }
+
+        self.set_mentions_need_sign_in(false);
+        let running = Arc::clone(self).pass_on_mentions(token.clone());
+        following.mentions = Some(Mentions {
+            token: token.clone(),
+            _task: AbortOnDropHandle::new(tokio::spawn(running)),
+        });
+    }
+
+    fn set_mentions_need_sign_in(&self, next: bool) {
+        self.now.send_if_modified(|now| {
+            let is_changed = now.mentions_need_sign_in != next;
+            now.mentions_need_sign_in = next;
+            is_changed
+        });
+    }
+
+    /// Keeps the router's mentions coming for as long as its token lasts. A 401 is
+    /// refreshed once, and a 403 waits for another sign-in.
+    async fn pass_on_mentions(self: Arc<Self>, token: Secret) {
+        let ServerKind::Http(http) = &self.config.kind else {
+            return;
+        };
+        let server = self.config.id;
+        let http = http.clone();
+        let pass_on = |mention: Mention| {
+            self.link.send(FromMcp::Mentioned {
+                router: server,
+                mention: Box::new(mention),
+            });
+        };
+        let mut now = self.now.subscribe();
+        let mut routers = self.for_routers.clone();
+        let mut listener = Listener::new(Arc::clone(&self.mentions_to_accept));
+        let mut retry = Retry::first();
+        let mut token = token;
+        let mut refused: Option<Secret> = None;
+        loop {
+            let is_refused = refused.as_ref() == Some(&token);
+            let live = match is_refused {
+                true => None,
+                false => live_of(&now.borrow()),
+            };
+            let state = self.router_state(routers.borrow().as_ref());
+            let (Some(live), Some(state)) = (live, state) else {
+                tokio::select! {
+                    () = self.stop.cancelled() => return,
+                    changed = now.changed() => if changed.is_err() { return },
+                    changed = routers.changed() => if changed.is_err() { return },
+                }
+                continue;
+            };
+
+            let (told, changes) = watch::channel(state);
+            let keeping = Arc::clone(&self).keep_router_state(told);
+            let keeping = AbortOnDropHandle::new(tokio::spawn(keeping));
+            let Some(source) = mentions::Source::new(&http, &token, live.clone()) else {
+                eprintln!("runtime_mcp: the live connection of {server} cannot be opened");
+                return;
+            };
+            let ended = tokio::select! {
+                end = mentions::follow(&source, changes, &mut listener, &pass_on) => Some(end),
+                () = self.stop.cancelled() => None,
+                _ = now.wait_for(|now| live_of(now) != Some(live.clone())) => None,
+            };
+            drop(keeping);
+            let Some(ended) = ended else {
+                if self.stop.is_cancelled() {
+                    return;
+                }
+
+                continue;
+            };
+
+            match ended {
+                mentions::End::NotSignedInForMentions => {
+                    self.set_mentions_need_sign_in(true);
+                    refused = Some(token.clone());
+                }
+                mentions::End::TokenEnded => {
+                    let current = self.token_for_all_groups().await;
+                    match current.filter(|current| *current != token) {
+                        Some(current) => token = current,
+                        None => {
+                            self.end_token(token);
+                            return;
+                        }
+                    }
+                }
+                mentions::End::Refused => match self.refresh_after(&token).await {
+                    Refreshed::Token(next) => token = next,
+                    Refreshed::NotNow => sleep(retry.after(Duration::ZERO)).await,
+                    Refreshed::Ended => {
+                        self.end_token(token);
+                        return;
+                    }
+                },
+            }
+        }
+    }
+
+    /// Keeps the state that the router is told current. Equal states are not told again.
+    async fn keep_router_state(self: Arc<Self>, told: watch::Sender<mentions::State>) {
+        let mut routers = self.for_routers.clone();
+        loop {
+            let next = self.router_state(routers.borrow().as_ref());
+            if let Some(next) = next {
+                told.send_if_modified(|current| {
+                    let is_changed = *current != next;
+                    *current = next;
+                    is_changed
+                });
+            }
+
+            tokio::select! {
+                () = self.stop.cancelled() => return,
+                changed = routers.changed() => if changed.is_err() { return },
+            }
+        }
+    }
+
+    /// What this node tells the router, once it declared a live address and the server
+    /// sent what this node is to say.
+    fn router_state(&self, all: Option<&ForRouters>) -> Option<mentions::State> {
+        let ServerKind::Http(http) = &self.config.kind else {
+            return None;
+        };
+        let network = http.network.as_ref()?.network.clone();
+        let all = all?;
+
+        Some(mentions::State {
+            network,
+            machines: self.machines(all),
+            groups: all.groups.clone(),
+            mentions: all.mentions.contains(&self.config.id),
+        })
+    }
+
+    /// The entered token, or the one of a sign-in for all groups.
+    async fn token_for_all_groups(&self) -> Option<Secret> {
+        let ServerKind::Http(http) = &self.config.kind else {
+            return None;
+        };
+        match (&http.token, &self.login) {
+            (Some(token), _) => Some(token.clone()),
+            (None, Some(store)) => {
+                let login = store.current().await;
+                login.and_then(|login| login.network_token())
+            }
+            (None, None) => None,
+        }
+    }
+
+    /// Asks for another token after the router refused the one in use.
+    async fn refresh_after(&self, refused: &Secret) -> Refreshed {
+        let (ServerKind::Http(http), Some(store)) = (&self.config.kind, self.connecting_login())
+        else {
+            return Refreshed::Ended;
+        };
+        if !store.refreshes().await {
+            return Refreshed::Ended;
+        }
+
+        let Ok(entered) = Url::parse(http.address.expose()) else {
+            return Refreshed::NotNow;
+        };
+        let signed_in_at = store.signed_in_at().await;
+        let address = signed_in_at.unwrap_or(entered);
+        let Ok((manager, _)) = store.manager(&address, http).await else {
+            return Refreshed::NotNow;
+        };
+
+        store.refresh_after(refused, &manager).await
+    }
+
+    /// The router's live connection told this node that the token ended, or it refused
+    /// a refresh: a person has to sign in again.
+    fn end_token(&self, token: Secret) {
+        *self.refused_token() = Some(token);
+        self.disconnected.store(true, Ordering::SeqCst);
+        self.connect_again();
+    }
+
+    /// The ledger holds this mention, so the router may delete it.
+    pub fn mention_stored(&self, id: String) {
+        let _ = self.mentions_stored.send(id);
+    }
+
     async fn pass_on_instructions(
         self: Arc<Self>,
         token: Secret,
@@ -434,6 +699,9 @@ impl Server {
             });
         };
         let mut now = self.now.subscribe();
+        let mut token = token;
+        let started_with = token.clone();
+        let mut retry = Retry::first();
         let end = loop {
             let addresses = {
                 let can_start = |now: &Now| {
@@ -456,24 +724,31 @@ impl Server {
                 groups.clone(),
                 &pass_on,
             );
-            tokio::select! {
-                end = follow => {
-                    if end == End::Disconnected {
-                        *self.refused_token() = Some(token.clone());
-                    }
+            let ended = tokio::select! {
+                end = follow => Some(end),
+                _ = now.wait_for(|now| now.instructions_addresses() != Some(&addresses)) => None,
+            };
+            let Some(end) = ended else {
+                continue;
+            };
+            if end != End::Disconnected {
+                break end;
+            }
 
-                    break end;
-                }
-                _ = now.wait_for(|now| now.instructions_addresses() != Some(&addresses)) => {}
+            match self.refresh_after(&token).await {
+                Refreshed::Token(next) => token = next,
+                Refreshed::NotNow => sleep(retry.after(Duration::ZERO)).await,
+                Refreshed::Ended => break end,
             }
         };
         if end == End::Disconnected {
             let following = self.following();
             let follower = following.follower.as_ref();
-            if follower.is_none_or(|follower| follower.token != token) {
+            if follower.is_none_or(|follower| follower.token != started_with) {
                 return;
             }
 
+            *self.refused_token() = Some(token);
             self.disconnected.store(true, Ordering::SeqCst);
             drop(following);
             self.connect_again();
@@ -503,8 +778,15 @@ impl Server {
 
     pub fn stop(&self) {
         self.stop.cancel();
-        self.following().follower = None;
+        let mut following = self.following();
+        following.follower = None;
+        following.mentions = None;
+        drop(following);
         self.close_groups();
+    }
+
+    pub fn id(&self) -> McpServerId {
+        self.config.id
     }
 
     /// As the person typed it.
@@ -518,6 +800,54 @@ impl Server {
 
     pub fn now(&self) -> Now {
         self.now.borrow().clone()
+    }
+
+    /// The tools that chats can use: the server's own, and those of its accounts that
+    /// belong to it.
+    pub fn offered_tools(&self) -> Vec<KnownTool> {
+        self.offered_of(&self.now.borrow())
+    }
+
+    fn offered_of(&self, now: &Now) -> Vec<KnownTool> {
+        let is_offered = |tool: &&KnownTool| self.owners.belongs_to(tool.id.server, self.config.id);
+        now.tools.iter().filter(is_offered).cloned().collect()
+    }
+
+    /// The other accounts that a call names in its inputs, each once and with its name.
+    /// The error says which input does not name an account of this router.
+    pub fn other_accounts(
+        &self,
+        tool: &KnownTool,
+        arguments: Option<&JsonObject>,
+    ) -> Result<Vec<(McpServerId, String)>, String> {
+        let now = self.now.borrow();
+        let mut others: Vec<(McpServerId, String)> = Vec::new();
+        for input in &tool.account_arguments {
+            let value = arguments.and_then(|arguments| arguments.get(input));
+            let Some(value) = value.filter(|value| !value.is_null()) else {
+                continue;
+            };
+            let account = value.as_str().and_then(|text| {
+                let id: McpServerId = text.parse().ok()?;
+                let is_exact = id.to_string() == text;
+                let is_ours = is_exact && self.owners.belongs_to(id, self.config.id);
+                now.accounts
+                    .iter()
+                    .find(|account| is_ours && account.id == id)
+            });
+            let Some(account) = account else {
+                return Err(format!(
+                    "The input {input} has to be the ID of an account of {}",
+                    self.config.name
+                ));
+            };
+            let is_named = others.iter().any(|(id, _)| *id == account.id);
+            if account.id != tool.id.server && !is_named {
+                others.push((account.id, account.name.clone()));
+            }
+        }
+
+        Ok(others)
     }
 
     /// Whether `config` describes this same server, and agents still call it
@@ -540,11 +870,22 @@ impl Server {
 
         if let (Some(store), ServerKind::Http(http)) = (&self.login, &config.kind) {
             let adopted = store.adopt(http.login.clone()).await;
-            let was_missing = self.now.borrow().state == ServerState::NeedsLogin;
+            let token = self.token_for_all_groups().await;
+            let is_untried = token.is_some() && token != *self.refused_token();
+            let is_waiting = {
+                let now = self.now.borrow();
+                !now.is_connected && now.state != ServerState::Connecting
+            };
             if adopted == Adopted::OtherLogin {
                 self.start_over();
-            } else if adopted == Adopted::Refreshed && was_missing {
-                self.connect_again();
+            } else if adopted == Adopted::Refreshed {
+                if is_untried {
+                    self.disconnected.store(false, Ordering::SeqCst);
+                }
+
+                if is_waiting {
+                    self.connect_again();
+                }
             }
 
             if adopted != Adopted::Nothing {
@@ -603,6 +944,10 @@ impl Server {
             () = self.stop.cancelled() => false,
             _ = taken_up => true,
         }
+    }
+
+    pub fn try_again(&self) {
+        self.recheck.notify_one();
     }
 
     pub fn is_stopped(&self) -> bool {
@@ -889,11 +1234,21 @@ impl Server {
             None if !more_permissions.is_empty() => store.sign_in_for().await,
             sign_in_for => sign_in_for,
         };
-        let sign_in_as = if sign_in_for == Some(SignInFor::Network) {
-            let offers = self.offers().await;
-            SignInAs::Network(offers.and_then(|offers| offers.person))
-        } else {
-            SignInAs::Other(sign_in_for)
+        let offers = self.offers().await;
+        let is_router = match &offers {
+            Some(offers) => offers.router,
+            None => self.now.borrow().is_router(),
+        };
+        let for_routers = self.for_routers.borrow().clone();
+        let machines = for_routers.map(|all| self.machines(&all));
+        let sign_in_as = match (is_router, sign_in_for) {
+            (true, _) => SignInAs::Router {
+                machines: machines.unwrap_or_default(),
+            },
+            (false, Some(SignInFor::Network)) => {
+                SignInAs::Network(offers.and_then(|offers| offers.person))
+            }
+            (false, sign_in_for) => SignInAs::Other(sign_in_for),
         };
         let mut current = self.sign_in.lock().await;
         *current = None;
@@ -938,7 +1293,8 @@ impl Server {
         let login = match exchanged {
             Ok(login) => login,
             Err(incomplete) => {
-                return Err(self.refuse(&incomplete, SignInError::NoTokens).await);
+                let error = sign_in.not_signed_in_error();
+                return Err(self.refuse(&incomplete, error).await);
             }
         };
         let saved = store.in_ledger().await;
@@ -1043,6 +1399,7 @@ impl Server {
             };
         }
 
+        let can_refresh = http.token.is_none() && old.as_ref().is_some_and(Login::refreshes);
         let network_token = old.and_then(|old| old.network_token());
         let Some(in_use) = http.token.clone().or(network_token) else {
             return replaced;
@@ -1052,7 +1409,7 @@ impl Server {
             status = self.status_with(http, &in_use).await;
         }
 
-        if status == Some(StatusCode::UNAUTHORIZED) {
+        if status == Some(StatusCode::UNAUTHORIZED) && !can_refresh {
             Replacing::Save {
                 is_new_sign_in: false,
                 kept_matches: true,
@@ -1423,6 +1780,10 @@ impl Server {
                     ServerState::Unreachable(_) | ServerState::PrivateAddress { .. }
                 );
             self.update(|now| {
+                if now.is_connected {
+                    now.answered_at = Some(time_now());
+                }
+
                 now.state = lost;
                 now.is_connected = false;
                 now.tried_new_login();
@@ -1446,22 +1807,27 @@ impl Server {
     /// Tells the server and the chats what changed.
     async fn publish(self: Arc<Self>, tools_changed: watch::Sender<u64>) {
         let mut now = self.now.subscribe();
+        let mut owners = self.owners.subscribe();
         let mut logins = self.login_changes();
         let mut told: Option<ServerStatus> = None;
-        let mut told_tools: Arc<Vec<KnownTool>> = Arc::default();
+        let mut told_accounts: Option<Vec<ServerStatus>> = None;
+        let mut told_tools: Vec<KnownTool> = Vec::new();
         loop {
-            let (status, tools) = {
+            let (status, tools, accounts) = {
                 if let Some(logins) = &mut logins {
                     logins.mark_unchanged();
                 }
 
+                owners.mark_unchanged();
                 let now = now.borrow_and_update();
-                (self.status_of(&now), Arc::clone(&now.tools))
+                let accounts = now.answered_at.map(|_| self.account_statuses(&now));
+                (self.status_of(&now), self.offered_of(&now), accounts)
             };
             if self.stop.is_cancelled() {
                 return;
             }
 
+            let is_router = status.router.is_some();
             if told.as_ref() != Some(&status) {
                 self.link.send(FromMcp::ServerChanged(status.clone()));
                 told = Some(status);
@@ -1472,6 +1838,20 @@ impl Server {
                 told_tools = tools;
             }
 
+            if let Some(accounts) = accounts
+                && told_accounts.as_ref() != Some(&accounts)
+                && (!accounts.is_empty()
+                    || told_accounts.is_some()
+                    || is_router
+                    || self.owners.has_accounts(self.config.id))
+            {
+                self.link.send(FromMcp::AccountsChanged {
+                    router: self.config.id,
+                    accounts: accounts.clone(),
+                });
+                told_accounts = Some(accounts);
+            }
+
             let login_changed = async {
                 match &mut logins {
                     Some(logins) => logins.changed().await,
@@ -1480,6 +1860,7 @@ impl Server {
             };
             let changed = tokio::select! {
                 changed = now.changed() => changed,
+                changed = owners.changed() => changed,
                 changed = login_changed => changed,
             };
             if changed.is_err() {
@@ -1502,6 +1883,9 @@ impl Server {
             signed_in_for: login.sign_in_for,
             person: self.person_access(now, login),
             old_sign_in_remains: None,
+            router: self.router_status(now),
+            account: None,
+            lost_mentions: None,
             server: self.config.id,
             shown_address: self.shown_address(),
             app: match &self.config.kind {
@@ -1514,11 +1898,83 @@ impl Server {
             is_client_refused: false,
             has_client_secret: matches!(&self.config.kind, ServerKind::Http(http) if http.client.as_ref().is_some_and(|client| client.client_secret.is_some())),
             state: now.state.clone(),
-            tools: now.tools.iter().map(KnownTool::summary).collect(),
-            skipped: now.skipped(),
+            tools: summaries_of(now, self.config.id),
+            skipped: self.skipped_of(now),
             offers_instructions: now.offers_instructions,
             has_saved_instructions: false,
         }
+    }
+
+    fn skipped_of(&self, now: &Now) -> Vec<String> {
+        let mut skipped = now.skipped();
+        let elsewhere = now
+            .accounts
+            .iter()
+            .filter(|account| !self.owners.belongs_to(account.id, self.config.id));
+        skipped.extend(elsewhere.map(|account| {
+            format!(
+                "{}: its ID belongs to another server, so its tools are left out",
+                account.name
+            )
+        }));
+        skipped
+    }
+
+    fn router_status(&self, now: &Now) -> Option<RouterStatus> {
+        let ServerKind::Http(http) = &self.config.kind else {
+            return None;
+        };
+        if !now.is_router() {
+            return None;
+        }
+
+        let declared = now.router.as_ref();
+        let page = match declared {
+            Some(declared) => declared.page.clone(),
+            None => extensions::origin_page(&Url::parse(http.address.expose()).ok()?),
+        };
+
+        let offers_mentions = declared.is_some_and(|declared| declared.live.is_some());
+        Some(RouterStatus {
+            page,
+            offers_mentions,
+            mentions_need_sign_in: offers_mentions && now.mentions_need_sign_in,
+            last_answered_at: now.answered_at,
+            reached_through: Vec::new(),
+        })
+    }
+
+    /// One status for each account that belongs to this router, as a server of its own.
+    fn account_statuses(&self, now: &Now) -> Vec<ServerStatus> {
+        now.accounts
+            .iter()
+            .filter(|account| self.owners.belongs_to(account.id, self.config.id))
+            .map(|account| ServerStatus {
+                server: account.id,
+                app: None,
+                router: None,
+                account: Some(AccountStatus {
+                    router: self.config.id,
+                    name: account.name.clone(),
+                    service: account.service.clone(),
+                    icon: account.icon.clone(),
+                    state: account.state,
+                    expires_at: account.expires_at,
+                }),
+                lost_mentions: None,
+                shown_address: None,
+                state: now.state.clone(),
+                tools: summaries_of(now, account.id),
+                skipped: Vec::new(),
+                offers_instructions: false,
+                has_saved_instructions: false,
+                is_client_refused: false,
+                has_client_secret: false,
+                signed_in_for: None,
+                person: None,
+                old_sign_in_remains: None,
+            })
+            .collect()
     }
 
     fn person_access(&self, now: &Now, login: Summary) -> Option<PersonAccess> {
@@ -1616,7 +2072,7 @@ impl Server {
 
         let attempt = async {
             let connected = self.open().await?;
-            let sent = connected.service().sent.as_ref();
+            let sent = &connected.service().sent;
             let tools = self.read_tools(connected.peer(), sent).await?;
             Ok((connected, tools))
         };
@@ -1638,6 +2094,7 @@ impl Server {
         };
         self.update(|now| {
             now.offers_instructions |= offers.instructions;
+            now.described_router = offers.router;
             now.described = offers.person.map(|person| person.declared);
             if now.described.is_some() && now.person == Some(None) {
                 now.person = None;
@@ -1673,7 +2130,9 @@ impl Server {
         };
         let instructions = extensions::instructions(&info.capabilities, &address);
         let person = extensions::person(&info.capabilities, &address);
+        let router = extensions::router(&info.capabilities, &address);
         self.update(|now| {
+            now.router = router;
             now.offers_instructions = instructions.is_some();
             now.instructions = instructions;
             now.person_declaration = person;
@@ -1794,9 +2253,8 @@ impl Server {
 
         let Some(store) = self.connecting_login() else {
             let transport = StreamableHttpClientTransport::with_client(client, settings);
-            return self
-                .serve(transport, audience.clone(), http.token.clone())
-                .await;
+            let sent = SentToken::new(http.token.clone());
+            return self.serve(transport, audience.clone(), sent).await;
         };
         let (manager, network_token) =
             store
@@ -1815,16 +2273,17 @@ impl Server {
                     },
                     error => NotConnected::from(ServerState::Unreachable(self.explain(&error))),
                 })?;
-        let client = AuthClient::new(client, manager);
+        let sent = SentToken::new(network_token);
+        let client = LoginClient::new(client, manager, store.clone(), sent.clone());
         let transport = StreamableHttpClientTransport::with_client(client, settings);
-        self.serve(transport, audience.clone(), network_token).await
+        self.serve(transport, audience.clone(), sent).await
     }
 
     async fn connect_app(&self, app: &AppServer) -> Result<Connected, ServerState> {
         let channel = AppChannel::open(&self.link, &app.app);
         let closed_because = channel.closed_because();
         let audience = Audience::of_app(signed_call::audience_of(&app.app));
-        let served = self.serve(channel, audience, None).await;
+        let served = self.serve(channel, audience, SentToken::default()).await;
         served.map_err(|failed| match closed_because.get() {
             Some(reason) => ServerState::Unreachable(reason.clone()),
             None => failed.state,
@@ -1852,7 +2311,7 @@ impl Server {
         })?;
         let last_words = error_output.map(|output| tokio::spawn(read_last_words(output)));
         let served = self
-            .serve(process, Audience::default(), None)
+            .serve(process, Audience::default(), SentToken::default())
             .await
             .map_err(|failed| failed.state);
         match (served, last_words) {
@@ -1870,22 +2329,25 @@ impl Server {
         }
     }
 
-    /// `sent` is the token for all groups, or an entered one, that goes with each request.
+    /// `sent` holds the token that goes with each request over `transport`.
     async fn serve<T, E, A>(
         &self,
         transport: T,
         audience: Audience,
-        sent: Option<Secret>,
+        sent: SentToken,
     ) -> Result<Connected, NotConnected>
     where
         T: rmcp::transport::IntoTransport<RoleClient, E, A>,
         E: std::error::Error + Send + Sync + 'static,
     {
+        let (listen_again, retries) = mpsc::channel(1);
         let handler = Handler {
             audience,
+            listen_again,
             tools_changed: Arc::clone(&self.recheck),
             progress: ProgressRoutes::default(),
             sent: sent.clone(),
+            is_listening: Arc::default(),
         };
         let lifecycle = ClientLifecycleMode::Auto {
             preferred_versions: vec![ProtocolVersion::LATEST],
@@ -1905,7 +2367,7 @@ impl Server {
                     &error,
                     error.is_authorization_required(),
                     error.auth_challenge(),
-                    sent.as_ref(),
+                    &sent,
                 )
             };
             NotConnected {
@@ -1914,10 +2376,12 @@ impl Server {
             }
         })?;
         self.refused_token()
-            .take_if(|refused| sent.as_ref() == Some(&*refused));
+            .take_if(|refused| sent.get().as_ref() == Some(&*refused));
         tokio::spawn(pass_on_announcements(
             connected.peer().clone(),
             Arc::clone(&self.recheck),
+            Arc::clone(&connected.service().is_listening),
+            retries,
         ));
         Ok(connected)
     }
@@ -1928,7 +2392,7 @@ impl Server {
         error: &dyn std::error::Error,
         needs_login: bool,
         challenge: Option<&str>,
-        sent: Option<&Secret>,
+        sent: &SentToken,
     ) -> ServerState {
         if let Some(challenge) = challenge {
             self.update(|now| now.challenge = Some(challenge.to_owned()));
@@ -1942,8 +2406,8 @@ impl Server {
         }
 
         if is_login_missing(needs_login, error) {
-            if let Some(sent) = sent {
-                *self.refused_token() = Some(sent.clone());
+            if let Some(sent) = sent.get() {
+                *self.refused_token() = Some(sent);
             }
 
             ServerState::NeedsLogin
@@ -1956,7 +2420,7 @@ impl Server {
     async fn read_tools(
         &self,
         peer: &Peer<RoleClient>,
-        sent: Option<&Secret>,
+        sent: &SentToken,
     ) -> Result<ReadTools, ServerState> {
         let mut definitions = Vec::new();
         let mut cursor = None;
@@ -2003,21 +2467,31 @@ impl Server {
     async fn follow(&self, connected: Connected, tools: ReadTools) -> ServerState {
         let peer = connected.peer().clone();
         let sent = connected.service().sent.clone();
+        let is_listening = Arc::clone(&connected.service().is_listening);
+        let listen_again = connected.service().listen_again.clone();
         let connection = connected.cancellation_token();
         let ended = connected.waiting();
         tokio::pin!(ended);
         self.show_tools(tools);
         let next = loop {
-            let check = tokio::select! {
+            let is_router = self.now.borrow().is_router();
+            tokio::select! {
                 () = self.stop.cancelled() => break ServerState::Connecting,
                 () = self.reconnect.notified() => break ServerState::Connecting,
                 _ = &mut ended => {
                     return ServerState::Unreachable("The connection ended".to_owned());
                 }
-                () = self.recheck.notified() => self.read_tools(&peer, sent.as_ref()),
-            };
+                () = self.recheck.notified() => {}
+                () = sleep(self.waits.reread), if is_router => {
+                    if is_listening.load(Ordering::SeqCst) {
+                        continue;
+                    }
+
+                    let _ = listen_again.try_send(());
+                }
+            }
             let tools = tokio::select! {
-                tools = check => tools,
+                tools = self.read_tools(&peer, &sent) => tools,
                 () = self.stop.cancelled() => break ServerState::Connecting,
             };
             match tools {
@@ -2038,6 +2512,8 @@ impl Server {
             }
 
             now.tools = Arc::new(read.tools);
+            now.accounts = Arc::new(read.accounts);
+            now.answered_at = Some(time_now());
             now.skipped = read.skipped;
             has_connected = !now.is_connected;
             now.is_connected = true;
@@ -2073,6 +2549,13 @@ impl Server {
     }
 }
 
+/// Where the mentions of a router come from, once it declared that.
+fn live_of(now: &Now) -> Option<Url> {
+    let router = now.router.as_ref()?;
+
+    router.live.clone()
+}
+
 /// What the server declares for a person: what is true of the last connection, or else
 /// what was saved with the login or read before a sign-in.
 fn declared_for_a_person(now: &Now, saved: Option<Declared>) -> Option<Declared> {
@@ -2082,12 +2565,26 @@ fn declared_for_a_person(now: &Now, saved: Option<Declared>) -> Option<Declared>
     }
 }
 
+/// The tools of the server itself, or of one of its accounts.
+fn summaries_of(now: &Now, owner: McpServerId) -> Vec<ToolSummary> {
+    let of_owner = now.tools.iter().filter(|tool| tool.id.server == owner);
+    of_owner.map(KnownTool::summary).collect()
+}
+
+fn time_now() -> Timestamp {
+    let since_1970 = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    Timestamp(u64::try_from(since_1970.as_millis()).unwrap_or(u64::MAX))
+}
+
 fn without_login(config: &McpServer) -> McpServer {
     let mut config = config.clone();
     if let ServerKind::Http(http) = &mut config.kind {
         http.login = None;
         http.signing = None;
         http.earlier_logins.clear();
+        http.accounts.clear();
     }
 
     config
@@ -2201,7 +2698,12 @@ fn read_call_result(result: ServerResult) -> CallEnd {
 }
 
 /// Newer servers announce changes only to those who ask for it.
-async fn pass_on_announcements(peer: Peer<RoleClient>, recheck: Arc<Notify>) {
+async fn pass_on_announcements(
+    peer: Peer<RoleClient>,
+    recheck: Arc<Notify>,
+    is_listening: Arc<AtomicBool>,
+    mut retries: mpsc::Receiver<()>,
+) {
     let Some(info) = peer.peer_info() else {
         return;
     };
@@ -2211,12 +2713,22 @@ async fn pass_on_announcements(peer: Peer<RoleClient>, recheck: Arc<Notify>) {
         return;
     }
 
-    let filter = SubscriptionFilter::builder().tools_list_changed().build();
-    let Ok(mut subscription) = peer.listen(filter).await else {
-        return;
-    };
-    while matches!(subscription.next().await, Ok(Some(_))) {
-        recheck.notify_one();
+    loop {
+        let filter = SubscriptionFilter::builder().tools_list_changed().build();
+
+        if let Ok(mut subscription) = peer.listen(filter).await {
+            is_listening.store(true, Ordering::SeqCst);
+
+            while matches!(subscription.next().await, Ok(Some(_))) {
+                recheck.notify_one();
+            }
+
+            is_listening.store(false, Ordering::SeqCst);
+        }
+
+        if retries.recv().await.is_none() || peer.is_transport_closed() {
+            return;
+        }
     }
 }
 
@@ -2242,7 +2754,10 @@ struct Handler {
     audience: Audience,
     tools_changed: Arc<Notify>,
     progress: ProgressRoutes,
-    sent: Option<Secret>,
+    sent: SentToken,
+    /// The server takes `subscriptions/listen`, so it says when its list changed.
+    is_listening: Arc<AtomicBool>,
+    listen_again: mpsc::Sender<()>,
 }
 
 impl ClientHandler for Handler {
@@ -2251,8 +2766,12 @@ impl ClientHandler for Handler {
             ClientCapabilities::default(),
             Implementation::new("mycelium-runtime", env!("CARGO_PKG_VERSION")),
         );
-        let supported = [extensions::INSTRUCTIONS, extensions::PERSON]
-            .map(|name| (name.to_owned(), JsonObject::new()));
+        let supported = [
+            extensions::INSTRUCTIONS,
+            extensions::PERSON,
+            extensions::ROUTER,
+        ]
+        .map(|name| (name.to_owned(), JsonObject::new()));
         config.capabilities.extensions = Some(supported.into());
         config
     }

@@ -9,8 +9,6 @@ use std::{
     mem,
     net::{Ipv4Addr, TcpListener},
     os::unix::fs::PermissionsExt,
-    sync::Arc,
-    thread,
     time::{Duration, Instant, SystemTime},
 };
 
@@ -18,7 +16,7 @@ use iroh_relay::server::{RelayConfig, Server as Relay, ServerConfig};
 use runtime_arbiter::{Folder, Joined, serve};
 use runtime_ledger::renewal::RightToRun;
 use runtime_log::Log;
-use runtime_mesh::{JoinCode, Mesh, Settings};
+use runtime_mesh::JoinCode;
 use runtime_protocol::{
     command::{
         Command, ErrorReason, FollowFrom, FromClient, FromServer, MachineSummary, RelayStatus,
@@ -32,7 +30,6 @@ use runtime_protocol::{
 
 use runtime_server::copies::Copies;
 use serde_json::json;
-use tokio::time::timeout;
 
 use crate::server::{
     Client, Folders, Server, Transcript,
@@ -40,8 +37,8 @@ use crate::server::{
     kill, mock_agent,
     network::{
         WITHIN, a_deleted_worktree_comes_back, are_online, change, create_network, finished_turns,
-        invite, join, machine_settings, moved, no_group, prompt, prompt_is_taken, reason, reasons,
-        settings, wait_until,
+        invite, join, join_as_arbiter, machine_settings, moved, no_group, prompt, prompt_is_taken,
+        reason, reasons, settings, wait_until,
     },
 };
 
@@ -597,36 +594,9 @@ fn an_arbiter_is_told_the_relays_of_its_network() {
     let at_arbiter = tempfile::tempdir().unwrap();
     let path = at_arbiter.path().join("arbiter");
     let folder = Folder::open(&path).unwrap();
-    let code: JoinCode = invite(&mut client).parse().unwrap();
     let running = tokio::runtime::Runtime::new().unwrap();
-    let settings = Settings {
-        secret: folder.secret().unwrap(),
-        local_discovery: true,
-    };
-    let mesh = Arc::new(running.block_on(Mesh::start(settings)).unwrap());
-    let finding = async { timeout(WITHIN, mesh.join(&code, None)).await };
-    let joining = running.block_on(finding).unwrap().unwrap();
-    let (machine, _) = client.next_machine_joining();
-    let admission = Command::ConfirmMachine {
-        machine,
-        name: "willow".to_owned(),
-        role: Role::Arbiter,
-    };
-    let (let_in, atlas) = thread::scope(|scope| {
-        let let_in = scope.spawn(|| client.ask(admission));
-        let confirming = async {
-            let confirmed = timeout(WITHIN, joining.confirm()).await;
-            let atlas = confirmed.unwrap().unwrap();
-            mesh.set_network(runtime_mesh::Network {
-                machines: [atlas.clone()].into(),
-                ..runtime_mesh::Network::default()
-            });
-            atlas
-        };
-        let atlas = running.block_on(confirming);
-        (let_in.join().unwrap(), atlas)
-    });
-    assert_eq!(let_in, Ok(Reply::Done));
+    let secret = folder.secret().unwrap();
+    let (mesh, atlas) = join_as_arbiter(&mut client, &running, secret, "willow");
     let joined = Joined {
         machine: atlas,
         relays: Vec::new(),

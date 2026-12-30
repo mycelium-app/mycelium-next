@@ -3,13 +3,7 @@
 use std::num::NonZero;
 
 use gpui_kit::{
-    component::{
-        Disableable, StyledExt, WindowExt,
-        button::{Button, ButtonVariants},
-        clipboard::Clipboard,
-        input::InputState,
-        spinner::Spinner,
-    },
+    component::{StyledExt, WindowExt, clipboard::Clipboard, input::InputState, spinner::Spinner},
     prelude::FluentBuilder,
     *,
 };
@@ -19,15 +13,16 @@ use runtime_protocol::{
     mcp::Secret,
 };
 
-use ui_appearance::palette;
+use ui_appearance::{
+    USUAL_DIALOG, busy, focus_line_inside, footer, main_button, palette, problem, quiet_button,
+    text_field,
+};
 
 use crate::{
     icons::{self, icon},
     network::Network,
     theme,
-    widgets::{
-        DIALOG_WIDTH, dialog_button, dialog_footer, open_dialog_that_resizes, problem, text_field,
-    },
+    widgets::DialogTitle,
 };
 
 const TERMINAL_ROWS: NonZero<u16> = NonZero::new(40).unwrap();
@@ -76,17 +71,21 @@ impl SignIn {
         let sized = view.clone();
         let submit = view.clone();
         let closed = view.clone();
-        open_dialog_that_resizes(
-            title,
-            move |cx| sized.read(cx).width(cx),
-            view,
-            move |window, cx| submit.update(cx, |this, cx| this.send_code(window, cx)),
-            move |cx| {
+        DialogTitle::from(title)
+            .form()
+            .width_that_changes(move |cx| {
+                let columns = row_width(cx);
+                sized.read(cx).width(columns)
+            })
+            .on_close(move |cx| {
                 closed.update(cx, |this, cx| this.cancel(cx));
-            },
-            window,
-            cx,
-        );
+            })
+            .open(
+                view,
+                move |window, cx| submit.update(cx, |this, cx| this.send_code(window, cx)),
+                window,
+                cx,
+            );
     }
 
     fn new(
@@ -244,12 +243,13 @@ impl SignIn {
             .into_any_element()
     }
 
-    fn width(&self, cx: &App) -> Pixels {
+    /// The dialog fits the terminal, and is the usual width without one.
+    fn width(&self, columns: Pixels) -> Pixels {
         if !self.shows_terminal || self.failure.is_some() {
-            return DIALOG_WIDTH;
+            return USUAL_DIALOG;
         }
 
-        row_width(cx) + (TERMINAL_PADDING + DIALOG_PADDING) * 2.
+        columns + (TERMINAL_PADDING + DIALOG_PADDING) * 2.
     }
 
     /// Scrolls to the first text, or further if the cursor is out of sight there.
@@ -293,7 +293,7 @@ impl SignIn {
                 .child(row)
         });
         let rows: Vec<_> = rows.collect();
-        div()
+        let terminal = div()
             .id("terminal")
             .test_support()
             .role(Role::Terminal)
@@ -311,8 +311,8 @@ impl SignIn {
             .text_size(theme::small_text(cx))
             .line_height(line)
             .whitespace_nowrap()
-            .focus_visible(|style| style.bg(colours.side))
-            .children(rows)
+            .children(rows);
+        focus_line_inside(terminal, cx)
     }
 }
 
@@ -320,63 +320,57 @@ impl Render for SignIn {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let failed = self.failure.is_some();
         let waits = self.is_code_sent && !failed;
+        let cancel =
+            quiet_button("cancel", "Cancel", cx).on_click(cx.listener(|this, _, window, cx| {
+                if this.cancel(cx) {
+                    window.close_dialog(cx);
+                }
+            }));
         div()
             .v_flex()
-            .gap_4()
+            .gap(px(14.))
             .map(|this| match &self.failure {
                 Some(reason) => this.child(problem("sign-in", reason.clone(), cx)),
                 None if self.shows_terminal => this.child(self.terminal(window, cx)),
                 None => this.child(self.page(cx)),
             })
             .child(
-                dialog_footer()
+                footer()
+                    .mt(px(2.))
                     .when(!failed, |this| {
                         let label = match self.shows_terminal {
                             true => "Use the page instead",
                             false => "Use terminal instead",
                         };
-                        this.child(
-                            Button::new("terminal-instead")
-                                .ghost()
-                                .label(label)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.shows_terminal = !this.shows_terminal;
-                                    if this.shows_terminal {
-                                        this.terminal_focus.focus(window, cx);
-                                    }
+                        this.child(quiet_button("terminal-instead", label, cx).on_click(
+                            cx.listener(|this, _, window, cx| {
+                                this.shows_terminal = !this.shows_terminal;
+                                if this.shows_terminal {
+                                    this.terminal_focus.focus(window, cx);
+                                }
 
-                                    cx.notify();
-                                })),
-                        )
+                                cx.notify();
+                            }),
+                        ))
                     })
-                    .child(dialog_button("cancel", "Cancel", cx).on_click(cx.listener(
-                        |this, _, window, cx| {
-                            if this.cancel(cx) {
-                                window.close_dialog(cx);
-                            }
-                        },
-                    )))
+                    .child(cancel)
                     .when(failed, |this| {
                         this.child(
-                            Button::new("again")
-                                .primary()
-                                .label("Try again")
+                            main_button("again", "Try again", cx)
                                 .on_click(cx.listener(|this, _, _, cx| this.start(cx))),
                         )
                     })
                     .when(
                         !failed && !self.shows_terminal && self.wants_code(),
                         |this| {
-                            this.child(
-                                Button::new("send-code")
-                                    .primary()
-                                    .label("Sign in")
-                                    .loading(waits)
-                                    .disabled(waits)
-                                    .on_click(cx.listener(|this, _, window, cx| {
+                            this.child(busy(
+                                main_button("send-code", "Sign in", cx).on_click(cx.listener(
+                                    |this, _, window, cx| {
                                         this.send_code(window, cx);
-                                    })),
-                            )
+                                    },
+                                )),
+                                waits,
+                            ))
                         },
                     ),
             )
@@ -452,15 +446,13 @@ pub fn steps(page: &SignInPage, cx: &App) -> Div {
                         .gap_2()
                         .when(is_web, |this| {
                             this.child(
-                                Button::new("open-page")
-                                    .primary()
+                                main_button("open-page", "Open sign-in page", cx)
                                     .icon(icon(icons::OPEN))
-                                    .label("Open sign-in page")
                                     .on_click(move |_, _, cx| cx.open_url(&open)),
                             )
                         })
                         .child(
-                            dialog_button("copy-link", "Copy link", cx)
+                            quiet_button("copy-link", "Copy link", cx)
                                 .icon(icon(icons::COPY))
                                 .on_click(move |_, _, cx| {
                                     let link = ClipboardItem::new_string(address.clone());

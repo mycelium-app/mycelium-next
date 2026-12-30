@@ -17,6 +17,7 @@ use agent_client_protocol::{
     },
 };
 use runtime_protocol::{
+    command::RunningTurn,
     id::{HarnessId, MachineId, Mark, Position, PromptId, Timestamp},
     log::{
         AcpMessage, AcpSide, AgentStarting, ChatPaused, Entry, Event, ExitCause, MoveReason,
@@ -173,13 +174,15 @@ pub struct Transcript {
     place: PlaceChoice,
     limits: LimitChoices,
     agent: Option<AgentStarting>,
-    running: Option<PromptId>,
+    running: Option<RunningTurn>,
     /// Set if the agent cannot start until a person helps.
     unusable: Option<ExitCause>,
     paused: Option<ChatPaused>,
     process: ProcessItems,
     /// Where the turn of each accepted prompt starts, oldest first.
     turns: Vec<(PromptId, usize)>,
+    began: HashMap<Mark, usize>,
+    queued: HashMap<PromptId, Mark>,
 }
 
 /// Which item each of the running agent's own IDs stands for. A new agent
@@ -223,6 +226,11 @@ struct Cancelled {
     request_id: Value,
 }
 
+#[derive(serde::Deserialize)]
+struct Unreadable {
+    message: String,
+}
+
 impl Transcript {
     /// Whether a prompt the agent refused can be sent again: nothing newer is
     /// on its way.
@@ -246,6 +254,20 @@ impl Transcript {
     /// Prompts the agent does not have yet, oldest first.
     pub fn waiting(&self) -> &[WaitingPrompt] {
         &self.waiting
+    }
+
+    /// The row of the message that began in this entry, as a search names it:
+    /// its item, or its place after the items while the agent does not have it.
+    pub fn row_of(&self, entry: Mark) -> Option<usize> {
+        if let Some(item) = self.began.get(&entry) {
+            return Some(*item);
+        }
+
+        let (prompt, _) = self.queued.iter().find(|(_, queued)| **queued == entry)?;
+        let waiting = self.waiting.iter();
+        let mut shown = waiting.filter(|waiting| waiting.delivery != Delivery::Withdrawn);
+        let place = shown.position(|waiting| waiting.id == *prompt)?;
+        Some(self.items.len() + place)
     }
 
     /// Takes back a queued prompt before Runtime has confirmed it, or puts it
@@ -308,8 +330,8 @@ impl Transcript {
         self.agent.as_ref()
     }
 
-    /// The newest prompt of the turn that has not ended.
-    pub fn running(&self) -> Option<PromptId> {
+    /// The turn that has not ended.
+    pub fn running(&self) -> Option<RunningTurn> {
         self.running
     }
 
@@ -440,6 +462,7 @@ impl Transcript {
             Event::PromptQueued(queued) => {
                 self.settle_turned_away();
                 self.take_waiting(queued.prompt);
+                self.queued.insert(queued.prompt, entry.mark());
                 let mut waiting = self.waiting.iter();
                 let place = waiting.position(|prompt| prompt.delivery.is_unconfirmed());
                 let prompt = WaitingPrompt {
@@ -453,10 +476,13 @@ impl Transcript {
             Event::PromptWithdrawn(withdrawn) => {
                 let prompt = self.take_waiting(withdrawn.prompt);
                 if let Some(prompt) = prompt.filter(|_| withdrawn.by == WithdrawnBy::Agent) {
-                    self.add(Item::TurnedAway(prompt.message));
+                    self.add_prompt(withdrawn.prompt, Item::TurnedAway(prompt.message));
                 }
             }
             Event::PromptAccepted(accepted) => self.accept(accepted.prompt),
+            Event::TurnStarted(_) => {
+                self.running.get_or_insert(RunningTurn::Own(entry.mark()));
+            }
             Event::AgentStarting(starting) => {
                 self.unusable = None;
                 self.last_route.clone_from(&self.route);
@@ -538,7 +564,8 @@ impl Transcript {
 
     fn accept(&mut self, id: PromptId) {
         let current = self.turns.last().map(|(_, start)| *start);
-        let start = if self.running.replace(id).is_none() {
+        let before = self.running.replace(RunningTurn::Prompt(id));
+        let start = if before.and_then(RunningTurn::prompt).is_none() {
             self.last_route.clone_from(&self.route);
             None
         } else {
@@ -547,7 +574,14 @@ impl Transcript {
         self.turns.push((id, start.unwrap_or(self.items.len())));
 
         if let Some(prompt) = self.take_waiting(id) {
-            self.add(Item::Prompt(prompt.message));
+            self.add_prompt(id, Item::Prompt(prompt.message));
+        }
+    }
+
+    fn add_prompt(&mut self, id: PromptId, item: Item) {
+        let index = self.add(item);
+        if let Some(entry) = self.queued.remove(&id) {
+            self.began.insert(entry, index);
         }
     }
 
@@ -592,6 +626,8 @@ impl Transcript {
     }
 
     fn end_process(&mut self) {
+        self.running
+            .take_if(|turn| matches!(turn, RunningTurn::Own(_)));
         let process = mem::take(&mut self.process);
         for index in process.questions.into_values() {
             if let Item::Question(question) = &mut self.items[index] {
@@ -618,7 +654,7 @@ impl Transcript {
         match (message.from, envelope.method) {
             (AcpSide::Agent, Some("session/update")) => {
                 if let Some(notification) = read::<UpdateSessionNotification>(envelope.params) {
-                    self.update(notification.update);
+                    self.update(mark, notification.update);
                 }
             }
             (AcpSide::Runtime, Some("session/request_permission")) => {
@@ -629,8 +665,12 @@ impl Transcript {
             }
             (AcpSide::Agent, Some("elicitation/create")) => {
                 let request = read::<CreateElicitationRequest>(envelope.params);
-                if let (Some(id), Some(request)) = (envelope.id, request) {
-                    self.ask(id, elicitation(mark, request));
+                if let Some(id) = envelope.id {
+                    let question = match request {
+                        Some(request) => elicitation(mark, request),
+                        None => unreadable(mark, read(envelope.params)),
+                    };
+                    self.ask(id, question);
                 }
             }
             (AcpSide::Agent | AcpSide::Runtime, Some("$/cancel_request")) => {
@@ -647,23 +687,23 @@ impl Transcript {
         }
     }
 
-    fn update(&mut self, update: SessionUpdate) {
+    fn update(&mut self, mark: Mark, update: SessionUpdate) {
         match update {
             SessionUpdate::AgentMessageChunk(chunk) => {
                 let id = chunk.message_id.to_string();
-                self.append(MessageKind::Answer, id, &chunk.content);
+                self.append(mark, MessageKind::Answer, id, &chunk.content);
             }
             SessionUpdate::AgentThoughtChunk(chunk) => {
                 let id = chunk.message_id.to_string();
-                self.append(MessageKind::Thought, id, &chunk.content);
+                self.append(mark, MessageKind::Thought, id, &chunk.content);
             }
             SessionUpdate::AgentMessage(message) => {
                 let id = message.message_id.to_string();
-                self.replace(MessageKind::Answer, id, message.content);
+                self.replace(mark, MessageKind::Answer, id, message.content);
             }
             SessionUpdate::AgentThought(thought) => {
                 let id = thought.message_id.to_string();
-                self.replace(MessageKind::Thought, id, thought.content);
+                self.replace(mark, MessageKind::Thought, id, thought.content);
             }
             SessionUpdate::ToolCallUpdate(call) => self.update_tool(call),
             SessionUpdate::ToolCallContentChunk(chunk) => {
@@ -677,14 +717,13 @@ impl Transcript {
         }
     }
 
-    fn append(&mut self, kind: MessageKind, id: String, block: &ContentBlock) {
-        if let Some(shown) = self.message(kind, id) {
-            shown.push(block);
-        }
+    fn append(&mut self, mark: Mark, kind: MessageKind, id: String, block: &ContentBlock) {
+        self.change_message(mark, kind, id, |shown| shown.push(block));
     }
 
     fn replace(
         &mut self,
+        mark: Mark,
         kind: MessageKind,
         id: String,
         content: MaybeUndefined<Vec<ContentBlock>>,
@@ -694,12 +733,16 @@ impl Transcript {
             MaybeUndefined::Null => Message::default(),
             MaybeUndefined::Undefined => return,
         };
-        if let Some(shown) = self.message(kind, id) {
-            *shown = message;
-        }
+        self.change_message(mark, kind, id, |shown| *shown = message);
     }
 
-    fn message(&mut self, kind: MessageKind, id: String) -> Option<&mut Message> {
+    fn change_message(
+        &mut self,
+        mark: Mark,
+        kind: MessageKind,
+        id: String,
+        change: impl FnOnce(&mut Message),
+    ) {
         let key = (kind, id);
         let index = match self.process.messages.get(&key) {
             Some(index) => *index,
@@ -710,9 +753,14 @@ impl Transcript {
             }
         };
         self.changed.insert(index);
-        match &mut self.items[index] {
-            Item::Answer(message) | Item::Thought(message) => Some(message),
-            _ => None,
+        let (Item::Answer(message) | Item::Thought(message)) = &mut self.items[index] else {
+            return;
+        };
+
+        let was_empty = message.text.is_empty();
+        change(message);
+        if kind == MessageKind::Answer && was_empty && !message.text.is_empty() {
+            self.began.insert(mark, index);
         }
     }
 
@@ -869,6 +917,19 @@ fn elicitation(request: Mark, asked: CreateElicitationRequest) -> Question {
         description,
         subject: Vec::new(),
         ask,
+        answer: Answer::Open,
+    }
+}
+
+/// The agent waits for an answer to this too, so it has to be seen and declined.
+fn unreadable(request: Mark, asked: Option<Unreadable>) -> Question {
+    let message = asked.map(|asked| asked.message);
+    Question {
+        request,
+        title: message.unwrap_or_else(|| "The agent has a question".to_owned()),
+        description: None,
+        subject: Vec::new(),
+        ask: Ask::Unknown,
         answer: Answer::Open,
     }
 }

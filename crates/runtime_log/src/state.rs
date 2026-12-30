@@ -22,7 +22,7 @@ use crate::{
 /// Goes up whenever the same entries would give a different [`ChatState`], or
 /// it is stored differently. Stored copies of another version are worked out
 /// again when the log is opened.
-pub const STATE_VERSION: i64 = 7;
+pub const STATE_VERSION: i64 = 8;
 
 /// Everything the log says about a chat as of its newest entry.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,7 +101,10 @@ pub struct CurrentSession {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Turn {
-    /// The prompts the agent accepted.
+    /// The entry that says the agent started it by itself. `None` if a prompt did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started: Option<Mark>,
+    /// The prompts the agent accepted. Empty until one joins a turn of its own.
     pub prompts: Vec<PromptId>,
     /// Tool calls without a result, oldest first.
     pub unfinished_tool_calls: Vec<OpenToolCall>,
@@ -109,7 +112,8 @@ pub struct Turn {
 }
 
 /// It stays until each prompt is accepted again or withdrawn, or until a turn_ended entry
-/// is written while no turn is running, which gives the rest up.
+/// is written while no turn is running, which gives the rest up. A turn without a prompt
+/// leaves nothing, because nobody waits for it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Interrupted {
     /// Accepted prompts whose turn has no end.
@@ -284,6 +288,15 @@ impl ChatState {
             }
             Event::PromptWithdrawn(withdrawn) => self.stop_waiting(withdrawn.prompt),
             Event::PromptAccepted(accepted) => self.begin_or_join_turn(accepted.prompt),
+            Event::TurnStarted(_) => {
+                if self.has_agent() && self.turn.is_none() {
+                    self.failed = false;
+                    self.turn = Some(Turn {
+                        started: Some(entry.mark()),
+                        ..Turn::default()
+                    });
+                }
+            }
             Event::ChatPaused(paused) => self.paused = Some(paused),
             Event::ChatMoved(moved) => {
                 self.lose_agent();
@@ -375,7 +388,8 @@ impl ChatState {
     fn lose_agent(&mut self) {
         self.process = Process::Gone;
         self.open_requests.clear();
-        if let Some(turn) = self.turn.take() {
+        let turn = self.turn.take();
+        if let Some(turn) = turn.filter(|turn| !turn.prompts.is_empty()) {
             let interrupted = self.interrupted.get_or_insert_with(Interrupted::default);
             interrupted.prompts.extend(turn.prompts);
             interrupted

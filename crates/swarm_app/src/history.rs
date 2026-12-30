@@ -12,14 +12,16 @@ use swarm_protocol::{
     id::AgentId,
     time::{DAY, HOUR, MINUTE, day},
 };
-use ui_appearance::{palette, text};
+use ui_appearance::{
+    focus_line_inside, icon_button, list_entry, palette, pick, quiet_button, select, text,
+};
 
 use crate::{
-    icons::{self, icon},
+    icons,
     map::map,
     moment::{Happened, Happening, activity, agents_at, happenings, said_at},
     panel::close_button,
-    parts::{HEADER, entry, pick, picture_of, quiet_button, select},
+    parts::{HEADER, picture_of},
     shown::{Page, Shown},
     swarm::Swarm,
     words::{all_of, clock, day_name},
@@ -191,21 +193,17 @@ impl HistoryPage {
             .h_flex()
             .flex_wrap()
             .gap(px(10.))
-            .child(
-                quiet_button("play", "", cx)
-                    .icon(icon(picture))
-                    .accessibility_label(name)
-                    .tooltip(name)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if this.is_playing {
-                            this.pause(cx);
-                        } else {
-                            this.play(cx);
-                        }
-                    })),
-            )
+            .child(icon_button("play", picture, name, cx).on_click(cx.listener(
+                |this, _, _, cx| {
+                    if this.is_playing {
+                        this.pause(cx);
+                    } else {
+                        this.play(cx);
+                    }
+                },
+            )))
             .child(pick(
-                select("day", "Day", day_name(self.start, now), cx).w(px(140.)),
+                select("day", "Day", None, day_name(self.start, now), cx).w(px(140.)),
                 days,
                 move |start, _, cx| of_day.update(cx, |this, cx| this.show_day(start, cx)),
             ))
@@ -216,7 +214,7 @@ impl HistoryPage {
             )
             .child(div().flex_1())
             .child(pick(
-                select("speed", "Speed", format!("{}×", self.speed), cx).w(px(90.)),
+                select("speed", "Speed", None, format!("{}×", self.speed), cx).w(px(90.)),
                 speeds,
                 move |speed, _, cx| {
                     of_speed.update(cx, |this, cx| {
@@ -257,7 +255,7 @@ impl HistoryPage {
         });
         let place = self.graph.clone();
         let time = format!("{} UTC", clock(at));
-        div()
+        let graph = div()
             .id("time")
             .test_support()
             .role(Role::Slider)
@@ -273,7 +271,6 @@ impl HistoryPage {
             .h(GRAPH)
             .cursor_pointer()
             .rounded(px(4.))
-            .focus_visible(|style| style.bg(colours.hover))
             .child(
                 canvas(move |bounds, _, _| place.set(bounds), |_, (), _, _| {})
                     .absolute()
@@ -319,7 +316,8 @@ impl HistoryPage {
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 this.press(&event.keystroke.key, cx);
-            }))
+            }));
+        focus_line_inside(graph, cx)
     }
 
     /// The map at the moment that shows, above the controls. `room` is how wide
@@ -394,7 +392,7 @@ impl HistoryPage {
                 let name = happening.agent.and_then(|agent| swarm.book().name(agent));
                 let label = format!("{}, {time} UTC: {words}", name.unwrap_or("You"));
                 let at = happening.at;
-                entry(
+                list_entry(
                     format!("happening-{index}"),
                     label,
                     current == Some(index),
@@ -402,6 +400,7 @@ impl HistoryPage {
                 )
                 .rounded_none()
                 .items_start()
+                .gap(px(10.))
                 .px_4()
                 .py_2()
                 .text_size(text(px(13.), cx))
@@ -442,7 +441,7 @@ impl HistoryPage {
                                     .font_semibold()
                                     .child("What happened"),
                             )
-                            .child(close_button(&self.shown)),
+                            .child(close_button(&self.shown, cx)),
                     ),
             )
             .child(

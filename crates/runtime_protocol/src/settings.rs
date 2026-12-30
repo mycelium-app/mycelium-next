@@ -41,7 +41,8 @@ pub enum SettingId {
     /// control plane writes it, and it goes with its account.
     Models(AccountId),
     Instructions(McpServerId),
-    /// A setting there is one of: `handover`, a [`Handover`], or `relays`, a
+    /// A setting there is one of: `handover`, a [`Handover`], `notifications`, a
+    /// [`Notifications`](crate::notifications::Notifications), or `relays`, a
     /// [`Relays`].
     Named(String),
 }
@@ -278,6 +279,9 @@ pub enum McpServerKind {
         allow_private_addresses: bool,
         /// Entered by the person after registering Runtime with the server.
         client_id: Option<String>,
+        /// Mentions from this router can start chats.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        mentions: bool,
     },
     Program {
         command: String,

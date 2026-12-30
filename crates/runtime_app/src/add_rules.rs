@@ -10,6 +10,7 @@ use runtime_protocol::{
     id::{CommandSetId, PolicyId},
     settings::{CommandRule, CommandSet, Policy, SettingId},
 };
+use ui_appearance::{field, footer, quiet_button};
 
 use crate::{
     accounts::NameForm,
@@ -18,9 +19,7 @@ use crate::{
     icons::{self, icon},
     network::{Network, set},
     theme,
-    widgets::{
-        DIALOG_WIDTH, cancel, choice, dialog_button, dialog_footer, field, is_closing, open_dialog,
-    },
+    widgets::{DialogTitle, choice, is_closing},
 };
 
 /// Two sets with rules for the same command.
@@ -41,15 +40,9 @@ pub struct AddRules {
 impl AddRules {
     pub fn open(network: Entity<Network>, policy: PolicyId, window: &mut Window, cx: &mut App) {
         let view = cx.new(|_| Self { network, policy });
-        open_dialog(
-            "Add rules",
-            DIALOG_WIDTH,
-            view,
-            |_, _| {},
-            |_| {},
-            window,
-            cx,
-        );
+        DialogTitle::from("Add rules")
+            .form()
+            .open(view, |_, _| {}, window, cx);
     }
 
     /// The set of this policy that already has rules for one of the commands.
@@ -186,7 +179,9 @@ impl AddRules {
             clash,
         });
         window.defer(cx, move |window, cx| {
-            open_dialog(title, DIALOG_WIDTH, view, |_, _| {}, |_| {}, window, cx);
+            DialogTitle::from(title)
+                .form()
+                .open(view, |_, _| {}, window, cx);
         });
     }
 }
@@ -232,12 +227,14 @@ impl Render for AddRules {
         );
         let others =
             (!others.is_empty()).then(|| field("Used in your other policies", tiles(others), cx));
+        let close =
+            quiet_button("cancel", "Cancel", cx).on_click(|_, window, cx| window.close_dialog(cx));
         div()
             .v_flex()
-            .gap_4()
+            .gap(px(14.))
             .children(others)
             .child(field("Start from a tool", tiles(tools), cx))
-            .child(dialog_footer().child(cancel(cx)))
+            .child(footer().mt(px(2.)).child(close))
     }
 }
 
@@ -249,7 +246,7 @@ struct ClashDialog {
 
 impl ClashDialog {
     fn edit(&self, name: &str, id: CommandSetId, cx: &mut Context<Self>) -> Button {
-        dialog_button(
+        quiet_button(
             ElementId::Name(format!("edit-{id}").into()),
             format!("Edit {name}"),
             cx,
@@ -296,9 +293,11 @@ impl Render for ClashDialog {
             .collect();
         let strong = places.into_iter().map(|place| (place, strong));
         let edit_added = added_id.map(|id| self.edit(added, id, cx));
+        let close =
+            quiet_button("cancel", "Cancel", cx).on_click(|_, window, cx| window.close_dialog(cx));
         div()
             .v_flex()
-            .gap_4()
+            .gap(px(14.))
             .child(
                 div()
                     .id("clash")
@@ -312,8 +311,9 @@ impl Render for ClashDialog {
                     ),
             )
             .child(
-                dialog_footer()
-                    .child(cancel(cx))
+                footer()
+                    .mt(px(2.))
+                    .child(close)
                     .children(edit_added)
                     .child(self.edit(other, *other_id, cx)),
             )

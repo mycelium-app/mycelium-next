@@ -4,7 +4,7 @@ use gpui_kit::{
     base::ObservedElement,
     component::{
         StyledExt,
-        button::{Button, ButtonVariants},
+        button::Button,
         input::{InputEvent, InputState},
     },
     *,
@@ -12,13 +12,14 @@ use gpui_kit::{
 use runtime_client::Connection;
 use runtime_protocol::command::{Command, Picture, Reply};
 
+use ui_appearance::{busy, link, main_button, problem, quiet_button, text_field};
+
 use crate::{
     icons::{self, icon},
     network::Network,
     pictures::picture,
     restore::{GoBack, RestoreForm},
     theme,
-    widgets::{busy, problem, text_field},
 };
 
 enum Step {
@@ -173,10 +174,8 @@ impl FirstRun {
     }
 
     fn main_button(&self, label: &'static str, cx: &mut Context<Self>) -> Button {
-        let button = Button::new("go-on")
-            .primary()
-            .label(label)
-            .on_click(cx.listener(|this, _, _, cx| this.go_on(cx)));
+        let button =
+            main_button("go-on", label, cx).on_click(cx.listener(|this, _, _, cx| this.go_on(cx)));
         busy(button, self.asking.is_some())
     }
 }
@@ -201,39 +200,30 @@ impl Render for FirstRun {
                 ))
                 .child(div().flex().child(self.main_button("Join", cx)))
                 .child(
-                    div().flex().child(
-                        Button::new("start-new")
-                            .link()
-                            .px_0()
-                            .label("Start a new network")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.show(Step::Start, window, cx);
-                            })),
-                    ),
+                    link("start-new", "Start a new network", cx)
+                        .self_start()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.show(Step::Start, window, cx);
+                        }))
+                        .child("Start a new network"),
                 )
                 .child(
-                    div().flex().child(
-                        Button::new("restore")
-                            .link()
-                            .px_0()
-                            .label("Restore from a backup")
-                            .on_click(cx.listener(|this, _, window, cx| this.restore(window, cx))),
-                    ),
+                    link("restore", "Restore from a backup", cx)
+                        .self_start()
+                        .on_click(cx.listener(|this, _, window, cx| this.restore(window, cx)))
+                        .child("Restore from a backup"),
                 ),
             Step::Start => step
                 .child(question("Start a new network", cx))
                 .child(name)
                 .child(div().flex().child(self.main_button("Start network", cx)))
                 .child(
-                    div().flex().child(
-                        Button::new("join-instead")
-                            .link()
-                            .px_0()
-                            .label("Join your network")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.show(Step::Join, window, cx);
-                            })),
-                    ),
+                    link("join-instead", "Join your network", cx)
+                        .self_start()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.show(Step::Join, window, cx);
+                        }))
+                        .child("Join your network"),
                 ),
             Step::Compare { pictures, .. } => step
                 .child(question(
@@ -251,19 +241,16 @@ impl Render for FirstRun {
                         .flex()
                         .gap_2()
                         .child(self.main_button("They match", cx))
-                        .child(
-                            Button::new("no-match")
-                                .secondary()
-                                .label("They don't match")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.show(Step::Join, window, cx);
-                                    this.error = Some((
-                                        Field::Code,
-                                        "Someone may be in between. Get a new code and try again"
-                                            .into(),
-                                    ));
-                                })),
-                        ),
+                        .child(quiet_button("no-match", "They don't match", cx).on_click(
+                            cx.listener(|this, _, window, cx| {
+                                this.show(Step::Join, window, cx);
+                                this.error = Some((
+                                    Field::Code,
+                                    "Someone may be in between. Get a new code and try again"
+                                        .into(),
+                                ));
+                            }),
+                        )),
                 ),
             Step::Restore(form) => step.child(form.clone()),
         };

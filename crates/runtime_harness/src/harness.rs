@@ -91,6 +91,12 @@ impl Harness {
         }
     }
 
+    /// Whether chats can use the same login and see nothing else of each other, with
+    /// [`Spec::shared_login`](crate::spec::Spec::shared_login).
+    pub fn can_share_login(self) -> bool {
+        self == Self::ClaudeCode
+    }
+
     /// How long before its end [`renew`](crate::login::renew) can renew a token. OpenCode
     /// leaves one alone that lasts 5 more minutes, and Vibe one that lasts 30 more seconds.
     pub fn renews_before_end(self) -> Duration {
@@ -222,6 +228,18 @@ impl Harness {
     /// although the turn goes on elsewhere. `false` if a person stopped the turn.
     pub fn waits_after(self, message: &RawJson) -> bool {
         self.waits_after_a_cancel() && is_marked_cancel(message)
+    }
+
+    /// Whether a running agent lists the tools of an MCP server again when the server says
+    /// that they changed. Any other agent has to be started again to see the change.
+    pub fn rereads_tools(self) -> bool {
+        matches!(self, Self::ClaudeCode | Self::OpenCode | Self::Mock)
+    }
+
+    /// Whether the agent takes the tools of an MCP server from an earlier start, as long as
+    /// the server has the same command, arguments and names of variables.
+    pub(crate) fn keeps_tools_on_disk(self) -> bool {
+        matches!(self, Self::Vibe)
     }
 
     /// The agent only speaks ACP version 1.

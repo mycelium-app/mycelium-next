@@ -74,6 +74,8 @@ pub enum FromAgent {
     HungUp(String),
     /// For the person to read. Nobody waits for an answer.
     Noted(AppNoted),
+    /// The list of its tools is not the one that it read.
+    ToolsChanged,
 }
 
 pub struct Asked {

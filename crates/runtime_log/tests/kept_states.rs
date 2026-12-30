@@ -11,7 +11,7 @@ use runtime_protocol::{
         AppNoted, ArchiveChanged, ChatCreated, ChatFolder, ChatLeaving, ChatNotShortened, Event,
         ExitCause, GitOutOfReach, ImagesLeftOut, InputsGiven, LimitsChanged, MoveReason,
         NotEnforced, PlaceChanged, PromptWithdrawn, RouteChanged, StopRequested, SummaryWritten,
-        TagsChanged, ToolAllowed, TurnOutcome, WithdrawnBy,
+        TagsChanged, ToolAllowed, TurnOutcome, TurnStarted, WithdrawnBy,
     },
     settings::{GroupPolicy, LimitChoices, PlaceChoice},
 };
@@ -154,6 +154,11 @@ fn later() -> Vec<Event> {
             detail: "This machine cannot limit memory".to_owned(),
         }
         .into(),
+        starting(),
+        ready(),
+        TurnStarted {}.into(),
+        tool("in_progress"),
+        exited(ExitCause::Stopped),
     ]
 }
 
@@ -173,6 +178,7 @@ fn is_listed(event: &Event) -> bool {
         | Event::PromptQueued(_)
         | Event::PromptWithdrawn(_)
         | Event::PromptAccepted(_)
+        | Event::TurnStarted(_)
         | Event::ChatPaused(_)
         | Event::ChatLeaving(_)
         | Event::SummaryWritten(_)

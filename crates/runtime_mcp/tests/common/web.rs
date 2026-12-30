@@ -1,6 +1,7 @@
 //! A small MCP server over HTTP, with its own sign-in service.
 
 use std::{
+    collections::VecDeque,
     io,
     net::SocketAddr,
     sync::{Arc, Mutex, MutexGuard},
@@ -29,6 +30,7 @@ use tokio_websockets::{ServerBuilder, WebSocketStream};
 
 const LIVE_REQUEST: &[u8] = b"GET /given/live ";
 const API_LIVE_REQUEST: &[u8] = b"GET /api/live ";
+const ROUTER_LIVE_REQUEST: &[u8] = b"GET /api/live/runtime ";
 /// The size of the answer of `/api/big`.
 pub const BIG: usize = 3 * 128 * 1024;
 
@@ -65,6 +67,8 @@ pub struct WebState {
     pub headers: HeaderMap,
     /// Requests need one of these. `None` lets everyone in.
     pub tokens: Option<Vec<String>>,
+    /// What the next call makes of the tools. Its answer says that the list changed.
+    pub tools_after_call: Option<Vec<Value>>,
     /// Calls need a login with this permission.
     pub needs_permission: Option<String>,
     pub granted: String,
@@ -102,6 +106,8 @@ pub struct WebState {
     pub handshake_released: Arc<Notify>,
     /// The extensions in its capabilities.
     pub extensions: Value,
+    pub subscription_retry: Option<Arc<Notify>>,
+    subscriptions: usize,
     /// What its description says about `mycelium/person`.
     pub person: Option<Value>,
     /// A code is exchanged for a token for agents too, which alone opens the MCP
@@ -111,6 +117,8 @@ pub struct WebState {
     pub ends_older_tokens: bool,
     /// What a code is answered with instead of tokens.
     pub token_answer: Option<Value>,
+    /// What the next refreshes are answered with, one for each, before a token.
+    pub refresh_answers: VecDeque<StatusCode>,
     pub revokes_with: StatusCode,
     /// Whether the sign-in service names a place to revoke tokens.
     pub has_revocation: bool,
@@ -128,6 +136,11 @@ pub struct WebState {
     pub refuses_person: bool,
     /// The sockets of the web API.
     pub api_sockets: Option<mpsc::UnboundedSender<LiveSocket>>,
+    /// The sockets where a router sends its mentions.
+    pub router_sockets: Option<mpsc::UnboundedSender<LiveSocket>>,
+    /// What the address of those sockets answers, one for each opening, until this is
+    /// empty. `None` opens the socket.
+    pub router_live_answers: VecDeque<StatusCode>,
     /// What the web API answers in place of opening a socket.
     pub socket_answers: Option<StatusCode>,
     /// Told the `Authorization` of each list of groups.
@@ -159,6 +172,7 @@ impl WebServer {
             is_back_at_old: false,
             headers: HeaderMap::new(),
             tokens: None,
+            tools_after_call: None,
             needs_permission: None,
             granted: "read".to_owned(),
             names: None,
@@ -181,10 +195,13 @@ impl WebServer {
             handshake_held: Arc::default(),
             handshake_released: Arc::default(),
             extensions: json!({}),
+            subscription_retry: None,
+            subscriptions: 0,
             person: None,
             gives_network_token: false,
             ends_older_tokens: false,
             token_answer: None,
+            refresh_answers: VecDeque::new(),
             revokes_with: StatusCode::OK,
             has_revocation: true,
             echoes_token: false,
@@ -196,6 +213,8 @@ impl WebServer {
             api_requests: None,
             refuses_person: false,
             api_sockets: None,
+            router_sockets: None,
+            router_live_answers: VecDeque::new(),
             socket_answers: None,
         }));
         let shared = Shared {
@@ -302,8 +321,8 @@ async fn while_up(State(shared): State<Shared>, request: Request, next: Next) ->
 }
 
 async fn is_for_a_socket(stream: &TcpStream) -> bool {
-    let requests = [LIVE_REQUEST, API_LIVE_REQUEST];
-    let mut start = [0; LIVE_REQUEST.len()];
+    let requests = [LIVE_REQUEST, API_LIVE_REQUEST, ROUTER_LIVE_REQUEST];
+    let mut start = [0; ROUTER_LIVE_REQUEST.len()];
     loop {
         let Ok(read) = stream.peek(&mut start).await else {
             return false;
@@ -344,6 +363,20 @@ async fn open_socket(stream: TcpStream, state: Arc<Mutex<WebState>>) {
                 .then_some(StatusCode::UNAUTHORIZED)
                 .or(state.socket_answers);
             (refused, state.api_sockets.clone())
+        };
+        match refused {
+            Some(status) => refuse(stream, status).await,
+            None => accept(stream, sent, sockets).await,
+        }
+
+        return;
+    }
+
+    if head.as_bytes().starts_with(ROUTER_LIVE_REQUEST) {
+        let (refused, sockets) = {
+            let mut state = state.lock().unwrap();
+            let refused = state.router_live_answers.pop_front();
+            (refused, state.router_sockets.clone())
         };
         match refused {
             Some(status) => refuse(stream, status).await,
@@ -519,6 +552,26 @@ fn respond(shared: &Shared, headers: HeaderMap, body: &str) -> Option<Response> 
     }
 
     let result = match message["method"].as_str().unwrap_or_default() {
+        "server/discover" if state.subscription_retry.is_some() => {
+            state.handshakes += 1;
+            json!({
+                "resultType": "complete", "supportedVersions": ["2026-07-28"],
+                "capabilities": { "tools": { "listChanged": true }, "extensions": state.extensions },
+                "ttlMs": 0, "cacheScope": "private"
+            })
+        }
+        "subscriptions/listen" if state.subscription_retry.is_some() => {
+            state.subscriptions += 1;
+
+            if state.subscriptions == 2 {
+                state.subscription_retry.as_ref().unwrap().notify_one();
+            }
+
+            let error = json!({ "code": -32601, "message": "Method not found" });
+            let response = Json(json!({ "jsonrpc": "2.0", "id": id, "error": error }));
+
+            return Some(response.into_response());
+        }
         "initialize" if state.holds_handshakes => {
             state.handshake_held.notify_one();
             return None;
@@ -571,8 +624,17 @@ fn respond(shared: &Shared, headers: HeaderMap, body: &str) -> Option<Response> 
             return Some(response.into_response());
         }
     };
-    let response = Json(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
-    Some(response.into_response())
+    let response = json!({ "jsonrpc": "2.0", "id": id, "result": result });
+    let is_call = message["method"] == "tools/call";
+    if let Some(tools) = state.tools_after_call.take_if(|_| is_call) {
+        state.tools = tools;
+        let changed = json!({ "jsonrpc": "2.0", "method": "notifications/tools/list_changed" });
+        let events = format!("data: {changed}\n\ndata: {response}\n\n");
+        let headers = [(header::CONTENT_TYPE, "text/event-stream")];
+        return Some((headers, events).into_response());
+    }
+
+    Some(Json(response).into_response())
 }
 
 async fn resource(State(shared): State<Shared>) -> Json<Value> {
@@ -659,7 +721,16 @@ async fn token(State(shared): State<Shared>, Form(form): Form<Vec<(String, Strin
         .client_secret
         .as_ref()
         .is_none_or(|secret| *secret == field("client_secret"));
+    let is_refresh = field("grant_type") == "refresh_token";
+    let failed = match is_refresh {
+        true => state.refresh_answers.pop_front(),
+        false => None,
+    };
     state.token_requests.push(form);
+    if let Some(status) = failed {
+        return status.into_response();
+    }
+
     if !is_good || !is_for_this_server || !has_secret {
         let error = json!({ "error": "invalid_grant" });
         return (StatusCode::BAD_REQUEST, Json(error)).into_response();

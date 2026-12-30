@@ -1,10 +1,10 @@
 //! An image on screen: small in a message, and as large as the window on its own.
 
 use gpui_kit::{
-    component::{ActiveTheme, StyledExt, WindowExt, button::Button},
+    component::{ActiveTheme, StyledExt, WindowExt},
     *,
 };
-use ui_appearance::spoken;
+use ui_appearance::{focus_line, quiet_button, spoken};
 
 use crate::images::Picture;
 
@@ -27,7 +27,7 @@ pub fn pictures(id: &ElementId, pictures: &[Picture], cx: &App) -> Div {
             1 => "Open image".to_owned(),
             _ => format!("Open image {} of {count}", place + 1),
         };
-        div()
+        let thumbnail = div()
             .id(ElementId::NamedChild(
                 std::sync::Arc::new(id.clone()),
                 format!("image-{place}").into(),
@@ -41,7 +41,6 @@ pub fn pictures(id: &ElementId, pictures: &[Picture], cx: &App) -> Div {
             .overflow_hidden()
             .cursor_pointer()
             .hover(|style| style.opacity(0.85))
-            .focus_visible(|style| style.opacity(0.7))
             .child(
                 img(picture.image())
                     .w(width)
@@ -49,7 +48,8 @@ pub fn pictures(id: &ElementId, pictures: &[Picture], cx: &App) -> Div {
                     .object_fit(ObjectFit::Contain)
                     .with_fallback(|| div().p_3().child(FAILED).into_any_element()),
             )
-            .on_click(move |_, window, cx| open(opened.clone(), name.clone(), window, cx))
+            .on_click(move |_, window, cx| open(opened.clone(), name.clone(), window, cx));
+        focus_line(thumbnail, cx)
     });
     let shown: Vec<_> = shown.collect();
     div()
@@ -88,8 +88,7 @@ fn open(picture: Picture, name: SharedString, window: &mut Window, cx: &mut App)
             .child(spoken(image, "full-size-image", Role::Image, name.clone()))
             .child(
                 div().flex().justify_end().child(
-                    Button::new("close-image")
-                        .label("Close")
+                    quiet_button("close-image", "Close", cx)
                         .on_click(|_, window, cx| window.close_dialog(cx)),
                 ),
             );

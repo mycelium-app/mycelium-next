@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use runtime_protocol::{
-    command::{CommandError, ErrorReason},
+    command::{CommandError, ErrorReason, RunningTurn},
     id::{ChatId, Mark, Position, PromptId},
     log::{AcpSide, AgentExited, Entry, Event, ExitCause, TurnOutcome, WithdrawnBy},
     raw::RawJson,
@@ -52,8 +52,7 @@ pub enum Effect {
     },
     /// Read the chat's log again from its start.
     FollowAgain,
-    /// Stop the turn that works on this prompt.
-    StopTurn(PromptId),
+    StopTurn(RunningTurn),
 }
 
 pub struct Session {
@@ -68,8 +67,8 @@ pub struct Session {
     shown_to: Option<Position>,
     /// Entries were replaced, so prompts of this app may be missing.
     may_miss_prompts: bool,
-    /// The prompt of the turn that ran before the entries were replaced.
-    running_before: Option<PromptId>,
+    /// The turn that ran before the entries were replaced.
+    running_before: Option<RunningTurn>,
     /// The last pause the app was told about.
     told_pause: Option<Mark>,
     /// Prompts of this app whose turn has not ended, in the order it sent them.
@@ -88,8 +87,7 @@ struct Log {
     queued: HashMap<PromptId, RawJson>,
     accepted: HashMap<PromptId, String>,
     withdrawn: HashSet<PromptId>,
-    /// The prompt the current turn works on.
-    running: Option<PromptId>,
+    running: Option<RunningTurn>,
     /// An agent works on a turn. Not so while a lost agent is replaced.
     turn_is_open: bool,
     /// Requests to a person without an answer, in the order they were made.
@@ -407,8 +405,8 @@ impl Session {
         });
     }
 
-    /// The prompt whose turn the app sees running.
-    fn running(&self) -> Option<PromptId> {
+    /// The turn the app sees running.
+    fn running(&self) -> Option<RunningTurn> {
         match self.stage {
             Stage::Live => self.log.running,
             Stage::Following { .. } | Stage::History { .. } => self.running_before,
@@ -601,6 +599,12 @@ impl Session {
             Event::PromptAccepted(accepted) => {
                 self.prompt_accepted(accepted.prompt, accepted.message_id, effects);
             }
+            Event::TurnStarted(_) => {
+                self.log.failure = None;
+                let own = RunningTurn::Own(entry.mark());
+                self.log.running.get_or_insert(own);
+                self.log.turn_is_open = true;
+            }
             Event::SessionReady(ready) => {
                 self.log.agent_session = Some(ready.session.as_str().to_owned());
                 self.log.agent_is_starting = false;
@@ -728,7 +732,7 @@ impl Session {
                 }
             );
             if own.cancelled {
-                effects.push(Effect::StopTurn(prompt));
+                effects.push(Effect::StopTurn(RunningTurn::Prompt(prompt)));
             }
         }
 
@@ -752,7 +756,7 @@ impl Session {
 
         self.log.failure = None;
         self.log.pause = None;
-        self.log.running = Some(prompt);
+        self.log.running = Some(RunningTurn::Prompt(prompt));
         self.log.turn_is_open = true;
         self.log.accepted.insert(prompt, message);
     }
@@ -789,6 +793,8 @@ impl Session {
     fn agent_exited(&mut self, exited: AgentExited) {
         let was_starting = std::mem::take(&mut self.log.agent_is_starting);
         let was_in_turn = std::mem::take(&mut self.log.turn_is_open);
+        let own = |turn: &mut RunningTurn| matches!(turn, RunningTurn::Own(_));
+        self.log.running.take_if(own);
         let has_failed = match exited.cause {
             ExitCause::Stopped | ExitCause::Interrupted | ExitCause::SessionLost => false,
             ExitCause::Crashed

@@ -658,8 +658,8 @@ impl Bridge {
                     self.send(Command::Unfollow { chat }, Purpose::Other);
                     self.follow_from_start(chat);
                 }
-                Effect::StopTurn(prompt) => {
-                    self.send(Command::StopTurn { chat, prompt }, Purpose::Other);
+                Effect::StopTurn(turn) => {
+                    self.send(turn.stop(chat), Purpose::Other);
                 }
             }
         }

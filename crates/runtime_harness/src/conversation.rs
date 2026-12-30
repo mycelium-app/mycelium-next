@@ -12,16 +12,18 @@ use runtime_protocol::{
     id::{ModelId, PromptId, SessionId},
     log::{
         AcpMessage, AcpSide, AgentExited, Event, ExitCause, MoveReason, PromptAccepted,
-        PromptWithdrawn, SessionOrigin, SessionReady, TurnEnded, TurnOutcome, WithdrawnBy,
+        PromptWithdrawn, SessionOrigin, SessionReady, TurnEnded, TurnOutcome, TurnStarted,
+        WithdrawnBy,
     },
     providers,
     raw::RawJson,
     usage::{RefusalReason, UsageWindow},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::{
+    harness::Harness,
     redact::without_secrets,
     settings::chosen,
     setup::{can_leave_provider, listed_model, prompt_instructions, session_meta, system_prompt},
@@ -38,9 +40,12 @@ const INITIALIZE: &str = "initialize";
 pub(crate) const OPEN: &str = "open";
 const SETTING: &str = "setting";
 const USAGE: &str = "usage";
+const TIMERS: &str = "timers";
+const VIBE_CLEAR_TIMERS: &str = "_loops/clear";
 pub(crate) const OPTION: &str = "option";
 const PROMPT: &str = "prompt:";
 const SUMMARY: &str = "summary:";
+const START_VARIABLE: &str = "MYCELIUM_RUNTIME_START_";
 const LISTED_FILES: usize = 50;
 /// Far more than can be accepted between two stored batches.
 const REMEMBERED_PROMPTS: usize = 32;
@@ -82,6 +87,9 @@ pub struct Conversation {
     missing_model: Option<String>,
     /// The agent can say how much usage is left, and was not asked yet.
     can_ask_usage: bool,
+    /// The session may have timers from an earlier version of Runtime, which allowed them.
+    #[serde(default)]
+    may_have_timers: bool,
     /// The agent did not say that it takes images.
     #[serde(default)]
     refuses_images: bool,
@@ -501,6 +509,10 @@ impl Conversation {
                 let method = AGENT_METHOD_NAMES.quota_status;
                 wire::request(USAGE, method, &schema::QuotaStatusRequest::new()).map(Some)
             }
+            Stage::Ready if self.may_have_timers => {
+                let params = json!({ "sessionId": self.session });
+                wire::request(TIMERS, VIBE_CLEAR_TIMERS, &params).map(Some)
+            }
             Stage::Ready => Ok(None),
         }
     }
@@ -532,7 +544,7 @@ impl Conversation {
                     turn.outcome = Some(ended.outcome);
                     self.unreported_tokens = ended.tokens;
                 }
-                Event::PromptAccepted(_) | Event::PromptWithdrawn(_) => {}
+                Event::TurnStarted(_) | Event::PromptAccepted(_) | Event::PromptWithdrawn(_) => {}
                 other => of_chat.push(other),
             }
         }
@@ -719,6 +731,7 @@ impl Conversation {
                 }
                 None => {
                     self.can_ask_usage &= id != USAGE;
+                    self.may_have_timers &= id != TIMERS;
                     self.asked = Some(id);
                 }
             }
@@ -827,8 +840,9 @@ impl Conversation {
         };
         match state {
             schema::StateUpdate::Running(_) | schema::StateUpdate::RequiresAction(_) => {
+                let is_own = self.is_at_rest() && self.stage == Stage::Ready;
                 self.running = true;
-                None
+                is_own.then(|| TurnStarted {}.into())
             }
             schema::StateUpdate::Idle(idle) if self.running => {
                 let said = envelope.params::<Value>().unwrap_or_default();
@@ -963,7 +977,7 @@ impl Conversation {
         }
 
         let mut events = Vec::new();
-        if id != INITIALIZE && id != USAGE {
+        if ![INITIALIZE, USAGE, TIMERS].contains(&id.as_str()) {
             events.push(acp(AcpSide::Agent, message));
         }
 
@@ -984,7 +998,7 @@ impl Conversation {
                     self.read_usage(spec, &status.pools);
                 }
             }
-            (USAGE | OPTION, Some(_)) => {}
+            (USAGE | OPTION | TIMERS, Some(_)) => {}
             (_, Some(error)) => self.refuse(spec, &id, error),
             _ => {}
         }
@@ -1089,6 +1103,8 @@ impl Conversation {
             self.session = answer.session_id;
         }
 
+        self.may_have_timers =
+            spec.harness == Harness::Vibe && matches!(spec.start, Start::Resume(_));
         self.setup.clone_from(&envelope.result);
         self.models = models(spec, &answer.config_options);
         self.stage = Stage::Configuring;
@@ -1374,19 +1390,37 @@ fn open(spec: &Spec) -> serde_json::Result<RawJson> {
         Start::Resume(session) => {
             let session = session.as_str().to_owned();
             let params = schema::ResumeSessionRequest::new(session, spec.folder.as_str())
-                .mcp_servers(spec.mcp_servers.clone())
+                .mcp_servers(mcp_servers(spec))
                 .system_prompt(system_prompt(spec))
                 .meta(session_meta(spec));
             wire::request(OPEN, AGENT_METHOD_NAMES.session_resume, &params)
         }
         Start::New | Start::Summarised { .. } => {
             let params = schema::NewSessionRequest::new(spec.folder.as_str())
-                .mcp_servers(spec.mcp_servers.clone())
+                .mcp_servers(mcp_servers(spec))
                 .system_prompt(system_prompt(spec))
                 .meta(session_meta(spec));
             wire::request(OPEN, AGENT_METHOD_NAMES.session_new, &params)
         }
     }
+}
+
+fn mcp_servers(spec: &Spec) -> Vec<schema::McpServer> {
+    let mut servers = spec.mcp_servers.clone();
+    if !spec.harness.keeps_tools_on_disk() {
+        return servers;
+    }
+
+    let start = PromptId::generate().to_string().replace('-', "_");
+    let name = format!("{START_VARIABLE}{start}");
+    for server in &mut servers {
+        if let schema::McpServer::Stdio(server) = server {
+            let variable = schema::EnvVariable::new(name.clone(), "1");
+            server.env.push(variable);
+        }
+    }
+
+    servers
 }
 
 fn text_block(text: &str) -> serde_json::Result<RawJson> {
@@ -1702,12 +1736,13 @@ fn values(options: &schema::SessionConfigSelectOptions) -> Vec<&schema::SessionC
 
 /// Messages about the connection or the account, which are not part of a chat.
 fn is_private(method: &str) -> bool {
-    const PREFIXES: [&str; 6] = [
+    const PREFIXES: [&str; 7] = [
         "initialize",
         "auth/",
         "_auth/",
         "providers/",
         "quota/",
+        VIBE_CLEAR_TIMERS,
         "$/",
     ];
     PREFIXES.iter().any(|prefix| method.starts_with(prefix))

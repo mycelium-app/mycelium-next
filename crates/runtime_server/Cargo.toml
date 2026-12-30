@@ -25,6 +25,7 @@ runtime_index.workspace = true
 runtime_ledger = { path = "../runtime_ledger" }
 runtime_log.workspace = true
 runtime_mesh = { path = "../runtime_mesh" }
+runtime_notify.workspace = true
 runtime_protocol = { workspace = true, features = ["client", "signed_call"] }
 runtime_proxy = { path = "../runtime_proxy" }
 runtime_router.workspace = true
@@ -43,6 +44,7 @@ acp_mock.workspace = true
 iroh-relay = { version = "1.7.0", features = ["server"] }
 runtime_arbiter = { path = "../runtime_arbiter" }
 tokio = { workspace = true, features = ["test-util"] }
+zbus = { version = "6.9.0", default-features = false, features = ["service"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 runtime_sandbox = { path = "../runtime_sandbox" }

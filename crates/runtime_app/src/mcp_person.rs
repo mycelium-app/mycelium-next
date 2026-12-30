@@ -3,10 +3,7 @@
 use std::{cell::Cell, rc::Rc};
 
 use gpui_kit::{
-    component::{
-        StyledExt, WindowExt,
-        button::{Button, ButtonVariants},
-    },
+    component::{StyledExt, WindowExt},
     *,
 };
 use runtime_client::Answer;
@@ -16,11 +13,11 @@ use runtime_protocol::{
     mcp::{self, PersonAccess, PersonState, ServerStatus},
 };
 
-use ui_appearance::spoken;
+use ui_appearance::{confirm_or, footer, main_button, quiet_button, spoken};
 
 use crate::{
     network::{Network, Refused},
-    widgets::{DIALOG_WIDTH, confirm_or, dialog_button, dialog_footer, is_closing, open_dialog},
+    widgets::{DialogTitle, is_closing},
 };
 
 /// Whether an address that a server gave may be opened: one with `https`, or one with
@@ -96,12 +93,9 @@ impl MatchGroups {
         let title = format!("Signed in to {name}");
         let view = cx.new(|_| Self { name, address });
         let submit = view.clone();
-        open_dialog(
-            title,
-            DIALOG_WIDTH,
+        DialogTitle::from(title).form().open(
             view,
             move |window, cx| submit.update(cx, |this, cx| this.submit(window, cx)),
-            |_| {},
             window,
             cx,
         );
@@ -123,28 +117,21 @@ impl Render for MatchGroups {
         let text = format!(
             "Choose in {name} which of its groups belongs to each of yours. Until then, chats of a group without a match see nothing there."
         );
+        let later =
+            quiet_button("later", "Later", cx).on_click(|_, window, cx| window.close_dialog(cx));
+        let matching = format!("Match groups in {name}");
+        let accept = main_button("match", matching, cx)
+            .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)));
         div()
             .v_flex()
-            .gap_4()
+            .gap(px(14.))
             .child(spoken(
                 div().child(text.clone()),
                 "match-groups",
                 Role::Note,
                 text,
             ))
-            .child(
-                dialog_footer()
-                    .child(
-                        dialog_button("later", "Later", cx)
-                            .on_click(|_, window, cx| window.close_dialog(cx)),
-                    )
-                    .child(
-                        Button::new("match")
-                            .primary()
-                            .label(format!("Match groups in {name}"))
-                            .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
-                    ),
-            )
+            .child(footer().mt(px(2.)).child(later).child(accept))
     }
 }
 

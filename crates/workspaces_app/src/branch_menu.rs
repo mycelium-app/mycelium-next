@@ -9,14 +9,14 @@ use gpui_kit::{
     prelude::FluentBuilder,
     *,
 };
-use ui_appearance::{palette, row, text};
+use ui_appearance::{list_entry, palette, row, text, typing_edge};
 use workspaces_protocol::git::{Branch, Request};
 
 use crate::{
     git::Git,
     icons::{self, icon},
     reach::Reach,
-    widgets::{link, one_line},
+    widgets::one_line,
 };
 
 pub struct BranchMenu {
@@ -127,10 +127,9 @@ impl BranchMenu {
             Choice::Create(name) => (format!("Create {name}"), None, Some(icon(icons::ADD))),
         };
         let id = ElementId::Name(format!("branch-{name}").into());
-        link(id, name.clone(), false, cx)
+        list_entry(id, name.clone(), false, cx)
             .min_h(row(px(44.), cx))
             .gap(px(9.))
-            .px(px(9.))
             .child(
                 div()
                     .w(px(16.))
@@ -156,7 +155,7 @@ impl BranchMenu {
 }
 
 impl Render for BranchMenu {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colours = *palette(cx);
         let is_read = self
             .git
@@ -179,29 +178,29 @@ impl Render for BranchMenu {
             rows.push(self.choice(choice, cx));
         }
 
+        let is_typing = self.search.focus_handle(cx).is_focused(window);
+        let search = div()
+            .h_flex()
+            .min_h(row(px(36.), cx))
+            .pl(px(10.))
+            .rounded(px(8.))
+            .bg(colours.raised)
+            .child(
+                icon(icons::SEARCH)
+                    .size(px(15.))
+                    .flex_none()
+                    .text_color(colours.muted),
+            )
+            .child(
+                Input::new(&self.search)
+                    .appearance(false)
+                    .aria_label("Switch, or type a new name"),
+            );
         div()
             .v_flex()
             .w(px(318.))
             .text_size(text(px(14.), cx))
-            .child(
-                div()
-                    .h_flex()
-                    .min_h(row(px(36.), cx))
-                    .pl(px(10.))
-                    .rounded(px(8.))
-                    .bg(colours.raised)
-                    .child(
-                        icon(icons::SEARCH)
-                            .size(px(15.))
-                            .flex_none()
-                            .text_color(colours.muted),
-                    )
-                    .child(
-                        Input::new(&self.search)
-                            .appearance(false)
-                            .aria_label("Switch, or type a new name"),
-                    ),
-            )
+            .child(typing_edge(search, is_typing, false, cx))
             .child(
                 div()
                     .id("branches")

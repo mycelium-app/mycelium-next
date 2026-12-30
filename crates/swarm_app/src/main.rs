@@ -3,18 +3,24 @@ use std::{env, path::PathBuf, rc::Rc, thread};
 use anyhow::Context as _;
 use gpui_kit::{component::TitleBar, *};
 use jiff::ZonedDateTime;
+use runtime_client::{arguments, instance};
 use runtime_protocol::{
     client,
     id::{Tag, Timestamp},
 };
 use swarm_app::{swarm::Swarm, window::SwarmWindow};
-use ui_chat::{chats::Chats, outbox::Outbox, view::SIZES};
+use ui_chat::{chats::Chats, later_starts, outbox::Outbox, view::SIZES};
 
 fn main() -> anyhow::Result<()> {
     env_logger::init();
+    let arguments: Vec<String> = env::args().skip(1).collect();
+    let linked = arguments::chat("swarm_app", &arguments)?;
     let folder = client::runtime_folder().context(
         "XDG_RUNTIME_DIR is not set, so there is no place to find Mycelium Runtime. Set it, or MYCELIUM_RUNTIME_RUNTIME_DIR",
     )?;
+    let Some(instance) = instance::open(&folder, "swarm", &arguments) else {
+        return Ok(());
+    };
     let unsent = data_folder()
         .context("Set HOME, so that there is a place to keep unsent messages")?
         .join("mycelium-swarm/unsent")
@@ -33,7 +39,7 @@ fn main() -> anyhow::Result<()> {
         .context("Set HOME, so that there is a place to keep how the app looks")?;
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
-        .run(|cx| {
+        .run(move |cx| {
             gpui_kit::init(cx);
             ui_appearance::init(look, SIZES, cx);
             cx.on_window_closed(|cx, _| cx.quit()).detach();
@@ -46,11 +52,19 @@ fn main() -> anyhow::Result<()> {
                 window_min_size: Some(size(px(360.), px(400.))),
                 ..TitleBar::window_options()
             };
-            gpui_kit::open_window(options, cx, |window, cx| {
+            gpui_kit::open_window(options, cx, move |window, cx| {
                 cx.new(|cx| {
                     let settings = runtime_client::program("runtime_app");
                     let clock = Rc::new(ZonedDateTime::now);
-                    SwarmWindow::new(chats, swarm, settings, clock, window, cx)
+                    let mut window_app =
+                        SwarmWindow::new(chats, swarm, settings, clock, window, cx);
+                    if let Some(chat) = linked {
+                        window_app.open(chat, window, cx);
+                    }
+
+                    later_starts::follow("swarm_app", instance, SwarmWindow::open, window, cx);
+
+                    window_app
                 })
             })
             .detach_and_log_err(cx);

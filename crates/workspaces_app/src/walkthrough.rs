@@ -18,7 +18,9 @@ use runtime_protocol::{
     id::{ChatId, Timestamp},
     log::Status,
 };
-use ui_appearance::{palette, row, text};
+use ui_appearance::{
+    TextBox, icon_button, list_entry, main_button, palette, problem, quiet_button, row, text,
+};
 use ui_chat::images::Message;
 use workspaces_protocol::{
     git::{FileDiff, Reply, Request},
@@ -32,10 +34,7 @@ use crate::{
     icons::{self, icon},
     reach::Reach,
     servers::ODD_ANSWER,
-    widgets::{
-        entry, heading, link, main_button, one_line, picture_button, problem, quiet, text_box,
-        title,
-    },
+    widgets::{entry, heading, one_line, title},
     window::WorkspacesWindow,
 };
 
@@ -245,10 +244,8 @@ impl WalkthroughPage {
                         .child(index.to_string())
                         .into_any_element()
                 };
-                let row = link(("step", place), label, place == self.step, cx)
-                    .min_h(row(px(36.), cx))
+                let row = list_entry(("step", place), label, place == self.step, cx)
                     .mx(px(6.))
-                    .px(px(10.))
                     .gap(px(9.))
                     .text_size(text(px(13.), cx))
                     .child(div().w(px(22.)).flex_none().child(sign))
@@ -277,7 +274,7 @@ impl WalkthroughPage {
         let note = move |place: &Place, cx: &App| {
             let (this, place) = (this.clone(), place.clone());
             let id = ElementId::Name(format!("note-{}-{}", place.path, place.hunk).into());
-            let button = quiet(id, "Add a note", cx).h(row(px(24.), cx));
+            let button = quiet_button(id, "Add a note", cx).h(row(px(24.), cx));
             let button: Button = button.on_click(move |_, window, cx| {
                 let _ = this.update(cx, |this, cx| this.add_note(&place, window, cx));
             });
@@ -304,13 +301,11 @@ impl WalkthroughPage {
         });
         let place = self.step;
         let back = (place > 0).then(|| {
-            quiet("step-back", "Back", cx)
-                .h(row(px(38.), cx))
+            quiet_button("step-back", "Back", cx)
                 .on_click(cx.listener(move |this, _, _, cx| this.show_step(place - 1, cx)))
         });
         let is_last = place + 1 == count;
-        let next = main_button("step-next", if is_last { "Done" } else { "Next step" })
-            .h(row(px(38.), cx))
+        let next = main_button("step-next", if is_last { "Done" } else { "Next step" }, cx)
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.done.insert(place);
                 if is_last {
@@ -363,9 +358,10 @@ impl WalkthroughPage {
                     .px(px(16.))
                     .py(px(12.))
                     .child(
-                        text_box("Tell the agent what to change", &self.answer, cx)
+                        div()
                             .flex_1()
-                            .min_w_0(),
+                            .min_w_0()
+                            .child(TextBox::new("Tell the agent what to change", &self.answer)),
                     )
                     .children(back)
                     .child(next),
@@ -408,7 +404,7 @@ impl WalkthroughPage {
                     cx,
                 ))
                 .child(
-                    quiet("ask-again", "Ask again", cx)
+                    quiet_button("ask-again", "Ask again", cx)
                         .on_click(cx.listener(|this, _, _, cx| this.ask(cx))),
                 );
         }
@@ -451,7 +447,7 @@ impl Render for WalkthroughPage {
         let this = cx.entity();
         let menu = shown.is_some().then(|| {
             let label = "More for this walkthrough";
-            picture_button("walkthrough-menu", icons::MORE, label).dropdown_menu_with_anchor(
+            icon_button("walkthrough-menu", icons::MORE, label, cx).dropdown_menu_with_anchor(
                 Anchor::TopRight,
                 move |menu, _, _| {
                     let this = this.clone();
@@ -465,7 +461,7 @@ impl Render for WalkthroughPage {
             .h_flex()
             .w_full()
             .gap(px(10.))
-            .child(back_button().on_click(cx.listener(|_, _, _, cx| cx.emit(Leave::ToChat))))
+            .child(back_button(cx).on_click(cx.listener(|_, _, _, cx| cx.emit(Leave::ToChat))))
             .child(title("Walkthrough", px(16.), cx))
             .child(div().flex_1())
             .children(menu);

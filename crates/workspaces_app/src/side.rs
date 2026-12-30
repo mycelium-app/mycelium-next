@@ -10,7 +10,9 @@ use gpui_kit::{
     *,
 };
 use runtime_protocol::{desktop::Command, id::ChatId};
-use ui_appearance::{palette, row, text};
+use ui_appearance::{
+    filled_button, icon_button, list_entry, palette, pick, quiet_button, row, select, text,
+};
 use ui_artefacts::library::Entry;
 use ui_chat::chats::{Link, Membership};
 use workspaces_protocol::message::Request;
@@ -29,7 +31,7 @@ use crate::{
     shelf::{Notice, Shelf, Status},
     sidebar::RAIL_WIDTH,
     terminals::Terminals,
-    widgets::{filled, heading, link, note, pick, picture_button, quiet, select, title_bar},
+    widgets::{heading, note, title_bar},
     window::WorkspacesWindow,
 };
 
@@ -38,7 +40,6 @@ const DESKTOP_WIDTH: Pixels = px(420.);
 const ASSISTANT_WIDTH: Pixels = px(390.);
 const AROUND_BAR: Pixels = px(8.);
 const AROUND_TAB: Pixels = px(8.);
-const CLOSE_WIDTH: Pixels = px(24.);
 const TEXT_OF_A_BUTTON: Rems = rems(0.875);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -323,7 +324,8 @@ impl Side {
             name.width.ceil() + AROUND_TAB * 2.
         });
         let names = names.fold(px(0.), |all, name| all + name);
-        names + CLOSE_WIDTH + AROUND_BAR * 2. + window_buttons_width(window, cx)
+        let close = row(px(32.), cx);
+        names + close + AROUND_BAR * 2. + window_buttons_width(window, cx)
     }
 
     fn has_started(&self, chat: ChatId, cx: &App) -> bool {
@@ -411,10 +413,9 @@ impl Side {
         } else {
             (colours.side, colours.muted)
         };
-        filled(name, colour, colours.hover, cx)
+        filled_button(name, colour, colours.hover, text_colour, cx)
             .h(row(px(30.), cx))
             .px(AROUND_TAB)
-            .text_color(text_colour)
             .label(name)
             .toggled(is_shown)
             .on_click(cx.listener(move |this, _, window, cx| {
@@ -430,7 +431,10 @@ impl Side {
     ) -> AnyElement {
         let name = parts.iter().find(|(_, tab)| *tab == shown);
         let name = name.map_or("", |(name, _)| *name);
-        let options = parts.iter().map(|(name, tab)| ((*name).into(), *tab));
+        let options: Vec<(SharedString, Tab, bool)> = parts
+            .iter()
+            .map(|(name, tab)| ((*name).into(), *tab, *tab == shown))
+            .collect();
         let this = cx.entity();
         let button = select("part", "Part", None, name, cx);
         let choose = move |tab, window: &mut Window, cx: &mut App| {
@@ -439,7 +443,7 @@ impl Side {
         div()
             .flex_1()
             .min_w_0()
-            .child(pick(button, options.collect(), Some(shown), choose))
+            .child(pick(button, options, choose))
             .into_any_element()
     }
 
@@ -496,7 +500,7 @@ impl Side {
             Status::Connected => None,
             Status::Unknown => return waiting().size_full().into_any_element(),
             Status::Unreadable(message) => {
-                let again = quiet("artefacts-action", "Try again", cx)
+                let again = quiet_button("artefacts-action", "Try again", cx)
                     .on_click(cx.listener(|this, _, _, cx| this.shelf.update(cx, Shelf::read)));
                 Some((message, None, Some(again)))
             }
@@ -507,7 +511,7 @@ impl Side {
             }) => {
                 let sentence = sentence.filter(|_| button.is_none());
                 let button = button.map(|button| {
-                    quiet("artefacts-action", button.label(), cx).on_click(cx.listener(
+                    quiet_button("artefacts-action", button.label(), cx).on_click(cx.listener(
                         move |this, _, _, cx| {
                             this.shelf.update(cx, |shelf, cx| shelf.press(&button, cx));
                         },
@@ -574,9 +578,8 @@ impl Side {
             let target = entry.target;
             let (label, line) = artefact_line(entry, &self.reach, cx);
             let id = ElementId::Name(format!("artefact-{target:?}").into());
-            link(id, label, false, cx)
+            list_entry(id, label, false, cx)
                 .min_h(row(px(46.), cx))
-                .px_2()
                 .child(line)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if let Some(chat) = this.shown {
@@ -648,7 +651,7 @@ impl Render for Side {
         };
         let top: Vec<AnyElement> = match &artefact {
             Some(artefact) => {
-                let back = picture_button("close-artefact", icons::LEFT, "Back to the side panel")
+                let back = icon_button("close-artefact", icons::LEFT, "Back to the side panel", cx)
                     .on_click(cx.listener(|this, _, _, cx| this.close_artefact(cx)));
                 let name = artefact.read(cx).name(cx);
                 let buttons = [
@@ -669,7 +672,7 @@ impl Render for Side {
             }
         };
         let top = div().h_flex().w_full().min_w_0().children(top).child(
-            picture_button("close-panel", icons::CLOSE, "Close side panel")
+            icon_button("close-panel", icons::CLOSE, "Close side panel", cx)
                 .on_click(cx.listener(|_, _, _, cx| cx.emit(Ask::Close))),
         );
         div()

@@ -102,6 +102,9 @@ entry_kinds! {
     "prompt_withdrawn" => PromptWithdrawn,
     /// The agent accepted a queued prompt.
     "prompt_accepted" => PromptAccepted,
+    /// The agent began to work and nobody had asked for it, such as when its command in the
+    /// background ended.
+    "turn_started" => TurnStarted,
     /// Nothing the chat may use can run it at the moment.
     "chat_paused" => ChatPaused,
     /// The last entry of a machine that gives a chat up to another.
@@ -243,6 +246,9 @@ pub struct PromptAccepted {
     /// The agent's own ID for the message.
     pub message_id: String,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnStarted {}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatPaused {

@@ -121,6 +121,12 @@ impl Version1 {
                 let params = message.get_mut("params")?.as_object_mut()?;
                 translate_permission(params);
             }
+            Some("elicitation/create") => {
+                if let Some(Value::Object(form)) = message.pointer_mut("/params/requestedSchema") {
+                    form.entry("type").or_insert_with(|| json!("object"));
+                    form.entry("properties").or_insert_with(|| json!({}));
+                }
+            }
             Some(_) => {}
             None if self.prompt.is_some() && message["id"].as_str() == self.prompt.as_deref() => {
                 self.prompt = None;

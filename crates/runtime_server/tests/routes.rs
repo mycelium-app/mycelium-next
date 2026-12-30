@@ -1,5 +1,8 @@
 #![allow(clippy::unwrap_used)]
 
+#[allow(dead_code)]
+#[path = "../../runtime_notify/tests/bus/mod.rs"]
+mod bus;
 mod server;
 
 use std::{
@@ -30,6 +33,7 @@ use runtime_protocol::{
 use rustix::fs::OFlags;
 use serde_json::json;
 
+use crate::bus::PrivateBus;
 use crate::server::{
     Client, Folders, Server, Transcript,
     agent::{FINISHES, agent},
@@ -499,6 +503,38 @@ fn a_turn_without_usage_goes_on_with_the_next_account_of_the_route() {
         [vec![first], vec![first, second]],
         "the chat stays with the account that has usage"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_that_goes_on_with_another_account_is_told_only_when_it_finished() {
+    let folders = Folders::new();
+    folders.install("acp_mock", &agent(USED_UP_HALFWAY));
+    folders.install("codex-acp", &agent(FINISHES));
+    folders.install("chats_app", "#!/bin/sh\n");
+    let bus = PrivateBus::started();
+    let mut desktop = bus::Server::start(&bus, &["body"]).await;
+    let programs = folders.home().join("bin");
+    let server = Server::start_with_variables(
+        &folders,
+        &[
+            ("DBUS_SESSION_BUS_ADDRESS", &bus.address()),
+            ("MYCELIUM_RUNTIME_APP_PROGRAMS", programs.to_str().unwrap()),
+        ],
+    );
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    create_network(&mut client, "atlas");
+    route_through(&mut client, &["mock", "codex"]);
+    let mut start = chat_with("mock");
+    start.agent = None;
+    start.tags = BTreeSet::from([Tag::new("chat")]);
+    let chat = start.chat;
+    client.ask(Command::StartChat(start)).unwrap();
+
+    send(&mut client, chat, "work");
+
+    let told = desktop.notification().await;
+    assert!(told.text.starts_with("Finished"), "{told:?}");
 }
 
 #[test]
@@ -1757,30 +1793,467 @@ fn a_person_can_sign_in_anew_if_the_earlier_login_cannot_be_read() {
     assert_eq!(transcript.spoken(), "codex-sandboxed:1;");
 }
 
+/// A Claude Code that is signed in wherever its login folder holds `.credentials.json`.
+fn claude_code(on_prompt: &str) -> String {
+    let login = "${CLAUDE_SECURESTORAGE_CONFIG_DIR:-$CLAUDE_CONFIG_DIR}/.credentials.json";
+    agent_that_signs_out()
+        .replace(NAMES_ITS_LOGIN, on_prompt)
+        .replace(r#""$1 $2" = "cli login""#, r#""$*" = "--cli auth login""#)
+        .replace(r#""$1 $2" = "cli logout""#, r#""$*" = "--cli auth logout""#)
+        .replace("$login/auth.json", login)
+        .replace("$CODEX_HOME/auth.json", login)
+        .replace("CODEX_HOME", "CLAUDE_CONFIG_DIR")
+}
+
+/// `NAMES_ITS_LOGIN`, with the session where Claude Code keeps it.
+fn names_its_claude_folder() -> String {
+    NAMES_ITS_LOGIN
+        .replace("sessions/2026/12/28", "projects/work")
+        .replace("rollout-2026-12-28T09-00-00-s1.jsonl", "s1.jsonl")
+}
+
+const CLAUDE_LOGIN: &str = r#"{"claudeAiOauth":{"refreshToken":"made-up-refresh"}}"#;
+/// What Claude Code remembers in its own folder, with the account that it used first.
+const CLAUDE_STATE: &str = r#"{"mcpServers":{"tools":{}},"oauthAccount":{"accountUuid":"first"}}"#;
+const CLAUDE_STATE_WITHOUT_ACCOUNT: &str = r#"{"mcpServers":{"tools":{}}}"#;
+
+/// The only account of a route, the folder where chats of an earlier version kept its login
+/// and their sessions, and the folder where the login belongs now, with a login.
+fn claude_account(folders: &Folders) -> (AccountId, [PathBuf; 2]) {
+    let (account, [earlier, _]) = account_of_earlier_version(folders, "claude");
+    let shared = earlier.with_file_name(format!("{account}-shared-sandboxed"));
+    write_claude_login(&shared.join("login"), CLAUDE_LOGIN);
+    (account, [earlier, shared])
+}
+
+fn write_claude_login(folder: &Path, login: &str) {
+    let mut private = DirBuilder::new();
+    private.recursive(true).mode(0o700).create(folder).unwrap();
+    fs::write(folder.join(".credentials.json"), login).unwrap();
+}
+
+/// What Claude Code keeps beside its login, some of it named by a process ID that two chats
+/// can have at once.
+const KEPT_BY_CLAUDE: [&str; 8] = [
+    "projects/work/s1.jsonl",
+    "shell-snapshots/18.sh",
+    "session-env/18",
+    "sessions/18.json",
+    "skills/left/SKILL.md",
+    "plugins/left",
+    "rm-guard/rm",
+    "settings.json",
+];
+
+/// `access` and `test -w` say nothing about Landlock, so it opens every file.
 #[test]
-fn a_login_stays_as_it_is_if_its_agent_has_to_see_it() {
+fn claude_chats_of_an_account_share_only_its_login() {
     let folders = Folders::new().with_sandbox();
-    let claude_code = agent_with_logins().replace("CODEX_HOME", "CLAUDE_CONFIG_DIR");
-    folders.install("claude-agent-acp", &claude_code);
+    let leaves_and_looks = r#"answer '"messageId":"m1"'
+      state '"running"'
+      shared=$CLAUDE_SECURESTORAGE_CONFIG_DIR
+      sees=
+      for name in KEPT; do
+        own="$login/$name"
+        /bin/mkdir -p "${own%/*}"
+        [ -e "$own" ] || echo "$login" > "$own"
+        [ "$(/bin/cat "$own")" = "$login" ] || sees="$sees,has $name"
+        (exec 3<"$own" 4>>"$own") 2>/dev/null || sees="$sees,lost $name"
+      done
+      case $line in
+        *"look at "*)
+          other=${line#*look at }
+          other=${other%% now*}
+          chat=${other%/*}
+          for name in KEPT; do
+            (exec 3<"$other/$name") 2>/dev/null && sees="$sees,reads $name"
+            (exec 3>>"$other/$name") 2>/dev/null && sees="$sees,changes $name"
+          done
+          /bin/ls "${chat%/*}" 2>/dev/null | /bin/grep -q "${chat##*/}" && sees="$sees,chat"
+          /bin/grep -q made-up-renewed "$shared/.credentials.json" && sees="$sees,renewal" ;;
+        *)
+          (echo planted > "$shared/../settings.json") 2>/dev/null
+          echo made-up-renewed > "$shared/new"
+          /bin/mv "$shared/new" "$shared/.credentials.json"
+          /bin/chmod 755 "$shared" ;;
+      esac
+      say "sees:$sees;"
+      state '"idle","stopReason":"end_turn"'"#;
+    let leaves_and_looks = leaves_and_looks.replace("KEPT", &KEPT_BY_CLAUDE.join(" "));
+    folders.install("claude-agent-acp", &claude_code(&leaves_and_looks));
+    let (_, [_, shared]) = claude_account(&folders);
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    client.ask(Command::ListHarnesses).unwrap();
+    let chats = [(); 2].map(|()| client.start_chat_on_route());
+    let [of_first, of_second] = chats.map(|chat| {
+        let of_chat = folders.data().join("harnesses").join(chat.to_string());
+        of_chat.join("claude-sandboxed")
+    });
+    let [first, second] = chats;
+
+    send(&mut client, first, "work");
+    client.follow_until(first, |it| ended_turns(it) == 1);
+    let looks = format!("look at {} now", of_first.display());
+    send(&mut client, second, &looks);
+    let of_the_second = client.follow_until(second, |it| ended_turns(it) == 1);
+    let looks = format!("look at {} now", of_second.display());
+    send(&mut client, first, &looks);
+    let of_the_first = client.follow_until(first, |it| ended_turns(it) == 2);
+
+    assert_eq!(of_the_second.spoken(), "sees:,renewal;");
+    let mode = fs::metadata(shared.join("login")).unwrap().permissions();
+    assert_eq!(mode.mode() & 0o777, 0o700);
+    assert_eq!(of_the_first.spoken(), "sees:;sees:,renewal;");
+    for transcript in [of_the_first, of_the_second] {
+        assert!(matches!(&starts(&transcript)[..], [start] if start.sandboxed));
+    }
+
+    for folder in [of_first, of_second] {
+        for name in KEPT_BY_CLAUDE {
+            let kept = fs::read_to_string(folder.join(name)).unwrap();
+            assert_eq!(kept.trim(), folder.to_str().unwrap(), "{name}");
+        }
+    }
+
+    let settings = fs::read_to_string(shared.join("settings.json")).unwrap_or_default();
+    assert!(!settings.contains("planted"));
+}
+
+#[test]
+fn a_claude_session_stays_out_of_reach_when_its_chat_changes_account() {
+    let folders = Folders::new().with_sandbox();
+    let is_used_up = r#"case $line in
+        *"go on"*)
+          if /bin/grep -q used-up "$CLAUDE_SECURESTORAGE_CONFIG_DIR/.credentials.json"; then
+            answer '"messageId":"m1"'
+            state '"running"'
+            state '"idle","stopReason":"error","error":{"code":-32003,"message":"Limit reached"}'
+            continue
+          fi ;;
+        *"look at "*)
+          other=${line#*look at }
+          (exec 3<"${other%% now*}") 2>/dev/null && say "reads it;" ;;
+      esac
+      "#;
+    let agent = claude_code(&format!("{is_used_up}{}", names_its_claude_folder()));
+    folders.install("claude-agent-acp", &agent);
     let server = Server::start(&folders);
     let mut client = server.connect();
     client.wait_at_most(WITHIN);
     create_network(&mut client, "atlas");
-    let account = route_through(&mut client, &["claude"])[0];
+    let accounts = route_through(&mut client, &["claude", "claude"]);
     let logins = folders.data().join("logins");
-    let login = format!("{account}-sandboxed");
-    sign_in(&logins.join(&login));
+    for (account, login) in [
+        (accounts[0], CLAUDE_LOGIN.replace("made-up", "used-up")),
+        (accounts[1], CLAUDE_LOGIN.to_owned()),
+    ] {
+        let folder = logins.join(format!("{account}-shared-sandboxed/login"));
+        write_claude_login(&folder, &login);
+    }
+
     client.ask(Command::ListHarnesses).unwrap();
     let chat = client.start_chat_on_route();
-
     send(&mut client, chat, "work");
+    client.follow_until(chat, |it| ended_turns(it) == 1);
+    let of_chat = folders.data().join("harnesses").join(chat.to_string());
+    let state = of_chat.join("claude-sandboxed/.claude.json");
+    fs::write(&state, CLAUDE_STATE).unwrap();
 
-    let transcript = client.follow_until(chat, |it| ended_turns(it) == 1);
-    assert_eq!(transcript.spoken(), format!("{login}:1;"));
-    let kept = fs::read_to_string(logins.join(&login).join("auth.json"));
-    assert_eq!(kept.unwrap(), CODEX_LOGIN);
-    let hidden = logins.join(format!("{account}-hidden-sandboxed"));
-    assert!(!hidden.exists() && !hidden.with_extension("moved").exists());
+    send(&mut client, chat, "go on");
+
+    let transcript = client.follow_until(chat, |it| ended_turns(it) == 2);
+    let used = starts(&transcript).into_iter().map(|start| start.account);
+    assert!(used.eq(accounts.iter().copied().map(Some)));
+    assert_eq!(
+        transcript.spoken(),
+        "claude-sandboxed:1;claude-sandboxed:2;"
+    );
+    let state = fs::read_to_string(state).unwrap();
+    assert_eq!(state, CLAUDE_STATE_WITHOUT_ACCOUNT);
+    let session = of_chat.join("claude-sandboxed/projects/work/s1.jsonl");
+    assert!(session.exists());
+    let copies = Program::new("find")
+        .arg(logins)
+        .args(["-name", "*.jsonl"])
+        .output();
+    assert_eq!(String::from_utf8(copies.unwrap().stdout).unwrap(), "");
+
+    let other = client.start_chat_on_route();
+    let looks = format!("look at {} now", session.display());
+    send(&mut client, other, &looks);
+    let transcript = client.follow_until(other, |it| ended_turns(it) == 1);
+    assert_eq!(starts(&transcript)[0].account, Some(accounts[1]));
+    assert_eq!(transcript.spoken(), "claude-sandboxed:1;");
+}
+
+#[test]
+fn a_session_of_an_earlier_version_moves_only_to_its_claude_chat() {
+    let folders = Folders::new().with_sandbox();
+    folders.install("claude-agent-acp", &claude_code(&names_its_claude_folder()));
+    let (_, [earlier, shared]) = claude_account(&folders);
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    client.ask(Command::ListHarnesses).unwrap();
+    let chat = client.start_chat_on_route();
+    send(&mut client, chat, "work");
+    client.follow_until(chat, |it| ended_turns(it) == 1);
+    server.kill();
+    folders.kill_agents();
+    let of_chat = folders.data().join("harnesses").join(chat.to_string());
+    let of_chat = of_chat.join("claude-sandboxed");
+    let sessions = of_chat.join("projects/work");
+    fs::remove_dir_all(&shared).unwrap();
+    let with_a_key = CLAUDE_LOGIN.replacen('{', r#"{"mcpOAuth":"left by a chat","#, 1);
+    write_claude_login(&earlier, &with_a_key);
+    fs::rename(of_chat.join("projects"), earlier.join("projects")).unwrap();
+    fs::write(earlier.join("projects/work/s2.jsonl"), "another chat").unwrap();
+    fs::write(earlier.join("settings.json"), "left by a chat").unwrap();
+    fs::create_dir_all(&sessions).unwrap();
+    fs::write(sessions.join("s1.jsonl"), "cut").unwrap();
+    let state = of_chat.join(".claude.json");
+    fs::write(&state, CLAUDE_STATE).unwrap();
+    let agent_folder = folders.data().join("agents").join(chat.to_string());
+    let used = earlier.to_str().unwrap();
+    fs::write(agent_folder.join("login-claude"), used).unwrap();
+
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    prompt(&mut client, chat, "go on");
+
+    let transcript = client.follow_until(chat, |it| ended_turns(it) == 2);
+    assert_eq!(
+        transcript.spoken(),
+        "claude-sandboxed:1;claude-sandboxed:2;"
+    );
+    let state = fs::read_to_string(state).unwrap();
+    assert_eq!(state, CLAUDE_STATE_WITHOUT_ACCOUNT);
+    assert!(!sessions.join("s2.jsonl").exists());
+    assert!(earlier.join("projects/work/s2.jsonl").exists());
+    let settings = fs::read_to_string(of_chat.join("settings.json")).unwrap_or_default();
+    assert!(!settings.contains("left by a chat"));
+    let moved = fs::read_to_string(shared.join("login/.credentials.json")).unwrap();
+    assert_eq!(moved.trim(), CLAUDE_LOGIN);
+    assert!(!earlier.join(".credentials.json").exists());
+}
+
+#[test]
+fn a_claude_chat_in_a_turn_keeps_its_session_and_its_login_through_an_update() {
+    let folders = Folders::new().with_sandbox();
+    let in_turn = r#""state":"running""#;
+    let renewed = CLAUDE_LOGIN.replace("made-up-refresh", "made-up-renewed");
+    let waits = format!(
+        r#"state '"running"'
+      case $line in *"wait for me"*)
+        while [ ! -e "$HOME/go" ]; do /bin/sleep 0.05; done
+        case $line in *"then renew"*)
+          echo '{renewed}' > "$login/new"
+          /bin/mv "$login/new" "$login/.credentials.json" ;;
+        esac ;;
+      esac"#
+    );
+    let agent = names_its_claude_folder().replacen(r#"state '"running"'"#, &waits, 1);
+    folders.install("claude-agent-acp", &claude_code(&agent));
+    let (account, [earlier, shared]) = claude_account(&folders);
+    let login = shared.join("login/.credentials.json");
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    client.ask(Command::ListHarnesses).unwrap();
+    let first = client.start_chat_on_route();
+    send(&mut client, first, "wait for me");
+    folders.wait_until_agent_wrote(first, in_turn);
+    server.kill();
+    write_claude_login(&earlier, CLAUDE_LOGIN);
+    fs::remove_file(&login).unwrap();
+    let agent_folder = folders.data().join("agents").join(first.to_string());
+    let used = earlier.to_str().unwrap();
+    fs::write(agent_folder.join("login-claude"), used).unwrap();
+
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    client.ask(Command::ListHarnesses).unwrap();
+    let in_old_folder = client.start_chat_on_route();
+    prompt(&mut client, in_old_folder, "wait for me, then renew");
+    folders.wait_until_agent_wrote(in_old_folder, in_turn);
+    server.kill();
+
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    client.ask(Command::ListHarnesses).unwrap();
+    assert!(earlier.join(".credentials.json").exists());
+    assert!(!login.exists());
+
+    let answers_meanwhile = client.start_chat_on_route();
+    send(&mut client, answers_meanwhile, "hello");
+    send(&mut client, answers_meanwhile, "hello again");
+    let transcript = client.follow_until(answers_meanwhile, |it| ended_turns(it) == 2);
+    let expected = format!("{account}-sandboxed:1;{account}-sandboxed:2;");
+    assert_eq!(transcript.spoken(), expected);
+    let missing = transcript.pick(|event| match event {
+        Event::NotEnforced(missing) => Some(missing.detail),
+        _ => None,
+    });
+    assert!(
+        matches!(&missing[..], [detail] if detail.contains("can read other chats of its account")),
+        "{missing:?}"
+    );
+
+    fs::write(folders.home().join("go"), "").unwrap();
+    client.follow_until(first, |it| ended_turns(it) == 1);
+    client.follow_until(in_old_folder, |it| ended_turns(it) == 1);
+
+    let look_again = |client: &mut Client| {
+        client.ask(Command::ListHarnesses).unwrap();
+        login.exists()
+    };
+    wait_until(|| look_again(&mut client), |has_moved| *has_moved);
+    let kept = fs::read_to_string(&login).unwrap();
+    assert!(kept.contains("made-up-renewed"));
+    assert!(!earlier.join(".credentials.json").exists());
+
+    send(&mut client, in_old_folder, "go on");
+    let transcript = client.follow_until(in_old_folder, |it| ended_turns(it) == 2);
+    let expected = format!("{account}-sandboxed:3;claude-sandboxed:4;");
+    assert_eq!(transcript.spoken(), expected);
+    let of_chat = folders.data().join("harnesses");
+    let of_chat = of_chat.join(in_old_folder.to_string());
+    let session = of_chat.join("claude-sandboxed/projects/work/s1.jsonl");
+    assert!(session.exists());
+}
+
+#[test]
+fn a_sign_in_to_claude_reaches_the_chats_of_its_account() {
+    for is_in_terminal in [false, true] {
+        let folders = Folders::new().with_sandbox();
+        folders.install("claude-agent-acp", &claude_code(FINISHES));
+        let (account, [_, shared]) = claude_account(&folders);
+        let file = shared.join("login/.credentials.json");
+        fs::remove_file(&file).unwrap();
+        let server = Server::start(&folders);
+        let mut client = server.connect();
+        client.wait_at_most(WITHIN);
+        let login = Login {
+            harness: HarnessId::new("claude"),
+            ..codex_login_in_sandbox(account)
+        };
+
+        if is_in_terminal {
+            let Reply::Harnesses(found) = client.ask(Command::ListHarnesses).unwrap() else {
+                panic!("not a list of agents");
+            };
+            let mut sandboxed = found.iter().filter(|it| it.sandboxed);
+            let found = sandboxed.find(|it| it.account == Some(account));
+            let HarnessState::SignedOut { command } = &found.unwrap().state else {
+                panic!("nobody has signed in yet");
+            };
+            let signed_in = Program::new("/bin/sh").args(["-c", command]).status();
+            assert!(signed_in.unwrap().success(), "{command}");
+        } else {
+            client.ask(Command::StartSignIn(login)).unwrap();
+            wait_until_signed_in(&mut client);
+        }
+
+        assert!(file.exists());
+        assert!(!shared.join(".credentials.json").exists());
+        client.ask(Command::ListHarnesses).unwrap();
+        let chat = client.start_chat_on_route();
+        send(&mut client, chat, "work");
+        let transcript = client.follow_until(chat, |it| ended_turns(it) == 1);
+        assert_eq!(transcript.spoken(), "done");
+    }
+}
+
+#[test]
+fn signing_out_of_claude_removes_its_login_everywhere() {
+    let folders = Folders::new().with_sandbox();
+    folders.install("claude-agent-acp", &claude_code(FINISHES));
+    let (account, [earlier, shared]) = claude_account(&folders);
+    write_claude_login(&earlier, CLAUDE_LOGIN);
+    fs::write(shared.with_extension("moved"), "").unwrap();
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    client.ask(Command::ListHarnesses).unwrap();
+    let chat = client.start_chat_on_route();
+    send(&mut client, chat, "work");
+    client.follow_until(chat, |it| ended_turns(it) == 1);
+    let signs_out = Command::SignOut(Login {
+        harness: HarnessId::new("claude"),
+        ..codex_login_in_sandbox(account)
+    });
+
+    let refused = client.ask(signs_out.clone());
+
+    assert_eq!(reason(refused), ErrorReason::Conflict);
+    assert!(shared.join("login/.credentials.json").exists());
+
+    client.ask(Command::DeleteChat { chat }).unwrap();
+    client.ask(signs_out).unwrap();
+    for folder in [earlier, shared.join("login")] {
+        assert!(!folder.join(".credentials.json").exists());
+    }
+}
+
+#[test]
+fn deleting_a_claude_chat_deletes_its_folder_and_nothing_else() {
+    let folders = Folders::new().with_sandbox();
+    let leaves_links = r#"case $line in
+        *"link to "*)
+          target=${line#*link to }
+          /bin/ln -s "$CLAUDE_SECURESTORAGE_CONFIG_DIR" "$login/shared-login"
+          /bin/ln -s "${target%% now*}" "$login/elsewhere"
+          /bin/mkdir -p "$login/closed/inside"
+          /bin/chmod 555 "$login/closed"
+          /bin/chmod 000 "$login/closed/inside" ;;
+      esac
+      "#;
+    let agent = claude_code(&format!("{leaves_links}{}", names_its_claude_folder()));
+    folders.install("claude-agent-acp", &agent);
+    let (_, [_, shared]) = claude_account(&folders);
+    let elsewhere = folders.home().join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    fs::write(elsewhere.join("file"), "made by the test").unwrap();
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    client.ask(Command::ListHarnesses).unwrap();
+    let [first, second] = [(); 2].map(|()| client.start_chat_on_route());
+    let links = format!("link to {} now", elsewhere.display());
+    send(&mut client, first, &links);
+    client.follow_until(first, |it| ended_turns(it) == 1);
+    send(&mut client, second, "work");
+    client.follow_until(second, |it| ended_turns(it) == 1);
+    let [of_first, of_second] =
+        [first, second].map(|chat| folders.data().join("harnesses").join(chat.to_string()));
+    let own = of_first.join("claude-sandboxed");
+    for (link, file) in [("shared-login", ".credentials.json"), ("elsewhere", "file")] {
+        assert!(own.join(link).is_symlink(), "{link}");
+        assert!(own.join(link).join(file).exists(), "{link}");
+    }
+
+    assert!(own.join("closed").exists());
+
+    client.ask(Command::DeleteChat { chat: first }).unwrap();
+
+    assert!(!of_first.exists());
+    let login = fs::read_to_string(shared.join("login/.credentials.json")).unwrap();
+    assert_eq!(login, CLAUDE_LOGIN);
+    let file = fs::read_to_string(elsewhere.join("file")).unwrap();
+    assert_eq!(file, "made by the test");
+    let session = of_second.join("claude-sandboxed/projects/work/s1.jsonl");
+    assert!(session.exists());
+    send(&mut client, second, "go on");
+    let transcript = client.follow_until(second, |it| ended_turns(it) == 2);
+    assert_eq!(
+        transcript.spoken(),
+        "claude-sandboxed:1;claude-sandboxed:2;"
+    );
 }
 
 #[test]
@@ -2141,6 +2614,40 @@ fn a_machine_lists_the_usage_that_another_one_read() {
     });
     assert_eq!(listed[0].usage[0].used, Percent::whole(60));
     assert!(listed[0].usage_read_at.is_some());
+}
+
+/// Says how much of its plan is used, and never takes a prompt.
+const VIBE_WITH_A_PLAN: &str = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=${line#*'"id":"'}
+  id=${id%%'"'*}
+  case $line in
+    *'"initialize"'*) result='{"protocolVersion":1,"agentCapabilities":{}}' ;;
+    *'"session/new"'*) result='{"sessionId":"s1"}' ;;
+    *'"_account/read"'*) result='{"status":"ready","budget":{"usagePercentage":42.5,"resetAt":null,"paygEnabled":false,"windows":[]}}' ;;
+    *) continue ;;
+  esac
+  printf '{"jsonrpc":"2.0","id":"%s","result":%s}\n' "$id" "$result"
+done
+"#;
+
+#[test]
+fn an_account_of_vibe_shows_its_usage_before_any_chat() {
+    let folders = Folders::new();
+    folders.install("vibe-acp", VIBE_WITH_A_PLAN);
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    create_network(&mut client, "atlas");
+    let account = add_account(&mut client, "vibe");
+
+    client.ask(Command::ListHarnesses).unwrap();
+
+    let listed = accounts(&mut client);
+    let listed = listed.iter().find(|it| it.account == account).unwrap();
+    let used: Vec<_> = listed.usage.iter().map(|it| it.used).collect();
+    assert_eq!(used, [Percent(4250)]);
+    assert!(listed.usage_read_at.is_some());
 }
 
 #[test]

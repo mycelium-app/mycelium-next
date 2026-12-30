@@ -2,11 +2,11 @@
 
 use std::{collections::VecDeque, mem};
 
+use runtime_client::app::answer::LastAnswer;
 use runtime_protocol::{
     id::{AccountId, ChatId, Mark, Position, PromptId, Timestamp},
-    log::{AcpSide, Entry, Event, TurnEnded},
+    log::{Entry, Event, TurnEnded},
 };
-use serde_json::Value;
 
 use crate::{problem::Problem, server::Server};
 
@@ -29,8 +29,7 @@ pub struct Talk {
     /// The end of the log when this server started to read it.
     expected: Option<Position>,
     is_expected_known: bool,
-    message: Option<String>,
-    answer: String,
+    answer: LastAnswer,
     /// The messages that the agent took since the last turn ended.
     accepted: Vec<PromptId>,
     turns: VecDeque<EndedTurn>,
@@ -72,7 +71,7 @@ impl Talk {
 
     /// The last message of the agent.
     pub fn answer(&self) -> &str {
-        &self.answer
+        self.answer.text()
     }
 
     pub fn account(&self) -> Option<AccountId> {
@@ -102,15 +101,12 @@ impl Talk {
     fn hear_entry(&mut self, entry: &Entry) {
         self.read_to = Some(entry.position);
         match entry.read() {
-            Ok(Some(Event::AcpMessage(message))) if message.from == AcpSide::Agent => {
-                if let Ok(message) = message.message.read::<Value>() {
-                    self.hear_agent(&message["params"]["update"]);
-                }
-            }
+            Ok(Some(Event::AcpMessage(message))) => self.answer.hear(&message),
             Ok(Some(Event::LimitsChanged(_))) => self.limits_changed = Some(entry.position),
             Ok(Some(Event::AgentStarting(starting))) => self.account = starting.account,
             Ok(Some(Event::PromptAccepted(accepted))) => self.accepted.push(accepted.prompt),
             Ok(Some(Event::TurnEnded(end))) => {
+                self.answer.end_turn();
                 self.turns.push_back(EndedTurn {
                     at: entry.at,
                     end,
@@ -122,29 +118,6 @@ impl Talk {
                 }
             }
             _ => {}
-        }
-    }
-
-    fn hear_agent(&mut self, update: &Value) {
-        let kind = update["sessionUpdate"].as_str();
-        if !matches!(kind, Some("agent_message_chunk" | "agent_message")) {
-            return;
-        }
-
-        let message = update["messageId"].as_str().map(str::to_owned);
-        let is_whole = kind == Some("agent_message");
-        if is_whole || message != self.message {
-            self.answer.clear();
-            self.message = message;
-        }
-
-        let content = &update["content"];
-        let blocks = content
-            .as_array()
-            .map_or(std::slice::from_ref(content), Vec::as_slice);
-        for block in blocks {
-            self.answer
-                .push_str(block["text"].as_str().unwrap_or_default());
         }
     }
 }

@@ -80,7 +80,7 @@ fn what_opens_the_sandbox_or_moves_a_login_a_session_or_requests_is_refused() {
             "sandbox_mode sandbox_workspace_write permissions default_permissions \
              approval_policy model model_provider model_providers openai_base_url \
              chatgpt_base_url cli_auth_credentials_store sqlite_home profile profiles \
-             features agents mcp_servers tool_suggest project_root_markers",
+             features goals agents mcp_servers tool_suggest project_root_markers",
         ),
         (
             Harness::OpenCode,
@@ -90,7 +90,7 @@ fn what_opens_the_sandbox_or_moves_a_login_a_session_or_requests_is_refused() {
         (
             Harness::Vibe,
             "providers models active_model tools enabled_tools session_logging \
-             bypass_tool_permissions default_agent agent_paths vibe_base_url mcp_servers \
+             bypass_tool_permissions max_goal_token_budget default_agent agent_paths vibe_base_url mcp_servers \
              otel_endpoint",
         ),
     ] {

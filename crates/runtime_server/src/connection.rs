@@ -16,6 +16,7 @@ use runtime_protocol::{
     id::{AppId, ChatId, Tag, Timestamp},
     log::PromptQueued,
     mcp::Secret,
+    notifications,
     settings::{LimitChoices, PlaceChoice, SettingId},
 };
 use serde::Deserialize;
@@ -42,7 +43,8 @@ use crate::{
     desktop::Viewer,
     follow_network::FollowingNetwork,
     harness_settings::list_harness_settings,
-    network::{FollowingStore, FoundNetwork, Network, Query},
+    network::{FollowingStore, FoundNetwork, Network, Query, router_of},
+    notifications::Window,
     refusal::refusal,
 };
 
@@ -82,6 +84,7 @@ pub async fn serve(
         following_store: None,
         signing_in: None,
         starting: HashMap::new(),
+        window: None,
         answers: JoinSet::new(),
         lasting: CancellationToken::new(),
     };
@@ -142,6 +145,8 @@ struct Connection<R> {
     signing_in: Option<SignInTask>,
     /// Chats that this client started a moment ago.
     starting: HashMap<ChatId, JoinHandle<()>>,
+    /// Set once the client said which chat its window shows.
+    window: Option<Window>,
     /// What takes a while to answer.
     answers: JoinSet<()>,
     /// Cancelled when the connection closes. Desktops that it got tickets for close then.
@@ -295,22 +300,37 @@ impl<R: AsyncBufRead + Unpin> Connection<R> {
             )));
         }
 
+        let is_persons_work = matches!(
+            command,
+            Command::StartChat(_)
+                | Command::SendPrompt { .. }
+                | Command::StopTurn { .. }
+                | Command::StopOwnTurn { .. }
+                | Command::AnswerAgent { .. }
+        );
+        if is_persons_work && let Some(window) = &self.window {
+            window.used();
+        }
+
         let result = match command {
             Command::StartChat(start) => {
                 let (chats, chat) = (self.chats.clone(), start.chat);
                 self.wait_until_started(chat).await;
                 let (to_client, app) = (self.to_client.clone(), self.app.clone());
                 let starting = tokio::spawn(async move {
-                    let result = chats.start(start, app).await;
+                    let result = chats.start(start, app, false).await;
                     let _ = to_client.send(FromServer::Answer { id, result }).await;
                 });
                 self.starting.insert(chat, starting);
                 return None;
             }
             Command::ListChats { tags } => self.chats.list(tags).await,
-            Command::SearchChats { text, limit } => {
+            Command::SearchChats { text, tags, limit } => {
                 let chats = self.chats.clone();
-                return self.answer_later(id, async move { chats.search_here(text, limit).await });
+                return self.answer_later(
+                    id,
+                    async move { chats.search_here(text, tags, limit).await },
+                );
             }
             Command::FollowChats { tags } => return self.follow_list(id, tags).await,
             Command::ListHarnesses => {
@@ -369,6 +389,7 @@ impl<R: AsyncBufRead + Unpin> Connection<R> {
             Command::ReadSettings => self.network.settings().map(|mut settings| {
                 settings.retain(|(id, _)| {
                     !matches!(id, SettingId::Models(_) | SettingId::Instructions(_))
+                        && router_of(id).is_none()
                 });
                 Reply::Settings(settings)
             }),
@@ -499,6 +520,9 @@ impl<R: AsyncBufRead + Unpin> Connection<R> {
             Command::StopTurn { chat, prompt } => {
                 return self.change(id, chat, Change::StopTurn(prompt)).await;
             }
+            Command::StopOwnTurn { chat, started } => {
+                return self.change(id, chat, Change::StopOwnTurn(started)).await;
+            }
             Command::SetOption {
                 chat,
                 option,
@@ -514,6 +538,28 @@ impl<R: AsyncBufRead + Unpin> Connection<R> {
             } => {
                 let change = Change::AnswerAgent { request, result };
                 return self.change(id, chat, change).await;
+            }
+            Command::Notifications(notifications::Request::InFront { chat }) => {
+                let chats = &self.chats;
+                let window = self
+                    .window
+                    .get_or_insert_with(|| chats.notifications().window());
+                window.in_front(chat);
+                Ok(Reply::Done)
+            }
+            Command::Notifications(notifications::Request::NotInFront) => {
+                if let Some(window) = &self.window {
+                    window.not_in_front();
+                }
+
+                Ok(Reply::Done)
+            }
+            Command::Notifications(notifications::Request::SendTest) => {
+                let notifications = self.chats.notifications().clone();
+                return self.answer_later(id, async move {
+                    notifications.send_test().await?;
+                    Ok(Reply::Done)
+                });
             }
             Command::Follow { chat, from } => return self.follow(id, chat, from).await,
             Command::Unfollow { chat } => {
@@ -880,6 +926,7 @@ fn may_app_ask(command: &Command) -> bool {
         | Command::SendPrompt { .. }
         | Command::WithdrawPrompt { .. }
         | Command::StopTurn { .. }
+        | Command::StopOwnTurn { .. }
         | Command::SetOption { .. }
         | Command::Follow { .. }
         | Command::Unfollow { .. } => true,
@@ -906,6 +953,7 @@ fn may_app_ask(command: &Command) -> bool {
         | Command::ImportChats(_)
         | Command::SetLimits { .. }
         | Command::SetPlace { .. }
+        | Command::Notifications(_)
         | Command::AnswerAgent { .. } => false,
     }
 }

@@ -1,10 +1,11 @@
 #![allow(clippy::unwrap_used)]
 
 use runtime_protocol::{
+    command::RunningTurn,
     id::{Mark, Position, PromptId, Term, Timestamp},
     log::{
         AcpMessage, AcpSide, AgentExited, Entry, Event, ExitCause, PromptAccepted, PromptQueued,
-        PromptWithdrawn, TurnEnded, TurnOutcome, WithdrawnBy,
+        PromptWithdrawn, TurnEnded, TurnOutcome, TurnStarted, WithdrawnBy,
     },
     raw::RawJson,
 };
@@ -98,6 +99,23 @@ fn a_turn_has_its_last_message_and_its_tokens() {
     assert_eq!(turns[0].ending, Ending::Finished);
     assert_eq!(turns[0].tokens, Some(50));
     assert!(chat.take().is_empty());
+}
+
+#[test]
+fn a_turn_that_the_agent_started_by_itself_is_the_one_to_stop_until_it_is_over() {
+    let mut chat = Chat::new();
+    let prompt = PromptId::generate();
+    chat.accept(prompt);
+    chat.end(TurnOutcome::Finished, None);
+    chat.log(TurnStarted {});
+    let started = Mark {
+        term: Term::FIRST,
+        position: Position(chat.position),
+    };
+    assert_eq!(chat.reader.running(), Some(RunningTurn::Own(started)));
+
+    chat.end(TurnOutcome::Finished, None);
+    assert_eq!(chat.reader.running(), Some(RunningTurn::Prompt(prompt)));
 }
 
 #[test]

@@ -6,7 +6,10 @@ use std::{
 
 use runtime_protocol::{
     id::{GroupId, McpServerId},
-    mcp::{Answer, ChatOpened, FromMcp, Outcome, PersonAnswer, Question, ServerKind, ToolCall},
+    mcp::{
+        Answer, ChatOpened, CheckedTool, FromMcp, Outcome, PersonAnswer, Question, ServerKind,
+        ToolCall, ToolId,
+    },
     raw::RawJson,
     settings::Rule,
 };
@@ -20,6 +23,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     audit::{Audit, AuditError},
     link::Link,
+    router::Owners,
     server::{CallEnd, GroupConnection, Server},
     tool::KnownTool,
 };
@@ -45,6 +49,7 @@ pub struct Shared {
     pub link: Arc<Link>,
     pub audit: Audit,
     pub servers: RwLock<Servers>,
+    pub owners: Arc<Owners>,
     /// How many lists of servers have arrived and are not in use yet.
     pub configuring: watch::Sender<usize>,
 }
@@ -56,6 +61,8 @@ pub struct Chat {
     shared: Arc<Shared>,
     /// Requests being answered, by their ID as JSON text.
     running: Mutex<HashMap<String, CancellationToken>>,
+    /// The tools that the agent last read. `None` if it read none on this connection.
+    read_tools: tokio::sync::Mutex<Option<Vec<Value>>>,
     closed: CancellationToken,
 }
 
@@ -91,12 +98,8 @@ impl Shared {
 
     fn find_tool(&self, exposed_name: &str) -> Option<(Arc<Server>, KnownTool)> {
         self.servers().into_iter().find_map(|server| {
-            let now = server.now();
-            let tool = now
-                .tools
-                .iter()
-                .find(|tool| tool.exposed_name == exposed_name)?
-                .clone();
+            let mut tools = server.offered_tools().into_iter();
+            let tool = tools.find(|tool| tool.exposed_name == exposed_name)?;
             Some((server, tool))
         })
     }
@@ -108,6 +111,7 @@ impl Chat {
             opened,
             shared,
             running: Mutex::default(),
+            read_tools: tokio::sync::Mutex::default(),
             closed: CancellationToken::new(),
         })
     }
@@ -121,8 +125,31 @@ impl Chat {
         self.closed.cancel();
     }
 
-    pub fn tools_changed(&self) {
-        self.send(&json!({ "jsonrpc": "2.0", "method": "notifications/tools/list_changed" }));
+    /// Tells the agent, unless it would read the same tools again: some agents have to
+    /// start again to read them.
+    pub fn check_tools(self: &Arc<Self>) {
+        let chat = Arc::clone(self);
+        tokio::spawn(async move {
+            let is_changed = async {
+                let read = chat.read_tools.lock().await;
+                read.is_none() || *read != Some(chat.list_tools().await)
+            };
+            let is_changed = tokio::select! {
+                is_changed = is_changed => is_changed,
+                () = chat.closed.cancelled() => false,
+            };
+            if is_changed {
+                let method = "notifications/tools/list_changed";
+                chat.send(&json!({ "jsonrpc": "2.0", "method": method }));
+            }
+        });
+    }
+
+    async fn read_tools(&self) -> Vec<Value> {
+        let mut read = self.read_tools.lock().await;
+        let tools = self.list_tools().await;
+        *read = Some(tools.clone());
+        tools
     }
 
     pub fn receive(self: &Arc<Self>, message: &RawJson) {
@@ -187,7 +214,7 @@ impl Chat {
             "initialize" => Ok(introduce(&params)),
             "ping" => Ok(json!({})),
             "tools/list" => tokio::select! {
-                tools = self.list_tools() => Ok(json!({ "tools": tools })),
+                tools = self.read_tools() => Ok(json!({ "tools": tools })),
                 () = cancelled.cancelled() => Ok(Value::Null),
             },
             "tools/call" => self.call_tool(params, cancelled).await,
@@ -204,10 +231,12 @@ impl Chat {
             .shared
             .servers()
             .iter()
-            .flat_map(|server| server.now().tools.to_vec())
+            .flat_map(|server| server.offered_tools())
             .filter(|tool| tool.is_meant_for(self.opened.tags.as_ref()))
             .collect();
-        let rules = self.rules(&tools).await;
+        let rules = self
+            .rules(tools.iter().map(KnownTool::to_check).collect())
+            .await;
         tools
             .iter()
             .zip(rules)
@@ -217,7 +246,7 @@ impl Chat {
     }
 
     /// One rule for each tool. Without a clear answer, all are denied.
-    async fn rules(&self, tools: &[KnownTool]) -> Vec<Rule> {
+    async fn rules(&self, tools: Vec<CheckedTool>) -> Vec<Rule> {
         let count = tools.len();
         if count == 0 {
             return Vec::new();
@@ -225,17 +254,12 @@ impl Chat {
 
         let question = Question::CheckTools {
             connection: self.opened.connection,
-            tools: tools.iter().map(KnownTool::to_check).collect(),
+            tools,
         };
         match self.shared.link.ask(question).await {
             Answer::Rules(rules) if rules.len() == count => rules,
             _ => vec![Rule::Deny; count],
         }
-    }
-
-    async fn rule(&self, tool: &KnownTool) -> Rule {
-        let rules = self.rules(std::slice::from_ref(tool)).await;
-        rules.first().copied().unwrap_or(Rule::Deny)
     }
 
     async fn call_tool(
@@ -264,7 +288,7 @@ impl Chat {
         let recorded = self
             .shared
             .audit
-            .begin(&self.opened, &tool.id, server.name())
+            .begin(&self.opened, &tool.id, &tool.server_name)
             .await;
         let call = match recorded {
             Ok(call) => call,
@@ -279,6 +303,7 @@ impl Chat {
             chat: self,
             server: &server,
             tool: &tool,
+            other_accounts: Vec::new(),
             asked: false,
             app_asked: false,
             took: None,
@@ -323,6 +348,8 @@ struct Attempt<'a> {
     chat: &'a Chat,
     server: &'a Server,
     tool: &'a KnownTool,
+    /// The router's other accounts that the call acts on, each with its name.
+    other_accounts: Vec<(McpServerId, String)>,
     asked: bool,
     /// A person was asked because the app answered `AskFirst`.
     app_asked: bool,
@@ -336,6 +363,11 @@ impl Attempt<'_> {
         mut progress: Progress<'_>,
         cancelled: &CancellationToken,
     ) -> (Outcome, Value) {
+        match self.server.other_accounts(self.tool, arguments.as_ref()) {
+            Ok(accounts) => self.other_accounts = accounts,
+            Err(reason) => return (Outcome::Denied, tool_error(&reason)),
+        }
+
         let mut app_asks = false;
         let end = loop {
             let ready = tokio::select! {
@@ -355,7 +387,7 @@ impl Attempt<'_> {
                 break end;
             }
         };
-        let name = self.server.name();
+        let name = &self.tool.server_name;
         match end {
             CallEnd::Result(mut result) => {
                 if self.is_app() {
@@ -392,7 +424,7 @@ impl Attempt<'_> {
         let call = self.server.call(
             connection,
             &self.chat.opened,
-            &self.tool.id.tool,
+            &self.tool.offered_name,
             arguments,
             self.app_asked,
             sender,
@@ -455,7 +487,8 @@ impl Attempt<'_> {
         let is_same = now.is_some_and(|(server, tool)| {
             std::ptr::eq(Arc::as_ptr(&server), self.server) && tool == *self.tool
         });
-        if !is_same {
+        let accounts = self.server.other_accounts(self.tool, arguments);
+        if !is_same || accounts.as_ref() != Ok(&self.other_accounts) {
             let reason = "The tool changed after it was called, so it did not run. \
                           Call it again to use the new one"
                 .to_owned();
@@ -463,9 +496,23 @@ impl Attempt<'_> {
         }
 
         connection.map_err(|reason| {
-            let text = format!("{} gave no result. {reason}", self.server.name());
+            let text = format!("{} gave no result. {reason}", self.tool.server_name);
             (Outcome::ServerFailed, text)
         })
+    }
+
+    /// The strictest of the tool's rules on every account that the call acts on.
+    async fn rule(&self) -> Rule {
+        let mut tools = vec![self.tool.to_check()];
+        tools.extend(self.other_accounts.iter().map(|(account, _)| CheckedTool {
+            tool: ToolId {
+                server: *account,
+                tool: self.tool.id.tool.clone(),
+            },
+            kind: self.tool.kind,
+        }));
+        let rules = self.chat.rules(tools).await;
+        rules.into_iter().max().unwrap_or(Rule::Deny)
     }
 
     async fn get_permission(
@@ -478,7 +525,7 @@ impl Attempt<'_> {
             let reason = "This chat's group may not use this tool".to_owned();
             Err((Outcome::Denied, reason))
         };
-        match self.chat.rule(self.tool).await {
+        match self.rule().await {
             Rule::Allow if !app_asks => return Ok(()),
             Rule::Deny => return denied(),
             Rule::Allow | Rule::Ask => {}
@@ -507,7 +554,7 @@ impl Attempt<'_> {
             }
         }
 
-        match self.chat.rule(self.tool).await {
+        match self.rule().await {
             Rule::Deny => denied(),
             Rule::Allow | Rule::Ask => Ok(()),
         }
@@ -520,15 +567,25 @@ impl Attempt<'_> {
         arguments: Option<&Map<String, Value>>,
         progress: &mut Progress<'_>,
     ) -> Option<PersonAnswer> {
+        let mut server_name = self.tool.server_name.clone();
+        if self.tool.id.server != self.server.id() {
+            server_name = format!("{server_name} ({})", self.server.name());
+        }
+
         let question = Question::AskPerson {
             connection: self.chat.opened.connection,
             call: ToolCall {
                 tool: self.tool.id.clone(),
-                server_name: self.server.name().to_owned(),
+                server_name,
                 title: self.tool.title(),
                 description: self.tool.description(),
                 arguments: RawJson::of(&arguments.cloned().unwrap_or_default()).ok()?,
                 app_asks,
+                other_accounts: self
+                    .other_accounts
+                    .iter()
+                    .map(|(_, name)| name.clone())
+                    .collect(),
             },
         };
         let answer = self.chat.shared.link.ask(question);

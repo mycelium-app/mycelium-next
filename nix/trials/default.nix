@@ -1,3 +1,4 @@
+# nix build -f nix/trials claude
 # nix build -f nix/trials login
 # nix build -f nix/trials login --argstr parts "codex vibe opencode probes renewal"
 # nix build -f nix/trials namespaces
@@ -9,7 +10,10 @@
 let
   flake = builtins.getFlake "git+file://${toString ../..}";
   system = "x86_64-linux";
-  pkgs = import flake.inputs.nixpkgs { inherit system; };
+  pkgs = import flake.inputs.nixpkgs {
+    inherit system;
+    config.allowUnfreePredicate = package: pkgs.lib.getName package == "claude-code";
+  };
   inherit (flake.inputs.nixpkgs-stable.legacyPackages.${system}) opencode;
 
   machine = {
@@ -67,6 +71,7 @@ let
     "console.mistral.ai"
     "models.dev"
     "opencode.ai"
+    "platform.claude.com"
   ];
 
   provider = address: {
@@ -170,6 +175,12 @@ in
         machine.fail(as_sam("systemctl --user is-active mycelium-runtime"))
         machine.fail(as_sam("systemctl --user is-failed mycelium-runtime"))
       '';
+
+  claude = pkgs.runCommand "runtime-trial-claude" { } ''
+    mkdir chats
+    ${pkgs.python3}/bin/python3 -I ${./claude.py} ${pkgs.claude-code}/bin/claude ${certificates} \
+      "$PWD/chats" | tee $out
+  '';
 
   login =
     trial "login"

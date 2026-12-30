@@ -1,16 +1,17 @@
 #![allow(clippy::unwrap_used)]
 
 use runtime_protocol::{
+    command::RunningTurn,
     id::{AppId, HarnessId, MachineId, Mark, Position, PromptId, Term, Timestamp},
     log::{
         AcpMessage, AcpSide, AgentExited, AgentStarting, AppNoted, ChatMoved, ChatNotShortened,
         Entry, Event, ExitCause, ImagesLeftOut, MoveReason, PromptAccepted, PromptQueued,
-        PromptWithdrawn, SummaryWritten, TurnEnded, TurnOutcome, WithdrawnBy,
+        PromptWithdrawn, SummaryWritten, TurnEnded, TurnOutcome, TurnStarted, WithdrawnBy,
     },
     raw::RawJson,
 };
 use serde_json::{Value, json};
-use ui_chat::transcript::{Answer, Delivery, Detail, Item, Notice, ToolState, Transcript};
+use ui_chat::transcript::{Answer, Ask, Delivery, Detail, Item, Notice, ToolState, Transcript};
 
 #[derive(Default)]
 struct Log {
@@ -151,6 +152,25 @@ fn a_refused_prompt_keeps_its_text_and_can_be_sent_again() {
 
     assert_eq!(transcript.waiting().len(), 1);
     assert_eq!(transcript.waiting()[0].delivery, Delivery::Sending);
+}
+
+#[test]
+fn a_turn_that_the_agent_started_by_itself_can_be_stopped_until_it_is_over() {
+    let mut log = Log::default();
+    log.start("claude");
+    log.add(TurnStarted {});
+    let started = RunningTurn::Own(log.last.as_ref().unwrap().mark());
+    assert_eq!(log.transcript.running(), Some(started));
+
+    log.add(TurnEnded {
+        outcome: TurnOutcome::Finished,
+        tokens: None,
+    });
+    assert_eq!(log.transcript.running(), None);
+
+    log.add(TurnStarted {});
+    log.start("claude");
+    assert_eq!(log.transcript.running(), None);
 }
 
 #[test]
@@ -353,6 +373,29 @@ fn a_filled_in_form_shows_what_was_given() {
     };
     assert_eq!(question.title, "Where should it run?");
     assert_eq!(question.answer, Answer::Given("London".into()));
+}
+
+#[test]
+fn a_question_that_cannot_be_read_is_still_shown() {
+    for (params, title) in [
+        (
+            json!({ "mode": "form", "sessionId": "s", "message": "Which bird?", "requestedSchema": 3 }),
+            "Which bird?",
+        ),
+        (json!({}), "The agent has a question"),
+    ] {
+        let mut log = Log::default();
+        let request =
+            json!({ "jsonrpc": "2.0", "id": 8, "method": "elicitation/create", "params": params });
+        log.message(AcpSide::Agent, request);
+
+        let [Item::Question(question)] = log.transcript.items() else {
+            panic!("not a question");
+        };
+        assert_eq!(question.title, title);
+        assert_eq!(question.ask, Ask::Unknown);
+        assert_eq!(question.answer, Answer::Open);
+    }
 }
 
 #[test]
@@ -561,4 +604,71 @@ fn a_turn_has_all_that_followed_its_prompts_until_the_next_one() {
     assert_eq!(log.transcript.turn(during), Some(0..4));
     assert_eq!(log.transcript.turn(second), Some(4..6));
     assert_eq!(log.transcript.turn(unknown), None);
+}
+
+impl Log {
+    fn entry(&self) -> Mark {
+        self.last.as_ref().unwrap().mark()
+    }
+}
+
+#[test]
+fn an_agents_message_begins_with_its_first_text() {
+    let mut log = Log::default();
+    log.say("m1", "");
+    let empty = log.entry();
+    log.say("m1", "Herons");
+    let first = log.entry();
+    log.say("m1", " and geese");
+    let second = log.entry();
+
+    assert_eq!(log.transcript.row_of(first), Some(0));
+    assert_eq!(log.transcript.row_of(empty), None);
+    assert_eq!(log.transcript.row_of(second), None);
+}
+
+#[test]
+fn messages_whose_chunks_alternate_each_keep_their_row() {
+    let mut log = Log::default();
+    log.say("m1", "One");
+    let one = log.entry();
+    log.say("m2", "Two");
+    let two = log.entry();
+    log.say("m1", " more");
+    log.say("m2", " more");
+
+    assert_eq!(log.transcript.row_of(one), Some(0));
+    assert_eq!(log.transcript.row_of(two), Some(1));
+}
+
+#[test]
+fn a_persons_message_is_found_while_it_waits_and_after_the_agent_has_it() {
+    let mut log = Log::default();
+    log.say("m1", "Ready");
+    let prompt = PromptId::generate();
+    log.queue(prompt, "Count the herons");
+    let queued = log.entry();
+    assert_eq!(log.transcript.row_of(queued), Some(1));
+
+    log.say("m1", " now");
+    log.say("m2", "Waiting");
+    assert_eq!(log.transcript.row_of(queued), Some(2));
+    log.accept(prompt);
+
+    assert_eq!(log.transcript.row_of(queued), Some(2));
+}
+
+#[test]
+fn messages_are_still_found_after_a_rewind() {
+    let mut log = Log::default();
+    log.say("m1", "Kept");
+    let kept = log.entry();
+    let to = kept.position;
+    log.say("m2", "Dropped");
+    let dropped = log.entry();
+
+    log.transcript.rewind(Some(to));
+
+    assert_eq!(log.transcript.row_of(kept), Some(0));
+    assert_eq!(log.transcript.row_of(dropped), None);
 }

@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use gpui_kit::{
     base::ObservedElement,
     component::{
-        StyledExt, TitleBar,
+        FocusableExt, StyledExt, TitleBar,
         button::{Button, ButtonVariants},
         input::TextareaState,
     },
@@ -14,14 +14,16 @@ use gpui_kit::{
     *,
 };
 use swarm_protocol::{action::Action, id::AgentId};
-use ui_appearance::{palette, row, text};
+use ui_appearance::{
+    TextBox, focus_line, icon_button, main_button, palette, quiet_button, row, text,
+};
 
 use crate::{
     duty_form::DutyForm,
     files::Files,
     icons,
     memories::{self, Memories},
-    parts::{HEADER, bar, icon_button, long_text_box, quiet_button},
+    parts::{HEADER, bar},
     shown::{Page, Shown},
     swarm::Swarm,
     words,
@@ -164,8 +166,9 @@ impl Panel {
         let colours = *palette(cx);
         let tabs = TABS.map(|(tab, name)| {
             let is_open = self.tab == tab;
-            Button::new(name)
+            let button = Button::new(name)
                 .ghost()
+                .focus_ring(false)
                 .h(row(px(30.), cx))
                 .px(px(9.))
                 .rounded(px(7.))
@@ -179,7 +182,8 @@ impl Panel {
                     this.open_memories(cx);
                     this.open_files(cx);
                     cx.notify();
-                }))
+                }));
+            focus_line(button, cx)
         });
         TitleBar::new()
             .h(HEADER)
@@ -201,7 +205,7 @@ impl Panel {
                                 .overflow_x_scroll()
                                 .children(tabs.map(|tab| tab.flex_none())),
                         )
-                        .child(close_button(&self.shown).flex_none()),
+                        .child(close_button(&self.shown, cx).flex_none()),
                 ),
             )
     }
@@ -270,12 +274,8 @@ impl Panel {
             )));
         let open = is_picked.then(|| {
             div().flex().px_4().pt_4().child(
-                Button::new("open-agent")
-                    .primary()
+                main_button("open-agent", open_name, cx)
                     .max_w_full()
-                    .h(row(px(32.), cx))
-                    .rounded(px(8.))
-                    .label(open_name)
                     .on_click(move |_, _, cx| {
                         open.update(cx, |shown, cx| shown.go(Page::Agent(agent), cx));
                     }),
@@ -302,28 +302,22 @@ impl Panel {
             .gap_3()
             .px_4()
             .pb_4()
-            .child(long_text_box(
-                "Instructions",
-                &self.instructions,
-                px(320.),
-                cx,
-            ))
+            .child(TextBox::of_lines("Instructions", &self.instructions).height(px(320.)))
             .child(
-                div().flex().child(
-                    Button::new("save-instructions")
-                        .primary()
-                        .h(row(px(32.), cx))
-                        .rounded(px(8.))
-                        .label("Save")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let instructions = field.read(cx).value().trim().to_owned();
-                            let action = Action::ChangeInstructions {
-                                agent,
-                                instructions,
-                            };
-                            this.swarm.update(cx, |swarm, cx| swarm.act(action, cx));
-                        })),
-                ),
+                div()
+                    .flex()
+                    .child(
+                        main_button("save-instructions", "Save", cx).on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                let instructions = field.read(cx).value().trim().to_owned();
+                                let action = Action::ChangeInstructions {
+                                    agent,
+                                    instructions,
+                                };
+                                this.swarm.update(cx, |swarm, cx| swarm.act(action, cx));
+                            },
+                        )),
+                    ),
             )
             .into_any_element()
     }
@@ -355,9 +349,9 @@ fn line(
         .child(div().flex_1().min_w_0().child(value))
 }
 
-pub fn close_button(shown: &Entity<Shown>) -> Button {
+pub fn close_button(shown: &Entity<Shown>, cx: &App) -> Button {
     let shown = shown.clone();
-    icon_button("close-panel", icons::CLOSE, "Close side panel")
+    icon_button("close-panel", icons::CLOSE, "Close side panel", cx)
         .on_click(move |_, _, cx| shown.update(cx, |shown, cx| shown.set_panel(false, cx)))
 }
 

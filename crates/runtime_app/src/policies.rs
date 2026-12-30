@@ -18,7 +18,7 @@ use runtime_protocol::{
     },
 };
 
-use ui_appearance::palette;
+use ui_appearance::{filled_button, icon_button, list_entry, palette, pick, select};
 
 use crate::{
     accounts::{NameForm, Renamed},
@@ -31,8 +31,8 @@ use crate::{
     origin::Origin,
     theme,
     widgets::{
-        add_button, all_of, banner, caution, confirm_delete, filled, header, list_entry, list_of,
-        list_width, more, pencil, pick, row, section_title, select,
+        all_of, banner, caution, confirm_delete, header, list_of, list_width, more, row,
+        section_title, whole,
     },
     window::side_width,
 };
@@ -158,26 +158,26 @@ impl PoliciesPage {
                 Shown::Isolated => "policy-isolated".to_owned(),
                 Shown::Own(id) => format!("policy-{id}"),
             };
-            list_entry(id, name, None, entry == shown, cx).on_click(cx.listener(
-                move |this, _, _, cx| {
+            list_entry(id, name.clone(), entry == shown, cx)
+                .child(whole("name", name))
+                .on_click(cx.listener(move |this, _, _, cx| {
                     this.shown = entry;
                     this.wanted = None;
                     cx.notify();
-                },
-            ))
+                }))
         });
         let entries = entries.collect();
         let add = can_change.then(|| {
-            add_button("New policy")
+            icon_button("add", icons::ADD, "New policy", cx)
                 .on_click(cx.listener(|this, _, window, cx| this.add_policy(window, cx)))
         });
         list_of("Policies", add, entries, window, cx)
     }
 
-    fn menu(&self, id: PolicyId, policy: &Policy) -> impl IntoElement + use<> {
+    fn menu(&self, id: PolicyId, policy: &Policy, cx: &App) -> impl IntoElement + use<> {
         let network = self.network.clone();
         let policy = policy.clone();
-        more("more-policy", policy.name.clone()).dropdown_menu(move |menu, _, _| {
+        more("more-policy", policy.name.clone(), cx).dropdown_menu(move |menu, _, _| {
             let rename = network.clone();
             let delete = (network.clone(), policy.name.clone());
             menu.item(PopupMenuItem::new("Rename").on_click(move |_, window, cx| {
@@ -233,18 +233,22 @@ impl PoliciesPage {
 
         let options = options.into_iter();
         let options: Vec<_> = options
-            .map(|option| (SharedString::from((kind.name)(&option)), option))
+            .map(|option| {
+                let name = SharedString::from((kind.name)(&option));
+                let is_chosen = option == limit.value;
+                (name, option, is_chosen)
+            })
             .collect();
         let value = if options.len() > 1 {
             let network = self.network.clone();
-            let current = select(key("value"), label, value, cx);
+            let current = select(key("value"), label, None, value, cx);
             let choose = move |value: T, _: &mut Window, cx: &mut App| {
                 let choose = kind.choose.clone();
                 change_limits(&network, id, cx, move |limits| {
                     choose((kind.part)(limits), value.clone());
                 });
             };
-            pick(current, options, Some(limit.value.clone()), choose).into_any_element()
+            pick(current, options, choose).into_any_element()
         } else {
             div().pl(px(10.)).child(value).into_any_element()
         };
@@ -257,6 +261,7 @@ impl PoliciesPage {
         let current = select(
             key("range"),
             format!("Chats can choose: {label}"),
+            None,
             range,
             cx,
         );
@@ -265,7 +270,14 @@ impl PoliciesPage {
                 (kind.part)(limits).choices.clone_from(&choices);
             });
         };
-        let range = pick(current, ranges, Some(limit.choices.clone()), choose);
+        let ranges: Vec<_> = ranges
+            .into_iter()
+            .map(|(name, choices)| {
+                let is_chosen = choices == limit.choices;
+                (name, choices, is_chosen)
+            })
+            .collect();
+        let range = pick(current, ranges, choose);
         three(
             row(cx),
             div().child(label),
@@ -281,10 +293,10 @@ impl PoliciesPage {
         let uses_list =
             sites.value == Internet::Listed || sites.choices.contains(&Internet::Listed);
         let edit_sites = uses_list.then(|| {
-            pencil("edit-sites", "Edit listed sites")
+            icon_button("edit-sites", icons::EDIT, "Edit listed sites", cx)
                 .on_click(cx.listener(|this, _, window, cx| this.edit_sites(window, cx)))
         });
-        let edit_folders = pencil("edit-folders", "Edit extra folders")
+        let edit_folders = icon_button("edit-folders", icons::EDIT, "Edit extra folders", cx)
             .on_click(cx.listener(|this, _, window, cx| this.edit_folders(window, cx)));
         let titles = three(
             row(cx)
@@ -455,7 +467,7 @@ impl PoliciesPage {
                     .child("Comes with Runtime")
                     .into_any_element(),
             ),
-            (Shown::Own(_), Some(id)) => Some(self.menu(id, policy).into_any_element()),
+            (Shown::Own(_), Some(id)) => Some(self.menu(id, policy, cx).into_any_element()),
             (Shown::Own(_), None) => None,
         };
         let network = self.network.read(cx);
@@ -469,7 +481,7 @@ impl PoliciesPage {
             set.map(|(id, _)| *id)
         };
         let add = id.map(|id| {
-            filled("add-rules", colours.raised, colours.hover, cx)
+            filled_button("add-rules", colours.raised, colours.hover, colours.text, cx)
                 .icon(icon(icons::ADD))
                 .label("Add rules")
                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -510,7 +522,7 @@ impl PoliciesPage {
                     .pb(px(20.))
                     .child(div().px(px(20.)).pb(px(14.)).child(caution(
                         "readable-login",
-                        "Commands in a chat can read the login of a Claude account, and the account's other chats.",
+                        "Commands in a chat can read the login of a Claude account.",
                         cx,
                     )))
                     .child(self.limits(policy, id, cx))

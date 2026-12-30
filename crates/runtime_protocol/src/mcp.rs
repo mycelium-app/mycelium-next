@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     app::{ChannelId, Kind},
     id::{AppId, ChatId, GroupId, MachineId, McpServerId, Tag, Timestamp},
+    mentions::Mention,
     raw::RawJson,
     settings::Rule,
 };
@@ -62,6 +63,9 @@ pub enum ToMcp {
     /// The complete list of servers. Replaces the one before.
     Servers(Vec<McpServer>),
     FollowInstructions(Option<Vec<NamedGroup>>),
+    /// What this node tells each router. Replaces the one before. Sent before the first
+    /// [`ToMcp::Servers`], because no router is told anything without it.
+    ForRouters(ForRouters),
     /// An agent connected. The server vouches for all of it: nothing here may
     /// come from what the worker or the agent says about itself.
     ChatOpened(ChatOpened),
@@ -107,6 +111,12 @@ pub enum ToMcp {
     Request {
         id: u64,
         request: Request,
+    },
+    /// The ledger holds this mention, or it starts nothing: the router may delete it.
+    MentionStored {
+        router: McpServerId,
+        /// Of [`Mention::id`].
+        mention: String,
     },
 }
 
@@ -171,6 +181,18 @@ pub enum FromMcp {
         result: Result<Reply, String>,
     },
     ServerChanged(ServerStatus),
+    /// All accounts of a router, each as a server of its own. Replaces the ones before. Sent
+    /// only once the router gave its list, so those from before a restart still count until then.
+    AccountsChanged {
+        router: McpServerId,
+        accounts: Vec<ServerStatus>,
+    },
+    /// A rule of this router matched a message. Answered by [`ToMcp::MentionStored`], also if
+    /// it starts nothing. The same mention can come again, also after the answer.
+    Mentioned {
+        router: McpServerId,
+        mention: Box<Mention>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,6 +218,16 @@ pub struct ChatOpened {
 pub struct NamedGroup {
     pub id: GroupId,
     pub name: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForRouters {
+    /// The names of the control plane nodes that reach each router, to show.
+    pub machines: BTreeMap<McpServerId, Vec<String>>,
+    /// The groups in which a mention can start a chat.
+    pub groups: Vec<NamedGroup>,
+    /// The routers whose mentions are on.
+    pub mentions: BTreeSet<McpServerId>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -251,6 +283,10 @@ pub struct HttpServer {
     /// Sign-ins that others have replaced, kept only to be ended.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub earlier_logins: Vec<EarlierLogin>,
+    /// The accounts of this router that the ledger holds. Only this router may offer them,
+    /// and none may have the ID of another server.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub accounts: BTreeSet<McpServerId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -382,6 +418,10 @@ pub struct ToolCall {
     /// The app behind the tool answered `AskFirst`, so the answer counts for this one call.
     #[serde(default)]
     pub app_asks: bool,
+    /// The names of the router's other accounts that the call acts on. If there are any, the
+    /// answer counts for this one call.
+    #[serde(default)]
+    pub other_accounts: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -420,6 +460,10 @@ pub enum Request {
     },
     /// The person has read [`ServerStatus::old_sign_in_remains`].
     CloseSignInNotice {
+        server: McpServerId,
+    },
+    /// Connects at once if the server is out of reach, and does not wait for the result.
+    TryAgain {
         server: McpServerId,
     },
     ListCalls(CallFilter),
@@ -571,6 +615,17 @@ pub struct ServerStatus {
     pub server: McpServerId,
     /// Set for an internal server, which is not among the settings.
     pub app: Option<InternalApp>,
+    /// Set for a server that offers the tools of several accounts.
+    #[serde(default)]
+    pub router: Option<RouterStatus>,
+    /// Set for an account of a router, which is not among the settings. `state` is then the
+    /// router's.
+    #[serde(default)]
+    pub account: Option<AccountStatus>,
+    /// Too many mentions of this account wait, or some were lost. For a person to read. Only
+    /// `runtime_server` sets it.
+    #[serde(default)]
+    pub lost_mentions: Option<String>,
     /// The address as a person may see it again: with `••••` for each value after `?`,
     /// and without the path unless each part of it is a plain word of at most 12 ASCII
     /// letters and digits, because either can hold a key. `None` for a program.
@@ -647,6 +702,46 @@ pub struct InternalApp {
     pub app: AppId,
     /// What people see.
     pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouterStatus {
+    /// Its web page, where a person adds accounts and sets rules for mentions.
+    pub page: String,
+    pub offers_mentions: bool,
+    /// Its tools work, but it sends no mentions for this sign-in. A new sign-in helps.
+    #[serde(default)]
+    pub mentions_need_sign_in: bool,
+    /// `None` until this node has reached it once.
+    pub last_answered_at: Option<Timestamp>,
+    /// The names of the control plane nodes that reach it, to show. Only `runtime_server`
+    /// sets it.
+    #[serde(default)]
+    pub reached_through: Vec<String>,
+}
+
+/// An account as its router describes it. Every text is untrusted.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountStatus {
+    /// The server among the settings that this account belongs to.
+    pub router: McpServerId,
+    pub name: String,
+    /// The name of the service, to show.
+    pub service: String,
+    /// The `d` of each path of a 24 by 24 icon drawn in lines. Empty without an icon.
+    pub icon: Vec<String>,
+    pub state: AccountState,
+    /// When the login of the account ends, if the router says so.
+    #[serde(default)]
+    pub expires_at: Option<Timestamp>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountState {
+    Connected,
+    /// The service refuses the login. A person signs in again on the router's page.
+    NeedsLogin,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

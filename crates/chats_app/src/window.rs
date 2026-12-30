@@ -4,8 +4,9 @@ use std::{path::PathBuf, rc::Rc, time::Duration};
 
 use gpui_kit::{
     component::{
-        ActiveTheme, Icon, IconName, Sizable, StyledExt, TitleBar,
+        ActiveTheme, FocusableExt, Icon, IconName, Sizable, StyledExt, TitleBar,
         button::{Button, ButtonVariants},
+        input::InputEvent,
         menu::DropdownMenu,
         sidebar::{Sidebar, SidebarMenuItem},
         spinner::Spinner,
@@ -16,11 +17,14 @@ use gpui_kit::{
 use jiff::{ZonedDateTime, civil::Date};
 use runtime_protocol::{
     command::ChatSummary,
-    id::{ChatId, GroupId},
+    id::{ChatId, GroupId, Mark},
     log::{ChatFolder, Status},
     settings::Group,
 };
-use ui_appearance::{group_symbol, no_group_symbol, palette, row, text, times::age};
+use ui_appearance::{
+    focus_line_inside, group_symbol, icon_button, no_group_symbol, palette, quiet_button, row,
+    text, times::age,
+};
 use ui_chat::{
     chats::{Action, Chats, NewPlace},
     network::Network,
@@ -28,7 +32,10 @@ use ui_chat::{
     view::{ChatView, Host, TEXT, chat_items, chat_title, show_appearance},
 };
 
-use crate::section::Section;
+use crate::{
+    search::{Search, SearchChats},
+    section::Section,
+};
 
 actions!(chats_app, [NewChat]);
 
@@ -43,10 +50,15 @@ const MOST_MODEL_ROOM: Pixels = px(96.);
 const MINUTE: Duration = Duration::from_secs(60);
 const LIST_WIDTH: Pixels = px(244.);
 const MYCELIUM: &[u8] = include_bytes!("../icons/mycelium.svg");
+const ADD: &[u8] = include_bytes!("../icons/add.svg");
+const BACK: &[u8] = include_bytes!("../icons/back.svg");
+const MENU: &[u8] = include_bytes!("../icons/menu.svg");
+const MORE: &[u8] = include_bytes!("../icons/more.svg");
 const BRAND: u32 = 0x7ccba0;
 
 pub fn init(cx: &mut App) {
     cx.bind_keys([KeyBinding::new("ctrl-n", NewChat, None)]);
+    cx.bind_keys(crate::search::bindings());
 }
 
 /// Chats in a folder of their own, with nothing around them.
@@ -84,8 +96,9 @@ impl Host for Throwaway {
 }
 
 pub struct ChatsWindow {
-    chats: Entity<Chats>,
-    view: Entity<ChatView>,
+    pub(crate) chats: Entity<Chats>,
+    pub(crate) view: Entity<ChatView>,
+    pub(crate) search: Search,
     now: Rc<dyn Fn() -> ZonedDateTime>,
     /// The day on which the ages of the chats were last shown.
     today: Date,
@@ -119,6 +132,13 @@ impl ChatsWindow {
             )
         });
         cx.observe(&chats, |_, _, cx| cx.notify()).detach();
+        let search = Search::new(window, cx);
+        cx.subscribe(&search.input, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.search(cx);
+            }
+        })
+        .detach();
 
         let today = now().date();
         let clock = now.clone();
@@ -146,6 +166,7 @@ impl ChatsWindow {
         Self {
             chats,
             view,
+            search,
             now,
             today,
             list_in_front: false,
@@ -166,6 +187,9 @@ impl ChatsWindow {
     /// so the keyboard goes on from the start of the list.
     fn list_archived(&mut self, archived: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.lists_archived = archived;
+        self.search
+            .input
+            .update(cx, |input, cx| input.clean(window, cx));
         self.list_focus.focus(window, cx);
         cx.notify();
     }
@@ -178,13 +202,30 @@ impl ChatsWindow {
         cx.notify();
     }
 
-    fn chat_list(&self, alone: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub(crate) fn open_at(
+        &mut self,
+        chat: ChatId,
+        entry: Mark,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.list_in_front = false;
+        self.view
+            .update(cx, |view, cx| view.open_at(chat, entry, window, cx));
+        cx.notify();
+    }
+
+    fn chat_list(
+        &self,
+        alone: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let chats = self.chats.read(cx);
         let current = chats.current();
-        let window = cx.entity();
+        let chats_window = cx.entity();
         let network = self.view.read(cx).network(cx);
         let groups = network.map(Network::groups).unwrap_or_default();
-        let has_groups = groups.len() > 1;
         let now = (self.now)();
         let mut sections: Vec<Section> = Vec::new();
         for summary in chats.list().into_iter().flatten() {
@@ -206,10 +247,9 @@ impl ChatsWindow {
                 });
             }
 
-            let known = groups.iter().find(|(id, _)| *id == summary.group);
-            let group = known.or(groups.last()).filter(|_| has_groups);
+            let group = group_of(summary.group, groups);
             let refused = chats.has_refused(summary.chat);
-            let entry = list_entry(summary, refused, current, group, &window, cx);
+            let entry = list_entry(summary, refused, current, group, &chats_window, cx);
             let (chat, view) = (summary.chat, self.view.clone());
             let entry =
                 entry.context_menu(move |menu, _, _| chat_items(menu, chat, archived, &view));
@@ -234,11 +274,7 @@ impl ChatsWindow {
                     .w_full()
                     .gap(if self.lists_archived { px(4.) } else { px(9.) })
                     .child(if self.lists_archived {
-                        Button::new("back-to-chats")
-                            .ghost()
-                            .icon(IconName::ChevronLeft)
-                            .accessibility_label("Back to chats")
-                            .tooltip("Back to chats")
+                        icon_button("back-to-chats", BACK, "Back to chats", cx)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.list_archived(false, window, cx);
                             }))
@@ -264,27 +300,26 @@ impl ChatsWindow {
                             }),
                     )
                     .when(!self.lists_archived, |this| {
-                        this.child(
-                            Button::new("new-chat")
-                                .ghost()
-                                .icon(IconName::Plus)
-                                .accessibility_label("New chat")
-                                .tooltip("New chat")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.write_new(window, cx);
-                                })),
-                        )
+                        this.child(icon_button("new-chat", ADD, "New chat", cx).on_click(
+                            cx.listener(|this, _, window, cx| {
+                                this.write_new(window, cx);
+                            }),
+                        ))
                     }),
             );
         let foot = |id: &'static str, icon: Icon, label: &'static str| {
-            Button::new(id)
+            let entry = Button::new(id)
                 .ghost()
+                .focus_ring(false)
                 .w_full()
                 .h(row(px(32.), cx))
-                .px_2()
-                .text_color(colours.muted)
+                .px(px(10.))
+                .rounded(px(7.))
+                .text_color(colours.soft)
+                .cursor_pointer()
                 .accessibility_label(label)
-                .child(div().h_flex().w_full().gap_2().child(icon).child(label))
+                .child(div().h_flex().w_full().gap_2().child(icon).child(label));
+            focus_line_inside(entry, cx)
         };
         let foot = div()
             .v_flex()
@@ -316,11 +351,19 @@ impl ChatsWindow {
             ("chat-list", "Chats")
         };
         let is_bare = self.lists_archived && sections.is_empty() && chats.list().is_some();
-        let list = Sidebar::new(id)
-            .w_full()
-            .border_0()
-            .children(sections)
-            .when(!self.lists_archived, |this| this.footer(foot));
+        let list = Sidebar::new(id).w_full().border_0().children(sections);
+        let foot = (!self.lists_archived).then(|| {
+            div()
+                .h_flex()
+                .flex_none()
+                .px_3()
+                .pb_3()
+                .text_color(cx.theme().sidebar_foreground)
+                .child(foot)
+        });
+        let is_searched = self.search.has_answer();
+        let field = self.search_field(window, cx);
+        let results = self.search_results(cx);
         div()
             .id("chats")
             .test_support()
@@ -338,7 +381,8 @@ impl ChatsWindow {
                 }
             })
             .child(brand)
-            .when(is_bare, |this| {
+            .child(field)
+            .when(is_bare && !is_searched, |this| {
                 this.child(
                     div()
                         .px(px(20.))
@@ -347,7 +391,15 @@ impl ChatsWindow {
                         .child("No archived chats"),
                 )
             })
-            .child(div().flex_1().min_h_0().child(list))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(list)
+                    .when(is_searched, Styled::hidden),
+            )
+            .children(results.map(|results| div().flex_1().min_h_0().child(results)))
+            .children(foot)
     }
 
     fn top_bar(&self, narrow: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -410,15 +462,12 @@ impl ChatsWindow {
             .when(!narrow, Styled::gap_2)
             .when(narrow, |this| {
                 this.child(
-                    Button::new("show-list")
-                        .ghost()
-                        .icon(IconName::Menu)
-                        .accessibility_label("Chats")
-                        .tooltip("Chats")
-                        .on_click(cx.listener(|this, _, _, cx| {
+                    icon_button("show-list", MENU, "Chats", cx).on_click(cx.listener(
+                        |this, _, _, cx| {
                             this.list_in_front = true;
                             cx.notify();
-                        })),
+                        },
+                    )),
                 )
             })
             .map(|this| {
@@ -448,13 +497,9 @@ impl ChatsWindow {
             })
             .when_some(current.filter(|_| archived == Some(true)), |this, chat| {
                 this.child(
-                    Button::new("restore")
-                        .ghost()
-                        .h(px(30.))
-                        .px(px(10.))
-                        .text_color(colours.soft)
+                    quiet_button("restore", "Restore", cx)
                         .icon(rows::icon(rows::RESTORE))
-                        .label("Restore")
+                        .when(narrow, |button| button.mx(px(4.)))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             let action = Action::SetArchived(chat, false);
                             this.view
@@ -464,20 +509,13 @@ impl ChatsWindow {
             })
             .when_some(folder, |this, folder| {
                 this.child(
-                    Button::new("open-folder")
-                        .ghost()
-                        .icon(rows::icon(rows::FOLDER))
-                        .accessibility_label("Open folder")
-                        .tooltip("Open folder")
+                    icon_button("open-folder", rows::FOLDER, "Open folder", cx)
                         .on_click(move |_, _, cx| cx.open_with_system(&folder)),
                 )
             })
             .when_some(current, |this, chat| {
                 this.child(
-                    Button::new("chat-menu")
-                        .ghost()
-                        .icon(IconName::Ellipsis)
-                        .accessibility_label("More for this chat")
+                    icon_button("chat-menu", MORE, "More for this chat", cx)
                         .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
                             chat_items(menu, chat, archived, &view)
                         }),
@@ -515,11 +553,30 @@ impl Render for ChatsWindow {
             .text_size(text(TEXT, cx))
             .line_height(relative(1.5))
             .on_action(cx.listener(|this, _: &NewChat, window, cx| this.write_new(window, cx)))
+            .on_action(cx.listener(move |this, _: &SearchChats, window, cx| {
+                if narrow {
+                    this.list_in_front = true;
+                    cx.notify();
+                }
+
+                this.search.input.update(cx, |input, cx| {
+                    input.focus(window, cx);
+                    input.select_all(window, cx);
+                });
+            }))
             .when(!narrow || list_only, |this| {
-                this.child(self.chat_list(list_only, cx))
+                this.child(self.chat_list(list_only, window, cx))
             })
             .children(chat)
     }
+}
+
+pub(crate) fn group_of(
+    group: Option<GroupId>,
+    groups: &[(Option<GroupId>, Group)],
+) -> Option<&(Option<GroupId>, Group)> {
+    let known = groups.iter().find(|(id, _)| *id == group);
+    known.or(groups.last()).filter(|_| groups.len() > 1)
 }
 
 fn list_entry(

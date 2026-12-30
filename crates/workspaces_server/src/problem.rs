@@ -1,6 +1,6 @@
 use std::io;
 
-use runtime_client::app::RequestError;
+use runtime_client::app::{RequestError, folder::FolderError};
 use runtime_protocol::command::ErrorReason;
 
 use crate::git::GitError;
@@ -30,6 +30,16 @@ pub enum Problem {
     Newer,
     #[error("{0}")]
     Other(String),
+}
+
+impl From<FolderError> for Problem {
+    fn from(error: FolderError) -> Self {
+        match error {
+            FolderError::Outside => Self::Outside,
+            FolderError::NotAFile => Self::File(io::Error::other(error)),
+            FolderError::Io(error) => Self::File(error),
+        }
+    }
 }
 
 impl Problem {

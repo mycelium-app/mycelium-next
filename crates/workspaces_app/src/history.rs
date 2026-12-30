@@ -6,12 +6,12 @@ use gpui_kit::{
     *,
 };
 use jiff::Timestamp;
-use ui_appearance::{palette, row, text, times::age};
+use ui_appearance::{list_entry, palette, row, text, times::age};
 
 use crate::{
     icons::{self, icon},
     listing::Entry,
-    widgets::{PAGE_WIDTH, link, one_line, page, sign, symbol, title},
+    widgets::{PAGE_WIDTH, one_line, page, sign, symbol, title},
     window::WorkspacesWindow,
 };
 
@@ -148,7 +148,7 @@ impl WorkspacesWindow {
                 .text_size(text(px(13.), cx))
                 .text_color(colours.muted)
         };
-        link(
+        list_entry(
             ElementId::Name(format!("history-{chat}").into()),
             label,
             false,
@@ -156,7 +156,6 @@ impl WorkspacesWindow {
         )
         .gap_3()
         .min_h(row(px(40.), cx))
-        .px(px(10.))
         .child(symbol(self.group(entry.group, cx), px(17.), cx))
         .child(
             div()

@@ -6,13 +6,9 @@ use runtime_protocol::{
     settings::{Group, Rule},
 };
 use swarm_protocol::action::Action;
-use ui_appearance::{group_icon, palette, row, text};
+use ui_appearance::{group_icon, palette, pick, row, select, text};
 
-use crate::{
-    parts::{pick, select},
-    swarm::Swarm,
-    words::all_of,
-};
+use crate::{swarm::Swarm, words::all_of};
 
 /// The widest that the names of the groups get, so that the choices stay near them.
 const NAME: Pixels = px(260.);
@@ -126,6 +122,7 @@ fn on_or_off(
     let button = select(
         ElementId::Name(format!("on-{name}").into()),
         format!("{name}, agents"),
+        None,
         if is_on { "On" } else { "Off" },
         cx,
     );
@@ -169,6 +166,7 @@ fn talks_with(
     let button = select(
         ElementId::Name(format!("talks-with-{name}").into()),
         format!("{name}, talks with"),
+        None,
         value,
         cx,
     );
@@ -205,6 +203,7 @@ fn starts_others(
     let button = select(
         ElementId::Name(format!("starts-{name}").into()),
         format!("{name}, starts agents"),
+        None,
         value,
         cx,
     );

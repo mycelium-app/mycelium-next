@@ -5,21 +5,18 @@ use std::str::FromStr;
 use anyhow::Context as _;
 use gpui_kit::{
     component::{
-        StyledExt, TitleBar, WindowExt,
-        button::{Button, ButtonVariants},
-        notification::Notification,
-        spinner::Spinner,
-        tooltip::Tooltip,
+        StyledExt, TitleBar, WindowExt, button::Button, notification::Notification,
+        spinner::Spinner, tooltip::Tooltip,
     },
     prelude::FluentBuilder,
     *,
 };
-use runtime_client::{Lost, Remedy};
+use runtime_client::{Lost, Remedy, instance::Instance};
 use runtime_protocol::{
     account::Login,
     id::{McpServerId, PolicyId},
 };
-use ui_appearance::{AppearanceForm, palette};
+use ui_appearance::{AppearanceForm, focus_line_inside, main_button, palette, quiet_button};
 
 use crate::{
     accounts::AccountsPage,
@@ -28,10 +25,10 @@ use crate::{
     groups::{GroupsPage, OpenServer},
     harnesses::HarnessesPage,
     icons::{self, icon},
-    instance::Instance,
     machines::MachinesPage,
     mcp::{McpPage, Shown},
     network::{Link, Network, Refused},
+    notifications::NotificationsPage,
     policies::PoliciesPage,
     routes::RoutesPage,
     sign_in::SignIn,
@@ -55,11 +52,12 @@ pub enum Page {
     Harnesses,
     Mcp,
     Backup,
+    Notifications,
     Appearance,
 }
 
 impl Page {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::Network,
         Self::Accounts,
         Self::Groups,
@@ -68,6 +66,7 @@ impl Page {
         Self::Harnesses,
         Self::Mcp,
         Self::Backup,
+        Self::Notifications,
         Self::Appearance,
     ];
 
@@ -81,6 +80,7 @@ impl Page {
             Self::Harnesses => "Harnesses",
             Self::Mcp => "MCP",
             Self::Backup => "Backup",
+            Self::Notifications => "Notifications",
             Self::Appearance => "Appearance",
         }
     }
@@ -95,6 +95,7 @@ impl Page {
             Self::Harnesses => icons::HARNESSES,
             Self::Mcp => icons::MCP,
             Self::Backup => icons::BACKUP,
+            Self::Notifications => icons::NOTIFICATIONS,
             Self::Appearance => icons::APPEARANCE,
         }
     }
@@ -170,6 +171,7 @@ pub struct SettingsWindow {
     harnesses: Entity<HarnessesPage>,
     mcp: Entity<McpPage>,
     backup: Entity<BackupPage>,
+    notifications: Entity<NotificationsPage>,
 }
 
 impl SettingsWindow {
@@ -190,22 +192,36 @@ impl SettingsWindow {
             |_, network, refused: &Refused, window, cx| {
                 let network = network.downgrade();
                 let again = refused.again.clone();
+                let (title, message) = (refused.title.clone(), refused.message.clone());
+                let heard =
+                    move |_: &mut Notification, _: &mut Window, _: &mut Context<Notification>| {
+                        div()
+                            .id("refusal")
+                            .test_support()
+                            .role(Role::Alert)
+                            .aria_label(title.clone())
+                            .aria_description(message.clone())
+                            .absolute()
+                            .size_0()
+                            .into_any_element()
+                    };
                 let notification = Notification::error(refused.message.clone())
                     .title(refused.title.clone())
+                    .content(heard)
                     .border_0()
                     .autohide(false);
                 let notification = match again {
                     None => notification,
                     Some(again) => notification.action(move |_, _, cx| {
                         let (network, again) = (network.clone(), again.clone());
-                        Button::new("try-again")
-                            .label("Try again")
-                            .on_click(cx.listener(move |notification, _, window, cx| {
+                        quiet_button("try-again", "Try again", cx).on_click(cx.listener(
+                            move |notification, _, window, cx| {
                                 let _ = network.update(cx, |network, cx| {
                                     network.try_again(again.clone(), cx);
                                 });
                                 notification.dismiss(window, cx);
-                            }))
+                            },
+                        ))
                     }),
                 };
                 window.push_notification(notification, cx);
@@ -232,6 +248,7 @@ impl SettingsWindow {
             harnesses: cx.new(|cx| HarnessesPage::new(network.clone(), window, cx)),
             mcp: cx.new(|cx| McpPage::new(network.clone(), cx)),
             backup: cx.new(|cx| BackupPage::new(network.clone(), cx)),
+            notifications: cx.new(|cx| NotificationsPage::new(network.clone(), cx)),
             network,
         }
     }
@@ -308,17 +325,15 @@ impl SettingsWindow {
         }
     }
 
-    fn remedy(&self, remedy: Remedy) -> Button {
+    fn remedy(&self, remedy: Remedy, cx: &App) -> Button {
         let network = self.network.clone();
         let label = match remedy {
             Remedy::Start => "Start Runtime",
             Remedy::Restart => "Restart Runtime",
         };
-        Button::new("bring-back")
-            .label(label)
-            .on_click(move |_, _, cx| {
-                network.update(cx, |network, cx| network.bring_back_runtime(remedy, cx));
-            })
+        main_button("bring-back", label, cx).on_click(move |_, _, cx| {
+            network.update(cx, |network, cx| network.bring_back_runtime(remedy, cx));
+        })
     }
 
     fn not_running(&self, lost: &Lost, cx: &App) -> AnyElement {
@@ -337,7 +352,7 @@ impl SettingsWindow {
             .text_center()
             .child(question(title, cx))
             .children(reason.map(|reason| div().text_color(colours.muted).child(reason)))
-            .children(lost.remedy.map(|remedy| self.remedy(remedy).primary()));
+            .children(lost.remedy.map(|remedy| self.remedy(remedy, cx)));
         welcome(content, cx).into_any_element()
     }
 
@@ -352,7 +367,7 @@ impl SettingsWindow {
             Link::Connected => network.other_server(),
         };
         if let Some(lost) = lost {
-            let remedy = lost.remedy.map(|remedy| self.remedy(remedy));
+            let remedy = lost.remedy.map(|remedy| self.remedy(remedy, cx));
             return Some(banner("runtime", lost.reason.clone(), cx).children(remedy));
         }
 
@@ -377,7 +392,7 @@ impl SettingsWindow {
         let is_narrow = is_narrow(window);
         let entries = Page::ALL.map(|page| {
             let is_shown = page == self.page;
-            div()
+            let entry = div()
                 .id(page.name())
                 .test_support()
                 .role(Role::Link)
@@ -392,7 +407,6 @@ impl SettingsWindow {
                 .cursor_pointer()
                 .text_color(colours.muted)
                 .hover(|style| style.bg(colours.hover))
-                .focus_visible(|style| style.bg(colours.hover))
                 .when(is_shown, |this| {
                     this.bg(colours.selected)
                         .text_color(colours.text)
@@ -409,7 +423,8 @@ impl SettingsWindow {
                 })
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.show(Start::Page(page), window, cx);
-                }))
+                }));
+            focus_line_inside(entry, cx)
         });
         let shown = match self.page {
             Page::Network => self.machines.clone().into_any_element(),
@@ -420,6 +435,7 @@ impl SettingsWindow {
             Page::Harnesses => self.harnesses.clone().into_any_element(),
             Page::Mcp => self.mcp.clone().into_any_element(),
             Page::Backup => self.backup.clone().into_any_element(),
+            Page::Notifications => self.notifications.clone().into_any_element(),
             Page::Appearance => appearance(cx),
         };
         div()
@@ -491,7 +507,7 @@ impl Render for SettingsWindow {
             Link::Connected if is_known => {
                 let other = network.other_server().cloned();
                 let other = other.map(|lost| {
-                    let remedy = lost.remedy.map(|remedy| self.remedy(remedy));
+                    let remedy = lost.remedy.map(|remedy| self.remedy(remedy, cx));
                     banner("runtime", lost.reason, cx).children(remedy)
                 });
                 div()

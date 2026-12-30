@@ -21,7 +21,7 @@ use runtime_server::{
         RUN_FOR_APP, SEND_COPY, Sandbox, TAKE_COPY, find_bubblewrap, find_nono, run_for_app,
         send_wanted_copy, take_wanted_copy,
     },
-    setup::Setup,
+    setup::{DesktopApps, Setup},
     socket::Socket,
 };
 use tokio::signal::unix::{SignalKind, signal};
@@ -71,6 +71,10 @@ struct Arguments {
     /// The folder that describes the installed apps [default: share/mycelium-runtime/apps beside the folder of this program]
     #[arg(long, env = "MYCELIUM_RUNTIME_APPS")]
     apps: Option<PathBuf>,
+
+    /// The folder of the programs that open the windows of apps [default: the folder of this program]
+    #[arg(long, env = "MYCELIUM_RUNTIME_APP_PROGRAMS")]
+    app_programs: Option<PathBuf>,
 
     /// The restic program, for backups [default: in PATH]
     #[arg(long, env = "MYCELIUM_RUNTIME_RESTIC")]
@@ -156,7 +160,7 @@ async fn main() -> Result<()> {
         );
     }
 
-    let setup = Setup::new(
+    let mut setup = Setup::new(
         folders.data().to_owned(),
         keeper,
         proxy,
@@ -165,6 +169,11 @@ async fn main() -> Result<()> {
         restic,
         default_harness,
     );
+    let app_programs = match arguments.app_programs {
+        Some(folder) => path::absolute(folder)?,
+        None => beside.parent().unwrap_or(Path::new("/")).to_owned(),
+    };
+    setup.desktop_apps = DesktopApps::new(&app_programs, apps.named_servers());
     let (network, arriving) =
         Network::open(folders.data(), mcp, !arguments.no_public_relays).await?;
     let chats = Chats::open(setup, network.clone(), arriving).await?;

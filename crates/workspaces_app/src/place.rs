@@ -4,15 +4,19 @@ use std::collections::{HashMap, HashSet};
 
 use gpui_kit::{
     component::{
-        Disableable, StyledExt, WindowExt,
+        Sizable, StyledExt, WindowExt,
         input::{InputEvent, InputState},
         menu::{DropdownMenu, PopupMenuItem},
+        spinner::Spinner,
     },
     prelude::FluentBuilder,
     *,
 };
 use runtime_protocol::{command::MachineSummary, id::MachineId, log::ChatFolder};
-use ui_appearance::{palette, row, text};
+use ui_appearance::{
+    FormDialog, TextBox, dialog_footer, icon_button, list_entry, main_button, palette, pick,
+    problem, text, unavailable,
+};
 use ui_chat::chats::{Chats, NewPlace};
 use workspaces_protocol::message::{Reply, Request};
 
@@ -20,10 +24,7 @@ use crate::{
     icons::{self, icon},
     listing::known_folders,
     servers::{On, Servers, default_machine, running_machines},
-    widgets::{
-        DIALOG_WIDTH, cancel, choice, dialog_footer, entry, folder_name, link, main_button,
-        one_line, open_dialog, pick, picture_button, problem, text_box,
-    },
+    widgets::{choice, entry, folder_name, one_line},
 };
 
 pub struct Place {
@@ -177,12 +178,15 @@ pub fn choices(place: &Entity<Place>, cx: &mut App) -> Vec<AnyElement> {
     let machine = on.map(|on| {
         let place = place.clone();
         let name = this.machine_name(cx);
-        let options = machines
+        let options: Vec<(SharedString, MachineId, bool)> = machines
             .into_iter()
-            .map(|machine| (machine.name.into(), machine.machine))
+            .map(|machine| {
+                let is_chosen = machine.machine == on;
+                (machine.name.into(), machine.machine, is_chosen)
+            })
             .collect();
         let button = choice("machine", icon(icons::LAPTOP), "Machine", name, cx);
-        pick(button, options, Some(on), move |machine, _, cx| {
+        pick(button, options, move |machine, _, cx| {
             place.update(cx, |this, cx| this.choose_machine(machine, cx));
         })
         .into_any_element()
@@ -211,9 +215,7 @@ pub fn open_folders(place: &Entity<Place>, window: &mut Window, cx: &mut App) {
     let place = place.clone();
     let view = cx.new(|cx| Folders::new(place, window, cx));
     let submit = view.clone();
-    open_dialog(
-        title,
-        DIALOG_WIDTH,
+    FormDialog::new(title).open(
         view,
         move |_, cx| submit.update(cx, Folders::go_to_typed),
         window,
@@ -235,6 +237,7 @@ struct Folders {
 impl Folders {
     fn new(place: Entity<Place>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let path = cx.new(|cx| InputState::new(window, cx));
+        path.update(cx, |input, cx| input.focus(window, cx));
         cx.subscribe(&path, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 this.problem = None;
@@ -340,15 +343,13 @@ impl Render for Folders {
         });
         let rows: Vec<_> = rows
             .map(|(path, name)| {
-                link(
+                list_entry(
                     ElementId::Name(path.clone().into()),
                     name.clone(),
                     false,
                     cx,
                 )
                 .gap(px(9.))
-                .h(row(px(32.), cx))
-                .px(px(10.))
                 .child(icon(icons::FOLDER).size_4().text_color(colours.muted))
                 .child(one_line(name))
                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -359,19 +360,29 @@ impl Render for Folders {
         let is_empty = rows.is_empty() && self.shown.is_some();
         div()
             .v_flex()
-            .gap_3()
+            .gap(px(14.))
             .child(
                 div()
                     .h_flex()
                     .gap_2()
                     .child(
-                        picture_button("folder-above", icons::UP, "Folder above")
-                            .disabled(above.is_none())
-                            .on_click(cx.listener(move |this, _, window, cx| {
+                        unavailable(
+                            icon_button("folder-above", icons::UP, "Folder above", cx),
+                            above.is_none(),
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
                                 this.read(above.clone(), window, cx);
-                            })),
+                            },
+                        )),
                     )
-                    .child(text_box("Path", &self.path, cx).flex_1()),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(TextBox::new("Path", &self.path)),
+                    )
+                    .children(self.is_reading.then(|| Spinner::new().small())),
             )
             .children(self.problem.clone().map(|text| problem("folder", text, cx)))
             .child(
@@ -382,7 +393,6 @@ impl Render for Folders {
                     .v_flex()
                     .h(px(280.))
                     .overflow_y_scroll()
-                    .when(self.is_reading, |this| this.opacity(0.6))
                     .children(rows)
                     .when(is_empty, |this| {
                         this.child(
@@ -394,12 +404,13 @@ impl Render for Folders {
                         )
                     }),
             )
-            .child(
-                dialog_footer().child(cancel(cx)).child(
-                    main_button("choose-folder", "Choose this folder")
-                        .disabled(self.shown.is_none())
-                        .on_click(cx.listener(|this, _, window, cx| this.choose(window, cx))),
-                ),
-            )
+            .child(dialog_footer(
+                unavailable(
+                    main_button("choose-folder", "Choose this folder", cx),
+                    self.shown.is_none(),
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.choose(window, cx))),
+                cx,
+            ))
     }
 }

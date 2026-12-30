@@ -3,17 +3,18 @@
 use std::{collections::BTreeMap, fs, path::Path};
 
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext, Context, IntoElement, ParentElement, Pixels, Render, Role,
-    Styled, TestAppContext, VisualTestContext, Window,
-    base::Root,
-    div, px, size,
+    AnyWindowHandle, Context, IntoElement, ParentElement, Pixels, Render, Role, Styled,
+    TestAppContext, Window, div, px,
     test::{TestQueryExt, TestWindowExt},
 };
-use serde_json::{Map, Value};
 use ui_appearance::{
-    Accent, Appearance, AppearanceForm, ChatWidth, CodeSize, Density, ReduceMotion, Sizes,
-    TextSize, Theme, Times, appearance, palette,
+    Accent, Appearance, AppearanceForm, ChatWidth, CodeSize, Density, ReduceMotion, TextSize,
+    Theme, Times, appearance, palette,
 };
+
+mod support;
+
+use support::{act, heard};
 
 struct Page;
 
@@ -24,47 +25,7 @@ impl Render for Page {
 }
 
 fn open(file: &Path, width: Pixels, cx: &mut TestAppContext) -> AnyWindowHandle {
-    let sizes = Sizes {
-        text: px(14.),
-        code: px(12.5),
-    };
-    cx.update(gpui_kit::init);
-    cx.update(|cx| ui_appearance::init(file.to_owned(), sizes, cx));
-    let window = cx.open_window(size(width, px(900.)), |window, cx| {
-        let page = cx.new(|_| Page);
-        Root::new(page, window, cx)
-    });
-    window.into()
-}
-
-fn act<R>(
-    window: AnyWindowHandle,
-    cx: &mut TestAppContext,
-    act: impl FnOnce(&mut Window, &mut App) -> R,
-) -> R {
-    cx.run_until_parked();
-    let result = cx.update_window(window, |_, window, cx| {
-        window.render_frame(cx);
-        act(window, cx)
-    });
-    cx.run_until_parked();
-    result.unwrap()
-}
-
-/// What the window tells a screen reader.
-fn heard(window: AnyWindowHandle, cx: &mut TestAppContext) -> Map<String, Value> {
-    VisualTestContext::from_window(window, cx).simulate_accessibility_activation();
-    let tree = act(window, cx, |window, _| window.debug_a11y_tree_json());
-    let mut tree: Value = serde_json::from_str(&tree.unwrap()).unwrap();
-    let nodes = tree["nodes"].as_object_mut().unwrap();
-    nodes
-        .iter_mut()
-        .map(|(id, node)| {
-            let mut told = node["aria"].take();
-            told["children"] = node["children"].take();
-            (id.clone(), told)
-        })
-        .collect()
+    support::open(file, width, |_, _| Page, cx)
 }
 
 fn names<T: Copy>(all: &[T], label: fn(T) -> &'static str) -> Vec<&'static str> {

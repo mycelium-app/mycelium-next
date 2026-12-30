@@ -1,11 +1,12 @@
 #![allow(dead_code)]
 
 pub mod app;
+pub mod router;
 pub mod sign_in;
 pub mod web;
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     path::Path,
     process::Stdio,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -17,7 +18,7 @@ use runtime_protocol::{
     mcp::{
         Answer, CallFilter, ChatOpened, ConnectionId, EarlierLogin, FromMcp, HttpServer, McpServer,
         PersonAnswer, ProgramServer, Question, RecordedCall, RemainingSignIn, Reply, Request,
-        Secret, ServerKind, ServerState, ServerStatus, ToMcp, ToolCall,
+        Secret, ServerKind, ServerState, ServerStatus, ToMcp, ToolCall, ToolId,
     },
     raw::RawJson,
     settings::Rule,
@@ -175,6 +176,20 @@ impl Runtime {
         waited.unwrap_or_else(|_| panic!("it never came. Unread: {:#?}", self.unread))
     }
 
+    /// What `other` gives, while the questions of the program are answered.
+    pub async fn answer_until<T>(&mut self, other: impl Future<Output = T>) -> T {
+        tokio::select! {
+            value = other => value,
+            () = self.wait_for(|_| None) => unreachable!("nothing is picked"),
+        }
+    }
+
+    /// Leaves out what the program wrote so far when waiting for a message.
+    pub async fn forget_earlier(&mut self) {
+        self.all_calls().await;
+        self.unread.clear();
+    }
+
     async fn take_in(&mut self, message: FromMcp) {
         if let Some(answer) = self.app.take_in(&message) {
             self.send(answer).await;
@@ -188,8 +203,13 @@ impl Runtime {
             } => {
                 self.checked
                     .extend(tools.iter().map(|tool| tool.tool.tool.clone()));
-                let rule = |tool: &str| self.rules.get(tool).copied().unwrap_or(Rule::Deny);
-                let rules = tools.iter().map(|tool| rule(&tool.tool.tool)).collect();
+                let rule = |tool: &ToolId| {
+                    let of_owner = format!("{}/{}", tool.server, tool.tool);
+                    let rule = self.rules.get(&of_owner);
+                    let rule = rule.or_else(|| self.rules.get(&tool.tool));
+                    rule.copied().unwrap_or(Rule::Deny)
+                };
+                let rules = tools.iter().map(|tool| rule(&tool.tool)).collect();
                 (id, Answer::Rules(rules))
             }
             FromMcp::Ask {
@@ -459,6 +479,11 @@ impl Runtime {
 
     /// Sends a call without waiting for its result, and returns its ID.
     pub async fn begin_call(&mut self, tool: &str) -> u64 {
+        self.begin_call_with(tool, json!({ "path": "notes.md" }))
+            .await
+    }
+
+    pub async fn begin_call_with(&mut self, tool: &str, arguments: Value) -> u64 {
         let id = self.next_id();
         self.agent_sends(json!({
             "jsonrpc": "2.0",
@@ -466,7 +491,7 @@ impl Runtime {
             "method": "tools/call",
             "params": {
                 "name": tool,
-                "arguments": { "path": "notes.md" },
+                "arguments": arguments,
                 "_meta": { "progressToken": id },
             },
         }))
@@ -602,6 +627,7 @@ pub fn http_server(name: &str, address: &str) -> McpServer {
             login: None,
             network: None,
             earlier_logins: Vec::new(),
+            accounts: BTreeSet::new(),
         }),
     }
 }

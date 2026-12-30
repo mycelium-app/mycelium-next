@@ -122,6 +122,16 @@ pub fn make_private(folder: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The same for a folder of this server that agents write in: a command there can have let
+/// other users in, or shut everyone out.
+pub fn make_private_again(folder: &Path) -> Result<()> {
+    if folder.is_dir() {
+        fs::set_permissions(folder, Permissions::from_mode(OWNER_ONLY))?;
+    }
+
+    make_private(folder)
+}
+
 fn lock(path: &Path) -> Result<File> {
     let file = File::create(path).with_context(|| format!("Could not open {}", path.display()))?;
     fs::set_permissions(path, Permissions::from_mode(0o600))?;

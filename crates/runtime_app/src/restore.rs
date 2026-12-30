@@ -4,8 +4,7 @@ use std::collections::BTreeMap;
 
 use gpui_kit::{
     component::{
-        Disableable, StyledExt,
-        button::{Button, ButtonVariants},
+        StyledExt,
         input::{InputEvent, InputState},
     },
     *,
@@ -16,14 +15,17 @@ use runtime_protocol::{
     command::{Command, Reply},
     mcp::Secret,
 };
-use ui_appearance::times::date_and_time;
+use ui_appearance::{
+    busy, field, main_button, pick, problem, quiet_button, select, text_field,
+    times::date_and_time, unavailable,
+};
 
 use crate::{
     backup::{listed, names},
     first_run::question,
     network::Network,
     storage_form::{Field, Problem, StorageForm, error_of, typed},
-    widgets::{busy, caution, field, now, pick, problem, select, text_field},
+    widgets::{caution, now},
 };
 
 const MINUTE: u64 = 60 * 1000;
@@ -177,15 +179,13 @@ impl RestoreForm {
     }
 
     fn buttons(&self, label: &'static str, cx: &mut Context<Self>) -> Div {
-        let go_on = Button::new("go-on")
-            .primary()
-            .label(label)
-            .on_click(cx.listener(|this, _, _, cx| this.go_on(cx)));
-        let back = Button::new("back")
-            .secondary()
-            .label("Back")
-            .disabled(self.is_waiting)
-            .on_click(cx.listener(|this, _, _, cx| this.go_back(cx)));
+        let go_on =
+            main_button("go-on", label, cx).on_click(cx.listener(|this, _, _, cx| this.go_on(cx)));
+        let back = unavailable(
+            quiet_button("back", "Back", cx)
+                .on_click(cx.listener(|this, _, _, cx| this.go_back(cx))),
+            self.is_waiting,
+        );
         div()
             .flex()
             .gap_2()
@@ -233,10 +233,16 @@ impl RestoreForm {
             });
         };
         let chosen = date_and_time(found.chosen.at.0, &now());
+        let options: Vec<_> = times(&found.snapshots)
+            .into_iter()
+            .map(|(time, snapshot)| {
+                let is_chosen = snapshot == found.chosen;
+                (time, snapshot, is_chosen)
+            })
+            .collect();
         let time = pick(
-            select("go-back-to", label, chosen, cx),
-            times(&found.snapshots),
-            Some(found.chosen.clone()),
+            select("go-back-to", label, None, chosen, cx),
+            options,
             choose,
         );
         let restored = found.snapshots.iter().filter(|snapshot| {

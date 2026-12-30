@@ -1,8 +1,11 @@
 //! One look for every desktop app: the options, the saved choice, the theme,
-//! the form that shows them, times as the person chose to read them, the
+//! the form that shows them, the controls and dialogs, times as the person chose to read them, the
 //! names of models, and the pictures of agents and providers.
 
 mod choice;
+mod controls;
+mod dialog;
+mod fields;
 mod file;
 mod fonts;
 mod form;
@@ -18,6 +21,16 @@ pub mod times;
 pub use choice::{
     Accent, Appearance, ChatWidth, CodeSize, Density, ReduceMotion, TextSize, Theme, Times,
 };
+pub use controls::{
+    busy, delete_button, filled_button, focus_line, focus_line_inside, icon_button, link,
+    list_entry, main_button, pick, quiet_button, select, small_icon_button, split_button,
+    unavailable,
+};
+pub use dialog::{
+    FormDialog, TWO_PANE_DIALOG, USUAL_DIALOG, WIDE_DIALOG, confirm, confirm_or, dialog_footer,
+    footer,
+};
+pub use fields::{TextBox, field, problem, text_field, typing_edge};
 pub use file::default_file;
 pub use form::AppearanceForm;
 pub use group::{

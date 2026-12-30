@@ -5,7 +5,7 @@ mod screen;
 use std::time::Duration;
 
 use gpui_kit::{
-    AppContext, TestAppContext,
+    AppContext, TestAppContext, VisualTestContext,
     base::Root,
     component::WindowExt,
     px, size,
@@ -31,6 +31,7 @@ use screen::{
     CHANGED_ELSEWHERE, Screen, atlas, atlas_summary, choice, new_network, no_group, read, refused,
     route, subscription,
 };
+use serde_json::Value;
 use tokio::sync::mpsc::{self, error::TryRecvError};
 
 fn claude_code() -> HarnessSummary {
@@ -856,17 +857,74 @@ fn an_unknown_page_is_refused_with_those_there_are() {
 }
 
 #[gpui_kit::test]
-fn the_content_of_a_dialog_with_pictures_in_its_title_is_named_in_words(cx: &mut TestAppContext) {
+fn a_dialog_with_pictures_in_its_title_is_named_in_words(cx: &mut TestAppContext) {
     let (_, account) = subscription("Personal");
     let settings = [new_network(), account].concat();
     let screen = Screen::open(Page::Accounts, settings, cx);
 
+    VisualTestContext::from_window(screen.window, cx).simulate_accessibility_activation();
     screen.click("Sign in on atlas", cx);
 
-    screen.act(cx, |window, _| {
-        let group = window.find_by_label("claude on atlas");
-        assert_eq!(group.role(), Some(gpui_kit::Role::Group));
-        let sandboxed = window.find_by_label("Sign in: Chats in a sandbox");
-        assert!(sandboxed.path().starts_with(group.path()));
+    let tree = screen.act(cx, |window, _| window.debug_a11y_tree_json());
+    let tree: Value = serde_json::from_str(&tree.unwrap()).unwrap();
+    let nodes = &tree["nodes"];
+    let mut all = nodes.as_object().unwrap().values();
+    let dialog = all.find(|node| node["aria"]["role"] == "Dialog").unwrap();
+    assert_eq!(dialog["aria"]["label"], "claude on atlas");
+}
+
+/// The page of a group called Personal.
+fn personal(cx: &mut TestAppContext) -> Screen {
+    let id = SettingId::Group(Some(GroupId::generate()));
+    let group = Group {
+        name: "Personal".to_owned(),
+        colour: "blue".to_owned(),
+        ..no_group()
+    };
+    let settings = [new_network(), vec![set(id, &group)]].concat();
+    let screen = Screen::open(Page::Groups, settings, cx);
+    screen.click_link("Personal", cx);
+    screen
+}
+
+#[gpui_kit::test]
+fn a_form_starts_in_its_first_field(cx: &mut TestAppContext) {
+    let screen = personal(cx);
+    screen.click("More for Personal", cx);
+    screen.click("Change name and icon", cx);
+
+    let focused = screen.act(cx, |window, _| window.find_by_label("Name").focused());
+    assert_eq!(focused, Some(true));
+}
+
+#[gpui_kit::test]
+fn escape_leaves_a_form_without_saving(cx: &mut TestAppContext) {
+    let mut screen = personal(cx);
+    screen.click("More for Personal", cx);
+    screen.click("Change name and icon", cx);
+    screen.press("ctrl-a", cx);
+    screen.write("Home", cx);
+
+    screen.press("escape", cx);
+    assert!(screen.asked(cx).is_empty());
+    assert!(!screen.act(cx, |window, cx| window.has_active_dialog(cx)));
+}
+
+#[gpui_kit::test]
+fn a_question_starts_on_cancel_before_what_it_asks(cx: &mut TestAppContext) {
+    let mut screen = personal(cx);
+    screen.click("More for Personal", cx);
+    screen.click("Delete", cx);
+
+    let (cancel, accept) = screen.act(cx, |window, _| {
+        (window.find("cancel").bounds(), window.find("ok").bounds())
     });
+    assert!(cancel.right() <= accept.left());
+    assert_eq!(
+        screen.act(cx, |window, _| window.find("cancel").focused()),
+        Some(true)
+    );
+
+    screen.press("escape", cx);
+    assert!(screen.asked(cx).is_empty());
 }

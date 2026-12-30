@@ -2,6 +2,7 @@
 
 use std::{collections::BTreeSet, path::Path};
 
+use runtime_client::app::folder::Place;
 use runtime_protocol::{
     command::{ChatSummary, Command, StartChat},
     id::{ChatId, GroupId, PromptId, Tag, Timestamp},
@@ -15,7 +16,6 @@ use workspaces_protocol::{
 
 use crate::{
     answers::Talk,
-    files::place_in,
     problem::Problem,
     server::{LONGEST_WAIT, Server, wait},
     window::folder_of,
@@ -175,10 +175,7 @@ impl Server {
         };
         let own = folder_of(&running.proposed_by).ok_or(Problem::NoFolder)?;
         let folder = match folder {
-            Some(folder) => {
-                let (root, place) = place_in(&own, folder)?;
-                root.join(place)
-            }
+            Some(folder) => Place::find(&own, folder)?.whole_path(),
             None => own,
         };
         let agent = harness.clone().map(|harness| AgentChoice {

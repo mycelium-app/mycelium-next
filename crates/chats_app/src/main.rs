@@ -4,26 +4,20 @@ use anyhow::Context as _;
 use chats_app::window::{self, ChatsWindow};
 use gpui_kit::{component::TitleBar, *};
 use jiff::ZonedDateTime;
-use runtime_protocol::{
-    client,
-    id::{ChatId, Tag},
-};
-use ui_chat::{chats::Chats, outbox::Outbox, view::SIZES};
+use runtime_client::{arguments, instance};
+use runtime_protocol::{client, id::Tag};
+use ui_chat::{chats::Chats, later_starts, outbox::Outbox, view::SIZES};
 
 fn main() -> anyhow::Result<()> {
     env_logger::init();
     let arguments: Vec<String> = env::args().skip(1).collect();
-    let linked: Option<ChatId> = match arguments.as_slice() {
-        [] => None,
-        [option, chat] if option == "--chat" => {
-            let chat = chat.parse::<ChatId>();
-            Some(chat.context("Give the ID of the chat after --chat")?)
-        }
-        _ => anyhow::bail!("Start chats_app alone, or with --chat and the ID of a chat"),
-    };
+    let linked = arguments::chat("chats_app", &arguments)?;
     let folder = client::runtime_folder().context(
         "XDG_RUNTIME_DIR is not set, so there is no place to find Mycelium Runtime. Set it, or MYCELIUM_RUNTIME_RUNTIME_DIR",
     )?;
+    let Some(instance) = instance::open(&folder, "chats", &arguments) else {
+        return Ok(());
+    };
     let unsent = data_folder()
         .context("Set HOME, so that there is a place to keep unsent messages")?
         .join("mycelium-chats/unsent")
@@ -62,6 +56,8 @@ fn main() -> anyhow::Result<()> {
                     if let Some(chat) = linked {
                         chats.open(chat, window, cx);
                     }
+
+                    later_starts::follow("chats_app", instance, ChatsWindow::open, window, cx);
 
                     chats
                 })

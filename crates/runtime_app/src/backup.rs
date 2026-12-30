@@ -22,7 +22,8 @@ use runtime_protocol::{
     settings::{self, Machine, SettingId},
 };
 use ui_appearance::{
-    appearance, palette, spoken,
+    TextBox, WIDE_DIALOG, appearance, busy, field, footer, main_button, palette, pick, problem,
+    quiet_button, select, spoken, text_field,
     times::{day, moment},
 };
 use uuid::Uuid;
@@ -33,13 +34,9 @@ use crate::{
     network::{Again, Link, Network, Refused},
     storage_form::{Field, Problem, StorageForm, error_of, typed},
     theme,
-    widgets::{
-        busy, cancel, caution, cell, dialog_button, dialog_footer, field, header, is_closing, now,
-        open_dialog, pick, problem, row, select, state, text_box, text_field,
-    },
+    widgets::{DialogTitle, caution, cell, header, is_closing, now, row, state},
 };
 
-const FORM_WIDTH: Pixels = px(580.);
 const READ_AGAIN: Duration = Duration::from_secs(10);
 const READ_AGAIN_SOON: Duration = Duration::from_secs(2);
 /// How many times the page reads again soon after something was changed.
@@ -177,22 +174,18 @@ impl BackupPage {
             BackupForm::open(this.network.clone(), cx.entity(), saved, window, cx);
         });
         if status.settings.is_none() {
-            let set_up = Button::new("set-up").primary().label("Set up backup");
+            let set_up = main_button("set-up", "Set up backup", cx);
             return vec![set_up.on_click(open)];
         }
 
         let is_busy = self.is_asking || !status.running.is_empty();
-        let back_up = Button::new("back-up-now")
-            .primary()
-            .label("Back up now")
-            .on_click(cx.listener(|this, _, _, cx| {
+        let back_up = main_button("back-up-now", "Back up now", cx).on_click(cx.listener(
+            |this, _, _, cx| {
                 this.ask(Request::BackUpNow, "The backup was not started", cx);
-            }));
+            },
+        ));
         vec![
-            Button::new("settings")
-                .secondary()
-                .label("Settings")
-                .on_click(open),
+            quiet_button("settings", "Settings", cx).on_click(open),
             busy(back_up, is_busy),
         ]
     }
@@ -497,22 +490,17 @@ impl BackupForm {
             form
         });
         let submit = view.clone();
-        let repository = view.read(cx).storage.repository.clone();
         let title = if is_first {
             "Set up backup"
         } else {
             "Backup settings"
         };
-        open_dialog(
-            title,
-            FORM_WIDTH,
+        DialogTitle::from(title).form().width(WIDE_DIALOG).open(
             view,
             move |window, cx| submit.update(cx, |this, cx| this.submit(window, cx)),
-            |_| {},
             window,
             cx,
         );
-        repository.update(cx, |repository, cx| repository.focus(window, cx));
     }
 
     /// Shows whether the secret has to be entered again.
@@ -598,7 +586,7 @@ impl BackupForm {
                 .border_b_1()
                 .border_color(colours.control)
                 .child(HIDDEN);
-            let replace = dialog_button("replace-key", "Replace", cx).on_click(cx.listener(
+            let replace = quiet_button("replace-key", "Replace", cx).on_click(cx.listener(
                 |this, _, window, cx| {
                     this.key = Some(key_input(window, cx));
                     cx.notify();
@@ -607,21 +595,21 @@ impl BackupForm {
             return field(label, control.child(hidden).child(replace), cx);
         };
 
-        let input = text_box(label, key, error.is_some(), cx).font_family(theme::code_font(cx));
+        let input = TextBox::new(label, key).wrong(error.is_some()).code();
         let (copied, generated) = (key.clone(), key.clone());
-        let copy = dialog_button("copy-key", "Copy", cx)
+        let copy = quiet_button("copy-key", "Copy", cx)
             .icon(icon(icons::COPY))
             .on_click(move |_, _, cx| {
                 let key = typed(&copied, cx);
                 cx.write_to_clipboard(ClipboardItem::new_string(key));
             });
-        let generate = dialog_button("generate-key", "Generate", cx)
+        let generate = quiet_button("generate-key", "Generate", cx)
             .icon(icon(icons::REFRESH))
             .on_click(move |_, window, cx| {
                 generated.update(cx, |key, cx| key.set_value(new_key(), window, cx));
             });
         let control = control
-            .child(input.flex_1().min_w_0())
+            .child(div().flex_1().min_w_0().child(input))
             .child(copy)
             .child(generate);
         field(label, control, cx).children(error.cloned().map(|error| problem("key", error, cx)))
@@ -633,24 +621,24 @@ impl BackupForm {
         } else {
             "Save"
         };
-        let save = Button::new("save")
-            .primary()
-            .label(label)
+        let save = main_button("save", label, cx)
             .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)));
-        let turn_off = Button::new("turn-off")
-            .ghost()
-            .label("Turn off backup")
-            .on_click(cx.listener(|this, _, window, cx| {
+        let turn_off = quiet_button("turn-off", "Turn off backup", cx).on_click(cx.listener(
+            |this, _, window, cx| {
                 window.close_dialog(cx);
                 this.page.update(cx, |page, cx| {
                     page.ask(Request::TurnOff, "Backup was not turned off", cx);
                 });
-            }));
-        dialog_footer()
+            },
+        ));
+        let cancel =
+            quiet_button("cancel", "Cancel", cx).on_click(|_, window, cx| window.close_dialog(cx));
+        footer()
+            .mt(px(2.))
             .when(!self.is_first, |this| {
                 this.child(turn_off).child(div().flex_1())
             })
-            .child(cancel(cx))
+            .child(cancel)
             .child(busy(save, self.is_saving))
     }
 }
@@ -658,13 +646,15 @@ impl BackupForm {
 impl Render for BackupForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let found = self.problem.as_ref();
-        let intervals = INTERVALS.map(|hours| (interval(hours).into(), hours));
+        let intervals = INTERVALS.map(|hours| {
+            let is_chosen = hours == self.every_hours;
+            (interval(hours).into(), hours, is_chosen)
+        });
         let label = "How often";
         let form = cx.entity();
         let how_often = pick(
-            select("how-often", label, interval(self.every_hours), cx),
+            select("how-often", label, None, interval(self.every_hours), cx),
             intervals.to_vec(),
-            Some(self.every_hours),
             move |hours, _, cx| {
                 form.update(cx, |form, cx| {
                     form.every_hours = hours;
@@ -682,7 +672,7 @@ impl Render for BackupForm {
         let footer = self.footer(cx);
         div()
             .v_flex()
-            .gap_4()
+            .gap(px(14.))
             .children(self.storage.fields(found, cx))
             .child(key)
             .child(caution(

@@ -22,6 +22,7 @@ use tokio::{process::Command, task, time::timeout};
 use crate::{
     harness::{Harness, ProgramMissing},
     needs::{own_folder, variable},
+    opencode_folder::WITHOUT_PROJECT,
     private_folder::private_folder,
     process_group::ProcessGroup,
     redact::without_secrets,
@@ -219,6 +220,7 @@ impl SessionFiles {
             use_places(
                 self.harness,
                 self.login.as_deref(),
+                None,
                 self.port,
                 &mut environment,
             );
@@ -227,6 +229,7 @@ impl SessionFiles {
         };
         let config = opencode_apart_from_others().to_string();
         environment.insert(OPENCODE_CONFIG.into(), config.into());
+        environment.extend(WITHOUT_PROJECT.map(|name| (name.into(), "1".into())));
 
         let mut program = OpenCode {
             wrapper: self.wrapper.clone(),
@@ -249,7 +252,6 @@ impl SessionFiles {
             ("XDG_DATA_HOME".into(), self.own_folder()?.into()),
             ("OPENCODE_DISABLE_AUTOUPDATE".into(), "1".into()),
             ("OPENCODE_DISABLE_MODELS_FETCH".into(), "1".into()),
-            ("OPENCODE_DISABLE_PROJECT_CONFIG".into(), "1".into()),
             ("OPENCODE_PURE".into(), "1".into()),
         ]);
         for name in ["PATH", "TMPDIR"] {

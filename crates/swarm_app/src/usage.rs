@@ -1,23 +1,22 @@
 //! What the agents used today, and how much they may use.
 
 use gpui_kit::{
-    component::{StyledExt, WindowExt, button::Button, input::InputState},
+    component::{StyledExt, WindowExt, input::InputState},
     prelude::FluentBuilder,
     *,
 };
 use swarm_protocol::{action::Action, settings::Limits};
-use ui_appearance::{palette, row, text};
+use ui_appearance::{
+    FormDialog, dialog_footer, main_button, palette, quiet_button, row, text, text_field,
+};
 
 use crate::{
-    parts::{
-        agent_picture, bar, dialog_buttons, field, open_dialog, problem, quiet_button, text_box,
-    },
+    parts::{agent_picture, bar},
     shown::Shown,
     swarm::Swarm,
     words,
 };
 
-const LIMIT_WIDTH: Pixels = px(360.);
 const MILLION: u64 = 1_000_000;
 
 /// `is_narrow` leaves out the bars of the agents.
@@ -166,7 +165,7 @@ fn cell(share: f32) -> Div {
 struct LimitForm {
     swarm: Entity<Swarm>,
     millions: Entity<InputState>,
-    problem: Option<String>,
+    problem: Option<SharedString>,
 }
 
 impl LimitForm {
@@ -178,16 +177,13 @@ impl LimitForm {
             millions: cx.new(|cx| InputState::new(window, cx).default_value(millions.to_string())),
             problem: None,
         });
-        let (submit, input) = (form.clone(), form.read(cx).millions.clone());
-        open_dialog(
-            "Change limit",
-            LIMIT_WIDTH,
+        let submit = form.clone();
+        FormDialog::new("Change limit").open(
             form,
             move |window, cx| submit.update(cx, |form, cx| form.submit(window, cx)),
             window,
             cx,
         );
-        input.update(cx, |input, cx| input.focus(window, cx));
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -200,7 +196,7 @@ impl LimitForm {
         let valid = millions.filter(|millions| (0.000_001..=1_000_000.).contains(millions));
         let Some(millions) = valid else {
             let problem = "Enter a number of millions, such as 100 or 2.5.";
-            self.problem = Some(problem.to_owned());
+            self.problem = Some(problem.into());
             cx.notify();
             return;
         };
@@ -215,14 +211,12 @@ impl LimitForm {
 impl Render for LimitForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let label = "Tokens a day for all agents, in millions";
-        let main = Button::new("submit")
-            .label("Save")
+        let main = main_button("submit", "Save", cx)
             .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)));
         div()
             .v_flex()
             .gap(px(14.))
-            .child(field(label, text_box(label, &self.millions, cx), cx))
-            .children(self.problem.clone().map(|text| problem(text, cx)))
-            .child(dialog_buttons(main, cx))
+            .child(text_field(label, &self.millions, self.problem.as_ref(), cx))
+            .child(dialog_footer(main, cx))
     }
 }

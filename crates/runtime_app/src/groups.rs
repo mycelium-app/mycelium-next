@@ -18,7 +18,9 @@ use runtime_protocol::{
     settings::{Group, GroupPolicy, Policy, Route, SettingId},
 };
 use ui_appearance::{
-    GROUP_COLOURS, GROUP_ICONS, group_colour, group_icon, group_tile, no_group_tile, palette,
+    GROUP_COLOURS, GROUP_ICONS, dialog_footer, field, group_colour, group_icon, group_tile,
+    icon_button, list_entry, main_button, no_group_tile, palette, pick, select, text_field,
+    unavailable,
 };
 
 use crate::{
@@ -26,10 +28,7 @@ use crate::{
     network::{Network, changing, set, without_group},
     origin::Origin,
     tool_rules::tools_of_group,
-    widgets::{
-        DIALOG_WIDTH, add_button, cancel, confirm_delete, dialog_footer, field, header, list_entry,
-        list_of, more, open_dialog, pick, row, section, select, text_field,
-    },
+    widgets::{DialogTitle, confirm_delete, header, list_of, more, row, section, whole},
 };
 
 /// The tick on a group's colour, which is light in both themes.
@@ -86,10 +85,12 @@ impl GroupsPage {
             list_entry(
                 format!("group-{}", name_of(id)),
                 group.name.clone(),
-                Some(picture(id, group, px(20.), cx)),
                 id == shown,
                 cx,
             )
+            .gap_2()
+            .child(picture(id, group, px(20.), cx))
+            .child(whole("name", group.name.clone()))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.chosen = Some(id);
                 cx.notify();
@@ -97,10 +98,12 @@ impl GroupsPage {
         });
         let entries: Vec<_> = entries.collect();
         let add = can_change.then(|| {
-            add_button("New group").on_click(cx.listener(|this, _, window, cx| {
-                let page = Some(cx.entity());
-                GroupForm::open(page, this.network.clone(), None, window, cx);
-            }))
+            icon_button("add", icons::ADD, "New group", cx).on_click(cx.listener(
+                |this, _, window, cx| {
+                    let page = Some(cx.entity());
+                    GroupForm::open(page, this.network.clone(), None, window, cx);
+                },
+            ))
         });
         list_of("Groups", add, entries, window, cx)
     }
@@ -209,7 +212,7 @@ impl GroupsPage {
         };
         let has_internal = !self.network.read(cx).internal_servers().is_empty();
         let tools = tools_of_group(&self.network, id, group, can_change, open_server, cx);
-        let menu = id.filter(|_| can_change).map(|id| self.menu(id, group));
+        let menu = id.filter(|_| can_change).map(|id| self.menu(id, group, cx));
         let line = || div().mt_4().border_b_1().border_color(colours.line);
         div()
             .v_flex()
@@ -319,14 +322,18 @@ impl GroupsPage {
             let mut known = options.iter();
             let name = known.find(|(_, policy)| *policy == chosen);
             let name = name.map_or_else(|| "Deleted policy".into(), |(name, _)| name.clone());
-            let button = select(key, label, name, cx).disabled(!can_change);
+            let button = unavailable(select(key, label, None, name, cx), !can_change);
             let page = cx.entity();
             let choose = move |policy: GroupPolicy, _: &mut Window, cx: &mut App| {
                 page.update(cx, |page, cx| {
                     page.change(id, move |group| *part(group) = policy, cx);
                 });
             };
-            let choice = pick(button, options.clone(), Some(chosen), choose);
+            let options = options
+                .iter()
+                .map(|(name, policy)| (name.clone(), *policy, *policy == chosen))
+                .collect();
+            let choice = pick(button, options, choose);
             field(label, choice, cx).w(ui_appearance::text(px(220.), cx))
         };
         div()
@@ -344,10 +351,10 @@ impl GroupsPage {
             ))
     }
 
-    fn menu(&self, id: GroupId, group: &Group) -> impl IntoElement + use<> {
+    fn menu(&self, id: GroupId, group: &Group, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let network = self.network.clone();
         let name = group.name.clone();
-        more("more-group", name.clone()).dropdown_menu(move |menu, _, _| {
+        more("more-group", name.clone(), cx).dropdown_menu(move |menu, _, _| {
             let edit = network.clone();
             let delete = (network.clone(), name.clone());
             menu.item(
@@ -498,22 +505,16 @@ impl GroupForm {
     fn show(view: Entity<Self>, window: &mut Window, cx: &mut App) {
         view.update(cx, |this, _| this.is_done = false);
         let submit = view.clone();
-        let this = view.read(cx);
-        let title = match &this.group {
+        let title = match &view.read(cx).group {
             Some((_, group)) => format!("Change {}", group.name),
             None => "New group".to_owned(),
         };
-        let name = this.name.clone();
-        open_dialog(
-            title,
-            DIALOG_WIDTH - px(60.),
+        DialogTitle::from(title).form().open(
             view,
             move |window, cx| submit.update(cx, |this, cx| this.submit(window, cx)),
-            |_| {},
             window,
             cx,
         );
-        name.update(cx, |name, cx| name.focus(window, cx));
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -631,23 +632,20 @@ impl GroupForm {
         choices.extend(groups.into_iter().map(|(id, group)| (group.name, Some(id))));
         let form = cx.entity();
         let copied = self.copied;
-        select("copy-from", "Copy access from", name, cx).dropdown_menu(move |menu, _, _| {
-            choices
-                .iter()
-                .fold(menu.scrollable(true), |menu, (name, value)| {
-                    let (form, value) = (form.clone(), *value);
-                    menu.item(
-                        PopupMenuItem::new(name.clone())
-                            .checked(value == copied)
-                            .on_click(move |_, _, cx| {
-                                form.update(cx, |form, cx| {
-                                    form.copied = value;
-                                    cx.notify();
-                                });
-                            }),
-                    )
-                })
-        })
+        let choices = choices
+            .into_iter()
+            .map(|(name, id)| (name.into(), id, id == copied))
+            .collect();
+        pick(
+            select("copy-from", "Copy access from", None, name, cx),
+            choices,
+            move |id, _, cx| {
+                form.update(cx, |form, cx| {
+                    form.copied = id;
+                    cx.notify();
+                });
+            },
+        )
     }
 }
 
@@ -656,22 +654,16 @@ impl Render for GroupForm {
         let is_new = self.group.is_none();
         let action = if is_new { "Create group" } else { "Save" };
         let copy = is_new.then(|| field("Copy access from", self.copy_from(cx), cx));
-        let save = Button::new("save")
-            .primary()
-            .label(action)
+        let save = main_button("save", action, cx)
             .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)));
         div()
             .v_flex()
-            .gap_4()
+            .gap(px(14.))
             .child(text_field("Name", &self.name, self.error.as_ref(), cx))
             .children(self.looks(cx))
             .children(copy)
             .children(self.origin.read(cx).problem(cx))
-            .child(
-                dialog_footer()
-                    .child(cancel(cx))
-                    .child(self.origin.read(cx).button(save)),
-            )
+            .child(dialog_footer(self.origin.read(cx).button(save, cx), cx))
     }
 }
 

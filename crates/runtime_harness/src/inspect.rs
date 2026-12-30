@@ -8,11 +8,13 @@ use runtime_protocol::{
     command::{HarnessState, HarnessSummary, ModelSummary},
     id::{HarnessId, ModelId},
     raw::RawJson,
+    usage::UsageWindow,
 };
 use serde::{
     Serialize,
     de::{DeserializeOwned, IgnoredAny},
 };
+use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
     process::{Child, ChildStdin, ChildStdout, Command},
@@ -25,6 +27,7 @@ use crate::{
     process_group::ProcessGroup,
     setup::{command, launch, use_places},
     spec::Spec,
+    usage,
     version_1::{self, Version1},
     wire::{self, Envelope},
 };
@@ -35,6 +38,9 @@ const GRACE: Duration = Duration::from_secs(5);
 /// Claude Code does not know about its login if the machine is too busy to find out
 /// in five seconds. It looks again when it is asked again.
 const LOGIN_QUESTIONS: usize = 3;
+/// Vibe asks its provider, which can be out of reach.
+const ACCOUNT_PATIENCE: Duration = Duration::from_secs(20);
+const VIBE_ACCOUNT: &str = "_account/read";
 
 /// Starts the agent for a moment and asks whether it is signed in and which
 /// models it has. Of the spec, only the harness, its program, wrapper, port, login,
@@ -44,6 +50,12 @@ const LOGIN_QUESTIONS: usize = 3;
 /// no models: starting a chat then shows what is wrong. OpenCode has free models,
 /// so it is ready without a login.
 pub async fn inspect(spec: &Spec) -> HarnessSummary {
+    inspect_with_usage(spec).await.0
+}
+
+/// Like [`inspect`], with how much of the account is used. `None` if the agent does not say
+/// it here: only Vibe does, for a plan with a limit. Others say it in a chat.
+pub async fn inspect_with_usage(spec: &Spec) -> (HarnessSummary, Option<Vec<UsageWindow>>) {
     let harness = spec.harness;
     let summary = |state, takes_images, models| HarnessSummary {
         harness: HarnessId::new(harness.id()),
@@ -58,7 +70,8 @@ pub async fn inspect(spec: &Spec) -> HarnessSummary {
         Ok(program) => program,
         Err(missing) => {
             let help = missing.to_string();
-            return summary(HarnessState::NotInstalled { help }, true, Vec::new());
+            let summary = summary(HarnessState::NotInstalled { help }, true, Vec::new());
+            return (summary, None);
         }
     };
 
@@ -69,7 +82,8 @@ pub async fn inspect(spec: &Spec) -> HarnessSummary {
     } else {
         HarnessState::Ready
     };
-    summary(state, !findings.refuses_images, findings.models)
+    let summary = summary(state, !findings.refuses_images, findings.models);
+    (summary, findings.usage)
 }
 
 /// The models that the agent offers, with the efforts of each. `None` if it gives no
@@ -114,6 +128,7 @@ struct Findings {
     refuses_images: bool,
     models: Vec<ModelSummary>,
     efforts: BTreeMap<ModelId, Vec<String>>,
+    usage: Option<Vec<UsageWindow>>,
 }
 
 /// What signs in when it is run in a terminal on this machine.
@@ -122,6 +137,7 @@ fn sign_in_command(spec: &Spec, program: &Path) -> String {
     use_places(
         spec.harness,
         spec.login.as_deref(),
+        spec.shared_login.as_deref(),
         spec.port,
         &mut variables,
     );
@@ -260,6 +276,17 @@ impl Questions {
             {
                 self.ask_efforts(spec, &answer.session_id, &answer.config_options, findings)
                     .await?;
+            }
+
+            if let Some(answer) = &answer
+                && self.harness == Harness::Vibe
+                && !wants_efforts
+            {
+                let request = json!({ "sessionId": answer.session_id });
+                let account = self.answer::<Value>(VIBE_ACCOUNT, &request, findings);
+                if let Ok(account) = timeout(ACCOUNT_PATIENCE, account).await {
+                    findings.usage = account?.as_ref().and_then(usage::vibe_windows);
+                }
             }
 
             let can_delete = capabilities.session.is_some_and(|it| it.delete.is_some());

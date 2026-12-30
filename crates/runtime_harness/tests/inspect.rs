@@ -15,10 +15,15 @@ use std::{
 use common::{plain, program};
 use runtime_harness::{
     harness::Harness,
-    inspect::{inspect, offered_models},
+    inspect::{inspect, inspect_with_usage, offered_models},
     spec::Spec,
 };
-use runtime_protocol::command::{HarnessState, HarnessSummary};
+use runtime_protocol::{
+    command::{HarnessState, HarnessSummary},
+    id::Timestamp,
+    settings::Percent,
+    usage::UsageWindow,
+};
 use serde_json::{Value, json};
 use tokio::{task::spawn_blocking, time::timeout};
 
@@ -105,6 +110,50 @@ async fn an_agent_of_version_1_says_whether_it_takes_images() {
             ..plain(Harness::Vibe, root.path())
         };
         assert_eq!(inspect(&vibe).await.takes_images, takes_images);
+    }
+}
+
+#[tokio::test]
+async fn vibe_says_how_much_of_its_plan_is_used() {
+    let budget = json!({
+        "usagePercentage": 42.5, "resetAt": "2027-01-01T00:00:00Z", "paygEnabled": false,
+        "windows": [{ "name": "week", "usagePercentage": 130.0, "resetsAt": null }],
+    });
+    let month = UsageWindow {
+        name: "vibe/month".to_owned(),
+        label: Some("Monthly limit".to_owned()),
+        length_ms: None,
+        model: None,
+        used: Percent(4250),
+        resets_at: Some(Timestamp(1_798_761_600_000)),
+    };
+    let week = UsageWindow {
+        name: "vibe/week".to_owned(),
+        label: None,
+        length_ms: Some(7 * 24 * 60 * 60 * 1000),
+        model: None,
+        used: Percent::whole(100),
+        resets_at: None,
+    };
+    for (budget, expected) in [(budget, Some(vec![month, week])), (Value::Null, None)] {
+        let root = tempfile::tempdir().unwrap();
+        let answers = [
+            json!({ "jsonrpc": "2.0", "id": "initialize", "result": {
+                "protocolVersion": 1, "agentCapabilities": {},
+            }}),
+            json!({ "jsonrpc": "2.0", "id": "session/new", "result": { "sessionId": "s1" } }),
+            json!({ "jsonrpc": "2.0", "id": "_account/read", "result": {
+                "status": "ready", "budget": budget,
+            }}),
+        ];
+        write_answers(root.path(), &answers);
+        let vibe = Spec {
+            program: Some(program(LOCATION, SCRIPT).to_owned()),
+            ..plain(Harness::Vibe, root.path())
+        };
+        let (summary, usage) = inspect_with_usage(&vibe).await;
+        assert_eq!(summary.state, HarnessState::Ready);
+        assert_eq!(usage, expected);
     }
 }
 

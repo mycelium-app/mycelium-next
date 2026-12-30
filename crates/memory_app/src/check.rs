@@ -6,11 +6,11 @@ use memory_protocol::{
     memory::{Ask, Memory, Question, Tidying},
     message::{Answer, Request},
 };
-use ui_appearance::{palette, text, times};
+use ui_appearance::{list_entry, main_button, palette, quiet_button, text, times};
 
 use crate::{
     inline,
-    widgets::{entry, list_heading, main_button, nothing, quiet, small, tile},
+    widgets::{list_heading, nothing, small, tile},
     window::{Layout, MemoriesWindow, Page},
     words::{self, Names, clock, last_tidied, sentence},
 };
@@ -132,7 +132,7 @@ impl MemoriesWindow {
             let button = ElementId::Name(format!("{key}-{id}").into());
             let button = match is_allowed {
                 true => main_button(button, name, cx),
-                false => quiet(button, name, cx),
+                false => quiet_button(button, name, cx),
             };
             let app = key.clone();
             button
@@ -176,7 +176,7 @@ impl MemoriesWindow {
             let button = ElementId::Name(format!("{id}-answer-{index}").into());
             let button = match index {
                 0 => main_button(button, name, cx),
-                _ => quiet(button, name, cx),
+                _ => quiet_button(button, name, cx),
             };
             button
                 .max_w_full()
@@ -211,13 +211,13 @@ impl MemoriesWindow {
                 Tidying::Forgot { .. } => None,
             };
             let id = ElementId::Name(format!("tidied-{}", tidied.id).into());
-            entry(
+            list_entry(
                 id,
                 what.clone(),
                 into.is_some() && self.selected == into,
                 cx,
             )
-            .flex()
+            .text_color(palette(cx).text)
             .items_start()
             .gap_3()
             .mx(px(12.))

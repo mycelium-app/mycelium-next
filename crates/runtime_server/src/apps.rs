@@ -67,6 +67,17 @@ impl Installed {
     pub fn servers(&self) -> impl Iterator<Item = &Path> {
         self.0.values().map(|manifest| Path::new(&manifest.server))
     }
+
+    /// The ID, name and server program of each app.
+    pub fn named_servers(&self) -> impl Iterator<Item = (&str, &str, &str)> {
+        self.0.values().map(|manifest| {
+            (
+                manifest.app.as_str(),
+                manifest.name.as_str(),
+                manifest.server.as_str(),
+            )
+        })
+    }
 }
 
 fn read_manifest(file: &Path, programs: &Path) -> Result<Manifest> {

@@ -25,21 +25,27 @@ Depends on: `runtime_keeper` (client half) and `runtime_protocol`.
   it, and nothing copies or logs it. Vibe is kept off the system keyring there, which all its folders share, and
   OpenCode 2 gets its own state, or its sign-in would reach another folder's service.
 - `Spec::needs` says what a sandbox has to open. An agent replaces its login file when
-  it renews the login, so the whole login folder is open, with the sessions of other
-  chats and the agent's own settings in it.
+  it renews the login, so the whole login folder is open, with the sessions and
+  settings that the agent keeps in it.
 - With `Spec::hidden_login` a chat has a folder of its own and never sees the login. `login`
   reads the current token for whoever fills it into the requests, writes placeholders that
   never end, and lets the agent renew its login outside the chat. It knows the files of
   Codex 0.180.0, Vibe 3.2.7 and OpenCode 2.3.0 from their source. After an update of one,
   compare them. It never reads through a link, because agents of chats could once change
-  what is in a login folder. No error in `login` may say what a file holds. Claude Code is left out until
-  the operator has decided. An OpenCode sign-in other than a key or ChatGPT is refused.
+  what is in a login folder. No error in `login` may say what a file holds. An OpenCode sign-in other than a key or ChatGPT is refused.
   A sandbox reads tokens where nothing can be changed, so OpenCode's database has to be
   readable there too. A Codex account whose workspace has another address than `chatgpt.com`
   gets no login there, and probably does not work. OpenCode skips an import with an ID that it has, and keeps its older login chosen, so its
   placeholders are signed out before others come. Vibe takes a stored sign-in only with its
   own client ID, issuer and audience, so a placeholder keeps those of the real one. `move_login` takes only the login to a new
   folder: `wellknown` entries and what else a login of OpenCode holds can change settings.
+- With `Spec::shared_login`, Claude Code keeps only its logins in a folder that chats share,
+  and the rest in `login`. Anthropic does not document the variable for it. After an update
+  of Claude Code, run `nix build -f nix/trials claude`: chats still load no settings,
+  skills, agents, rules, commands, hooks, instructions or MCP servers from that folder, and
+  two that renew the login at once still both go on. It does not try plugins.
+- `.claude.json` in `Spec::login` keeps the name of a Claude account, and another can be
+  signed in by the next start. So `forget_account` takes that name out before each start.
 - OpenCode 2 takes no port for its server, and a sandbox opens one port. `choose_port.js`
   sets it, through a variable of Bun's that Bun does not document. If a new OpenCode
   does not start in a sandbox, run `sandboxed_opencode` with it first.
@@ -84,11 +90,24 @@ Depends on: `runtime_keeper` (client half) and `runtime_protocol`.
   version 1, and the tags `cli-rs-` are previews.
   Claude Code's program sends the schema of its whole settings file to the model for
   `-p /update-config`. Run it with an empty home, a made-up key and a pretend API server on
-  this machine, and compare the schema with that of the version before.
+  this machine, and compare the schema with `settings` and `left_out` in `claude.json`:
+  together they name every setting. `left_out` says why a person cannot set the others.
 - OpenCode 2.7.0 lets a chat plan prompts and commands for later, and any OpenCode with the same
   database runs them, under its own policy and outside of any turn. A chat can also write into
   the session of another chat. So every start of OpenCode gets `opencode_apart_from_others`,
   also one that only lists or exports sessions.
+- Codex and Vibe can go on working after their turn ends: Codex with goals, Vibe with goals and
+  `/loop`. Runtime switches both off, because it neither shows nor stops such turns. So `goals`
+  of Codex and `max_goal_token_budget` of Vibe cannot be set: they would have no effect. A Vibe
+  chat may have timers from Runtime 0.6 or older, so Runtime clears them each time it opens one
+  again.
+- A tool that Runtime denies OpenCode goes into `permission` and `policies`: `deny_opencode`.
+  An agent file outranks the first. OpenCode 1 does not know `tool.use` of the second. After
+  an update, run `no_agent_file_gives_opencode_a_tool_back`.
+- OpenCode has one switch for the settings and the instructions of a project. Runtime turns
+  both off and names the instruction files itself: `opencode_folder`. A relative path in the
+  person's own `instructions` would then mean `~/.config/opencode`, so it is completed too.
+  `Spec::ignores_folder_settings` says whether a chat misses something because of that.
 - Claude Code runs what another chat of the same folder planned, and takes messages from other
   chats. So `claude_settings` refuses those messages, and turns planned prompts off.
 - Claude Code applies the `env` of a settings file over its own environment. So what Runtime

@@ -43,7 +43,8 @@ pub struct Needs {
 
 impl Spec {
     /// What the agent needs on this machine. It can change its own settings, and
-    /// read the sessions of other chats on the same login. Some paths may not exist.
+    /// read the sessions of other chats in the same [`login`](Self::login) folder. Some
+    /// paths may not exist.
     pub fn needs(&self) -> Needs {
         let mut environment: BTreeMap<_, _> = env::vars_os().collect();
         set_environment(self, &mut environment);
@@ -54,6 +55,9 @@ impl Spec {
         read.extend(places.read);
         let mut change = places.folders;
         change.extend(places.files);
+        let is_open = |login: &&PathBuf| change.iter().any(|folder| login.starts_with(folder));
+        let shared_login = self.shared_login.iter().find(|login| !is_open(login));
+        change.extend(shared_login.cloned());
 
         let model = self.model.as_ref();
         let (sites, logins) = match (&self.provider, &self.hidden_login) {

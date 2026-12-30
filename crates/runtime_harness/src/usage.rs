@@ -12,6 +12,7 @@ use serde_json::Value;
 use crate::{harness::Harness, spec::Spec};
 
 const FULL: Percent = Percent::whole(100);
+const WEEK_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 /// The library only knows this code with a feature Runtime does not use.
 const OVERLOADED: i32 = -32004;
 
@@ -59,7 +60,7 @@ pub(crate) fn windows(
         for meter in &pool.meters {
             let used = match meter.used_percent {
                 _ if reached(meter) || fullest == Some(meter) => FULL,
-                Some(used) => Percent((used.clamp(0.0, 100.0) * 100.0).round() as u32),
+                Some(used) => percent(used),
                 None => continue,
             };
             windows.extend(models.iter().map(|model| UsageWindow {
@@ -74,6 +75,31 @@ pub(crate) fn windows(
     }
 
     windows
+}
+
+/// The windows in what Vibe says about its account. `None` if its plan has none.
+pub(crate) fn vibe_windows(account: &Value) -> Option<Vec<UsageWindow>> {
+    let budget = account.get("budget").filter(|budget| !budget.is_null())?;
+    let window = |name: &str, said: &Value, resets_at: &str| {
+        let used = said["usagePercentage"].as_f64()?;
+        Some(UsageWindow {
+            name: format!("vibe/{name}"),
+            label: (name == "month").then(|| "Monthly limit".to_owned()),
+            length_ms: (name == "week").then_some(WEEK_MS),
+            model: None,
+            used: percent(used),
+            resets_at: said[resets_at].as_str().and_then(timestamp),
+        })
+    };
+    let shorter = budget["windows"].as_array().into_iter().flatten();
+    let shorter = shorter.filter(|said| said["name"] == "week");
+    let shorter = shorter.filter_map(|said| window("week", said, "resetsAt"));
+    Some(
+        window("month", budget, "resetAt")
+            .into_iter()
+            .chain(shorter)
+            .collect(),
+    )
 }
 
 /// What an error says about the account, if it is about its usage.
@@ -116,6 +142,10 @@ pub(crate) fn refusal(
         reason: RefusalReason::UsedUp,
         until: until.or_else(|| full.filter_map(|window| window.resets_at).max()),
     })
+}
+
+fn percent(used: f64) -> Percent {
+    Percent((used.clamp(0.0, 100.0) * 100.0).round() as u32)
 }
 
 fn window_name(pool: &schema::QuotaPoolId, meter: &schema::QuotaMeterId) -> String {

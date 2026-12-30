@@ -9,10 +9,7 @@ use std::{
 
 use gpui_kit::{
     component::{
-        Icon, StyledExt, WindowExt,
-        button::{Button, ButtonVariants},
-        checkbox::Checkbox,
-        input::InputState,
+        Icon, StyledExt, WindowExt, button::Button, checkbox::Checkbox, input::InputState,
         progress::Progress,
     },
     prelude::FluentBuilder,
@@ -27,7 +24,9 @@ use runtime_protocol::{
     },
 };
 use ui_appearance::{
-    GROUP_COLOURS, GROUP_ICONS, group_symbol, no_group_symbol, palette, spoken, times::day,
+    GROUP_COLOURS, GROUP_ICONS, WIDE_DIALOG, busy, field, footer, group_symbol, icon_button,
+    main_button, no_group_symbol, palette, pick, problem, quiet_button, select, spoken, text_field,
+    times::day,
 };
 
 use crate::{
@@ -35,13 +34,9 @@ use crate::{
     network::Network,
     sign_in::{steps, working},
     theme,
-    widgets::{
-        DialogTitle, busy, dialog_button, dialog_footer, field, is_closing, now, open_dialog, pick,
-        problem, row, select, select_with_picture, text_field,
-    },
+    widgets::{DialogTitle, is_closing, now, row},
 };
 
-const WIDTH: Pixels = px(540.);
 /// The space that a dialog has on its left and right, which its rows go through.
 const PADDING: Pixels = px(16.);
 const LONGEST_LIST: Pixels = px(380.);
@@ -141,7 +136,7 @@ impl Import {
             |run| format!("Importing {} of {}", run.done, run.total),
         );
         let import = import.clone();
-        let button = Button::new("import-chats").secondary().label(label);
+        let button = quiet_button("import-chats", label, cx);
         Some(button.on_click(move |_, window, cx| ImportDialog::open(import.clone(), window, cx)))
     }
 }
@@ -203,21 +198,29 @@ impl ImportDialog {
             dialog
         });
         let (titled, submit, closed) = (view.downgrade(), view.clone(), view.clone());
+        let named = view.downgrade();
         let address = view.read(cx).address.clone();
         let needs_address = view.read(cx).needs_address(cx);
         let title = move |cx: &App| {
             let dialog = titled.upgrade();
             dialog.map_or_else(div, |dialog| dialog.read(cx).title(&dialog, cx))
         };
-        open_dialog(
-            DialogTitle::Changing(Rc::new(title)),
-            WIDTH,
-            view,
-            move |window, cx| submit.update(cx, |this, cx| this.submit(window, cx)),
-            move |cx| closed.update(cx, |this, cx| this.leave(cx)),
-            window,
-            cx,
-        );
+        let name = move |cx: &App| {
+            named.upgrade().map_or_else(
+                || "Import chats".into(),
+                |dialog| SharedString::from(dialog.read(cx).heading(cx)),
+            )
+        };
+        DialogTitle::Changing(Rc::new(name), Rc::new(title))
+            .form()
+            .width(WIDE_DIALOG)
+            .on_close(move |cx| closed.update(cx, |this, cx| this.leave(cx)))
+            .open(
+                view,
+                move |window, cx| submit.update(cx, |this, cx| this.submit(window, cx)),
+                window,
+                cx,
+            );
         if needs_address {
             address.update(cx, |address, cx| address.focus(window, cx));
         }
@@ -440,16 +443,13 @@ impl ImportDialog {
 
         let colours = *palette(cx);
         let dialog = dialog.clone();
-        let back = Button::new("back")
-            .ghost()
-            .icon(icon(icons::BACK))
-            .accessibility_label("Back to the groups")
-            .on_click(move |_, _, cx| {
-                dialog.update(cx, |this, cx| {
-                    this.inside = None;
-                    cx.notify();
-                });
+        let back = icon_button("back", icons::BACK, "Back to the groups", cx);
+        let back = back.on_click(move |_, _, cx| {
+            dialog.update(cx, |this, cx| {
+                this.inside = None;
+                cx.notify();
             });
+        });
         div()
             .h_flex()
             .w_full()
@@ -522,17 +522,16 @@ impl ImportDialog {
         let agents = agents.flat_map(|status| status.agents.clone());
         let sources = std::iter::once(Source::Mycelium).chain(agents.map(Source::Agent));
         let options = sources.map(|source| (self.source_name(&source, cx), source));
-        let options: Vec<(SharedString, Source)> = options.collect();
-        let button = select("from", "From", self.source_name(&self.source, cx), cx);
+        let options: Vec<(SharedString, Source, bool)> = options
+            .map(|(name, source)| (name, source.clone(), source == self.source))
+            .collect();
+        let button = select("from", "From", None, self.source_name(&self.source, cx), cx);
         let choose = cx.listener(|this, source: &Source, _, cx| {
             this.choose_source(source.clone(), cx);
         });
-        let menu = pick(
-            button,
-            options,
-            Some(self.source.clone()),
-            move |source, window, cx| choose(&source, window, cx),
-        );
+        let menu = pick(button, options, move |source, window, cx| {
+            choose(&source, window, cx);
+        });
         let from = field("From", menu, cx).flex_1().min_w_0();
         let into = matches!(self.source, Source::Agent(_)).then(|| self.group_choice(cx));
         div().flex().gap_3().child(from).children(into)
@@ -543,23 +542,21 @@ impl ImportDialog {
         let groups = groups.filter(|(id, _)| id.is_some());
         let groups = groups.map(|(id, group)| (group.name.into(), id));
         let no_group = std::iter::once((SharedString::from("No Group"), None));
-        let options: Vec<(SharedString, Option<GroupId>)> = groups.chain(no_group).collect();
-        let name = options.iter().find(|(_, id)| *id == self.into);
-        let name = name.map(|(name, _)| name.clone()).unwrap_or_default();
+        let options: Vec<(SharedString, Option<GroupId>, bool)> = groups
+            .chain(no_group)
+            .map(|(name, id)| (name, id, id == self.into))
+            .collect();
+        let name = options.iter().find(|(_, _, is_chosen)| *is_chosen);
+        let name = name.map(|(name, ..)| name.clone()).unwrap_or_default();
         let picture = Some(self.group_picture(self.into, cx));
-        let button = select_with_picture("into", "Into group", picture, name, cx);
+        let button = select("into", "Into group", picture, name, cx);
         let choose = cx.listener(|this, group: &Option<GroupId>, _, cx| {
             this.into = *group;
             cx.notify();
         });
-        let menu = pick(
-            button,
-            options,
-            Some(self.into),
-            move |group, window, cx| {
-                choose(&group, window, cx);
-            },
-        );
+        let menu = pick(button, options, move |group, window, cx| {
+            choose(&group, window, cx);
+        });
         field("Into group", menu, cx).flex_1().min_w_0()
     }
 
@@ -583,15 +580,17 @@ impl ImportDialog {
                 .on_change(cx.listener(move |this, on: &bool, _, cx| {
                     this.tick(ids.clone(), *on, cx);
                 }));
-            let open = Button::new(("open", place))
-                .ghost()
-                .icon(icon(icons::RIGHT))
-                .accessibility_label(format!("Choose single chats of {name}"))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.inside = Some(place);
-                    this.error = None;
-                    cx.notify();
-                }));
+            let open = icon_button(
+                ("open", place),
+                icons::RIGHT,
+                format!("Choose single chats of {name}"),
+                cx,
+            );
+            let open = open.on_click(cx.listener(move |this, _, _, cx| {
+                this.inside = Some(place);
+                this.error = None;
+                cx.notify();
+            }));
             let quiet = |text: String| div().flex_none().text_color(colours.muted).child(text);
             let is_group = !matches!(collection.place, Place::Folder(_));
             let shown = self.name(&collection.place, cx).flex_1();
@@ -640,18 +639,16 @@ impl ImportDialog {
             .value(percent)
             .h(px(6.))
             .accessibility_label("Chats imported");
-        let on = Button::new("in-background")
-            .ghost()
-            .label("Continue in the background")
+        let on = quiet_button("in-background", "Continue in the background", cx)
             .on_click(|_, window, cx| window.close_dialog(cx));
-        let stop = dialog_button("stop", "Stop", cx).on_click(cx.listener(|this, _, _, cx| {
+        let stop = quiet_button("stop", "Stop", cx).on_click(cx.listener(|this, _, _, cx| {
             this.ask(Request::Stop, cx, |this, stopped, _| {
                 this.error = stopped.err();
             });
         }));
         div()
             .v_flex()
-            .gap_4()
+            .gap(px(14.))
             .child(
                 div()
                     .v_flex()
@@ -660,7 +657,12 @@ impl ImportDialog {
                     .child(bar),
             )
             .children(self.error.clone().map(|it| problem("stop", it, cx)))
-            .child(dialog_footer().child(on).child(busy(stop, self.is_busy)))
+            .child(
+                footer()
+                    .mt(px(2.))
+                    .child(on)
+                    .child(busy(stop, self.is_busy)),
+            )
     }
 
     fn result(&self, run: &Run, cx: &mut Context<Self>) -> Div {
@@ -673,23 +675,19 @@ impl ImportDialog {
             .map(|(place, problem)| shown_problem(place, problem, cx))
             .collect();
         let rows = (!rows.is_empty()).then(|| list("problems", rows, cx));
-        let done = Button::new("done")
-            .primary()
-            .label("Done")
+        let done = main_button("done", "Done", cx)
             .on_click(cx.listener(|this, _, window, cx| this.dismiss(window, cx)));
         div()
             .v_flex()
-            .gap_4()
+            .gap(px(14.))
             .children(reason)
             .children(rows)
-            .child(dialog_footer().child(done))
+            .child(footer().mt(px(2.)).child(done))
     }
 
     fn choice(&self, cx: &mut Context<Self>) -> Div {
         let submit = |id: &'static str, label: String, cx: &mut Context<Self>| {
-            let button = Button::new(id)
-                .primary()
-                .label(label)
+            let button = main_button(id, label, cx)
                 .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)));
             busy(button, self.is_busy)
         };
@@ -697,9 +695,9 @@ impl ImportDialog {
             let use_these = submit("use", "Use these chats".to_owned(), cx);
             return div()
                 .v_flex()
-                .gap_4()
+                .gap(px(14.))
                 .child(self.single_chats(&collection.chats, cx))
-                .child(dialog_footer().child(use_these));
+                .child(footer().mt(px(2.)).child(use_these));
         }
 
         let sign_in = match self.source {
@@ -743,17 +741,17 @@ impl ImportDialog {
             true => ("close", "Close"),
             false => ("cancel", "Cancel"),
         };
-        let leave = dialog_button(id, label, cx).on_click(cx.listener(|this, _, window, cx| {
+        let leave = quiet_button(id, label, cx).on_click(cx.listener(|this, _, window, cx| {
             this.leave(cx);
             window.close_dialog(cx);
         }));
         div()
             .v_flex()
-            .gap_4()
+            .gap(px(14.))
             .child(self.sources(cx))
             .child(content)
             .children(error)
-            .child(dialog_footer().child(leave).children(action))
+            .child(footer().mt(px(2.)).child(leave).children(action))
     }
 }
 

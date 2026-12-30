@@ -299,7 +299,7 @@ pub struct Caller {
 - A call works in the caller's own group. It reads another group's chats only if that group's `readers` lists the caller's group.
 - A chat that a tool starts goes into the caller's group. Another group can have fewer limits, and would let the agent out of its own.
 - An `own` tool checks that the chat or record belongs to the caller.
-- A path from an agent is not checked by the sandbox, because the server runs outside it. Refuse one outside the chat's folder, also through a link.
+- A path from an agent is not checked by the sandbox, because the server runs outside it. Refuse one outside the chat's folder, also through a link: `runtime_client::app::folder::Place` does both.
 - `SendPrompt` looks to an agent like a message from the person. Begin the text with who sent it.
 
 ## The library
@@ -352,6 +352,8 @@ pub struct Tool {
     pub arguments: RawJson,
 }
 ```
+
+The library also gives an app's server two things about chats: `answer::LastAnswer`, an agent's last message from the log, and `folder::Place`, which opens and lists files in a chat's folder without following a link out of it.
 
 `Runtime` can be cloned. An answer arrives also while events wait to be read, so a server can ask between two events. `connect` passes on everything Runtime sends, also `NetworkChanged` and the entries of chats, except the messages of channels that `serve_tools` handles.
 

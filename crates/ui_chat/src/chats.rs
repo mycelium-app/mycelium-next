@@ -17,7 +17,7 @@ use runtime_protocol::{
     client::RequestError,
     command::{
         ChatSummary, Command, ErrorReason, FollowFrom, FromServer, HarnessSummary, MachineSummary,
-        Reply, StartChat,
+        Reply, RunningTurn, StartChat,
     },
     id::{
         AccountId, ChatId, GroupId, HarnessId, MachineId, Mark, ModelId, PromptId, RouteId, Tag,
@@ -76,8 +76,8 @@ pub struct NewPlace {
 pub struct Chat {
     pub transcript: Transcript,
     pub status: Status,
-    /// The prompt whose turn was asked to stop.
-    stopping: Option<PromptId>,
+    /// The turn that was asked to stop.
+    stopping: Option<RunningTurn>,
     /// The newest entry when the person asked for the agent to be tried again.
     retried_at: Option<Mark>,
     /// The route it was started with or changed to, until its log says the same.
@@ -91,6 +91,7 @@ pub struct Chat {
     is_awaited: bool,
     /// The answer to following it is due, and no newer status has overtaken it.
     status_due: bool,
+    history_end: Option<Option<Mark>>,
 }
 
 impl Chat {
@@ -106,7 +107,18 @@ impl Chat {
             start: None,
             is_awaited: false,
             status_due: false,
+            history_end: None,
         }
+    }
+
+    /// All entries that Runtime had when it began to follow the chat are here.
+    pub fn has_history(&self) -> bool {
+        self.history_end.is_some_and(|end| {
+            end.is_none_or(|end| {
+                let newest = self.transcript.newest();
+                newest.is_some_and(|newest| newest.position >= end.position)
+            })
+        })
     }
 
     pub fn has_started(&self) -> bool {
@@ -165,7 +177,7 @@ impl Chat {
 #[derive(Clone, Debug)]
 pub enum Action {
     Open(ChatId),
-    Stop(ChatId, PromptId),
+    Stop(ChatId, RunningTurn),
     /// Sends a prompt that Runtime still has again, which starts the agent.
     Retry(ChatId, PromptId, RawJson),
     /// Takes back a queued message, which is then written again.
@@ -601,10 +613,7 @@ impl Chats {
 
         let command = match &action {
             Action::Open(chat) => return self.follow(*chat, cx),
-            Action::Stop(chat, prompt) => Command::StopTurn {
-                chat: *chat,
-                prompt: *prompt,
-            },
+            Action::Stop(chat, turn) => turn.stop(*chat),
             Action::Retry(chat, prompt, content) => Command::SendPrompt {
                 chat: *chat,
                 prompt: *prompt,
@@ -683,9 +692,9 @@ impl Chats {
     fn show(&mut self, action: &Action, done: bool) -> bool {
         match action {
             Action::Open(_) => true,
-            Action::Stop(chat, prompt) => self.opened.get_mut(chat).is_some_and(|chat| {
-                chat.stopping = done.then_some(*prompt);
-                chat.transcript.running() == Some(*prompt)
+            Action::Stop(chat, turn) => self.opened.get_mut(chat).is_some_and(|chat| {
+                chat.stopping = done.then_some(*turn);
+                chat.transcript.running() == Some(*turn)
             }),
             Action::Retry(chat, ..) => self.opened.get_mut(chat).is_some_and(|chat| {
                 chat.retried_at = chat.transcript.newest().filter(|_| done);
@@ -1022,13 +1031,19 @@ impl Chats {
         };
 
         chat.status_due = true;
+        chat.history_end = None;
         let newest = chat.transcript.newest();
         let from = newest.map_or(FollowFrom::Start, FollowFrom::After);
         let answer = self.connection.request(Command::Follow { chat: id, from });
         cx.spawn(async move |this, cx| {
             let answer = answer.await;
             let _ = this.update(cx, |this, cx| match answer {
-                Ok(Reply::Following { status, .. }) => {
+                Ok(Reply::Following { newest, status }) => {
+                    if let Some(chat) = this.opened.get_mut(&id) {
+                        chat.history_end = Some(newest);
+                        cx.notify();
+                    }
+
                     let due = this.opened.get(&id).is_some_and(|chat| chat.status_due);
                     if due {
                         this.set_status(id, status, cx);
@@ -1248,6 +1263,10 @@ impl Chats {
             FromServer::Rewound { chat, to } => {
                 if let Some(opened) = self.opened.get_mut(&chat) {
                     opened.transcript.rewind(to);
+                    if opened.history_end.is_some() {
+                        opened.history_end = Some(opened.transcript.newest());
+                    }
+
                     self.send_unconfirmed(chat, cx);
                 }
             }

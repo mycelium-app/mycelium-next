@@ -3,12 +3,7 @@
 use std::time::Duration;
 
 use gpui_kit::{
-    component::{
-        StyledExt, WindowExt,
-        button::{Button, ButtonVariants},
-        input::InputState,
-    },
-    prelude::FluentBuilder,
+    component::{StyledExt, WindowExt, input::InputState},
     *,
 };
 use runtime_protocol::{
@@ -18,7 +13,8 @@ use runtime_protocol::{
 };
 
 use ui_appearance::{
-    Times, appearance, palette,
+    Times, WIDE_DIALOG, appearance, busy, dialog_footer, field, footer, main_button, palette,
+    problem, quiet_button, text_field,
     times::{absolute, distance},
 };
 
@@ -27,10 +23,7 @@ use crate::{
     icons::{self, icon},
     network::{Joining, Link, Network, relays_id, set},
     relays::host,
-    widgets::{
-        DIALOG_WIDTH, busy, cancel, code, dialog_button, dialog_footer, field, now, open_dialog,
-        problem, segments, state, text_field,
-    },
+    widgets::{DialogTitle, code, now, segments, state},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,12 +71,9 @@ impl AddNode {
     ) {
         let view = cx.new(|cx| Self::new(network, role, warning, window, cx));
         let submit = view.clone();
-        open_dialog(
-            "Add a node",
-            DIALOG_WIDTH,
+        DialogTitle::from("Add a node").form().open(
             view,
             move |window, cx| submit.update(cx, |this, cx| this.add_relay(window, cx)),
-            |_| {},
             window,
             cx,
         );
@@ -281,7 +271,7 @@ impl AddNode {
                 .child(problem("invitation", reason.clone(), cx))
                 .child(
                     div().flex().child(
-                        dialog_button("new-code", "Get a new code", cx)
+                        quiet_button("new-code", "Get a new code", cx)
                             .on_click(cx.listener(|this, _, _, cx| this.invite(cx))),
                     ),
                 ),
@@ -315,7 +305,7 @@ impl Render for AddNode {
                 cx.notify();
             });
         };
-        let roles = segments("Role", &ADDED, self.added, choose, cx);
+        let roles = segments("Role", &ADDED, self.added, None, true, choose, cx);
         let content = match self.added {
             Added::Node(role) => self.node(role, cx),
             Added::Relay => text_field(
@@ -326,21 +316,22 @@ impl Render for AddNode {
             ),
         };
         let is_relay = self.added == Added::Relay;
+        let buttons = if is_relay {
+            let add = main_button("add-relay", "Add relay", cx)
+                .on_click(cx.listener(|this, _, window, cx| this.add_relay(window, cx)));
+            dialog_footer(add, cx)
+        } else {
+            footer().mt(px(2.)).child(
+                quiet_button("cancel", "Cancel", cx)
+                    .on_click(|_, window, cx| window.close_dialog(cx)),
+            )
+        };
         div()
             .v_flex()
-            .gap_4()
+            .gap(px(14.))
             .child(field("Role", roles, cx))
             .child(content)
-            .child(dialog_footer().child(cancel(cx)).when(is_relay, |footer| {
-                footer.child(
-                    Button::new("add-relay")
-                        .primary()
-                        .label("Add relay")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.add_relay(window, cx);
-                        })),
-                )
-            }))
+            .child(buttons)
     }
 }
 
@@ -371,15 +362,10 @@ impl Compare {
                 None => "Do these match the ones on the new machine?".to_owned(),
             };
             let view = cx.new(|cx| Self::new(network, role, joining, window, cx));
-            open_dialog(
-                title,
-                DIALOG_WIDTH + px(80.),
-                view,
-                |_, _| {},
-                |_| {},
-                window,
-                cx,
-            );
+            DialogTitle::from(title)
+                .form()
+                .width(WIDE_DIALOG)
+                .open(view, |_, _| {}, window, cx);
         });
     }
 
@@ -474,21 +460,20 @@ impl Render for Compare {
                 cx,
             )
         });
-        let same = Button::new("match")
-            .primary()
-            .label("They match")
+        let same = main_button("match", "They match", cx)
             .on_click(cx.listener(|this, _, window, cx| this.confirm(window, cx)));
         div()
             .v_flex()
-            .gap_4()
+            .gap(px(14.))
             .child(state(icons::MACHINE, colours.text, who))
             .children(name)
             .child(pictures_to_compare(&self.joining.pictures, cx))
             .children(self.error.clone().map(|error| problem("join", error, cx)))
             .child(
-                dialog_footer()
+                footer()
+                    .mt(px(2.))
                     .child(
-                        dialog_button("no-match", "They don't match", cx)
+                        quiet_button("no-match", "They don't match", cx)
                             .on_click(cx.listener(|this, _, window, cx| this.refuse(window, cx))),
                     )
                     .child(busy(same, self.is_waiting)),

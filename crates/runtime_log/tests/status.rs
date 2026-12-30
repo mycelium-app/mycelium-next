@@ -7,7 +7,8 @@ use runtime_protocol::{
     id::{AppId, ChatId, MachineId, McpServerId, Position, PromptId, RouteId, Term, Timestamp},
     log::{
         AppNoted, ArchiveChanged, ChatCreated, ChatFolder, Event, ExitCause, LimitsChanged,
-        PlaceChanged, PromptQueued, PromptWithdrawn, Status, ToolAllowed, TurnOutcome, WithdrawnBy,
+        PlaceChanged, PromptQueued, PromptWithdrawn, Status, ToolAllowed, TurnOutcome, TurnStarted,
+        WithdrawnBy,
     },
     settings::{GroupPolicy, LimitChoices, PlaceChoice},
 };
@@ -86,6 +87,53 @@ fn a_turn_that_could_not_finish_leaves_the_chat_failed_until_it_runs_again() {
             status_after(&test, chat, &[queued(next).into(), accepted(next)]),
             Status::Working
         );
+    }
+}
+
+#[test]
+fn a_chat_works_while_its_agent_is_in_a_turn_of_its_own() {
+    let test = TestLog::new();
+    let (chat, _) = chat_in_a_turn(&test);
+    test.append(chat, &[ended(TurnOutcome::Finished)]);
+
+    assert_eq!(
+        status_after(&test, chat, &[TurnStarted {}.into()]),
+        Status::Working
+    );
+    let state = test.state(chat);
+    assert_eq!(state.turn.unwrap().started, Some(state.newest));
+    assert_eq!(
+        status_after(&test, chat, &[ended(TurnOutcome::Finished)]),
+        Status::Idle
+    );
+}
+
+#[test]
+fn a_message_joins_a_turn_that_the_agent_started_by_itself() {
+    let test = TestLog::new();
+    let (chat, _) = chat_in_a_turn(&test);
+    let prompt = PromptId::generate();
+    test.append(chat, &[ended(TurnOutcome::Finished), TurnStarted {}.into()]);
+    let started = test.state(chat).newest;
+    test.append(chat, &[queued(prompt).into(), accepted(prompt)]);
+
+    let turn = test.state(chat).turn.unwrap();
+    assert_eq!((turn.started, turn.prompts), (Some(started), vec![prompt]));
+}
+
+#[test]
+fn nothing_goes_on_after_the_agent_of_a_turn_of_its_own_is_gone() {
+    let test = TestLog::new();
+    for (cause, status) in [
+        (ExitCause::Stopped, Status::Idle),
+        (ExitCause::Crashed, Status::Failed),
+    ] {
+        let (chat, _) = chat_in_a_turn(&test);
+        test.append(chat, &[ended(TurnOutcome::Finished), TurnStarted {}.into()]);
+
+        assert_eq!(status_after(&test, chat, &[exited(cause)]), status);
+        let state = test.state(chat);
+        assert_eq!((state.turn, state.interrupted), (None, None));
     }
 }
 

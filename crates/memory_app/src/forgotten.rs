@@ -4,10 +4,11 @@ use std::cmp::Reverse;
 
 use gpui_kit::{component::StyledExt, *};
 use memory_protocol::{memory::Memory, message::Request};
+use ui_appearance::quiet_button;
 
 use crate::{
     inline,
-    widgets::{nothing, quiet, small, tile},
+    widgets::{nothing, small, tile},
     window::{Layout, MemoriesWindow},
     words,
 };
@@ -27,7 +28,7 @@ impl MemoriesWindow {
             let (shown, code) = inline::split_code(&memory.text);
             let id = memory.id;
             let note = words::forgotten(memory, &now, memories).unwrap_or_default();
-            let bring_back = quiet(
+            let bring_back = quiet_button(
                 ElementId::Name(format!("bring-back-{id}").into()),
                 "Bring back",
                 cx,

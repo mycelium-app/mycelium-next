@@ -34,6 +34,7 @@ fn server(name: &str) -> (McpServerId, Changes) {
     let kind = McpServerKind::Http {
         allow_private_addresses: false,
         client_id: None,
+        mentions: false,
     };
     let name = name.to_owned();
     let server = McpServer { name, kind };
@@ -64,6 +65,9 @@ fn status(server: McpServerId, state: ServerState) -> ServerStatus {
         signed_in_for: None,
         person: None,
         old_sign_in_remains: None,
+        router: None,
+        account: None,
+        lost_mentions: None,
     }
 }
 
@@ -210,6 +214,7 @@ fn a_server_gets_another_address_unless_runtime_refuses_it(cx: &mut TestAppConte
         kind: McpServerKind::Http {
             allow_private_addresses: true,
             client_id: Some("a-client".to_owned()),
+            mentions: false,
         },
     };
     let saved = vec![set(SettingId::McpServer(notes), &before)];
@@ -230,6 +235,7 @@ fn a_server_gets_another_address_unless_runtime_refuses_it(cx: &mut TestAppConte
     let kind = McpServerKind::Http {
         allow_private_addresses: false,
         client_id: None,
+        mentions: false,
     };
     assert_eq!(changed.kind, kind);
 
@@ -240,6 +246,7 @@ fn a_server_gets_another_address_unless_runtime_refuses_it(cx: &mut TestAppConte
     let kind = McpServerKind::Http {
         allow_private_addresses: false,
         client_id: Some("a-client".to_owned()),
+        mentions: false,
     };
     assert_eq!(restored.kind, kind, "nobody confirmed the address again");
 
@@ -318,6 +325,7 @@ fn a_private_address_is_confirmed_or_corrected(cx: &mut TestAppContext) {
     let kind = McpServerKind::Http {
         allow_private_addresses: true,
         client_id: None,
+        mentions: false,
     };
     assert_eq!(changed.name, "Wiki");
     assert_eq!(changed.kind, kind);
@@ -567,6 +575,7 @@ fn a_server_that_takes_no_new_apps_asks_for_a_client_id(cx: &mut TestAppContext)
         kind: McpServerKind::Http {
             allow_private_addresses: false,
             client_id: None,
+            mentions: false,
         },
     };
     let (setting, value) = set(SettingId::McpServer(notes), &renamed);
@@ -599,6 +608,7 @@ fn with_refused_client(cx: &mut TestAppContext) -> (Screen, McpServerId) {
         kind: McpServerKind::Http {
             allow_private_addresses: false,
             client_id: Some("wrong-id".to_owned()),
+            mentions: false,
         },
     };
     let (setting, value) = set(SettingId::McpServer(notes), &server);
@@ -677,6 +687,7 @@ fn a_wrong_client_id_is_corrected_before_signing_in(cx: &mut TestAppContext) {
         kind: McpServerKind::Http {
             allow_private_addresses: false,
             client_id: Some(client_id.to_owned()),
+            mentions: false,
         },
     };
     let (setting, value) = set(SettingId::McpServer(notes), &with_id("wrong-id"));

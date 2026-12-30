@@ -22,7 +22,8 @@ use runtime_protocol::{
         AccountId, CommandSetId, GroupId, HarnessId, MachineId, McpServerId, ModelId, PolicyId,
         RouteId,
     },
-    mcp::{self, McpSecrets, PersonAccess, RemainingSignIn, Secret, ServerStatus},
+    mcp::{self, AccountStatus as RouterAccount, McpSecrets, PersonAccess, Secret, ServerStatus},
+    notifications::Notifications,
     raw::RawJson,
     settings::{
         Account, AccountKind, CommandRule, CommandSet, Group, Handover, Machine, McpServer,
@@ -34,6 +35,7 @@ use tokio::sync::{mpsc, oneshot};
 use ui_appearance::short_model_name;
 
 use crate::{
+    mcp::account_name,
     mcp_person::{signed_in, where_to_remove},
     tool_rules::set_server_rule,
 };
@@ -82,6 +84,7 @@ pub enum Again {
     SetMcpSecrets(McpServerId, McpSecrets),
     ReplaceMcpAddress(McpServerId, Secret),
     CloseSignInNotice(McpServerId),
+    TryMcpServerAgain(McpServerId),
     /// Something that a page asked for by itself.
     Ask(Rc<dyn Fn(&mut App)>),
 }
@@ -112,6 +115,9 @@ pub enum Offered {
     /// The text is for a person to read.
     Failed(String),
 }
+
+/// MCP servers among the settings.
+pub type ServersByName = Vec<(McpServerId, McpServer)>;
 
 struct Saving {
     edit: Edit,
@@ -378,6 +384,41 @@ impl Network {
         });
         servers.sort_by_key(|(_, server): &(_, McpServer)| server.name.to_lowercase());
         servers
+    }
+
+    /// The servers that are no router, and the routers, each by name.
+    pub fn servers_and_routers(&self) -> (ServersByName, ServersByName) {
+        let servers = self.mcp_servers().into_iter();
+        servers.partition(|(id, _)| {
+            let status = self.mcp_status(*id);
+            status.is_none_or(|status| status.router.is_none())
+        })
+    }
+
+    /// The accounts of the routers among the settings, by the name to show.
+    pub fn router_accounts(&self) -> Vec<(McpServerId, String, &RouterAccount)> {
+        let statuses = self.mcp_servers.iter();
+        let accounts = statuses.filter_map(|status| {
+            let id = status.server;
+            let account = self.router_account(id)?.account.as_ref()?;
+            Some((id, account_name(account), account))
+        });
+        let mut accounts: Vec<_> = accounts.collect();
+        accounts.sort_by_key(|(_, name, _)| name.to_lowercase());
+        accounts
+    }
+
+    pub fn accounts_of(&self, router: McpServerId) -> usize {
+        let accounts = self.router_accounts().into_iter();
+        let accounts = accounts.filter(|(.., account)| account.router == router);
+        accounts.count()
+    }
+
+    /// `None` if Runtime names no such account, or its router is not among the settings.
+    pub fn router_account(&self, id: McpServerId) -> Option<&ServerStatus> {
+        let status = self.mcp_status(id)?;
+        let router = SettingId::McpServer(status.account.as_ref()?.router);
+        self.setting::<McpServer>(&router).map(|_| status)
     }
 
     /// The servers of the apps on Runtime, in its order. They are not among the
@@ -904,11 +945,15 @@ impl Network {
             return;
         }
 
-        let Some(person) = self.person(server).cloned() else {
+        let person = self.person(server).cloned();
+        let status = self.mcp_status(server);
+        let is_signed_in_for = status.is_some_and(|status| status.signed_in_for.is_some());
+        if person.is_none() && !is_signed_in_for {
             self.save(move |network| Some(without_mcp_server(network, server)), cx);
             return;
-        };
-        let was_signed_in = self.mcp_status(server).and_then(signed_in).is_some();
+        }
+
+        let was_signed_in = is_signed_in_for || status.and_then(signed_in).is_some();
         let setting = self.setting::<McpServer>(&SettingId::McpServer(server));
         let name = setting.map(|setting| setting.name).unwrap_or_default();
         self.removing.insert(server);
@@ -919,18 +964,17 @@ impl Network {
             let _ = this.update(cx, |this, cx| {
                 this.removing.remove(&server);
                 this.save(move |network| Some(without_mcp_server(network, server)), cx);
-                let remains = match answer {
-                    Ok(Reply::Mcp(mcp::Reply::SignInEnded { remains })) => remains,
+                let remaining = match answer {
+                    Ok(Reply::Mcp(mcp::Reply::SignInEnded { remains })) => {
+                        remains.map(|remains| person.and(remains.removed_at))
+                    }
                     Ok(_) => None,
-                    Err(_) => was_signed_in.then_some(RemainingSignIn {
-                        origin: person.origin,
-                        removed_at: person.removed_at,
-                    }),
+                    Err(_) => was_signed_in.then(|| person.and_then(|person| person.removed_at)),
                 };
-                if let Some(remains) = remains {
+                if let Some(removed_at) = remaining {
                     cx.emit(Refused {
                         title: format!("{name} could not be reached"),
-                        message: where_to_remove(remains.removed_at.as_deref()),
+                        message: where_to_remove(removed_at.as_deref()),
                         again: None,
                     });
                 }
@@ -946,6 +990,13 @@ impl Network {
         let command = Command::Mcp(mcp::Request::CloseSignInNotice { server });
         let again = Again::CloseSignInNotice(server);
         self.ask(command, "The notice was not closed", again, cx);
+    }
+
+    /// Connects to a server that is out of reach at once.
+    pub fn try_mcp_server_again(&mut self, server: McpServerId, cx: &mut Context<Self>) {
+        let command = Command::Mcp(mcp::Request::TryAgain { server });
+        let again = Again::TryMcpServerAgain(server);
+        self.ask(command, "The server was not tried again", again, cx);
     }
 
     /// The person confirmed that this server is on a private network.
@@ -1009,6 +1060,7 @@ impl Network {
             server.kind = McpServerKind::Http {
                 allow_private_addresses: false,
                 client_id: None,
+                mentions: false,
             };
             Some(vec![set(setting, &server)])
         };
@@ -1111,6 +1163,7 @@ impl Network {
             }
             Again::SetMcpSecrets(server, secrets) => self.set_mcp_secrets(server, secrets, cx),
             Again::CloseSignInNotice(server) => self.close_sign_in_notice(server, cx),
+            Again::TryMcpServerAgain(server) => self.try_mcp_server_again(server, cx),
         }
     }
 
@@ -1289,6 +1342,9 @@ fn is_readable(id: &SettingId, value: &RawJson) -> bool {
         SettingId::Harness(_) => value.read::<HarnessSettings>().is_ok(),
         SettingId::Named(_) if *id == relays_id() => value.read::<Relays>().is_ok(),
         SettingId::Named(_) if *id == handover_id() => value.read::<Handover>().is_ok(),
+        SettingId::Named(_) if *id == Notifications::setting_id() => {
+            value.read::<Notifications>().is_ok()
+        }
         SettingId::Models(_) | SettingId::Instructions(_) | SettingId::Named(_) => false,
     }
 }

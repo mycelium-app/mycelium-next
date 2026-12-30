@@ -496,6 +496,32 @@ fn a_file_of_a_folder_shows_its_text(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn files_are_read_without_waiting_once_a_lost_server_runs_again(cx: &mut TestAppContext) {
+    let (mut world, chat) = world(repository(&[], &["src/main.rs"]));
+    let entry = |name: &str| Entry {
+        name: name.to_owned(),
+        is_folder: false,
+        changed_at: None,
+    };
+    world.tree.insert(String::new(), vec![entry("before.txt")]);
+    open(&mut world, chat, WIDE, cx);
+    world.click("Files", cx);
+    assert!(world.sees("before.txt", cx));
+
+    world.closed_for = Some("Workspaces does not run on this machine");
+    world.close_servers(cx);
+    cx.executor().advance_clock(Duration::from_secs(5));
+    world.settle(cx);
+    assert!(world.sees("Try again", cx));
+
+    world.closed_for = None;
+    world.tree.insert(String::new(), vec![entry("after.txt")]);
+    world.click("Try again", cx);
+    assert!(world.sees("after.txt", cx));
+    assert!(!world.sees("Try again", cx));
+}
+
+#[gpui_kit::test]
 fn the_panel_is_in_front_of_the_chat_in_a_narrow_window(cx: &mut TestAppContext) {
     let (mut world, chat) = world(repository(&[], &["src/main.rs"]));
     open(&mut world, chat, px(1000.), cx);

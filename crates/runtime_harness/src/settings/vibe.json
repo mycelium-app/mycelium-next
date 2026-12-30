@@ -96,7 +96,7 @@
     {"name": "client_key_passphrase", "section": "", "description": "Passphrase of an encrypted client_key", "kind": "text", "set_by_runtime": true},
     {"name": "api_timeout", "section": "", "description": "", "kind": "number", "set_by_runtime": false, "harmless": true},
     {"name": "api_retry_max_elapsed_time", "section": "", "description": "", "kind": "number", "set_by_runtime": false, "harmless": true},
-    {"name": "max_goal_token_budget", "section": "", "description": "Highest token budget a /goal can set", "kind": "number", "set_by_runtime": false},
+    {"name": "max_goal_token_budget", "section": "", "description": "Highest token budget a /goal can set", "kind": "number", "set_by_runtime": true},
     {"name": "api_stream_idle_timeout", "section": "", "description": "Seconds of silence after the model starts answering before the response counts as stalled and is retried once. 0 allows the same silence as before the first output (api_timeout)", "kind": "number", "set_by_runtime": false, "harmless": true},
     {"name": "agent_max_output_tokens", "section": "", "description": "Output token cap for agent and subagent requests, on any provider", "kind": "number", "set_by_runtime": false},
     {"name": "compaction_max_output_tokens", "section": "", "description": "Output token cap for compaction requests, on any provider", "kind": "number", "set_by_runtime": false},

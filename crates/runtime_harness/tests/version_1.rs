@@ -6,6 +6,9 @@ mod common;
 
 use std::fs;
 
+use agent_client_protocol::v2::schema::{
+    CreateElicitationRequest, ElicitationMode, EnvVariable, McpServer, McpServerStdio,
+};
 use common::{Log, close, is_accepted, is_ready, is_turn_end, keeper, program, text};
 use runtime_harness::{
     agent::{Agent, Agents},
@@ -13,7 +16,7 @@ use runtime_harness::{
     spec::{Spec, Start},
 };
 use runtime_protocol::{
-    id::{ChatId, ModelId, PromptId, Timestamp},
+    id::{ChatId, ModelId, PromptId, SessionId, Timestamp},
     log::{AcpSide, Event, TurnOutcome},
     raw::RawJson,
 };
@@ -32,6 +35,13 @@ done"#;
 /// Answers each request by its method. `updates` are sent before the prompt's
 /// answer, which is `ending` without its ID.
 async fn start(updates: &[Value], ending: &Value) -> (TempDir, Agent) {
+    let (root, spec) = prepare(updates, ending);
+    let agents = Agents::new(keeper(), root.path());
+    let agent = agents.start(ChatId::generate(), spec, None).await.unwrap();
+    (root, agent)
+}
+
+fn prepare(updates: &[Value], ending: &Value) -> (TempDir, Spec) {
     let root = tempfile::tempdir().unwrap();
     let options = |model: &str| {
         json!([{
@@ -76,6 +86,7 @@ async fn start(updates: &[Value], ending: &Value) -> (TempDir, Agent) {
         port: None,
         login: None,
         hidden_login: None,
+        shared_login: None,
         only_free_models: false,
         model: Some(ModelId::new("large")),
         effort: None,
@@ -91,9 +102,7 @@ async fn start(updates: &[Value], ending: &Value) -> (TempDir, Agent) {
         moved: None,
         mcp_servers: Vec::new(),
     };
-    let agents = Agents::new(keeper(), root.path());
-    let agent = agents.start(ChatId::generate(), spec, None).await.unwrap();
-    (root, agent)
+    (root, spec)
 }
 
 async fn run_a_turn(updates: &[Value], ending: &Value) -> (Log, Vec<Value>, Vec<Value>) {
@@ -202,6 +211,100 @@ async fn it_is_spoken_to_in_version_1_and_logged_in_version_2() {
         "diff --git /work/a.txt /work/a.txt\n--- /work/a.txt\n+++ /work/a.txt\n\
          @@ -1 +1 @@\n-one\n+two\n"
     );
+}
+
+/// Vibe keeps the tools of a server on disk for as long as the names of its variables are the
+/// same. It ignores their values.
+#[tokio::test]
+async fn each_start_of_vibe_gives_its_servers_another_variable() {
+    let ending = json!({ "result": { "stopReason": "end_turn" } });
+    let (root, mut spec) = prepare(&[], &ending);
+    let server = McpServerStdio::new("tools", "/bin/tools");
+    let server = server.env(vec![EnvVariable::new("ATLAS", "1")]);
+    spec.mcp_servers = vec![McpServer::Stdio(server)];
+    let agents = Agents::new(keeper(), root.path());
+    let mut starts = Vec::new();
+    for (harness, start) in [
+        (Harness::Vibe, Start::New),
+        (Harness::Vibe, Start::New),
+        (Harness::Vibe, Start::Resume(SessionId::new("s1"))),
+        (Harness::OpenCode, Start::New),
+    ] {
+        spec.harness = harness;
+        spec.start = start;
+        let mut agent = agents
+            .start(ChatId::generate(), spec.clone(), None)
+            .await
+            .unwrap();
+        let mut log = Log::default();
+        log.until(&mut agent, is_ready).await;
+        close(agent, &mut log).await;
+
+        let received = fs::read_to_string(root.path().join("received")).unwrap();
+        let messages = received.lines().map(serde_json::from_str::<Value>);
+        let opening = messages.map(Result::unwrap).rfind(|it| it["id"] == "open");
+        let variables = opening.unwrap()["params"]["mcpServers"][0]["env"].clone();
+        assert_eq!(variables[0]["name"], "ATLAS");
+        starts.push(variables[1].clone());
+    }
+
+    assert!(starts[..3].iter().all(|it| {
+        it["name"]
+            .as_str()
+            .unwrap()
+            .starts_with("MYCELIUM_RUNTIME_START_")
+    }));
+    assert_ne!(starts[0]["name"], starts[1]["name"]);
+    assert_ne!(starts[1]["name"], starts[2]["name"]);
+    assert_eq!(starts[3], Value::Null, "only Vibe needs it");
+}
+
+/// Vibe 3.2.9 leaves out that the schema of its form is an object.
+#[tokio::test]
+async fn every_question_of_vibe_can_be_read_in_version_2() {
+    let options = json!([
+        { "const": "Heron", "title": "Heron" },
+        { "const": "Wren", "title": "Wren (Recommended)" },
+    ]);
+    let one = json!({
+        "title": "Bird", "description": "Which bird?", "oneOf": options, "type": "string",
+    });
+    let many = json!({
+        "title": "Birds", "description": "Which birds?", "items": { "anyOf": options }, "type": "array",
+    });
+    for questions in [
+        json!({ "q0": one }),
+        json!({ "q0": many }),
+        json!({ "q0": one, "q1": many, "q2": one }),
+    ] {
+        let names: Vec<&String> = questions.as_object().unwrap().keys().collect();
+        let line = json!({ "jsonrpc": "2.0", "id": 0, "method": "elicitation/create", "params": {
+            "message": "User input required", "sessionId": "s1", "toolCallId": "t1",
+            "requestedSchema": { "properties": questions, "required": names }, "mode": "form",
+        } });
+        let ending = json!({ "result": { "stopReason": "end_turn" } });
+        let (root, mut agent) = start(&[], &ending).await;
+        fs::write(root.path().join("updates"), format!("{line}\n")).unwrap();
+        let mut log = Log::default();
+        log.until(&mut agent, is_ready).await;
+        agent.prompt(PromptId::generate(), &text("hello"));
+        log.until(&mut agent, is_turn_end).await;
+        close(agent, &mut log).await;
+
+        let mut asked = log.events.iter().filter_map(|event| match event {
+            Event::AcpMessage(it) if it.from == AcpSide::Agent => {
+                let message: Value = it.message.read().unwrap();
+                (message["method"] == "elicitation/create").then(|| message["params"].clone())
+            }
+            _ => None,
+        });
+        let asked: CreateElicitationRequest =
+            serde_json::from_value(asked.next().unwrap()).unwrap();
+        let ElicitationMode::Form(form) = asked.mode else {
+            panic!("not a form");
+        };
+        assert_eq!(json!(form.requested_schema.properties), questions);
+    }
 }
 
 #[tokio::test]

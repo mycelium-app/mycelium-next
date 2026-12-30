@@ -8,7 +8,7 @@ use runtime_protocol::{
     id::{ChatId, HarnessId, MachineId, Position, PromptId, SessionId},
     log::{
         AgentExited, AgentStarting, ChatMoved, ChatPaused, ExitCause, LimitsChanged, PromptQueued,
-        PromptWithdrawn, SessionOrigin, SessionReady, TurnOutcome, WithdrawnBy,
+        PromptWithdrawn, SessionOrigin, SessionReady, TurnOutcome, TurnStarted, WithdrawnBy,
     },
     raw::RawJson,
 };
@@ -535,6 +535,25 @@ async fn cancelling_a_version_1_prompt_that_waits_leaves_the_turn_of_another_app
 
     assert_eq!(app.answer(id).await["result"]["stopReason"], "cancelled");
     runtime.no_more_commands();
+}
+
+#[tokio::test]
+async fn cancelling_stops_a_turn_that_the_agent_started_by_itself() {
+    let mut runtime = Runtime::start();
+    let chat = runtime.new_chat();
+    let mut app = App::open(&runtime, 2).await;
+    app.resume(chat).await;
+    let started = runtime.log(chat, TurnStarted {});
+    runtime.says(chat, "m1", "The build is done.");
+    app.update().await;
+
+    app.notify("session/cancel", json!({ "sessionId": chat }))
+        .await;
+
+    assert_eq!(
+        runtime.command().await,
+        Command::StopOwnTurn { chat, started }
+    );
 }
 
 #[tokio::test]

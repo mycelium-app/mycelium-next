@@ -5,7 +5,6 @@ use std::rc::Rc;
 use gpui_kit::{
     component::{
         StyledExt, WindowExt,
-        button::{Button, ButtonVariants},
         menu::{DropdownMenu, PopupMenuItem},
     },
     prelude::FluentBuilder,
@@ -13,16 +12,14 @@ use gpui_kit::{
 };
 use runtime_protocol::settings::Relays;
 
-use ui_appearance::palette;
+use ui_appearance::{confirm, dialog_footer, main_button, palette};
 
 use crate::{
     icons::{self, icon},
     network::{Network, relays_id, set},
     origin::Origin,
     theme,
-    widgets::{
-        DIALOG_WIDTH, cancel, confirm, dialog_footer, is_closing, more, open_dialog, state, switch,
-    },
+    widgets::{DialogTitle, is_closing, more, state, switch},
 };
 
 /// An address as people know it, without what every address has.
@@ -56,7 +53,7 @@ pub fn confirm_remove(
         format!("Remove {name}"),
         window,
         cx,
-        move |cx| {
+        move |_, cx| {
             let address = address.clone();
             let remove = move |network: &Network| {
                 let mut relays = network.relays();
@@ -135,12 +132,9 @@ impl ConnectionOrder {
 
     fn show(view: Entity<Self>, window: &mut Window, cx: &mut App) {
         let submit = view.clone();
-        open_dialog(
-            "Connection order",
-            DIALOG_WIDTH,
+        DialogTitle::from("Connection order").form().open(
             view,
             move |window, cx| submit.update(cx, |this, cx| this.submit(window, cx)),
-            |_| {},
             window,
             cx,
         );
@@ -186,7 +180,7 @@ impl ConnectionOrder {
             .on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()));
         let view = cx.entity();
         let last = self.relays.addresses.len() - 1;
-        let menu = more(("more-relay", place), &name).dropdown_menu(move |menu, _, _| {
+        let menu = more(("more-relay", place), &name, cx).dropdown_menu(move |menu, _, _| {
             let item =
                 |picture: &[u8], label: &'static str, change: fn(&mut Vec<String>, usize)| {
                     let view = view.clone();
@@ -299,13 +293,11 @@ impl Render for ConnectionOrder {
                 this.relays.use_public = *use_public;
                 cx.notify();
             }));
-        let save = Button::new("save")
-            .primary()
-            .label("Save")
+        let save = main_button("save", "Save", cx)
             .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)));
         div()
             .v_flex()
-            .gap_4()
+            .gap(px(14.))
             .child(
                 div()
                     .id("connections")
@@ -331,10 +323,6 @@ impl Render for ConnectionOrder {
                     )),
             )
             .children(self.origin.read(cx).problem(cx))
-            .child(
-                dialog_footer()
-                    .child(cancel(cx))
-                    .child(self.origin.read(cx).button(save)),
-            )
+            .child(dialog_footer(self.origin.read(cx).button(save, cx), cx))
     }
 }

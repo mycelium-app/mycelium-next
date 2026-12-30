@@ -18,7 +18,9 @@ use runtime_protocol::{
     command::Command,
     id::{ChatId, GroupId, MachineId},
 };
-use ui_appearance::{palette, text};
+use ui_appearance::{
+    FormDialog, dialog_footer, icon_button, main_button, palette, text, text_field,
+};
 use ui_chat::{chats::Action, menus::with_submenu, rows};
 use uuid::Uuid;
 use workspaces_protocol::message::What;
@@ -31,10 +33,7 @@ use crate::{
     servers::{Servers, running_machines},
     shelf::NotDone,
     sidebar::machine_colour,
-    widgets::{
-        DIALOG_WIDTH, cancel, dialog_footer, entry as item, main_button, one_line, open_dialog,
-        picture_button, text_field, title, with_items,
-    },
+    widgets::{entry as item, one_line, title, with_items},
     window::{Main, WorkspacesWindow},
 };
 
@@ -112,7 +111,7 @@ impl WorkspacesWindow {
             .child(div().flex_1())
             .when(can_show_panel, |this| this.child(Self::show_panel(cx)))
             .child(
-                picture_button("workspace-menu", icons::MORE, "More for this workspace")
+                icon_button("workspace-menu", icons::MORE, "More for this workspace", cx)
                     .dropdown_menu_with_anchor(Anchor::TopRight, menu),
             )
     }
@@ -148,7 +147,7 @@ impl WorkspacesWindow {
     }
 
     pub(crate) fn show_panel(cx: &mut Context<Self>) -> Button {
-        picture_button("show-panel", icons::SIDE_PANEL, "Show side panel").on_click(cx.listener(
+        icon_button("show-panel", icons::SIDE_PANEL, "Show side panel", cx).on_click(cx.listener(
             |this, _, window, cx| {
                 this.panel.show(Self::fits_panel(window), true);
                 cx.notify();
@@ -436,7 +435,6 @@ fn open_rename(
 ) {
     let name = name.to_owned();
     let name = cx.new(|cx| InputState::new(window, cx).default_value(name));
-    name.update(cx, |input, cx| input.focus(window, cx));
     let view = cx.new(|_| Rename {
         group,
         chat,
@@ -444,9 +442,7 @@ fn open_rename(
         name,
     });
     let submit = view.clone();
-    open_dialog(
-        "Rename",
-        DIALOG_WIDTH,
+    FormDialog::new("Rename").open(
         view,
         move |window, cx| submit.update(cx, |form, cx| form.submit(window, cx)),
         window,
@@ -476,13 +472,12 @@ impl Render for Rename {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .v_flex()
-            .gap_4()
+            .gap(px(14.))
             .child(text_field("Name", &self.name, None, cx))
-            .child(
-                dialog_footer().child(cancel(cx)).child(
-                    main_button("rename", "Rename")
-                        .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
-                ),
-            )
+            .child(dialog_footer(
+                main_button("rename", "Rename", cx)
+                    .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
+                cx,
+            ))
     }
 }

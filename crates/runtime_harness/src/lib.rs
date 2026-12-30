@@ -6,6 +6,7 @@ pub mod harness;
 pub mod inspect;
 pub mod login;
 pub mod needs;
+mod opencode_folder;
 mod plain_file;
 mod private_folder;
 mod process_group;

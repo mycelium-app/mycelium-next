@@ -5,7 +5,9 @@ use gpui_kit::{
     prelude::FluentBuilder,
     *,
 };
-use ui_appearance::{palette, row, text};
+use ui_appearance::{
+    icon_button, list_entry, palette, pick, problem, quiet_button, row, select, text,
+};
 use workspaces_protocol::git::{
     CommitSummary, FileDiff, LineKind, Reply, Repository, Request, Side,
 };
@@ -18,7 +20,7 @@ use crate::{
     header::editor_menu,
     icons::{self, icon},
     servers::ODD_ANSWER,
-    widgets::{link, one_line, pick, picture_button, problem, quiet, select, title},
+    widgets::{one_line, title},
     window::WorkspacesWindow,
 };
 
@@ -133,9 +135,9 @@ impl Changes {
     fn folder_head(&self, repository: &Repository, fits: bool, cx: &mut Context<Self>) -> Div {
         const EXPLAIN: &str = "Walk me through it";
         let explain = if fits {
-            quiet("walk-through", EXPLAIN, cx).icon(icon(icons::STEPS))
+            quiet_button("walk-through", EXPLAIN, cx).icon(icon(icons::STEPS))
         } else {
-            picture_button("walk-through", icons::STEPS, EXPLAIN)
+            icon_button("walk-through", icons::STEPS, EXPLAIN, cx)
         };
         let files = repository.staged.iter().chain(&repository.unstaged);
         let (added, removed) = files.fold((0, 0), |(added, removed), file| {
@@ -156,7 +158,7 @@ impl Changes {
             .w_full()
             .min_w_0()
             .gap(px(10.))
-            .child(back_button().on_click(cx.listener(|_, _, _, cx| cx.emit(Leave::ToChat))))
+            .child(back_button(cx).on_click(cx.listener(|_, _, _, cx| cx.emit(Leave::ToChat))))
             .child(title(name, px(16.), cx).flex_shrink_1())
     }
 
@@ -178,11 +180,17 @@ impl Changes {
         let choose = move |(path, side): (String, Side), _: &mut Window, cx: &mut App| {
             git.update(cx, |git, cx| git.show(path, side, cx));
         };
+        let options: Vec<(SharedString, (String, Side), bool)> = options
+            .map(|(name, value)| {
+                let is_chosen = Some(&value) == chosen.as_ref();
+                (name, value, is_chosen)
+            })
+            .collect();
         div()
             .flex_none()
             .px(px(14.))
             .pb(px(10.))
-            .child(pick(button, options.collect(), chosen, choose))
+            .child(pick(button, options, choose))
             .into_any_element()
     }
 
@@ -202,7 +210,8 @@ impl Changes {
             .local_folder(git.chat)
             .map(|folder| folder.join(&path));
         let open = place.filter(|_| !self.editors.is_empty()).map(|place| {
-            let button = quiet("open-in-editor", "Open in IDE", cx).icon(icon(icons::OPEN_IN));
+            let button =
+                quiet_button("open-in-editor", "Open in IDE", cx).icon(icon(icons::OPEN_IN));
             editor_menu(button, &self.editors, &place)
         });
         div()
@@ -251,15 +260,13 @@ impl Changes {
         let list = if fits {
             let rows = files.iter().enumerate().map(|(index, (diff, _))| {
                 let (added, removed) = changed_lines(diff);
-                link(
+                list_entry(
                     ("commit-file", index),
                     diff.path.clone(),
                     index == shown.file,
                     cx,
                 )
-                .min_h(row(px(31.), cx))
                 .mx(px(6.))
-                .px(px(10.))
                 .gap(px(9.))
                 .text_size(text(px(13.), cx))
                 .child(one_line(diff.path.clone()).flex_1())
@@ -279,8 +286,12 @@ impl Changes {
                 .into_any_element()
         } else {
             let button = select("file", "File", None, diff.path.clone(), cx);
-            let options = files.iter().enumerate();
-            let options = options.map(|(index, (diff, _))| (diff.path.clone().into(), index));
+            let chosen = Some(shown.file);
+            let options: Vec<(SharedString, usize, bool)> = files
+                .iter()
+                .enumerate()
+                .map(|(index, (diff, _))| (diff.path.clone().into(), index, chosen == Some(index)))
+                .collect();
             let this = cx.entity();
             let choose = move |index: usize, _: &mut Window, cx: &mut App| {
                 this.update(cx, |this, cx| this.show_file(index, cx));
@@ -289,7 +300,7 @@ impl Changes {
                 .flex_none()
                 .px(px(14.))
                 .pb(px(10.))
-                .child(pick(button, options.collect(), Some(shown.file), choose))
+                .child(pick(button, options, choose))
                 .into_any_element()
         };
         let (added, removed) = changed_lines(diff);
@@ -350,7 +361,7 @@ fn hunk_button(place: Place, side: Side, git: WeakEntity<Git>, cx: &App) -> Butt
         Side::Unstaged => "Stage",
     };
     let label = format!("{word} {}", place.lines.to_lowercase());
-    quiet(("move-hunk", place.hunk), word, cx)
+    quiet_button(("move-hunk", place.hunk), word, cx)
         .h(row(px(24.), cx))
         .accessibility_label(label)
         .on_click(move |_, window, cx| {
@@ -358,8 +369,8 @@ fn hunk_button(place: Place, side: Side, git: WeakEntity<Git>, cx: &App) -> Butt
         })
 }
 
-pub fn back_button() -> Button {
-    picture_button("back-to-chat", icons::LEFT, "Back to the chat")
+pub fn back_button(cx: &App) -> Button {
+    icon_button("back-to-chat", icons::LEFT, "Back to the chat", cx)
 }
 
 impl Render for Changes {

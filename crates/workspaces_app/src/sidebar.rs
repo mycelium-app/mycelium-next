@@ -10,14 +10,14 @@ use gpui_kit::{
     *,
 };
 use runtime_protocol::id::GroupId;
-use ui_appearance::{agent_picture, group_colour, palette, row, text};
+use ui_appearance::{agent_picture, group_colour, list_entry, palette, row, text};
 use ui_chat::network::Network;
 use workspaces_protocol::record::Key;
 
 use crate::{
     icons::{self, icon},
     listing::{Entry, Stage, short_age},
-    widgets::{entry as item, heading, link, one_line, sign, symbol},
+    widgets::{entry as item, heading, one_line, sign, symbol},
     window::{Page, WorkspacesWindow},
 };
 
@@ -296,12 +296,11 @@ impl WorkspacesWindow {
         };
         let head = if stage == Stage::Settled {
             let arrow = if is_open { icons::DOWN } else { icons::RIGHT };
-            link("settled", name.clone(), false, cx)
+            list_entry("settled", name.clone(), false, cx)
                 .role(Role::Button)
                 .aria_expanded(is_open)
                 .mt(px(8.))
                 .py(px(5.))
-                .px_2()
                 .child(content(div()).child(icon(arrow).size(px(15.))))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.shows_settled = !this.shows_settled;
@@ -391,7 +390,7 @@ impl WorkspacesWindow {
                 let colour = machine_colour(&name);
                 sign("machine", picture, px(15.), colour, name).into_any_element()
             }));
-        link(
+        list_entry(
             ElementId::Name(format!("workspace-{chat}").into()),
             label,
             is_shown,

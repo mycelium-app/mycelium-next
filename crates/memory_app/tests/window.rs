@@ -8,7 +8,7 @@ use std::{
 };
 
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext, Pixels, Role, TestAppContext, Window,
+    AnyWindowHandle, App, AppContext, Pixels, Role, TestAppContext, VisualTestContext, Window,
     base::Root,
     component::WindowExt,
     px, size,
@@ -33,7 +33,8 @@ use memory_protocol::{
 use runtime_client::{self as client, Connection, Lost, Remedy};
 use runtime_protocol::{
     app::{self, ChannelId},
-    command::{self, ChatSummary, Command, FromServer, MachineSummary},
+    client::RequestError,
+    command::{self, ChatSummary, Command, CommandError, ErrorReason, FromServer, MachineSummary},
     id::{ChatId, GroupId, MachineId, Timestamp},
     log::{ChatFolder, Status},
     raw::RawJson,
@@ -204,6 +205,13 @@ fn chat(chat: ChatId, title: &str) -> ChatSummary {
     }
 }
 
+fn refusal(message: &str) -> RequestError {
+    RequestError::Refused(CommandError {
+        reason: ErrorReason::Unavailable,
+        message: message.to_owned(),
+    })
+}
+
 /// The window, with the test at the other end of its connection.
 struct Screen {
     window: AnyWindowHandle,
@@ -211,6 +219,8 @@ struct Screen {
     updates: mpsc::UnboundedSender<client::Update>,
     world: World,
     channel: ChannelId,
+    /// Why no channel can be opened.
+    closed_for: Option<&'static str>,
     /// What came on the channel, without the notes that an update was applied.
     asked: Vec<(u64, Request)>,
     sign_ins: SignIns,
@@ -253,6 +263,7 @@ impl Screen {
             updates,
             world: world(),
             channel: ChannelId(1),
+            closed_for: None,
             asked: Vec::new(),
             sign_ins,
             _look: look,
@@ -308,6 +319,12 @@ impl Screen {
                     chat(self.world.keeper, "Memory keeper"),
                 ]),
                 Command::App(app::Command::OpenChannel { .. }) => {
+                    if let Some(reason) = self.closed_for {
+                        let _ = answer.send(Err(refusal(reason)));
+                        cx.run_until_parked();
+                        continue;
+                    }
+
                     let channel = self.channel;
                     command::Reply::App(app::Reply::ChannelOpened { channel })
                 }
@@ -384,6 +401,33 @@ impl Screen {
 
     fn write(&self, text: &str, cx: &mut TestAppContext) {
         self.act(cx, |window, cx| window.input(text, cx));
+    }
+
+    /// Whether the keyboard is on what `label` names.
+    fn focused(&self, label: &str, cx: &mut TestAppContext) -> bool {
+        self.act(cx, |window, _| {
+            window.find_by_label(label).focused() == Some(true)
+        })
+    }
+
+    fn has_dialog(&self, cx: &mut TestAppContext) -> bool {
+        self.act(cx, |window, cx| window.has_active_dialog(cx))
+    }
+
+    /// What the window tells a screen reader.
+    fn heard(&self, cx: &mut TestAppContext) -> BTreeMap<String, serde_json::Value> {
+        VisualTestContext::from_window(self.window, cx).simulate_accessibility_activation();
+        let tree = self.act(cx, |window, _| window.debug_a11y_tree_json());
+        let mut tree: serde_json::Value = serde_json::from_str(&tree.unwrap()).unwrap();
+        let nodes = tree["nodes"].as_object_mut().unwrap();
+        nodes
+            .iter_mut()
+            .map(|(id, node)| {
+                let mut told = node["aria"].take();
+                told["children"] = node["children"].take();
+                (id.clone(), told)
+            })
+            .collect()
     }
 
     /// Everything with these roles lies within the width of the window.
@@ -558,8 +602,15 @@ fn a_new_memory_shows_before_it_is_saved_and_goes_away_if_it_is_refused(cx: &mut
     screen.serve(cx);
     assert!(screen.asked.is_empty());
 
+    let place = |screen: &Screen, cx: &mut TestAppContext| {
+        screen.act(cx, |window, _| {
+            window.find_by_label("Enter a heading").bounds()
+        })
+    };
+    let under_the_field = place(&screen, cx);
     screen.click("Heading", cx);
     screen.write("testing", cx);
+    assert_eq!(place(&screen, cx), under_the_field);
     screen.click("Save", cx);
 
     assert!(screen.sees(NEW, cx));
@@ -682,6 +733,54 @@ fn a_new_channel_brings_everything_again_and_gets_what_was_not_answered(cx: &mut
     assert!(!screen.sees(QUEUE, cx));
     assert!(!screen.sees(PORT, cx));
     assert_eq!(screen.asked(cx), first);
+}
+
+#[gpui_kit::test]
+fn a_server_that_goes_away_shows_why_and_gets_what_was_not_answered_once_it_is_back(
+    cx: &mut TestAppContext,
+) {
+    const STOPPED: &str = "Memories does not run on this computer";
+    let mut screen = Screen::full(1280., cx);
+    screen.click("harbour, 2", cx);
+    screen.click(PORT, cx);
+    screen.click("Forget", cx);
+    let first = screen.asked(cx);
+
+    screen.closed_for = Some(STOPPED);
+    let (channel, reason) = (screen.channel, None);
+    screen.event(app::Event::ChannelClosed { channel, reason }, cx);
+    assert!(screen.sees(STOPPED, cx));
+    assert!(screen.sees(QUEUE, cx));
+
+    screen.closed_for = None;
+    screen.channel = ChannelId(2);
+    cx.executor().advance_clock(Duration::from_secs(5));
+    screen.serve(cx);
+    assert!(!screen.sees(STOPPED, cx));
+    let sent = screen.world.sent.clone();
+    screen.send(ToWindow::Update(sent), cx);
+    screen.send(ToWindow::Store(Store::InReach), cx);
+    assert!(!screen.sees(PORT, cx));
+    assert_eq!(screen.asked(cx), first);
+}
+
+#[gpui_kit::test]
+fn a_refused_request_brings_back_a_server_that_runs_again_without_waiting(cx: &mut TestAppContext) {
+    const STOPPED: &str = "Memories does not run on this computer";
+    let mut screen = Screen::full(1280., cx);
+    screen.click("harbour, 2", cx);
+    screen.click(PORT, cx);
+    screen.closed_for = Some(STOPPED);
+    let (channel, reason) = (screen.channel, None);
+    screen.event(app::Event::ChannelClosed { channel, reason }, cx);
+    assert!(screen.sees(STOPPED, cx));
+
+    screen.closed_for = None;
+    screen.channel = ChannelId(2);
+    screen.click("Forget", cx);
+    screen.serve(cx);
+    assert!(!screen.sees(STOPPED, cx));
+    assert!(screen.asked.is_empty());
 }
 
 #[gpui_kit::test]
@@ -1228,4 +1327,67 @@ fn a_very_long_address_leaves_the_buttons_in_a_narrow_window(cx: &mut TestAppCon
     screen.click("Access", cx);
     assert!(screen.sees("Disconnect Mycelium", cx));
     screen.assert_fits(360., "the connected apps", cx);
+}
+
+#[gpui_kit::test]
+fn a_dialog_is_named_for_a_screen_reader(cx: &mut TestAppContext) {
+    let screen = Screen::full(1280., cx);
+    screen.press("ctrl-n", cx);
+
+    let nodes = screen.heard(cx);
+    let names: Vec<_> = nodes
+        .values()
+        .filter(|node| node["role"] == "Dialog")
+        .map(|node| node["label"].as_str().unwrap_or_default().to_owned())
+        .collect();
+    assert_eq!(names, ["New memory"]);
+}
+
+#[gpui_kit::test]
+fn a_form_starts_in_its_first_field_and_only_escape_leaves_it(cx: &mut TestAppContext) {
+    let screen = Screen::full(1280., cx);
+    screen.press("ctrl-n", cx);
+    assert!(screen.focused("What agents should know", cx));
+    screen.write("Atlas keeps the port.", cx);
+
+    screen.click("Cancel", cx);
+    assert!(!screen.has_dialog(cx));
+
+    screen.press("ctrl-n", cx);
+    screen.press("escape", cx);
+    assert!(!screen.has_dialog(cx));
+    assert!(screen.sees("Write dates as day, month, year.", cx));
+}
+
+#[gpui_kit::test]
+fn a_question_starts_on_cancel_and_says_what_it_asks(cx: &mut TestAppContext) {
+    let mut screen = Screen::full(1280., cx);
+    screen.click("harbour, 2", cx);
+    screen.click("More for harbour", cx);
+    screen.click("Forget all 2", cx);
+
+    assert!(screen.focused("Cancel", cx));
+    let (cancel, main) = screen.act(cx, |window, _| {
+        (
+            window.find_by_label("Cancel").bounds(),
+            window.find("ok").bounds(),
+        )
+    });
+    assert!(cancel.left() < main.left());
+
+    let nodes = screen.heard(cx);
+    let question = nodes
+        .values()
+        .find(|node| node["role"] == "AlertDialog")
+        .unwrap();
+    assert_eq!(question["label"], "Forget all 2 memories in harbour?");
+    assert_eq!(
+        question["description"],
+        "You can bring them back within 30 days."
+    );
+
+    screen.press("escape", cx);
+    assert!(!screen.has_dialog(cx));
+    screen.serve(cx);
+    assert!(screen.asked.is_empty());
 }

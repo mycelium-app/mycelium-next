@@ -8,12 +8,12 @@ use gpui_kit::{
     *,
 };
 use memory_protocol::memory::Memory;
-use ui_appearance::{palette, row};
+use ui_appearance::{list_entry, palette, row, typing_edge};
 
 use crate::{
     icons::{self, icon},
     inline,
-    widgets::{entry, nothing, small, tile},
+    widgets::{nothing, small, tile},
     window::{Layout, MemoriesWindow},
     words::{filed, short_day},
 };
@@ -25,7 +25,7 @@ pub fn words(query: &str) -> Vec<String> {
 }
 
 impl MemoriesWindow {
-    pub(crate) fn search(&self, layout: Layout, cx: &Context<Self>) -> AnyElement {
+    pub(crate) fn search(&self, layout: Layout, window: &Window, cx: &Context<Self>) -> AnyElement {
         const MOST: usize = 200;
         let query = self.query.read(cx).value();
         let words = words(&query);
@@ -40,13 +40,13 @@ impl MemoriesWindow {
             let found = marks(&words, &shown);
             let id = memory.id;
             let place = filed(&memory.filed);
-            entry(
+            list_entry(
                 ElementId::Name(format!("found-{id}").into()),
                 format!("{shown} {place}"),
                 self.selected == Some(id),
                 cx,
             )
-            .flex()
+            .text_color(palette(cx).text)
             .items_start()
             .gap_3()
             .mx(px(12.))
@@ -66,7 +66,7 @@ impl MemoriesWindow {
         });
         let rows: Vec<_> = rows.collect();
         let colours = *palette(cx);
-        let field = div()
+        let content = div()
             .h_flex()
             .h(row(px(38.), cx))
             .mx(px(24.))
@@ -87,6 +87,8 @@ impl MemoriesWindow {
                         .aria_label("Search memories"),
                 ),
             );
+        let is_typing = self.query.focus_handle(cx).is_focused(window);
+        let field = typing_edge(content, is_typing, false, cx);
         div()
             .v_flex()
             .size_full()

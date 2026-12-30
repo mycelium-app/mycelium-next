@@ -20,7 +20,9 @@ use runtime_protocol::{
         RouteStatus, Spending,
     },
     command::{CommandError, ErrorReason, HarnessState, HarnessSummary, MachineChat, MachineLink},
-    id::{AccountId, ChatId, GroupId, HarnessId, MachineId, ModelId, RouteId, Timestamp},
+    id::{
+        AccountId, ChatId, GroupId, HarnessId, MachineId, McpServerId, ModelId, RouteId, Timestamp,
+    },
     log::{AgentChoice, AgentStarting, MoveReason},
     raw::RawJson,
     settings::{
@@ -85,6 +87,7 @@ struct Known {
     agents: BTreeMap<ChatId, RunningAgent>,
     joined_at: Option<Timestamp>,
     sandbox_gaps: Vec<String>,
+    reached_servers: Vec<McpServerId>,
     harness_versions: BTreeMap<HarnessId, String>,
     server_changes: u64,
     others: BTreeMap<MachineId, Heard>,
@@ -114,6 +117,8 @@ pub struct Report {
     keys: BTreeMap<AccountId, KnownKey>,
     /// Grows when an MCP server that runs there has another status.
     server_changes: u64,
+    /// The MCP servers that the machine reaches.
+    reached_servers: Vec<McpServerId>,
     spending: BTreeMap<AccountId, KnownSpending>,
     /// Those of the chats with a turn in progress.
     running: Vec<RunningAs>,
@@ -141,6 +146,7 @@ impl Report {
             refused_models: list_of(&mut fields, "refused_models", out),
             keys: map_of(&mut fields, "keys", out),
             server_changes: value_of(&mut fields, "server_changes", out),
+            reached_servers: list_of(&mut fields, "reached_servers", out),
             spending: map_of(&mut fields, "spending", out),
             running: list_of(&mut fields, "running", out),
             about: About {
@@ -314,6 +320,7 @@ impl Routing {
             running: agents.filter_map(|agent| agent.turn.clone()).collect(),
             about: known.about(links),
             server_changes: known.server_changes,
+            reached_servers: known.reached_servers.clone(),
             ..known.own.clone()
         };
         drop(known);
@@ -594,6 +601,28 @@ impl Routing {
         if is_new {
             self.0.own_changed.send_replace(());
         }
+    }
+
+    /// The MCP servers that this machine reaches, so that each router can be told by which
+    /// machines.
+    pub fn tell_reached_servers(&self, servers: Vec<McpServerId>) {
+        let is_new = {
+            let mut known = self.lock();
+            let is_new = known.reached_servers != servers;
+            known.reached_servers = servers;
+            is_new
+        };
+
+        if is_new {
+            self.0.own_changed.send_replace(());
+        }
+    }
+
+    /// Whether this other machine last said that it reaches the MCP server.
+    pub fn reaches(&self, machine: &MachineId, server: McpServerId) -> bool {
+        let known = self.lock();
+        let heard = known.others.get(machine);
+        heard.is_some_and(|heard| heard.report.reached_servers.contains(&server))
     }
 
     /// The installed version of an agent of this machine, for people to see on every machine.
@@ -1940,6 +1969,16 @@ mod tests {
         routing.hear(machine.clone(), Value::Null, Duration::ZERO);
 
         assert_eq!(routing.about(&machine), Some(About::default()));
+    }
+
+    #[test]
+    fn a_report_of_a_version_without_reached_servers_is_read() {
+        let mut report = serde_json::to_value(Report::default()).unwrap();
+        report.as_object_mut().unwrap().remove("reached_servers");
+
+        let (read, left_out) = Report::read(report);
+
+        assert_eq!((read, left_out), (Report::default(), BTreeSet::new()));
     }
 
     #[test]

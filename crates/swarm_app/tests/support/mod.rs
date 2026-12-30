@@ -22,6 +22,7 @@ use runtime_protocol::{
     command::{ChatSummary, Command, CommandError, ErrorReason, FromServer, MachineSummary, Reply},
     id::{AccountId, ChatId, GroupId, HarnessId, MachineId, ModelId, RouteId, Tag, Timestamp},
     log::{ChatFolder, Status},
+    notifications::Request as Notification,
     raw::RawJson,
     settings::{Group, GroupPolicy, PlaceChoice, Route, RouteChoice, RouteStep, SettingId},
 };
@@ -88,6 +89,8 @@ pub struct Screen {
     pub closed_for: Option<&'static str>,
     /// How often Runtime was to be replaced by the one of this app.
     pub restarts: usize,
+    /// What the window told the server about what it has in front.
+    pub told: Vec<Notification>,
     now: Rc<Cell<Timestamp>>,
     _files: (TempDir, TempDir),
 }
@@ -160,6 +163,7 @@ impl Screen {
             is_open: false,
             closed_for: None,
             restarts: 0,
+            told: Vec::new(),
             now,
             _files: (look, unsent),
         }
@@ -258,6 +262,10 @@ impl Screen {
             Command::App(app::Command::Send { channel, message }) => {
                 assert_eq!(channel, ChannelId(self.channel), "it was closed");
                 self.hear(message.read().unwrap());
+                Ok(Reply::Done)
+            }
+            Command::Notifications(request) => {
+                self.told.push(request);
                 Ok(Reply::Done)
             }
             _ => Err(refusal("No test needs this")),

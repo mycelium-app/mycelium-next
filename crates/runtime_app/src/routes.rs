@@ -17,7 +17,7 @@ use runtime_protocol::{
     settings::{AccountKind, Group, Route, RouteChoice, RouteStep, SettingId},
 };
 
-use ui_appearance::{agent_icon, palette, spoken};
+use ui_appearance::{agent_icon, icon_button, list_entry, main_button, palette, spoken};
 
 use crate::{
     accounts::{NameForm, Renamed},
@@ -26,7 +26,7 @@ use crate::{
     icons::{self, icon},
     network::{Changes, Edit, Network, load_missing_models, set, without_route},
     theme,
-    widgets::{add_button, banner, confirm_delete, header, list_entry, list_of, more, whole},
+    widgets::{banner, confirm_delete, header, list_of, more, whole},
 };
 
 /// Where a choice is in its route.
@@ -264,7 +264,7 @@ impl RoutesPage {
             .map(|step| self.step(id, route, step, can_change, cx))
             .collect();
         let end = route.steps.len();
-        let menu = can_change.then(|| self.menu(id, route));
+        let menu = can_change.then(|| self.menu(id, route, cx));
         div()
             .v_flex()
             .flex_1()
@@ -276,10 +276,8 @@ impl RoutesPage {
                     .children(menu)
                     .when(can_change, |this| {
                         this.child(
-                            Button::new("add-model")
-                                .primary()
+                            main_button("add-model", "Add model", cx)
                                 .icon(icon(icons::ADD))
-                                .label("Add model")
                                 .on_click(cx.listener(move |_, _, window, cx| {
                                     AddModel::open(extended.clone(), None, window, cx);
                                 })),
@@ -387,7 +385,7 @@ impl RoutesPage {
             .collect();
         let seen = self.seen(id, route);
         let title = is_shared.then(|| {
-            let menu = more(("more-step", step), format!("step {}", step + 1)).dropdown_menu(
+            let menu = more(("more-step", step), format!("step {}", step + 1), cx).dropdown_menu(
                 move |menu, _, _| {
                     let menu = moves(menu, &seen, step, steps);
                     menu.item(item(
@@ -491,7 +489,7 @@ impl RoutesPage {
         let seen = self.seen(id, route);
         let steps = route.steps.len();
         let is_shared = route.steps[place.step].choices.len() > 1;
-        let menu = more(("more-choice", number), &name).dropdown_menu(move |menu, _, _| {
+        let menu = more(("more-choice", number), &name, cx).dropdown_menu(move |menu, _, _| {
             let change = seen.clone();
             let menu = choice_moves(menu, &seen, place, steps, is_shared);
             menu.item(
@@ -569,10 +567,10 @@ impl RoutesPage {
             .when(can_change, |this| this.child(menu))
     }
 
-    fn menu(&self, id: RouteId, route: &Route) -> impl IntoElement + use<> {
+    fn menu(&self, id: RouteId, route: &Route, cx: &App) -> impl IntoElement + use<> {
         let network = self.network.clone();
         let name = route.name.clone();
-        more("more-route", route.name.clone()).dropdown_menu(move |menu, _, _| {
+        more("more-route", route.name.clone(), cx).dropdown_menu(move |menu, _, _| {
             let rename = network.clone();
             let delete = (network.clone(), name.clone());
             menu.item(PopupMenuItem::new("Rename").on_click(move |_, window, cx| {
@@ -630,21 +628,16 @@ impl Render for RoutesPage {
             .map(|(id, route)| {
                 let id = *id;
                 let is_shown = shown_id == Some(id);
-                list_entry(
-                    format!("route-{id}"),
-                    route.name.clone(),
-                    None,
-                    is_shown,
-                    cx,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.chosen = Some(id);
-                    cx.notify();
-                }))
+                list_entry(format!("route-{id}"), route.name.clone(), is_shown, cx)
+                    .child(whole("name", route.name.clone()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.chosen = Some(id);
+                        cx.notify();
+                    }))
             })
             .collect();
         let add = can_change.then(|| {
-            add_button("New route")
+            icon_button("add", icons::ADD, "New route", cx)
                 .on_click(cx.listener(|this, _, window, cx| this.add_route(window, cx)))
         });
         let details = match shown {

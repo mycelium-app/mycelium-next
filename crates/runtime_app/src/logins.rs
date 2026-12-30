@@ -13,14 +13,14 @@ use runtime_protocol::{
     command::MachineSummary,
     id::{AccountId, HarnessId},
 };
-use ui_appearance::{palette, spoken};
+use ui_appearance::{footer, main_button, palette, quiet_button, spoken};
 
 use crate::{
     accounts::logins_on,
     icons,
     network::Network,
     sign_in::SignIn,
-    widgets::{DIALOG_WIDTH, DialogTitle, dialog_button, dialog_footer, open_dialog, state},
+    widgets::{DialogTitle, state},
 };
 
 pub struct Logins {
@@ -66,7 +66,7 @@ impl Logins {
                 finished: Vec::new(),
             }
         });
-        open_dialog(title, DIALOG_WIDTH, view, |_, _| {}, |_| {}, window, cx);
+        title.form().open(view, |_, _| {}, window, cx);
     }
 
     fn row(&self, login: Login, known: LoginState, cx: &mut Context<Self>) -> Div {
@@ -112,9 +112,9 @@ impl Logins {
                 }))
         });
         let button = match known {
-            LoginState::SignedIn => Some(dialog_button(id("sign-in"), action, cx)),
+            LoginState::SignedIn => Some(quiet_button(id("sign-in"), action, cx)),
             LoginState::NotInstalled => None,
-            _ => Some(Button::new(id("sign-in")).primary().label(action)),
+            _ => Some(main_button(id("sign-in"), action, cx)),
         };
         let button = button.map(|button| {
             button
@@ -158,10 +158,10 @@ impl Render for Logins {
             .collect();
         div()
             .v_flex()
-            .gap_4()
+            .gap(px(14.))
             .child(div().v_flex().gap_2().children(rows))
-            .child(dialog_footer().child(
-                dialog_button("done", "Done", cx).on_click(|_, window, cx| window.close_dialog(cx)),
+            .child(footer().mt(px(2.)).child(
+                quiet_button("done", "Done", cx).on_click(|_, window, cx| window.close_dialog(cx)),
             ))
     }
 }

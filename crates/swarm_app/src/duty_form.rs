@@ -5,7 +5,6 @@ use std::collections::BTreeSet;
 use gpui_kit::{
     component::{
         StyledExt, WindowExt,
-        button::Button,
         input::{InputState, TextareaState},
         menu::{DropdownMenu, PopupMenuItem},
     },
@@ -20,16 +19,17 @@ use swarm_protocol::{
     timer::Timer,
 };
 
+use ui_appearance::{
+    FormDialog, TextBox, dialog_footer, field, main_button, pick, problem, select, text_field,
+};
+
 use crate::{
-    parts::{
-        MENU, dialog_buttons, field, long_text_box, open_dialog, pick, problem, select, text_box,
-    },
+    parts::MENU,
     shown::{Page, Shown},
     swarm::Swarm,
     words,
 };
 
-const WIDTH: Pixels = px(520.);
 const DUTY_HEIGHT: Pixels = px(84.);
 const HOURLY: [u32; 8] = [15, 30, 60, 120, 240, 360, 720, 1440];
 const MAY_START: [u32; 7] = [0, 1, 2, 3, 5, 10, 20];
@@ -37,6 +37,13 @@ const MILLION: u64 = 1_000_000;
 const TOKENS: [u64; 8] = [1, 2, 5, 10, 20, 40, 60, 100];
 const FIRST_TOKENS: u64 = 20 * MILLION;
 const FIRST_MINUTES: u32 = 120;
+
+/// What is wrong with what was filled in, under the field it belongs to.
+enum Mistake {
+    Time(SharedString),
+    Branch(SharedString),
+    Folder(SharedString),
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Target {
@@ -79,6 +86,7 @@ pub struct DutyForm {
     route: Option<RouteId>,
     may_start: u32,
     tokens: u64,
+    mistake: Option<Mistake>,
     problem: Option<String>,
 }
 
@@ -100,9 +108,7 @@ impl DutyForm {
         };
         let target = Target::New(AgentId::generate());
         let form = cx.new(|cx| Self::new(swarm, shown, target, &duty, group.flatten(), window, cx));
-        let name = form.read(cx).name.clone();
         Self::open("New agent".into(), form, window, cx);
-        name.update(cx, |name, cx| name.focus(window, cx));
     }
 
     pub fn open_known(
@@ -126,16 +132,12 @@ impl DutyForm {
 
         let target = Target::Known(agent);
         let form = cx.new(|cx| Self::new(swarm, shown, target, &duty, group, window, cx));
-        let text = form.read(cx).duty.clone();
         Self::open(title.into(), form, window, cx);
-        text.update(cx, |text, cx| text.focus(window, cx));
     }
 
     fn open(title: SharedString, form: Entity<Self>, window: &mut Window, cx: &mut App) {
         let submit = form.clone();
-        open_dialog(
-            title,
-            WIDTH,
+        FormDialog::new(title).open(
             form,
             move |window, cx| submit.update(cx, |form, cx| form.submit(window, cx)),
             window,
@@ -183,15 +185,16 @@ impl DutyForm {
             route: duty.route,
             may_start: duty.may_start,
             tokens: duty.tokens_a_day,
+            mistake: None,
             problem: None,
         }
     }
 
     /// What was filled in, or what is wrong with it.
-    fn filled_in(&self, cx: &App) -> Result<Duty, String> {
+    fn filled_in(&self, cx: &App) -> Result<Duty, Mistake> {
         let minute_of_day = words::minute_of_day(&self.at.read(cx).value());
         if self.runs.needs_a_time() && minute_of_day.is_none() {
-            return Err("Enter a time in UTC, such as 07:00.".to_owned());
+            return Err(Mistake::Time("Enter a time in UTC, such as 07:00.".into()));
         }
 
         let minute_of_day = minute_of_day.unwrap_or_default();
@@ -203,7 +206,9 @@ impl DutyForm {
         };
         let pushed = self.pushed.read(cx).value().trim().to_owned();
         if self.on_push && pushed.is_empty() {
-            return Err("Enter how the name of the branch starts, such as release/.".to_owned());
+            return Err(Mistake::Branch(
+                "Enter how the name of the branch starts, such as release/.".into(),
+            ));
         }
 
         let mut works_on = self.works_on.clone();
@@ -219,14 +224,16 @@ impl DutyForm {
         })
     }
 
-    fn folder_being_added(&self, cx: &App) -> Result<Option<Place>, String> {
+    fn folder_being_added(&self, cx: &App) -> Result<Option<Place>, Mistake> {
         let folder = self.folder.read(cx).value().trim().to_owned();
         let Some(machine) = self.adding_on.clone().filter(|_| !folder.is_empty()) else {
             return Ok(None);
         };
 
         if !folder.starts_with('/') {
-            return Err("Enter the whole path of the folder, such as /srv/harbour.".to_owned());
+            return Err(Mistake::Folder(
+                "Enter the whole path of the folder, such as /srv/harbour.".into(),
+            ));
         }
 
         let folder = Some(folder);
@@ -240,12 +247,13 @@ impl DutyForm {
 
         let duty = match self.filled_in(cx) {
             Ok(duty) => duty,
-            Err(problem) => {
-                self.problem = Some(problem);
+            Err(mistake) => {
+                self.mistake = Some(mistake);
                 cx.notify();
                 return;
             }
         };
+        self.mistake = None;
         let action = match self.target {
             Target::New(agent) => Action::Start(Box::new(Start {
                 agent,
@@ -278,6 +286,7 @@ impl DutyForm {
 
     fn change(&mut self, change: impl FnOnce(&mut Self), cx: &mut Context<Self>) {
         change(self);
+        self.mistake = None;
         self.problem = None;
         cx.notify();
     }
@@ -384,7 +393,7 @@ impl DutyForm {
             ])
             .collect();
         let (chosen, on_push, form) = (self.runs, self.on_push, cx.entity());
-        select("runs", "Runs", value, cx).dropdown_menu(move |menu, _, _| {
+        select("runs", "Runs", None, value, cx).dropdown_menu(move |menu, _, _| {
             let menu = options
                 .iter()
                 .fold(menu.scrollable(true), |menu, (name, runs)| {
@@ -431,7 +440,7 @@ impl DutyForm {
             .collect();
         let first = self.machines_of(self.group, cx).into_iter().next();
         let form = cx.entity();
-        select("works-on", "Works on", value, cx).dropdown_menu(move |menu, _, _| {
+        select("works-on", "Works on", None, value, cx).dropdown_menu(move |menu, _, _| {
             let menu = options.iter().fold(
                 menu.max_w(MENU).scrollable(true),
                 |menu, (name, place, is_chosen)| {
@@ -477,6 +486,10 @@ impl DutyForm {
     /// The way to a folder that no agent has yet.
     fn added_folder(&self, cx: &mut Context<Self>) -> Option<Div> {
         let machine = self.adding_on.clone()?;
+        let folder_wrong = match &self.mistake {
+            Some(Mistake::Folder(said)) => Some(said),
+            _ => None,
+        };
         let machines = self.machines_of(self.group, cx);
         let named = machines.iter().find(|(id, _)| *id == machine);
         let name = named.map(|(_, name)| name.clone()).unwrap_or_default();
@@ -487,9 +500,9 @@ impl DutyForm {
                 (name.into(), id, is_chosen)
             })
             .collect();
-        let form = cx.entity();
+        let (form, folder_wrong) = (cx.entity(), folder_wrong.cloned());
         let machines = pick(
-            select("folder-machine", "Machine of the folder", name, cx),
+            select("folder-machine", "Machine of the folder", None, name, cx),
             options,
             move |machine, _, cx| {
                 form.update(cx, |form, cx| {
@@ -499,7 +512,7 @@ impl DutyForm {
         );
         Some(pair(
             field("Machine", machines, cx),
-            field("Folder", text_box("Folder", &self.folder, cx), cx),
+            text_field("Folder", &self.folder, folder_wrong.as_ref(), cx),
         ))
     }
 
@@ -513,7 +526,7 @@ impl DutyForm {
         let name = swarm.group_name(self.group, cx);
         let form = cx.entity();
         pick(
-            select("group", "Group", name, cx),
+            select("group", "Group", None, name, cx),
             options,
             move |group, _, cx| form.update(cx, |form, cx| form.set_group(group, cx)),
         )
@@ -534,7 +547,7 @@ impl DutyForm {
         let name = swarm.route_name(chosen, cx);
         let form = cx.entity();
         pick(
-            select("route", "Route", name, cx),
+            select("route", "Route", None, name, cx),
             options,
             move |route, _, cx| {
                 form.update(cx, |form, cx| {
@@ -563,6 +576,7 @@ impl DutyForm {
             select(
                 "may-start",
                 "May start",
+                None,
                 words::may_start(self.may_start),
                 cx,
             ),
@@ -588,7 +602,13 @@ impl DutyForm {
             .collect();
         let form = cx.entity();
         pick(
-            select("tokens", "Tokens a day", words::tokens(self.tokens), cx),
+            select(
+                "tokens",
+                "Tokens a day",
+                None,
+                words::tokens(self.tokens),
+                cx,
+            ),
             options,
             move |tokens, _, cx| {
                 form.update(cx, |form, cx| {
@@ -600,7 +620,11 @@ impl DutyForm {
 }
 
 fn pair(one: Div, other: Div) -> Div {
-    div().flex().gap_3().child(one).child(other)
+    div()
+        .flex()
+        .gap_3()
+        .child(one.flex_1())
+        .child(other.flex_1())
 }
 
 impl Render for DutyForm {
@@ -613,18 +637,22 @@ impl Render for DutyForm {
         let may_start = self.may_start_control(cx).into_any_element();
         let tokens = self.tokens_control(cx).into_any_element();
         let added_folder = self.added_folder(cx);
+        let (time_wrong, branch_wrong) = match &self.mistake {
+            Some(Mistake::Time(said)) => (Some(said), None),
+            Some(Mistake::Branch(said)) => (None, Some(said)),
+            _ => (None, None),
+        };
         let at = self
             .runs
             .needs_a_time()
-            .then(|| field("At, in UTC", text_box("At, in UTC", &self.at, cx), cx));
+            .then(|| text_field("At, in UTC", &self.at, time_wrong, cx).flex_1());
         let label = "Branches that start with";
         let pushed = self
             .on_push
-            .then(|| field(label, text_box(label, &self.pushed, cx), cx));
+            .then(|| text_field(label, &self.pushed, branch_wrong, cx).flex_1());
         let details = [at, pushed].into_iter().flatten();
         let has_details = self.runs.needs_a_time() || self.on_push;
-        let main = Button::new("submit")
-            .label(if is_new { "Create agent" } else { "Save" })
+        let main = main_button("submit", if is_new { "Create agent" } else { "Save" }, cx)
             .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)));
         let most = window.viewport_size().height * 0.7;
         div()
@@ -639,11 +667,11 @@ impl Render for DutyForm {
                     .overflow_y_scroll()
                     .test_support()
                     .when(is_new, |this| {
-                        this.child(field("Name", text_box("Name", &self.name, cx), cx))
+                        this.child(text_field("Name", &self.name, None, cx))
                     })
                     .child(field(
                         "Duty",
-                        long_text_box("Duty", &self.duty, DUTY_HEIGHT, cx),
+                        TextBox::of_lines("Duty", &self.duty).height(DUTY_HEIGHT),
                         cx,
                     ))
                     .child(pair(field("Runs", runs, cx), field("Group", group, cx)))
@@ -658,9 +686,13 @@ impl Render for DutyForm {
                     .child(pair(
                         field("May start", may_start, cx),
                         field("Tokens a day", tokens, cx),
-                    ))
-                    .children(self.problem.clone().map(|text| problem(text, cx))),
+                    )),
             )
-            .child(dialog_buttons(main, cx))
+            .children(
+                self.problem
+                    .clone()
+                    .map(|text| problem("duty-form", text, cx)),
+            )
+            .child(dialog_footer(main, cx))
     }
 }

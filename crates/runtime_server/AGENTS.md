@@ -16,6 +16,13 @@ Depends on: all libraries.
 - The new owner of a chat takes the reason of a move from `ChatLeaving` only if
   it is the newest entry and names this machine. Otherwise the old machine was
   lost.
+- Only the machine that runs a chat decides what to tell about it, in `notices.rs`, and
+  `notifications.rs` asks one machine after another to show it. It stops after a lost
+  answer, so a person is not told twice.
+- A click on a button of a notification goes the way of an answer from a window.
+- Each notification gets a key that no later one of this machine reuses. A click
+  that was on its way when a replacement was shown therefore answers nothing, and
+  leaves the replacement remembered.
 - A command for a chat that runs elsewhere is passed on to its owner, which
   checks for itself that the asking machine may open the chat. The machine in
   between keeps nothing, and refuses if the owner cannot be reached.
@@ -55,8 +62,8 @@ Depends on: all libraries.
 - A machine does not start an agent that has a setting its version does not know and that
   restricts it. The router tries other machines, then the chat is paused until the setting
   is removed. An agent that runs goes on. Harmless settings are left out and named once.
-- A chat with a policy has a login of its own, `logins/<account>-sandboxed`, or
-  `logins/<harness>-sandboxed` without an account, because its agent can change what
+- Chats with a policy have a login of their own, `logins/<account>-…-sandboxed`, or
+  `logins/<harness>-…-sandboxed` without an account, because an agent may change what
   is in it. Programs that Runtime starts on such a folder run in a sandbox too, and
   so does the sign-in command. A chat that gets or loses a policy changes login and
   starts from a summary.
@@ -69,8 +76,13 @@ Depends on: all libraries.
   the token that belongs in a request. `logins.rs` has the agent renew the login, in the
   sandbox of its login folder, shortly before it ends and as long as a chat uses it.
   If the token has ended, `login-token` waits up to 45 seconds for a new one. One program at a time
-  looks after a login folder, by a file lock beside it. Every other agent has its login in the
-  sandbox, and nothing is moved.
+  looks after a login folder, by a file lock beside it.
+- Claude Code sees its login, because `Harness::can_share_login` is true. Its settings and
+  sessions are in `harnesses/<chat>/claude-sandboxed` too, and all chats of the account open
+  `logins/<account>-shared-sandboxed/login`, where it keeps only logins. The sign-in runs on
+  the folder around that one, which no chat opens, so no chat can leave settings for it. Claude
+  Code makes one agent wait while another renews. The login moves from `<account>-sandboxed`
+  as above. Each chat copies its own session when its next agent starts.
 - The server tries, when it starts, whether the machine allows sandboxes a process
   namespace and limits, and tells every machine what is refused. A check that failed is
   repeated when an agent starts. The chat's log says what is left out, whenever that changes. The process namespace and
@@ -117,6 +129,14 @@ Depends on: all libraries.
 - The network's ID and the key that signs calls come from the ledger's key, so every
   control plane node has the same and a restore keeps them. Calls are signed only for the
   address that sent instructions last.
+- The accounts of a router are one setting for each router, `accounts/<id>`, that only
+  Runtime writes and no client reads, in `network/accounts.rs`. Every control plane node records
+  the list that its `runtime_mcp` gives. An account keeps its access while it is not listed, and
+  loses it only with its router. A router has at most 200, and none has another's.
+- A control plane node stores a mention in Runtime's own store before it accepts it, in
+  `network/mentions.rs`, and the ledger's leader has a chat started for it, as `mentions.rs`
+  says. An account can have 50 waiting. Later ones are counted and lost. A mention is remembered
+  for 8 days.
 - On the chat's machine, `chat_tools.rs` gives each agent `runtime_mcp attach` with a
   socket of its own, `tools/<chat>.sock` in the runtime folder, and carries its
   messages to a control plane node. Rules are checked there for each call, with the
@@ -173,6 +193,9 @@ Depends on: all libraries.
   program beside this one. Without the program, chats have no tools.
 - nono: `--nono` or `MYCELIUM_RUNTIME_NONO`. Without it, the one in `PATH`.
 - restic: `--restic` or `MYCELIUM_RUNTIME_RESTIC`. Without it, the one in `PATH`.
+- Programs of app windows, started when a person clicks a notification:
+  `--app-programs` or `MYCELIUM_RUNTIME_APP_PROGRAMS`. Without it, the folder of
+  this program.
 - Sway and WayVNC: the first ones in the folders of `MYCELIUM_RUNTIME_DESKTOP_PATH`,
   then in `PATH`. The package names its own there, so agents do not get them.
 - Agent for a chat that names none: `--default-harness` or

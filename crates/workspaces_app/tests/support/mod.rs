@@ -12,7 +12,7 @@ use artefacts_client::{
 };
 use gpui_kit::{
     AnyWindowHandle, App, AppContext, Decorations, ElementId, Pixels, TestAppContext, Tiling,
-    Window,
+    VisualTestContext, Window,
     base::Root,
     px, size,
     test::{TestQueryExt, TestWindowExt},
@@ -21,16 +21,21 @@ use jiff::{Timestamp as Moment, tz::TimeZone};
 use runtime_client::{Answer, Connection, Request as ToRuntime, Update, desktop::Served};
 use runtime_protocol::{
     app::{self, ChannelId},
-    command::{ChatSummary, Command, FromServer, MachineSummary, Reply as RuntimeReply},
+    client::RequestError,
+    command::{
+        ChatSummary, Command, CommandError, ErrorReason, FromServer, MachineSummary,
+        Reply as RuntimeReply,
+    },
     id::{ChatId, GroupId, MachineId, McpServerId, Tag, Timestamp},
     log::{ChatFolder, Status},
     mcp::{PersonAccess, PersonState, ServerState, ServerStatus},
+    notifications::Request as Notification,
     person::{self, Part, RequestId},
     raw::RawJson,
     settings::{Machine, McpServer, McpServerKind, PlaceChoice, Role, SettingId},
 };
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tempfile::TempDir;
 use tokio::sync::{mpsc, oneshot};
 use ui_chat::{chats::Chats, outbox::Outbox, view::SIZES};
@@ -219,6 +224,8 @@ pub struct World {
     pub settings_program: PathBuf,
     /// Every change is refused with this.
     pub refuses: Option<String>,
+    /// Why no server can be opened.
+    pub closed_for: Option<&'static str>,
     /// The chats of assistants that the window had started.
     pub starts: Vec<ChatId>,
     /// No request is answered while it is set.
@@ -256,6 +263,7 @@ impl World {
             terminals: 0,
             settings_program: "/nowhere/runtime_app".into(),
             refuses: None,
+            closed_for: None,
             starts: Vec::new(),
             is_silent: false,
             asked: Vec::new(),
@@ -295,6 +303,18 @@ impl World {
         self.settle(cx);
     }
 
+    /// What the window told the server about what it has in front.
+    pub fn told(&mut self) -> Vec<Notification> {
+        let mut told = Vec::new();
+        for command in std::mem::take(&mut self.commands) {
+            if let Command::Notifications(request) = command {
+                told.push(request);
+            }
+        }
+
+        told
+    }
+
     /// Answers what the window asks, until it asks nothing more.
     pub fn settle(&mut self, cx: &mut TestAppContext) {
         loop {
@@ -318,6 +338,14 @@ impl World {
             Command::ListMachines => RuntimeReply::Machines(self.machines.clone()),
             Command::ReadSettings => RuntimeReply::Settings(self.settings.clone()),
             Command::App(app::Command::OpenChannel { machine, .. }) => {
+                if let Some(reason) = self.closed_for {
+                    let _ = answer.send(Err(RequestError::Refused(CommandError {
+                        reason: ErrorReason::Unavailable,
+                        message: reason.to_owned(),
+                    })));
+                    return;
+                }
+
                 self.channels.push(machine);
                 let channel = ChannelId(self.channels.len().try_into().unwrap());
                 RuntimeReply::App(app::Reply::ChannelOpened { channel })
@@ -544,6 +572,20 @@ impl World {
         self.updates.send(Update::Message(message)).unwrap();
     }
 
+    /// Every channel to a server of Workspaces closes.
+    pub fn close_servers(&mut self, cx: &mut TestAppContext) {
+        let channels = (1..=self.channels.len()).map(|id| ChannelId(id.try_into().unwrap()));
+        for channel in channels.filter(|channel| !self.is_person_channel(*channel)) {
+            let reason = None;
+            self.receive(FromServer::App(app::Event::ChannelClosed {
+                channel,
+                reason,
+            }));
+        }
+
+        self.settle(cx);
+    }
+
     pub fn reconnect(&mut self, cx: &mut TestAppContext) {
         let lost = runtime_client::Lost {
             reason: "Runtime was restarted".to_owned(),
@@ -572,6 +614,23 @@ impl World {
 
     pub fn sees(&mut self, label: &str, cx: &mut TestAppContext) -> bool {
         self.act(cx, |window, _| !window.find_all_by_label(label).is_empty())
+    }
+
+    /// What the window tells a screen reader.
+    pub fn heard(&mut self, cx: &mut TestAppContext) -> Map<String, Value> {
+        VisualTestContext::from_window(self.window.unwrap(), cx)
+            .simulate_accessibility_activation();
+        let tree = self.act(cx, |window, _| window.debug_a11y_tree_json());
+        let mut tree: Value = serde_json::from_str(&tree.unwrap()).unwrap();
+        let nodes = tree["nodes"].as_object_mut().unwrap();
+        nodes
+            .iter_mut()
+            .map(|(id, node)| {
+                let mut told = node["aria"].take();
+                told["children"] = node["children"].take();
+                (id.clone(), told)
+            })
+            .collect()
     }
 
     /// The window draws its own buttons to close it and so on. Returns where they begin.
@@ -643,6 +702,7 @@ impl World {
         let kind = McpServerKind::Http {
             allow_private_addresses: false,
             client_id: None,
+            mentions: false,
         };
         let name = name.to_owned();
         let setting = RawJson::of(&McpServer { name, kind }).unwrap();
@@ -747,5 +807,8 @@ pub fn server(state: PersonState) -> ServerStatus {
         signed_in_for: None,
         person: Some(person),
         old_sign_in_remains: None,
+        router: None,
+        account: None,
+        lost_mentions: None,
     }
 }

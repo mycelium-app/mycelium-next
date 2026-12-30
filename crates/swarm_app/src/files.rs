@@ -9,13 +9,13 @@ use swarm_protocol::{
     id::AgentId,
     window::{File, FromServer, FromWindow},
 };
-use ui_appearance::{code_size, palette, row, text};
+use ui_appearance::{code_size, icon_button, list_entry, palette, problem, row, text};
 use ui_chat::chats::Chats;
 
 use crate::{
     channel::{Channel, Heard, To},
     icons::{self, icon},
-    parts::{code_font, entry, icon_button, problem},
+    parts::code_font,
     words::last_part,
 };
 
@@ -137,8 +137,7 @@ impl Files {
             },
         };
         self.wanted.insert(request, wanted);
-        self.channel
-            .update(cx, |channel, cx| channel.send(&message, cx));
+        self.channel.read(cx).send(&message);
     }
 
     fn fold(&mut self, folder: String, cx: &mut Context<Self>) {
@@ -191,7 +190,7 @@ impl Files {
         } else {
             icons::RIGHT
         };
-        let row = entry(format!("file-{path}"), file.name.clone(), false, cx)
+        let row = list_entry(format!("file-{path}"), file.name.clone(), false, cx)
             .when(is_folder, |this| this.aria_expanded(is_unfolded))
             .h(row(px(28.), cx))
             .pl(px(10. + depth as f32 * INDENT))
@@ -221,7 +220,7 @@ impl Files {
                     .child(text.clone())
                     .into_any_element(),
             ),
-            Some(Err(reason)) => Some(problem(reason.clone(), cx).into_any_element()),
+            Some(Err(reason)) => Some(problem("file", reason.clone(), cx).into_any_element()),
         };
         div()
             .v_flex()
@@ -234,7 +233,7 @@ impl Files {
                     .px_2()
                     .pb_2()
                     .child(
-                        icon_button("back-to-files", icons::CLOSE, "Close the file").on_click(
+                        icon_button("back-to-files", icons::CLOSE, "Close the file", cx).on_click(
                             cx.listener(|this, _, _, cx| {
                                 this.reading = None;
                                 cx.notify();
@@ -288,7 +287,7 @@ impl Render for Files {
             .children(
                 self.problem
                     .clone()
-                    .map(|reason| div().px_2().pt_2().child(problem(reason, cx))),
+                    .map(|reason| div().px_2().pt_2().child(problem("files", reason, cx))),
             )
             .into_any_element()
     }

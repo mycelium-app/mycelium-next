@@ -35,6 +35,7 @@ use runtime_protocol::{
     id::{AccountId, AppId, ChatId, GroupId, MachineId, McpServerId, RouteId, Term, Timestamp},
     log::{AgentChoice, ChatFolder},
     mcp::McpSecrets,
+    notifications::Notifications,
     raw::RawJson,
     settings::{
         self, Account, AccountKind, ApiFormat, Group, GroupPolicy, LimitChoices, Machine,
@@ -65,30 +66,37 @@ use crate::{
     files::write_private,
     harness_settings::check_harness_settings,
     left_chats::LeftChats,
+    mentions::StartForMention,
     models::nobody_can_read_them,
     moves::{Fetch, Holding},
+    notifications::NoticeQuestion,
     providers::ModelRequest,
     refusal::refusal,
     rights::{OutOfReach, Right, Rights},
     routing::{Report, Routing},
 };
 
+mod accounts;
 mod apps;
 mod backup;
 mod channels;
 mod instructions;
+mod mentions;
 mod stores;
 mod tools;
 
+pub use accounts::router_of;
 pub use apps::AppInputs;
 use apps::{READ_IDENTITY, READ_INPUTS};
 pub use backup::{BackupQuestion, LedgerCopy, Plan, StartOver};
 use channels::{AppServers, CHANNEL};
 pub use channels::{ChannelArriving, ChannelEnd, FromOther, ToOther};
+use mentions::START_FOR_MENTION;
+pub use mentions::{Outlook, WaitingMentions, Waits};
 use stores::{Followed, STORE, STORE_NEWS};
 pub use stores::{FollowingStore, Query};
+use tools::{CHANGE_AGAIN, LIST_MCP_SERVERS, LOCK_LOGIN, MCP, PERSON_CHANNEL, TOOLS, Tools};
 pub use tools::{FromChat, FromTools, OpenTools, ToChat, ToTools, ToolsStream};
-use tools::{LIST_MCP_SERVERS, LOCK_LOGIN, MCP, PERSON_CHANNEL, TOOLS, Tools};
 
 const WELCOME: &str = "welcome";
 const SETTINGS: &str = "settings";
@@ -119,6 +127,7 @@ const KEEP_MODELS: &str = "keep_models";
 const SET_SECRET: &str = "set_secret";
 const REPORT: &str = "report";
 const BACKUP: &str = "backup";
+const NOTICE: &str = "notice";
 const LOOK_FOR_MEMBERS_EVERY: Duration = Duration::from_secs(1);
 const REPORT_EVERY: Duration = Duration::from_secs(10);
 const TAKE_REQUEST_WITHIN: Duration = Duration::from_secs(10);
@@ -135,7 +144,7 @@ const TELL_ARBITER_WITHIN: Duration = Duration::from_secs(5);
 const COPIES_WAITING: usize = 16;
 const ASK_AGAIN: Duration = Duration::from_secs(1);
 const ANSWER_SETTINGS_WITHIN: Duration = Duration::from_secs(60);
-const PASSED_ON_WITHIN: Duration = Duration::from_secs(60);
+pub(crate) const PASSED_ON_WITHIN: Duration = Duration::from_secs(60);
 const WELCOME_WITHIN: Duration = Duration::from_secs(60);
 const NEW_NODE_HAS_SETTINGS_WITHIN: Duration = Duration::from_secs(30);
 
@@ -189,6 +198,8 @@ struct Place {
     /// Only on a control plane node.
     ledger: Option<Ledger>,
     tools: Tools,
+    /// Held while a mention is stored, so that no account gets more than it may.
+    storing_mentions: Mutex<()>,
     told: watch::Sender<Told>,
     /// What this machine can still read of the stores of apps when it is cut off.
     followed: StdMutex<BTreeMap<AppId, Arc<StdMutex<Followed>>>>,
@@ -295,9 +306,11 @@ pub enum Arriving {
     Desktop(ChatId, bool, Stream),
     ModelRequest(ModelRequest, ModelStream),
     Backup(BackupQuestion, CopyReply),
+    Notice(NoticeQuestion, CopyReply),
     SignIn(Login, Stream),
     SignOut(Login, CopyReply),
     CheckLogin(settings::Login, CopyReply),
+    Mention(StartForMention, CopyReply),
     ReadModels(AccountId, CopyReply),
     FetchLog(Fetch<Held>, CopyReply),
     FetchSession(Fetch<HeldSession>, CopyReply),
@@ -812,6 +825,17 @@ impl Network {
         }
     }
 
+    /// `None` if the machine did not answer, or refused.
+    pub async fn ask_about_notice<A: DeserializeOwned>(
+        &self,
+        machine: &MachineId,
+        question: &NoticeQuestion,
+    ) -> Option<A> {
+        let place = self.place().ok()?;
+        let answer: Option<Answer<A>> = ask(&place.mesh, machine, NOTICE, question).await;
+        answer?.ok()
+    }
+
     pub async fn sign_out_there(&self, machine: &MachineId, login: &Login) -> Answer<()> {
         let place = self.place()?;
         let answer = ask(&place.mesh, machine, SIGN_OUT, login).await;
@@ -1094,6 +1118,12 @@ impl Network {
         let recorded = facts.and_then(|facts| Some(facts.chats.get(&chat)?.owner.clone()));
         let is_here = || place.rights.owned_chat(chat).is_some();
         recorded.or_else(|| is_here().then(|| place.mesh.machine().clone()))
+    }
+
+    /// The machine that runs a chat that may be opened here. Asks the control
+    /// plane if this machine is not part of it.
+    pub async fn find_owner(&self, chat: ChatId) -> Answer<MachineId> {
+        self.place()?.find_owner(chat).await
     }
 
     /// The group that the control plane has for a chat, as far as this machine knows. A log
@@ -1768,6 +1798,7 @@ impl Network {
             mesh,
             file: self.file(),
             public_relays: self.public_relays(),
+            storing_mentions: Mutex::default(),
             told: watch::Sender::new(saved.told.clone()),
             followed: StdMutex::default(),
             settings: self.0.settings.clone(),
@@ -2009,6 +2040,13 @@ impl Place {
             ));
         }
 
+        if named.clone().any(|id| accounts::router_of(id).is_some()) {
+            return Err(refusal(
+                ErrorReason::InvalidRequest,
+                "Mycelium Runtime keeps the list of a router's accounts itself",
+            ));
+        }
+
         if named.any(|id| matches!(id, SettingId::Models(_))) {
             return Err(refusal(
                 ErrorReason::InvalidRequest,
@@ -2019,6 +2057,9 @@ impl Place {
         for (id, value) in &changes {
             match (id, value) {
                 (SettingId::Named(name), Some(value)) if name == RELAYS => check_relays(value)?,
+                (id, Some(value)) if *id == Notifications::setting_id() => {
+                    check_notifications(value)?;
+                }
                 (SettingId::Harness(harness), Some(value)) => {
                     check_harness_settings(harness.as_ref(), value)?;
                 }
@@ -2033,10 +2074,22 @@ impl Place {
         });
         let gone_too: Vec<_> = gone_too.collect();
         changes.extend(gone_too);
-        ledger
-            .change_settings(&changes, based_on, allowed)
-            .await
-            .map_err(not_changed)?;
+        let mut attempts = 0;
+        let changes = loop {
+            let mut next = changes.clone();
+            let mut seen = based_on.to_vec();
+            let facts = self.facts()?;
+            let has_added = accounts::remove_with_routers(&facts, &mut next, &mut seen);
+            let changed = ledger.change_settings(&next, &seen, &allowed).await;
+            let came_second = matches!(changed, Err(LedgerError::Refused(Refusal::SettingChanged)));
+            if came_second && has_added && attempts < CHANGE_AGAIN {
+                attempts += 1;
+                continue;
+            }
+
+            changed.map_err(not_changed)?;
+            break next;
+        };
         for change in &changes {
             let secrets = match change {
                 (SettingId::Account(account), None) => vec![key_name(*account)],
@@ -2437,6 +2490,18 @@ impl Place {
                 Ok(question) => encode(&self.store_news(&from, question).await),
                 Err(_) => None,
             },
+            START_FOR_MENTION => {
+                if !self.control_plane().contains(&from) {
+                    return;
+                }
+
+                if let Ok(start) = serde_json::from_slice(&question) {
+                    let copy = Arriving::Mention(start, CopyReply(stream));
+                    let _ = self.copies.send(CopyArriving { from, copy }).await;
+                }
+
+                return;
+            }
             READ_IDENTITY => encode(&self.identity()),
             READ_INPUTS => match serde_json::from_slice(&question) {
                 Ok(question) => encode(&self.read_inputs(&from, &question)),
@@ -2453,6 +2518,14 @@ impl Place {
             BACKUP => {
                 if let Ok(asked) = serde_json::from_slice(&question) {
                     let copy = Arriving::Backup(asked, CopyReply(stream));
+                    let _ = self.copies.send(CopyArriving { from, copy }).await;
+                }
+
+                return;
+            }
+            NOTICE => {
+                if let Ok(asked) = serde_json::from_slice(&question) {
+                    let copy = Arriving::Notice(asked, CopyReply(stream));
                     let _ = self.copies.send(CopyArriving { from, copy }).await;
                 }
 
@@ -3036,6 +3109,15 @@ fn check_relays(value: &RawJson) -> Answer<()> {
     }
 
     Ok(())
+}
+
+fn check_notifications(value: &RawJson) -> Answer<()> {
+    let read = value.read::<Notifications>();
+
+    read.map(drop).map_err(|error| {
+        let reason = format!("The notification settings cannot be read: {error}");
+        refusal(ErrorReason::InvalidRequest, reason)
+    })
 }
 
 fn rules<'a>(settings: impl IntoIterator<Item = (&'a SettingId, &'a RawJson)>) -> Rules {

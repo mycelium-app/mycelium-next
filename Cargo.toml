@@ -4,7 +4,7 @@ members = ["crates/*"]
 default-members = ["crates/acp_mock", "crates/runtime_*"]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.7.0"
 edition = "2024"
 publish = false
 
@@ -31,6 +31,7 @@ runtime_import = { path = "crates/runtime_import" }
 runtime_index = { path = "crates/runtime_index" }
 runtime_keeper = { path = "crates/runtime_keeper" }
 runtime_log = { path = "crates/runtime_log" }
+runtime_notify = { path = "crates/runtime_notify" }
 runtime_protocol = { path = "crates/runtime_protocol" }
 runtime_router = { path = "crates/runtime_router" }
 

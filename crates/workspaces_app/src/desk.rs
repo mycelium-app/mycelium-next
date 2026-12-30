@@ -4,7 +4,7 @@ use std::{collections::HashSet, rc::Rc};
 
 use gpui_kit::{component::StyledExt, *};
 use runtime_protocol::id::ChatId;
-use ui_appearance::{palette, row, text};
+use ui_appearance::{filled_button, list_entry, palette, row, text};
 use ui_artefacts::{
     draw::{kind_icon, kind_name},
     library::Entry,
@@ -25,8 +25,8 @@ use crate::{
     place::{self, Place},
     servers::Servers,
     shelf::Shelf,
-    widgets::{filled, link, one_line},
-    window::WorkspacesWindow,
+    widgets::one_line,
+    window::{Page, WorkspacesWindow},
 };
 
 pub struct Desk {
@@ -58,12 +58,11 @@ impl Desk {
         let buttons = schedules.into_iter().map(|(id, schedule)| {
             let (chats, message) = (self.chats.clone(), schedule.message.clone());
             let id = ElementId::Name(format!("run-{id}").into());
-            filled(id, colours.raised, colours.hover, cx)
+            filled_button(id, colours.raised, colours.hover, colours.soft, cx)
                 .h(row(px(28.), cx))
                 .px(px(11.))
                 .rounded(px(14.))
                 .text_size(text(px(13.), cx))
-                .text_color(colours.soft)
                 .icon(icon(icons::RUN).size(px(14.)))
                 .label(schedule.name.clone())
                 .on_click(move |_, _, cx| {
@@ -81,7 +80,7 @@ impl Desk {
         let (window_, target) = (self.window.clone(), entry.target);
         let kind = kind_name(entry.kind);
         let label = format!("{}, {kind}", entry.title);
-        link(
+        list_entry(
             ElementId::Name(format!("artefact-link-{target:?}").into()),
             label,
             false,
@@ -231,6 +230,14 @@ impl Host for Desk {
                 .into_any_element()
         });
         rows.chain(artefacts).collect()
+    }
+
+    fn in_front(&self, chat: Option<ChatId>, cx: &App) -> Option<ChatId> {
+        let page = self.window.upgrade()?.read(cx).page;
+        match page {
+            Page::Workspaces => chat,
+            _ => None,
+        }
     }
 }
 

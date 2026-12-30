@@ -2,6 +2,7 @@
 //! runs inside this program.
 
 use runtime_index::Among;
+use runtime_log::ChatState;
 use runtime_protocol::{
     app::{Kind, OpenedBy},
     id::{AppId, ChatId},
@@ -181,7 +182,7 @@ async fn search(chats: &Chats, caller: ChatId, text: String) -> Result<String, S
 
     let among = Among::Groups(groups.clone());
     let network = chats.network().clone();
-    let is_open = move |chat, _| {
+    let is_open = move |chat, _: &ChatState| {
         let group = network.recorded_group(chat);
         group.is_some_and(|group| groups.contains(&group))
     };

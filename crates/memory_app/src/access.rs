@@ -3,10 +3,10 @@
 use gpui_kit::{component::StyledExt, *};
 use memory_protocol::{access::Level, memory::Place, message::Request};
 use runtime_protocol::id::GroupId;
-use ui_appearance::{no_group_tile, palette, text};
+use ui_appearance::{no_group_tile, palette, pick, quiet_button, select, text};
 
 use crate::{
-    widgets::{list_heading, quiet, select, small, tile},
+    widgets::{list_heading, small, tile},
     window::{Layout, MemoriesWindow},
     words::{self, Names},
 };
@@ -148,7 +148,7 @@ impl MemoriesWindow {
                 .child(small(line, cx));
             let id = ElementId::Name(format!("disconnect-{key}").into());
             let app_key = key.clone();
-            let disconnect = quiet(id, "Disconnect", cx)
+            let disconnect = quiet_button(id, "Disconnect", cx)
                 .flex_none()
                 .accessibility_label(format!("Disconnect {}", app.name))
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -204,22 +204,25 @@ impl MemoriesWindow {
         let level = memories.everything().access.level(group, place);
         let whose = self.agents_of(group, cx);
         let label = format!("{whose}, {}", memories.place(place));
-        let options = LEVELS.map(|(name, level)| (name.into(), level));
+        let shown = LEVELS.iter().find(|(_, each)| *each == level);
+        let shown = shown.map(|(name, _)| *name).unwrap_or_default();
+        let options = LEVELS.map(|(name, each)| (name.into(), each, each == level));
         let view = cx.entity();
-        select(
+        let button = select(
             ElementId::Name(format!("access-{group:?}-{place:?}").into()),
             label,
-            options.to_vec(),
-            &level,
-            move |level, _, cx| {
-                let request = Request::SetAccess {
-                    group,
-                    place,
-                    level,
-                };
-                view.update(cx, |this, cx| this.ask(request, cx));
-            },
+            None,
+            shown,
             cx,
-        )
+        );
+        pick(button, options.to_vec(), move |level, _, cx| {
+            let request = Request::SetAccess {
+                group,
+                place,
+                level,
+            };
+            view.update(cx, |this, cx| this.ask(request, cx));
+        })
+        .into_any_element()
     }
 }

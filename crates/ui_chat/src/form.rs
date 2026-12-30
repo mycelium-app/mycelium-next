@@ -8,17 +8,15 @@ use agent_client_protocol::v2::schema::{
 };
 use gpui_kit::{
     component::{
-        ActiveTheme,
+        ActiveTheme, StyledExt,
         checkbox::Checkbox,
-        form::{field, v_form},
-        input::{Input, InputState},
-        live_region::LiveRegion,
+        input::InputState,
         radio::{Radio, RadioGroup},
     },
-    prelude::FluentBuilder,
     *,
 };
 use runtime_protocol::raw::RawJson;
+use ui_appearance::{TextBox, field, palette, problem, text};
 
 pub struct Form {
     fields: Vec<Field>,
@@ -324,9 +322,11 @@ impl Field {
 
     fn draw(&self, index: usize, cx: &mut Context<Form>) -> AnyElement {
         match &self.control {
-            Control::Text { input, .. } | Control::Number { input, .. } => Input::new(input)
-                .aria_label(self.title.clone())
-                .into_any_element(),
+            Control::Text { input, .. } | Control::Number { input, .. } => {
+                TextBox::new(self.title.clone(), input)
+                    .wrong(self.error.is_some())
+                    .into_any_element()
+            }
             Control::One { options, chosen } => {
                 let radios = RadioGroup::vertical(("one", index))
                     .selected_index(*chosen)
@@ -389,25 +389,25 @@ impl Choice {
 impl Render for Form {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let fields = self.fields.iter().enumerate().map(|(index, shown)| {
-            field()
-                .label(shown.title.clone())
-                .required(shown.required)
-                .when_some(shown.description.clone(), |this, description| {
-                    this.description(description)
-                })
-                .when_some(shown.error.clone(), |this, error| this.error(error))
-                .child(shown.draw(index, cx))
+            let label = if shown.required {
+                format!("{} *", shown.title)
+            } else {
+                shown.title.to_string()
+            };
+            let description = shown.description.clone().map(|description| {
+                div()
+                    .text_size(text(px(13.), cx))
+                    .text_color(palette(cx).muted)
+                    .child(description)
+            });
+            let error = shown.error.clone();
+            let error = error.map(|error| problem(shown.name.clone(), error, cx));
+            field(label, shown.draw(index, cx), cx)
+                .children(description)
+                .children(error)
         });
-        let fields: Vec<_> = fields.collect();
-        let errors = self.fields.iter().filter_map(|field| field.error.clone());
-        let errors: Vec<SharedString> = errors.collect();
-        div().child(v_form().children(fields)).child(
-            div()
-                .absolute()
-                .size_0()
-                .overflow_hidden()
-                .child(LiveRegion::new("errors", errors.join(". ")).assertive()),
-        )
+        let fields: Vec<Div> = fields.collect();
+        div().v_flex().gap(px(14.)).children(fields)
     }
 }
 

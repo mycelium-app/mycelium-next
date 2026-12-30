@@ -2,10 +2,10 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
-use gpui_kit::{Context, EventEmitter, Task};
+use gpui_kit::{Context, EventEmitter};
 use memory_protocol::{
     APP,
     connected::{AppKey, ConnectedApp},
@@ -13,9 +13,11 @@ use memory_protocol::{
     message::{Everything, FromWindow, Reply, Request, Store, ToWindow},
     person,
 };
-use runtime_client::{Connection, Lost, Remedy, Update};
+use runtime_client::{
+    Connection, Lost, Remedy, Update,
+    channel::{Channel, Heard},
+};
 use runtime_protocol::{
-    app::{self, ChannelId, Event},
     command::{self, ChatSummary, Command, FromServer},
     id::{AppId, ChatId, GroupId, MachineId, Timestamp},
     raw::RawJson,
@@ -24,8 +26,6 @@ use runtime_protocol::{
 use tokio::sync::mpsc;
 
 use crate::words::Names;
-
-const RETRY: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Link {
@@ -56,11 +56,8 @@ pub struct Memories {
     /// By name. `None` until they were read.
     groups: Option<Vec<(GroupId, Group)>>,
     chats: BTreeMap<ChatId, String>,
-    channel: Option<ChannelId>,
-    /// While a channel is being opened. Dropping it gives up on that one.
-    opening: Option<Task<()>>,
-    /// What came on channels while the ID of the new one was not known.
-    early: Vec<Event>,
+    channel: Channel,
+    is_open: bool,
     /// Why the server does not answer, for a person to read.
     unreachable: Option<String>,
     store: Option<Store>,
@@ -90,6 +87,15 @@ impl Memories {
             }
         })
         .detach();
+        let (channel, line) = Channel::new(connection.clone(), AppId::new(APP));
+        cx.spawn(async move |this, cx| {
+            let executor = cx.background_executor().clone();
+            let hear = |heard| {
+                let _ = this.update(cx, |this, cx| this.hear(heard, cx));
+            };
+            line.keep_open(|time| executor.timer(time), hear).await;
+        })
+        .detach();
         Self {
             connection,
             link: Link::Connecting,
@@ -97,9 +103,8 @@ impl Memories {
             this_machine: None,
             groups: None,
             chats: BTreeMap::new(),
-            channel: None,
-            opening: None,
-            early: Vec::new(),
+            channel,
+            is_open: false,
             unreachable: None,
             store: None,
             arriving: None,
@@ -217,7 +222,7 @@ impl Memories {
 
     /// Why this cannot be done now, and what to do instead.
     pub fn problem(&self, request: &Request) -> Option<String> {
-        if self.channel.is_none() {
+        if !self.is_open {
             return Some("Memories cannot be reached at the moment. Try again later".to_owned());
         }
 
@@ -227,6 +232,10 @@ impl Memories {
 
     /// Shows it at once and has it saved.
     pub fn ask(&mut self, request: Request, cx: &mut Context<Self>) {
+        if !self.is_open {
+            self.channel.try_now();
+        }
+
         if let Some(message) = self.problem(&request) {
             cx.emit(Refused {
                 message,
@@ -292,15 +301,14 @@ impl Memories {
             }
         })
         .detach();
-        self.open_channel(cx);
+        self.channel.try_machines(vec![None]);
     }
 
     fn disconnected(&mut self, link: Link) {
         self.link = link;
-        self.channel = None;
-        self.opening = None;
+        self.is_open = false;
         self.arriving = None;
-        self.early.clear();
+        self.channel.try_machines(Vec::new());
     }
 
     fn read_network(&self, cx: &mut Context<Self>) {
@@ -325,58 +333,29 @@ impl Memories {
         .detach();
     }
 
-    fn open_channel(&mut self, cx: &mut Context<Self>) {
-        if self.opening.is_some() {
-            return;
+    fn hear(&mut self, heard: Heard, cx: &mut Context<Self>) {
+        match heard {
+            Heard::Opened => {
+                self.is_open = true;
+                self.unreachable = None;
+                self.arriving = Some(Everything::default());
+                self.channel.send(&FromWindow::Open);
+            }
+            Heard::Said(message) => match message.read() {
+                Ok(message) => self.take(message, cx),
+                Err(error) => log::warn!("the server sent something unreadable: {error}"),
+            },
+            Heard::Lost(reason) => {
+                self.is_open = false;
+                self.arriving = None;
+                if self.link == Link::Connected {
+                    let stopped = || "Memories stopped on this computer".to_owned();
+                    self.unreachable = Some(reason.unwrap_or_else(stopped));
+                }
+            }
         }
 
-        self.early.clear();
-        let open = app::Command::OpenChannel {
-            app: AppId::new(APP),
-            machine: None,
-        };
-        let opened = self.connection.request(Command::App(open));
-        self.opening = Some(cx.spawn(async move |this, cx| {
-            let opened = opened.await;
-            let _ = this.update(cx, |this, cx| {
-                this.opening = None;
-                match opened {
-                    Ok(command::Reply::App(app::Reply::ChannelOpened { channel })) => {
-                        this.channel = Some(channel);
-                        this.send(&FromWindow::Open);
-                        this.unreachable = None;
-                        this.arriving = Some(Everything::default());
-                        for event in std::mem::take(&mut this.early) {
-                            this.receive(FromServer::App(event), cx);
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(error) => this.lost_channel(error.to_string(), cx),
-                }
-
-                cx.notify();
-            });
-        }));
-    }
-
-    /// Opens another one after a while, if Runtime is still there.
-    fn lost_channel(&mut self, reason: String, cx: &mut Context<Self>) {
-        self.channel = None;
-        self.arriving = None;
-        if self.link != Link::Connected {
-            return;
-        }
-
-        self.unreachable = Some(reason);
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(RETRY).await;
-            let _ = this.update(cx, |this, cx| {
-                if this.link == Link::Connected && this.channel.is_none() {
-                    this.open_channel(cx);
-                }
-            });
-        })
-        .detach();
+        cx.notify();
     }
 
     fn receive(&mut self, message: FromServer, cx: &mut Context<Self>) {
@@ -388,21 +367,7 @@ impl Memories {
             FromServer::ChatGone { chat } => {
                 self.chats.remove(&chat);
             }
-            FromServer::App(event) if self.channel.is_none() => self.early.push(event),
-            FromServer::App(Event::Message { channel, message }) => {
-                if Some(channel) == self.channel {
-                    match message.read() {
-                        Ok(message) => self.take(message, cx),
-                        Err(error) => log::warn!("the server sent something unreadable: {error}"),
-                    }
-                }
-            }
-            FromServer::App(Event::ChannelClosed { channel, reason })
-                if Some(channel) == self.channel =>
-            {
-                let stopped = || "Memories stopped on this computer".to_owned();
-                self.lost_channel(reason.unwrap_or_else(stopped), cx);
-            }
+            FromServer::App(event) => self.channel.receive(&event),
             _ => {}
         }
     }
@@ -414,7 +379,7 @@ impl Memories {
                     .as_mut()
                     .unwrap_or(&mut self.saved)
                     .apply(update);
-                self.send(&FromWindow::Applied);
+                self.channel.send(&FromWindow::Applied);
             }
             ToWindow::Store(store) => {
                 self.store = Some(store);
@@ -459,20 +424,11 @@ impl Memories {
     /// import never fills the channel.
     fn send_next(&self) {
         if let Some(waiting) = self.waiting.front() {
-            self.send(&FromWindow::Ask {
+            self.channel.send(&FromWindow::Ask {
                 id: waiting.id,
                 request: waiting.request.clone(),
             });
         }
-    }
-
-    /// Whether it arrives shows in what comes back.
-    fn send(&self, message: &FromWindow) {
-        let (Some(channel), Ok(message)) = (self.channel, RawJson::of(message)) else {
-            return;
-        };
-        let send = app::Command::Send { channel, message };
-        drop(self.connection.request(Command::App(send)));
     }
 }
 

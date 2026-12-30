@@ -48,6 +48,11 @@ pub struct Spec {
     /// [`needs`](Self::needs) names what has to be put into its requests. Only for an
     /// agent that [can do this](Harness::can_hide_login).
     pub hidden_login: Option<PathBuf>,
+    /// The folder that holds the account's login, if `login` holds the rest. All agents of
+    /// the account renew the login there, one after another, and each can change it. Logins
+    /// of plugins and MCP servers are there too. Only for an agent
+    /// that [can do this](Harness::can_share_login).
+    pub shared_login: Option<PathBuf>,
     /// Only the models that OpenCode offers without signing in. `login` has to be a
     /// folder that nobody signed in to. No key that the server or the harness has is
     /// used.

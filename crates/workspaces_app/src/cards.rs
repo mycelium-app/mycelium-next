@@ -8,7 +8,6 @@ use gpui_kit::{
     base::ObservedElement,
     component::{
         StyledExt,
-        button::{Button, ButtonVariants},
         input::{InputEvent, InputState},
         menu::PopupMenuItem,
     },
@@ -18,7 +17,9 @@ use runtime_protocol::{
     id::{ChatId, GroupId, HarnessId},
     variables::is_refused_for,
 };
-use ui_appearance::{palette, text};
+use ui_appearance::{
+    TextBox, filled_button, main_button, palette, problem, quiet_button, split_button, text,
+};
 use workspaces_protocol::{
     message::{SecretValue, What},
     record::{AssistantId, Secret, Work, Workflow, WorkflowId, WorkflowState},
@@ -29,7 +30,7 @@ use crate::{
     records::Records,
     servers::Servers,
     shelf::Shelf,
-    widgets::{folder_name, main_button, problem, quiet, split, text_box},
+    widgets::folder_name,
 };
 
 pub struct Cards {
@@ -147,9 +148,9 @@ impl Cards {
             .gap(px(9.))
             .text_color(palette(cx).soft)
             .children(steps);
-        let start = main_button("start-workflow", "Start")
+        let start = main_button("start-workflow", "Start", cx)
             .on_click(self.change(group, What::StartWorkflow { workflow: id }));
-        let decline = quiet("decline-workflow", "Decline", cx)
+        let decline = quiet_button("decline-workflow", "Decline", cx)
             .on_click(self.change(group, What::DeclineWorkflow { workflow: id }));
         card(
             ElementId::Name(format!("workflow-{id}").into()),
@@ -243,19 +244,36 @@ pub fn access_card(request: &AccessRequest, shelf: &Entity<Shelf>, cx: &App) -> 
         .map(|level| (allow_label(name, level), decide(Some(level))))
         .collect();
     let allowed = decide(Some(request.level));
-    let allow = main_button("allow-access", allow_label(name, request.level))
+    let allow = main_button("allow-access", allow_label(name, request.level), cx)
         .on_click(move |_, window, cx| allowed(window, cx));
-    let more = Button::new("other-access").primary();
-    let allow = split(allow, more, "Other access", move |menu, _, _| {
-        others.iter().fold(menu, |menu, (label, decide)| {
-            let decide = decide.clone();
-            menu.item(
-                PopupMenuItem::new(label.clone()).on_click(move |_, window, cx| decide(window, cx)),
-            )
-        })
-    });
+    let more = {
+        let colours = *palette(cx);
+        filled_button(
+            "other-access",
+            colours.accent,
+            colours.accent_hover,
+            colours.on_accent,
+            cx,
+        )
+    };
+    let allow = split_button(
+        allow,
+        more,
+        "Other access",
+        move |menu, _, _| {
+            others.iter().fold(menu, |menu, (label, decide)| {
+                let decide = decide.clone();
+                menu.item(
+                    PopupMenuItem::new(label.clone())
+                        .on_click(move |_, window, cx| decide(window, cx)),
+                )
+            })
+        },
+        cx,
+    );
     let denied = decide(None);
-    let deny = quiet("deny-access", "Deny", cx).on_click(move |_, window, cx| denied(window, cx));
+    let deny =
+        quiet_button("deny-access", "Deny", cx).on_click(move |_, window, cx| denied(window, cx));
     card(
         ElementId::Name(format!("access-{id}").into()),
         icons::ARTEFACTS,
@@ -296,10 +314,10 @@ pub fn approve_buttons(
     };
     let decline = What::DeclineWorkflow { workflow: id };
     [
-        quiet("decline-step", "Decline", cx)
+        quiet_button("decline-step", "Decline", cx)
             .on_click(change(servers, group, decline))
             .into_any_element(),
-        main_button("approve-step", "Approve")
+        main_button("approve-step", "Approve", cx)
             .on_click(change(servers, group, approve))
             .into_any_element(),
     ]
@@ -427,9 +445,9 @@ impl Render for SecretCard {
             assistant: self.assistant,
             name: self.secret.clone(),
         };
-        let save = main_button("save-secret", "Save")
+        let save = main_button("save-secret", "Save", cx)
             .on_click(cx.listener(|this, _, _, cx| this.save(cx)));
-        let decline = quiet("decline-secret", "Decline", cx).on_click(change(
+        let decline = quiet_button("decline-secret", "Decline", cx).on_click(change(
             &self.servers,
             self.group,
             decline,
@@ -441,7 +459,7 @@ impl Render for SecretCard {
             cx,
         )
         .child(div().child(self.reason.clone()))
-        .child(text_box(self.secret.clone(), &self.value, cx).bg(palette(cx).background))
+        .child(TextBox::new(self.secret.clone(), &self.value))
         .children(
             self.problem
                 .clone()

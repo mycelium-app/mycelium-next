@@ -3,7 +3,6 @@ use std::env;
 use anyhow::Context as _;
 use gpui_kit::{component::TitleBar, *};
 use runtime_app::{
-    instance,
     network::Network,
     theme,
     window::{Page, SettingsWindow, Start},
@@ -17,13 +16,8 @@ fn main() -> anyhow::Result<()> {
     let folder = client::runtime_folder().context(
         "XDG_RUNTIME_DIR is not set, so there is no place to find Mycelium Runtime. Set it, or MYCELIUM_RUNTIME_RUNTIME_DIR",
     )?;
-    let instance = match instance::open(&folder, &arguments) {
-        Ok(Some(instance)) => Some(instance),
-        Ok(None) => return Ok(()),
-        Err(error) => {
-            log::warn!("this window opens beside any other one: {error}");
-            None
-        }
+    let Some(instance) = runtime_client::instance::open(&folder, "settings", &arguments) else {
+        return Ok(());
     };
     let (connection, updates) = runtime_client::open(
         client::socket_in(&folder),
@@ -47,10 +41,7 @@ fn main() -> anyhow::Result<()> {
                 cx.new(|cx| {
                     let mut settings = SettingsWindow::new(network, Page::default(), window, cx);
                     settings.show(start, window, cx);
-                    if let Some(instance) = instance {
-                        settings.follow(instance, window, cx);
-                    }
-
+                    settings.follow(instance, window, cx);
                     settings
                 })
             })

@@ -10,7 +10,7 @@ use std::{
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use gpui_kit::{component::StyledExt, prelude::FluentBuilder, *};
 use runtime_protocol::id::{ChatId, Timestamp};
-use ui_appearance::{palette, row, text};
+use ui_appearance::{busy, list_entry, palette, problem, quiet_button, text};
 use ui_chat::rows::document;
 use workspaces_protocol::files::{Entry, Preview, Reply, Request};
 
@@ -22,7 +22,7 @@ use crate::{
     icons::{self, icon},
     reach::Reach,
     servers::ODD_ANSWER,
-    widgets::{folder_name, link, one_line, problem, quiet},
+    widgets::{folder_name, one_line},
 };
 
 pub struct Files {
@@ -214,9 +214,8 @@ impl Files {
         });
         let clicked = line.clone();
         let id = ElementId::Name(format!("tree-{}", line.path).into());
-        let entry = link(id, line.path.clone(), is_shown, cx)
+        let entry = list_entry(id, line.path.clone(), is_shown, cx)
             .w_full()
-            .h(row(px(28.), cx))
             .gap(px(7.))
             .pl(px(10.) + px(16.) * f32::from(line.depth))
             .pr(px(10.))
@@ -242,20 +241,17 @@ impl Files {
         let name = folder_name(&shown.path).to_owned();
         let local = self.reach.chats.read(cx).local_folder(self.chat);
         let open = local.map(|folder| folder.join(&shown.path)).map(|file| {
-            quiet("open-file", "Open", cx)
+            quiet_button("open-file", "Open", cx)
                 .accessibility_label(format!("Open {name}"))
                 .on_click(move |_, _, cx| cx.open_with_system(&file))
         });
         let path = shown.path.clone();
         let is_busy = self.downloading.as_ref() == Some(&shown.path);
-        let download =
-            quiet("download", "Download", cx).accessibility_label(format!("Download {name}"));
-        let download =
-            download
-                .loading(is_busy)
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.download(path.clone(), window, cx);
-                }));
+        let download = quiet_button("download", "Download", cx)
+            .accessibility_label(format!("Download {name}"));
+        let download = busy(download, is_busy).on_click(cx.listener(move |this, _, window, cx| {
+            this.download(path.clone(), window, cx);
+        }));
         let body = match &shown.preview {
             None => waiting().into_any_element(),
             Some(Err(message)) => div()
@@ -431,7 +427,7 @@ impl Render for Files {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let whole = div().v_flex().size_full().min_h_0();
         if let Some(message) = &self.problem {
-            let again = quiet("list-again", "Try again", cx)
+            let again = quiet_button("list-again", "Try again", cx)
                 .on_click(cx.listener(|this, _, _, cx| this.read(cx)));
             return whole
                 .items_start()

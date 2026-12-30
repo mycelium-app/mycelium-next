@@ -34,6 +34,7 @@ use crate::{
     harness::{Harness, ProgramMissing},
     login::{LoginError, opencode_databases, remove_login},
     needs::{own_folder, variable},
+    opencode_folder::WITHOUT_PROJECT,
     private_folder::private_folder,
     process_group::ProcessGroup,
     setup::{OPENCODE_CONFIG, opencode_apart_from_others},
@@ -138,16 +139,23 @@ impl Places {
 
 impl Drop for Places {
     fn drop(&mut self) {
-        if let Err(error) = remove_copies(self.root.path()) {
+        if let Err(error) = remove_folder(self.root.path()) {
             eprintln!("The copy of an agent's sessions could not be removed: {error}");
         }
     }
 }
 
-/// Removes copies that [`StoredSessions::open`] made, also where the agent wrote folders
-/// that nobody may change. Links are removed and not followed.
-pub fn remove_copies(folder: &Path) -> io::Result<()> {
-    match allow_changes(folder).and_then(|()| fs::remove_dir_all(folder)) {
+/// Removes a folder that an agent wrote in, such as the copies that
+/// [`StoredSessions::open`] made, also if it holds folders that nobody may change. Links are
+/// removed and not followed. Does nothing if there is no such folder.
+pub fn remove_folder(folder: &Path) -> io::Result<()> {
+    let removed = match fs::remove_dir_all(folder) {
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            allow_changes(folder).and_then(|()| fs::remove_dir_all(folder))
+        }
+        removed => removed,
+    };
+    match removed {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         removed => removed,
     }
@@ -188,7 +196,7 @@ impl StoredSessions {
     /// Finds the agent's sessions. `program` and `environment` are as in
     /// [`SessionFiles`](crate::session_files::SessionFiles). A copy goes into a new
     /// folder in `copies` that only this user can open. It goes away with this value, but
-    /// not when the process is killed: call [`remove_copies`] when it starts again.
+    /// not when the process is killed: call [`remove_folder`] when it starts again.
     /// Copying ends soon after the future is dropped.
     pub async fn open(
         harness: Harness,
@@ -563,9 +571,11 @@ fn agent_environment(
                 "OPENCODE_DISABLE_AUTOUPDATE",
                 "OPENCODE_DISABLE_CHANNEL_DB",
                 "OPENCODE_DISABLE_MODELS_FETCH",
-                "OPENCODE_DISABLE_PROJECT_CONFIG",
                 "OPENCODE_PURE",
-            ] {
+            ]
+            .into_iter()
+            .chain(WITHOUT_PROJECT)
+            {
                 set(name, "1");
             }
 

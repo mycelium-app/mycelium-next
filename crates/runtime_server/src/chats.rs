@@ -1,22 +1,25 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    env, fs, io, mem,
+    env, fs,
+    future::pending,
+    io, mem,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
     time::Duration,
 };
 
-use futures_util::future::join_all;
+use futures_util::{StreamExt, future::join_all, stream::FuturesUnordered};
 use runtime_access::ChatPolicy;
 use runtime_harness::{
     harness::Harness,
-    inspect::inspect,
+    inspect::{inspect, inspect_with_usage},
     settings::installed_version,
     spec::{Spec, Start},
 };
 use runtime_import::ImportedChat;
 use runtime_index::Among;
 use runtime_log::{Batch, ChatState, Held, HeldSession, Log, Run};
+use runtime_notify::Chosen;
 use runtime_protocol::{
     account::Login,
     app::{self, AgentInputs, Terminal},
@@ -28,6 +31,7 @@ use runtime_protocol::{
     id::{AccountId, AppId, ChatId, GroupId, HarnessId, MachineId, Position, Tag, Term},
     log::{ChatCreated, ChatFolder, Entry, Event, InputsGiven, PlaceChanged},
     settings::{self, PlaceChoice},
+    usage::UsageReading,
 };
 use runtime_proxy::messages::Provider;
 use tokio::{
@@ -45,15 +49,17 @@ use crate::{
     copying::{LogCopy, SessionFilesCopy},
     copying_folders::{CopySender, FolderCopy},
     desktop::{Tickets, Viewer},
-    folders::make_private,
+    folders::{make_private, make_private_again},
     follow::Following,
     import::Imports,
     list::{FollowingList, list},
     logins::{HeldLogin, IfNotMoved, LoginUse, PreparedLogin, place_login, turn},
+    mentions::{FORGET_MENTIONS_EVERY, LOOK_FOR_MENTIONS_EVERY, MentionAttempts},
     moves::{Fetch, LOOK_FOR_STRANDED_CHATS_EVERY, path_text},
     network::{
         Arriving, ChatChange, ChatChanged, CopyArriving, FolderStream, Network, write_message,
     },
+    notifications::Notifications,
     providers::Served,
     refusal::{refusal, refused},
     rights::Right,
@@ -91,6 +97,7 @@ struct Shared {
     backups: Backups,
     imports: Imports,
     used_keys: UsedKeys,
+    notifications: Notifications,
 }
 
 /// The two grow independently, because a folder can take minutes.
@@ -134,11 +141,14 @@ impl Chats {
         let data_folder = setup.data_folder.clone();
         let imports = blocking(move || Imports::open(&data_folder)).await;
         let (log, changes) = (Arc::new(log), Changes::new());
+        let setup = Arc::new(setup);
+        let (notifications, clicks) =
+            Notifications::begin(log.clone(), setup.clone(), network.clone(), &changes);
         let index = setup.index_file();
         let search = Search::begin(index, log.clone(), network.clone(), &changes).await;
         let chats = Self(Arc::new(Shared {
             log,
-            setup: Arc::new(setup),
+            setup,
             network,
             changes,
             search,
@@ -151,6 +161,7 @@ impl Chats {
             backups: Backups::default(),
             imports,
             used_keys: UsedKeys::default(),
+            notifications,
         }));
         let out_of_reach = unfinished.iter().filter(|(_, has_agent)| *has_agent);
         let out_of_reach = out_of_reach.map(|(chat, _)| *chat).collect();
@@ -181,7 +192,9 @@ impl Chats {
         ));
         tokio::spawn(move_stranded_chats(Arc::downgrade(&chats.0)));
         tokio::spawn(keep_backing_up(Arc::downgrade(&chats.0)));
+        tokio::spawn(keep_working_off_mentions(Arc::downgrade(&chats.0)));
         tokio::spawn(receive_copies(Arc::downgrade(&chats.0), arriving));
+        tokio::spawn(follow_clicks(Arc::downgrade(&chats.0), clicks));
         Ok(chats)
     }
 
@@ -219,6 +232,10 @@ impl Chats {
 
     pub fn used_keys(&self) -> &UsedKeys {
         &self.0.used_keys
+    }
+
+    pub fn notifications(&self) -> &Notifications {
+        &self.0.notifications
     }
 
     /// Has every chat that the network does not know yet recorded there.
@@ -473,7 +490,16 @@ impl Chats {
     ) -> anyhow::Result<HarnessSummary> {
         let prepared = self.prepare_login(harness, login, LoginUse::Look);
         let PreparedLogin { spec, held: _held } = prepared.await?;
-        let mut found = inspect(&spec).await;
+        let (mut found, windows) = inspect_with_usage(&spec).await;
+        if let Some((account, windows)) = login.account.zip(windows) {
+            let reading = UsageReading {
+                account,
+                at: now(),
+                windows,
+            };
+            self.network().routing().record_reading(reading).await;
+        }
+
         if let HarnessState::SignedOut { command } = &mut found.state
             && login.sandboxed
             && let Some(folder) = &spec.login
@@ -510,12 +536,14 @@ impl Chats {
             Some(place) => Some(place.folder.clone()),
             None => login.account.map(|account| setup.login_folder(account)),
         };
-        if let Some(folder) = login_folder.clone() {
-            blocking(move || make_private(&folder)).await?;
-        }
-
         let folder = setup.data_folder.to_string_lossy().into_owned();
         let mut spec = login_spec(harness, login_folder.clone(), folder);
+        let (own, shared) = (spec.login.clone(), spec.shared_login.clone());
+        blocking(move || {
+            own.iter().try_for_each(|it| make_private(it))?;
+            shared.iter().try_for_each(|it| make_private_again(it))
+        })
+        .await?;
         spec.only_free_models = login.account.is_some_and(|it| self.network().is_free(it));
         let held = match (login_folder, login_use) {
             (None, _) => HeldLogin::default(),
@@ -545,7 +573,13 @@ impl Chats {
     }
 
     /// `app` is set if an app's server starts the chat.
-    pub async fn start(&self, start: StartChat, app: Option<AppId>) -> Result<Reply, CommandError> {
+    /// The chat of a mention may lack a route: its prompt then pauses it and says why.
+    pub async fn start(
+        &self,
+        start: StartChat,
+        app: Option<AppId>,
+        is_of_mention: bool,
+    ) -> Result<Reply, CommandError> {
         if let Some(agent) = &start.agent
             && Harness::from_id(&agent.harness).is_none()
         {
@@ -566,7 +600,7 @@ impl Chats {
             }
         };
         let _gaining = self.network().gain_chat().await;
-        let is_known = self.may_start(&start).await?;
+        let is_known = self.may_start(&start, is_of_mention).await?;
         let folder = match start.folder {
             ChatFolder::Chosen(folder) => {
                 let named = folder.clone();
@@ -708,7 +742,11 @@ impl Chats {
 
     /// Whether the chat exists already. A new one is refused if it could not run
     /// here.
-    async fn may_start(&self, start: &StartChat) -> Result<bool, CommandError> {
+    async fn may_start(
+        &self,
+        start: &StartChat,
+        is_of_mention: bool,
+    ) -> Result<bool, CommandError> {
         let (log, chat) = (self.0.log.clone(), start.chat);
         let folder = start.folder.clone();
         let (is_known, has_folder) = blocking(move || {
@@ -735,9 +773,14 @@ impl Chats {
             ));
         }
 
-        self.0
-            .network
-            .may_run(start.group, start.route, start.agent.as_ref())?;
+        if is_of_mention {
+            self.0.network.may_host_here(start.group)?;
+        } else {
+            self.0
+                .network
+                .may_run(start.group, start.route, start.agent.as_ref())?;
+        }
+
         self.0.network.may_place(start.group, &start.place)?;
         let policy = start.place.policy;
         self.0
@@ -752,14 +795,21 @@ impl Chats {
         Ok(Reply::Chats(chats))
     }
 
-    /// Looks only at the chats that a person may open on this machine.
-    pub async fn search_here(&self, text: String, limit: u32) -> Result<Reply, CommandError> {
+    /// Looks only at the chats with all of these tags that a person may open on this machine.
+    pub async fn search_here(
+        &self,
+        text: String,
+        tags: BTreeSet<Tag>,
+        limit: u32,
+    ) -> Result<Reply, CommandError> {
         let network = self.network().clone();
         let groups = network.groups_open_here();
         let among = groups.map_or(Among::EveryGroup, Among::Groups);
         let limit = usize::try_from(limit).unwrap_or(usize::MAX);
-        let is_open = move |chat, group| network.may_open_here(chat, group).is_ok();
-        let found = self.search().find(text, among, limit, is_open).await?;
+        let is_wanted = move |chat, state: &ChatState| {
+            state.tags.is_superset(&tags) && network.may_open_here(chat, state.group).is_ok()
+        };
+        let found = self.search().find(text, among, limit, is_wanted).await?;
         Ok(Reply::Found(found.into_iter().map(|it| it.found).collect()))
     }
 
@@ -1106,6 +1156,7 @@ impl Chats {
             self.0.setup.clone(),
             self.0.network.clone(),
             self.0.changes.clone(),
+            self.0.notifications.clone(),
             received,
         ));
         tasks.insert(chat, requests.clone());
@@ -1258,6 +1309,43 @@ async fn move_stranded_chats(chats: Weak<Shared>) {
     }
 }
 
+/// Has the chats of waiting mentions started, and tells of those that were lost.
+async fn keep_working_off_mentions(chats: Weak<Shared>) {
+    let mut told = BTreeMap::new();
+    let mut attempts = MentionAttempts::default();
+    let mut passing_on = FuturesUnordered::new();
+    let mut forget_at = Instant::now();
+    loop {
+        let Some(chats) = chats.upgrade().map(Chats) else {
+            return;
+        };
+        let news = chats.network().follow_mentions();
+        chats.network().tell_of_lost_mentions(&mut told);
+        for (machine, mentions) in chats.mentions_to_pass_on(&mut attempts).await {
+            passing_on.push(chats.clone().pass_on_mentions(machine, mentions));
+        }
+
+        if forget_at <= Instant::now() {
+            forget_at = Instant::now() + FORGET_MENTIONS_EVERY;
+            if let Err(error) = chats.network().forget_old_mentions(now()).await {
+                eprintln!("Old mentions were not forgotten: {}", error.message);
+            }
+        }
+
+        drop(chats);
+        let passed_on = async {
+            match passing_on.next().await {
+                Some(machine) => machine,
+                None => pending().await,
+            }
+        };
+        tokio::select! {
+            machine = passed_on => attempts.free(&machine),
+            _ = timeout(LOOK_FOR_MENTIONS_EVERY, news) => {}
+        }
+    }
+}
+
 /// Backs up whenever it is time, or a person asks.
 async fn keep_backing_up(chats: Weak<Shared>) {
     let mut attempts = Attempts::default();
@@ -1271,6 +1359,34 @@ async fn keep_backing_up(chats: Weak<Shared>) {
         if timeout(wait, woken.notified()).await.is_ok() {
             attempts = Attempts::default();
         }
+    }
+}
+
+async fn follow_clicks(chats: Weak<Shared>, mut clicks: mpsc::UnboundedReceiver<Chosen>) {
+    while let Some(clicked) = clicks.recv().await {
+        let Some(chats) = chats.upgrade().map(Chats) else {
+            return;
+        };
+        tokio::spawn(async move {
+            let Some(clicked) = chats.notifications().chosen(clicked).await else {
+                return;
+            };
+            let change = Change::AnswerAgent {
+                request: clicked.request,
+                result: clicked.result.clone(),
+            };
+            let requested = chats.request(clicked.chat, change).await;
+            let Err(error) = chats.finish(requested).await else {
+                return;
+            };
+            let is_over = matches!(
+                error.reason,
+                ErrorReason::Conflict | ErrorReason::ChatNotFound
+            );
+            if !is_over {
+                chats.notifications().not_answered(clicked, error).await;
+            }
+        });
     }
 }
 
@@ -1292,6 +1408,9 @@ async fn receive_copies(chats: Weak<Shared>, mut arriving: mpsc::Receiver<CopyAr
                 Arriving::Folder(copy, mut stream) => {
                     let held = chats.receive_folder(&from, copy, &mut stream).await;
                     stream.answer(held).await;
+                }
+                Arriving::Mention(start, reply) => {
+                    reply.answer(chats.start_for_mention(start).await).await;
                 }
                 Arriving::Change(chat, change, reply) => {
                     reply
@@ -1324,6 +1443,9 @@ async fn receive_copies(chats: Weak<Shared>, mut arriving: mpsc::Receiver<CopyAr
                     if let Err(error) = served {
                         eprintln!("A model request was cut off: {error:#}");
                     }
+                }
+                Arriving::Notice(question, reply) => {
+                    chats.notifications().answer(from, question, reply).await;
                 }
                 Arriving::Backup(question, reply) => {
                     chats.answer_about_backup(from, question, reply).await;
@@ -1393,6 +1515,8 @@ async fn receive_copies(chats: Weak<Shared>, mut arriving: mpsc::Receiver<CopyAr
 
 /// For a program that only looks after a login or its sessions.
 pub(crate) fn login_spec(harness: Harness, login: Option<PathBuf>, folder: String) -> Spec {
+    let shared_login = login.as_deref();
+    let shared_login = shared_login.and_then(|login| Setup::shared_login(harness, login));
     Spec {
         harness,
         program: None,
@@ -1400,6 +1524,7 @@ pub(crate) fn login_spec(harness: Harness, login: Option<PathBuf>, folder: Strin
         port: None,
         login,
         hidden_login: None,
+        shared_login,
         only_free_models: false,
         provider: None,
         web_search: true,

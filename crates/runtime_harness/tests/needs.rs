@@ -28,6 +28,7 @@ fn on_login(harness: Harness, program: &Path, login: &Path) -> Spec {
         port: None,
         login: Some(login.to_owned()),
         hidden_login: None,
+        shared_login: None,
         only_free_models: false,
         provider: None,
         web_search: true,
@@ -92,6 +93,19 @@ fn an_agent_changes_its_login_folder_and_nothing_of_another() {
                 .any(|path| path.ends_with(".claude.json"))
         );
     }
+}
+
+#[test]
+fn an_agent_with_a_shared_login_opens_nothing_else_of_the_account() {
+    let root = tempfile::tempdir().unwrap();
+    let [chat, account] = ["chat", "account"].map(|name| root.path().join(name));
+    let mut spec = on_login(Harness::ClaudeCode, &root.path().join("agent"), &chat);
+    spec.shared_login = Some(account.join("login"));
+
+    assert_eq!(spec.needs().change, [chat, account.join("login")]);
+
+    spec.login = Some(account.clone());
+    assert_eq!(spec.needs().change, [account]);
 }
 
 #[test]

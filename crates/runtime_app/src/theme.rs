@@ -28,6 +28,11 @@ pub fn dialog_title(cx: &App) -> Pixels {
     text(px(16.), cx)
 }
 
+/// One of three choices side by side, which are all this wide.
+pub fn choice_width(cx: &App) -> Pixels {
+    text(px(196.), cx)
+}
+
 pub fn code_font(cx: &App) -> SharedString {
     cx.theme().mono_font_family.clone()
 }

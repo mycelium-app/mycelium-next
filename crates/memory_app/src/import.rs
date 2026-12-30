@@ -3,11 +3,7 @@
 use std::{collections::BTreeMap, rc::Rc};
 
 use gpui_kit::{
-    component::{
-        StyledExt, WindowExt,
-        button::Button,
-        input::{Input, InputState},
-    },
+    component::{StyledExt, WindowExt, button::Button, input::InputState},
     *,
 };
 use memory_protocol::{
@@ -18,12 +14,14 @@ use memory_protocol::{
 };
 use runtime_protocol::id::Timestamp;
 use tokio::sync::mpsc;
-use ui_appearance::{palette, row, text};
+use ui_appearance::{
+    FormDialog, WIDE_DIALOG, busy, dialog_footer, footer, main_button, palette, pick, problem,
+    quiet_button, row, select, text, text_field,
+};
 
 use crate::{
     memories::Memories,
     mycelium::{Exported, ExportedGroup, Read, Step},
-    widgets::{dialog_footer, field, field_box, main_button, open_dialog, problem, quiet, select},
     window::MemoriesWindow,
     words::Names,
 };
@@ -105,7 +103,7 @@ impl ImportForm {
             view,
             memories,
             read,
-            address: address.clone(),
+            address,
             stage: Stage::Address,
             problem: None,
             signing_in: None,
@@ -118,8 +116,8 @@ impl ImportForm {
                 Stage::Starting | Stage::Approve(_) => {}
             });
         };
-        open_dialog("Import from Mycelium", form, submit, window, cx);
-        address.update(cx, |address, cx| address.focus(window, cx));
+        let dialog = FormDialog::new("Import from Mycelium").width(WIDE_DIALOG);
+        dialog.open(form, submit, window, cx);
     }
 
     fn sign_in(&mut self, cx: &mut Context<Self>) {
@@ -194,24 +192,23 @@ impl ImportForm {
     }
 
     fn sign_in_page(&self, cx: &Context<Self>) -> Div {
-        let address = field_box(cx).h_flex().h(row(px(34.), cx)).child(
-            Input::new(&self.address)
-                .appearance(false)
-                .aria_label("Mycelium address"),
-        );
         let is_starting = matches!(self.stage, Stage::Starting);
-        let sign_in = main_button("sign-in", "Sign in", cx)
-            .loading(is_starting)
-            .on_click(cx.listener(|this, _, _, cx| {
+        let sign_in = busy(main_button("sign-in", "Sign in", cx), is_starting).on_click(
+            cx.listener(|this, _, _, cx| {
                 if matches!(this.stage, Stage::Address) {
                     this.sign_in(cx);
                 }
-            }));
+            }),
+        );
         div()
             .v_flex()
             .gap(px(14.))
-            .child(field("Mycelium address", address, cx))
-            .children(self.problem.clone().map(|text| problem(text, cx)))
+            .child(text_field(
+                "Mycelium address",
+                &self.address,
+                self.problem.as_ref(),
+                cx,
+            ))
             .child(dialog_footer(sign_in, cx))
     }
 
@@ -232,7 +229,7 @@ impl ImportForm {
                 .gap(px(14.))
                 .child(status("nothing-new", "There is nothing new to import.", cx))
                 .children(staying)
-                .child(div().h_flex().justify_end().child(close));
+                .child(footer().mt(px(2.)).child(close));
         }
 
         let muted = palette(cx).muted;
@@ -283,7 +280,11 @@ impl ImportForm {
                     .child(note),
             )
             .children(staying)
-            .children(self.problem.clone().map(|text| problem(text, cx)))
+            .children(
+                self.problem
+                    .clone()
+                    .map(|text| problem("sources", text, cx)),
+            )
             .child(dialog_footer(import, cx))
     }
 
@@ -291,26 +292,34 @@ impl ImportForm {
         let memories = self.memories.read(cx);
         let groups = memories.groups().map(|(id, _)| Place::Group(*id));
         let places = [Place::EveryGroup].into_iter().chain(groups);
-        let options = places.map(|place| (memories.place(place).to_owned().into(), Some(place)));
-        let options = options.chain([("Do not import".into(), None)]);
+        let places = places.map(|place| (memories.place(place).to_owned().into(), Some(place)));
+        let nowhere = std::iter::once((SharedString::from("Do not import"), None));
+        let chosen = source.to;
+        let options: Vec<(SharedString, Option<Place>, bool)> = places
+            .chain(nowhere)
+            .map(|(name, place)| (name, place, place == chosen))
+            .collect();
+        let named = options.iter().find(|(_, _, is_chosen)| *is_chosen);
+        let shown = named.map(|(name, ..)| name.clone()).unwrap_or_default();
         let form = cx.entity();
-        select(
+        let list = select(
             ElementId::Name(format!("to-{at}").into()),
             format!("Import {} to", source.name()),
-            options.collect(),
-            &source.to,
-            move |to, _, cx| {
-                form.update(cx, |form, cx| {
-                    if let Stage::Choose { sources, .. } = &mut form.stage {
-                        sources[at].to = to;
-                    }
-
-                    form.problem = None;
-                    cx.notify();
-                });
-            },
+            None,
+            shown,
             cx,
-        )
+        );
+        pick(list, options, move |to, _, cx| {
+            form.update(cx, |form, cx| {
+                if let Stage::Choose { sources, .. } = &mut form.stage {
+                    sources[at].to = to;
+                }
+
+                form.problem = None;
+                cx.notify();
+            });
+        })
+        .into_any_element()
     }
 }
 
@@ -329,7 +338,7 @@ impl Render for ImportForm {
 }
 
 fn open_again(address: String, cx: &App) -> Button {
-    quiet("open-again", "Open the browser again", cx)
+    quiet_button("open-again", "Open the browser again", cx)
         .on_click(move |_, _, cx| cx.open_url(&address))
 }
 

@@ -18,7 +18,7 @@ use swarm_protocol::{
     history::{Outcome, Round},
     id::{AgentId, WakeUpId},
 };
-use ui_appearance::{palette, text};
+use ui_appearance::{confirm, list_entry, palette, text};
 use ui_chat::{
     chats::NewPlace,
     menus::{entry as menu_entry, ticked, with_submenu},
@@ -27,7 +27,7 @@ use ui_chat::{
 
 use crate::{
     icons::{self, icon},
-    parts::{agent_entry, confirm, entry, heading, open_app},
+    parts::{agent_entry, heading, open_app},
     shown::{Page, Shown},
     swarm::Swarm,
     words::{clock, day_and_time, day_name},
@@ -87,6 +87,13 @@ impl Host for AgentChat {
 
     fn only_turn(&self, _: ChatId, cx: &App) -> Option<PromptId> {
         self.shown.read(cx).round
+    }
+
+    fn in_front(&self, chat: Option<ChatId>, cx: &App) -> Option<ChatId> {
+        match self.shown.read(cx).page {
+            Page::Agent(agent) => chat.filter(|chat| self.agent(*chat, cx) == Some(agent)),
+            _ => None,
+        }
     }
 }
 
@@ -194,7 +201,7 @@ fn day_heading(day: &str, cx: &App) -> AnyElement {
 pub fn current_round(agent: AgentId, swarm: &Swarm, cx: &App) -> Option<PromptId> {
     let known = swarm.book().agent(agent)?;
     let chat = swarm.chats().read(cx).chat(known.chat);
-    let running = chat.and_then(|chat| chat.transcript.running());
+    let running = chat.and_then(|chat| chat.transcript.running()?.prompt());
     let claimed = known.claim.as_ref().map(|claim| claim.prompt);
     let ended = swarm.book().rounds.get(&agent);
     let has_ended = |prompt: &PromptId| ended.is_some_and(|ended| ended.contains_key(prompt));
@@ -256,9 +263,10 @@ fn round_row(row: RoundRow, shown: &Entity<Shown>, cx: &App) -> impl IntoElement
         chat,
         ..
     } = row;
-    entry(format!("round-{prompt}"), row.label, false, cx)
+    list_entry(format!("round-{prompt}"), row.label, false, cx)
         .rounded_none()
         .items_start()
+        .gap(px(10.))
         .px_6()
         .py(px(10.))
         .text_color(if row.is_quiet {
@@ -402,18 +410,17 @@ pub fn agent_menu(
                 .on_click(move |_, window, cx| {
                     let (swarm, shown) = (deleter.clone(), list.clone());
                     confirm(
-                    format!("Delete “{name}”?"),
-                    "Its conversations are deleted with it, from all your machines. Agents that \
-                     it started stay. This cannot be undone."
-                        .to_owned(),
-                    "Delete",
-                    window,
-                    cx,
-                    move |cx| {
-                        swarm.update(cx, |swarm, cx| swarm.act(Action::Delete { agent }, cx));
-                        shown.update(cx, |shown, cx| shown.go(Page::Map, cx));
-                    },
-                );
+                        format!("Delete “{name}”?"),
+                        "Its conversations are deleted with it, from all your machines. Agents \
+                         that it started stay. This cannot be undone.",
+                        "Delete",
+                        window,
+                        cx,
+                        move |_, cx| {
+                            swarm.update(cx, |swarm, cx| swarm.act(Action::Delete { agent }, cx));
+                            shown.update(cx, |shown, cx| shown.go(Page::Map, cx));
+                        },
+                    );
                 }),
         )
 }

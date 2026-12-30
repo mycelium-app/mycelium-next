@@ -10,6 +10,7 @@ use runtime_protocol::{
     command::{ChatSummary, Command, CommandError, ErrorReason, MachineSummary, Reply},
     id::{ChatId, RouteId, Tag, Timestamp},
     log::{ChatFolder, Status},
+    notifications::Request as Notification,
     raw::RawJson,
     settings::{PlaceChoice, SettingId},
 };
@@ -75,6 +76,30 @@ impl Runtime {
             };
             let _ = answer.send(reply);
         }
+    }
+
+    /// Answers what the app asks, and says what it was told about what its
+    /// window has in front.
+    pub fn notifications(&mut self) -> Vec<Notification> {
+        let mut told = Vec::new();
+        while let Ok(request) = self.requests.try_recv() {
+            let Request::Command { command, answer } = request else {
+                panic!("not a command");
+            };
+            match command {
+                Command::Notifications(request) => {
+                    told.push(request);
+                    let _ = answer.send(Ok(Reply::Done));
+                }
+                command => {
+                    if let Some(reply) = self.about_network(&command) {
+                        let _ = answer.send(reply);
+                    }
+                }
+            }
+        }
+
+        told
     }
 
     /// Answers what the app asks about the network when it connects.

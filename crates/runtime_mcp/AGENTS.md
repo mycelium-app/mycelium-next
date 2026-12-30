@@ -51,6 +51,10 @@ Depends on: `runtime_protocol`.
   name is `Invalid`.
 - Agents are answered without a handshake, so an agent that outlives the
   server keeps its tools.
+- An agent hears `notifications/tools/list_changed` only if its own list differs from
+  the one it last read, because Codex and Vibe have to start again to read it. What
+  an agent read on an earlier connection is not known, so the first change after that
+  always counts. A change while nothing was connected is not noticed.
 - Each tool is checked when it is listed, when it is called, and again after a
   person allowed it, when it also has to be the same tool still. No answer, or
   one that cannot be read, is a denial.
@@ -154,6 +158,24 @@ Depends on: `runtime_protocol`.
 - After code 4401, or a 401 from a server that sent instructions before, the token
   counts as revoked: the server needs a login until its settings change or a person
   signs in again.
+- A router's sign-in is for all groups, and names the network and the machines that
+  reach the router, never a public key: [the contract](../../docs-agent/mcp-extensions.md).
+  It is refreshed, so its whole token response is kept and chats use that token.
+- A 401 for that sign-in is refreshed once and the request is sent again, at the MCP
+  address and at the live address. A refresh the server refuses ends the sign-in; one
+  that could not be answered is tried again. A token that the ledger already holds in
+  its place is used instead, without a second refresh: MCP router ends every other token
+  when a new one is first used, so two refreshes at once can end the sign-in. A
+  refreshed token that is refused within a minute, on any node, ends the sign-in, so
+  that refreshing cannot go on for ever.
+- The live connection of a router runs while it has a token, also with mentions off. It
+  tells the router the network, the machines that reach it and the groups where a
+  mention can start a chat, at once and after each change of them. Code 4401 ends the
+  sign-in for the token in use. Code 403 waits for another sign-in or token, with no
+  other attempt, and says that mentions need one. So does a sign-in of an older
+  Runtime, which names no network: it is never used for that connection.
+- A mention is passed on each time it arrives, and accepted only once the ledger holds
+  it. One that cannot be read is left alone, with one line that holds none of its words.
 - Private addresses need the person's confirmation. Link-local and other
   reserved addresses are always refused, also when a name leads to one.
 

@@ -5,8 +5,8 @@ use std::{collections::BTreeSet, rc::Rc};
 use gpui_kit::{
     base::ObservedElement,
     component::{
-        Disableable, Icon, StyledExt, WindowExt,
-        button::{Button, ButtonVariants},
+        Icon, StyledExt, WindowExt,
+        button::Button,
         input::InputState,
         menu::{DropdownMenu, PopupMenuItem},
         progress::Progress,
@@ -27,8 +27,10 @@ use runtime_protocol::{
 };
 use serde::{Serialize, de::DeserializeOwned};
 use ui_appearance::{
-    agent_icon, appearance, palette, provider_icon, spoken,
+    agent_icon, appearance, busy, dialog_footer, field, filled_button, footer, main_button,
+    palette, problem, provider_icon, quiet_button, spoken, text_field,
     times::{absolute, has_passed, moment},
+    unavailable,
 };
 
 use crate::{
@@ -40,10 +42,7 @@ use crate::{
     origin::Origin,
     theme,
     usage_words::limit_name,
-    widgets::{
-        self, DIALOG_WIDTH, busy, cancel, choice, dialog_button, dialog_footer, dollars, field,
-        filled, header, is_closing, more, open_dialog, problem, state, text_field,
-    },
+    widgets::{self, DialogTitle, choice, dollars, header, is_closing, more, state},
     window::side_width,
 };
 
@@ -218,7 +217,7 @@ impl AccountsPage {
             let logins = machines.map(|machine| self.machine_chip(id, &harness, machine, cx));
             div().h_flex().flex_wrap().gap(px(6.)).children(logins)
         });
-        let menu = can_change.then(|| self.menu(id, account, &name));
+        let menu = can_change.then(|| self.menu(id, account, &name, cx));
         div()
             .id(ElementId::Name(format!("account-{id}").into()))
             .test_support()
@@ -271,8 +270,7 @@ impl AccountsPage {
         let id = ElementId::Name(format!("login-{account}-{}", machine.machine).into());
         let name = &machine.name;
         let chip = |picture: &[u8], colour: Hsla, text: String, label: String| {
-            filled(id.clone(), colours.chip, colours.hover, cx)
-                .h(ui_appearance::row(px(28.), cx))
+            filled_button(id.clone(), colours.chip, colours.hover, colours.text, cx)
                 .icon(icon(picture).text_color(colour))
                 .label(text)
                 .accessibility_label(label)
@@ -361,11 +359,17 @@ impl AccountsPage {
             .into_any_element()
     }
 
-    fn menu(&self, id: AccountId, account: &Account, name: &str) -> impl IntoElement + use<> {
+    fn menu(
+        &self,
+        id: AccountId,
+        account: &Account,
+        name: &str,
+        cx: &App,
+    ) -> impl IntoElement + use<> {
         let network = self.network.clone();
         let account = account.clone();
         let id_of = |part: &str| ElementId::Name(format!("{part}-{id}").into());
-        more(id_of("more"), name).dropdown_menu(move |menu, _, _| {
+        more(id_of("more"), name, cx).dropdown_menu(move |menu, _, _| {
             let has_key = subscription(&account).is_none();
             let item = |label: &'static str, open: fn(Target, &mut Window, &mut App)| {
                 let target = Target {
@@ -412,10 +416,8 @@ impl Render for AccountsPage {
                     .py_2()
                     .when(can_change, |this| {
                         this.child(
-                            Button::new("add-account")
-                                .primary()
+                            main_button("add-account", "Add account", cx)
                                 .icon(icon(icons::ADD))
-                                .label("Add account")
                                 .on_click(
                                     cx.listener(move |this, _, window, cx| open(this, window, cx)),
                                 ),
@@ -614,17 +616,12 @@ fn replace_key(target: Target, window: &mut Window, cx: &mut App) {
         target,
     });
     let submit = view.clone();
-    let key = view.read(cx).key.clone();
-    open_dialog(
-        "Replace key",
-        DIALOG_WIDTH,
+    DialogTitle::from("Replace key").form().open(
         view,
         move |window, cx| submit.update(cx, |this, cx| this.submit(window, cx)),
-        |_| {},
         window,
         cx,
     );
-    key.update(cx, |key, cx| key.focus(window, cx));
 }
 
 struct KeyForm {
@@ -652,18 +649,13 @@ impl KeyForm {
 
 impl Render for KeyForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let save = main_button("save", "Save", cx)
+            .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)));
         div()
             .v_flex()
-            .gap_4()
+            .gap(px(14.))
             .child(text_field("Key", &self.key, self.error.as_ref(), cx))
-            .child(
-                dialog_footer().child(cancel(cx)).child(
-                    Button::new("save")
-                        .primary()
-                        .label("Save")
-                        .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
-                ),
-            )
+            .child(dialog_footer(save, cx))
     }
 }
 
@@ -786,18 +778,13 @@ impl NameForm {
 
     fn show(view: Entity<Self>, window: &mut Window, cx: &mut App) {
         let submit = view.clone();
-        let this = view.read(cx);
-        let (title, name) = (this.title, this.name.clone());
-        open_dialog(
-            title,
-            DIALOG_WIDTH,
+        let title = view.read(cx).title;
+        DialogTitle::from(title).form().open(
             view,
             move |window, cx| submit.update(cx, |this, cx| this.submit(window, cx)),
-            |_| {},
             window,
             cx,
         );
-        name.update(cx, |name, cx| name.focus(window, cx));
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -838,23 +825,21 @@ impl NameForm {
 
 impl Render for NameForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut save = Button::new("save")
-            .primary()
-            .label(self.action)
+        let mut save = main_button("save", self.action, cx)
             .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)));
         let mut changed = None;
         if let NameFor::Setting(origin, _) = &self.given {
             let origin = origin.read(cx);
             changed = origin.problem(cx);
-            save = origin.button(save);
+            save = origin.button(save, cx);
         }
 
         div()
             .v_flex()
-            .gap_4()
+            .gap(px(14.))
             .child(text_field("Name", &self.name, self.error.as_ref(), cx))
             .children(changed)
-            .child(dialog_footer().child(cancel(cx)).child(save))
+            .child(dialog_footer(save, cx))
     }
 }
 
@@ -945,15 +930,15 @@ impl AccountForm {
         });
         let submit = view.clone();
         let closed = view.clone();
-        open_dialog(
-            "Add an account",
-            DIALOG_WIDTH,
-            view,
-            move |window, cx| submit.update(cx, |this, cx| this.submit(false, window, cx)),
-            move |cx| closed.update(cx, |this, _| this.check = None),
-            window,
-            cx,
-        );
+        DialogTitle::from("Add an account")
+            .form()
+            .on_close(move |cx| closed.update(cx, |this, _| this.check = None))
+            .open(
+                view,
+                move |window, cx| submit.update(cx, |this, cx| this.submit(false, window, cx)),
+                window,
+                cx,
+            );
     }
 
     fn choose(&mut self, chosen: Chosen, window: &mut Window, cx: &mut Context<Self>) {
@@ -1096,7 +1081,7 @@ impl AccountForm {
     }
 
     fn cancel_button(cx: &mut Context<Self>) -> Button {
-        dialog_button("cancel", "Cancel", cx).on_click(cx.listener(|this, _, window, cx| {
+        quiet_button("cancel", "Cancel", cx).on_click(cx.listener(|this, _, window, cx| {
             this.check = None;
             window.close_dialog(cx);
         }))
@@ -1153,14 +1138,14 @@ impl AccountForm {
         let grid = || div().grid().grid_cols(2).gap_2();
         div()
             .v_flex()
-            .gap_4()
+            .gap(px(14.))
             .child(field(
                 "Sign in with a subscription",
                 grid().children(subscriptions),
                 cx,
             ))
             .child(field("Use an API key", grid().children(keys), cx))
-            .child(dialog_footer().child(Self::cancel_button(cx)))
+            .child(footer().mt(px(2.)).child(Self::cancel_button(cx)))
     }
 
     fn details(&self, chosen: &Chosen, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -1175,13 +1160,11 @@ impl AccountForm {
             Chosen::Key(provider) => Some(provider),
         };
         let asks_address = provider.is_some_and(|provider| provider.address().is_none());
-        let submit = Button::new("submit")
-            .primary()
-            .label(action)
+        let submit = main_button("submit", action, cx)
             .on_click(cx.listener(|this, _, window, cx| this.submit(false, window, cx)));
         div()
             .v_flex()
-            .gap_4()
+            .gap(px(14.))
             .child(
                 div()
                     .h_flex()
@@ -1205,20 +1188,21 @@ impl AccountForm {
             .child(
                 div()
                     .h_flex()
+                    .mt(px(2.))
                     .child(
-                        dialog_button("back", "Back", cx)
-                            .disabled(self.is_saving)
-                            .on_click(cx.listener(|this, _, _, cx| {
+                        unavailable(quiet_button("back", "Back", cx), self.is_saving).on_click(
+                            cx.listener(|this, _, _, cx| {
                                 this.chosen = None;
                                 cx.notify();
-                            })),
+                            }),
+                        ),
                     )
                     .child(div().flex_1())
                     .child(
-                        dialog_footer()
+                        footer()
                             .child(Self::cancel_button(cx))
                             .when(self.may_skip_check, |this| {
-                                this.child(dialog_button("add-anyway", "Add anyway", cx).on_click(
+                                this.child(quiet_button("add-anyway", "Add anyway", cx).on_click(
                                     cx.listener(|this, _, window, cx| {
                                         this.submit(true, window, cx);
                                     }),

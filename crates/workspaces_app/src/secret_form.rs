@@ -5,15 +5,13 @@ use gpui_kit::{
     *,
 };
 use runtime_protocol::id::GroupId;
+use ui_appearance::{FormDialog, dialog_footer, main_button, text_field};
 use workspaces_protocol::{
     message::{SecretValue, What},
     record::{AssistantId, secret_name_problem},
 };
 
-use crate::{
-    servers::Servers,
-    widgets::{DIALOG_WIDTH, cancel, dialog_footer, main_button, open_dialog, text_field},
-};
+use crate::servers::Servers;
 
 struct SecretForm {
     servers: Entity<Servers>,
@@ -42,8 +40,6 @@ pub fn open_secret(
     };
     let name = cx.new(|cx| InputState::new(window, cx).placeholder("SITE_TOKEN"));
     let value = cx.new(|cx| InputState::new(window, cx).masked(true));
-    let first = if known.is_some() { &value } else { &name };
-    first.update(cx, |input, cx| input.focus(window, cx));
     let view = cx.new(|_| SecretForm {
         servers,
         group,
@@ -55,9 +51,7 @@ pub fn open_secret(
         value_problem: None,
     });
     let submit = view.clone();
-    open_dialog(
-        title,
-        DIALOG_WIDTH,
+    FormDialog::new(title).open(
         view,
         move |window, cx| submit.update(cx, |form, cx| form.submit(window, cx)),
         window,
@@ -102,11 +96,15 @@ impl Render for SecretForm {
         let is_new = self.known.is_none();
         let name = is_new.then(|| text_field("Name", &self.name, self.name_problem.as_ref(), cx));
         let value = text_field("Value", &self.value, self.value_problem.as_ref(), cx);
-        div().v_flex().gap_4().children(name).child(value).child(
-            dialog_footer().child(cancel(cx)).child(
-                main_button("save-secret", "Save")
+        div()
+            .v_flex()
+            .gap(px(14.))
+            .children(name)
+            .child(value)
+            .child(dialog_footer(
+                main_button("save-secret", "Save", cx)
                     .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
-            ),
-        )
+                cx,
+            ))
     }
 }

@@ -165,8 +165,7 @@ fn the_policy_that_comes_with_runtime_is_shown_and_cannot_be_changed(cx: &mut Te
 
 #[gpui_kit::test]
 fn every_policy_warns_that_a_claude_login_can_be_read(cx: &mut TestAppContext) {
-    let warning =
-        "Commands in a chat can read the login of a Claude account, and the account's other chats.";
+    let warning = "Commands in a chat can read the login of a Claude account.";
     let (id, standard) = policy("Standard");
     let screen = open(id, &standard, Vec::new(), cx);
     assert!(screen.sees(warning, cx));

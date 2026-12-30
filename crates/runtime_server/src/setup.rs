@@ -1,4 +1,5 @@
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, Read},
     path::{Path, PathBuf},
@@ -8,7 +9,7 @@ use anyhow::Result;
 use runtime_access::ChatPolicy;
 use runtime_harness::{agent::Agents, harness::Harness};
 use runtime_protocol::{
-    id::{AccountId, ChatId, HarnessId},
+    id::{AccountId, ChatId, HarnessId, Tag},
     log::ChatFolder,
     settings::Files,
 };
@@ -27,6 +28,10 @@ use crate::{
 const SANDBOXED: &str = "-sandboxed";
 /// No chat can see what is in such a login folder.
 const HIDDEN: &str = "-hidden";
+/// The tag of the chats of Chats, which is no installed app.
+const CHAT_TAG: &str = "chat";
+/// Chats can see only the logins in such a login folder.
+const SHARED: &str = "-shared";
 /// Of the file that a worktree has in place of a Git folder.
 const LONGEST_GIT_FILE: u64 = 8192;
 
@@ -41,6 +46,10 @@ pub struct Given {
     pub web_search: bool,
     pub sandboxed: bool,
     pub folder: Option<String>,
+    /// Whether the chat's folder settings are no news to the person: an OpenCode has
+    /// started since it leaves them out, or no agent of an earlier version ran here.
+    #[serde(default)]
+    pub knows_folder_settings: bool,
 }
 
 impl Default for Given {
@@ -52,7 +61,68 @@ impl Default for Given {
             web_search: true,
             sandboxed: false,
             folder: None,
+            knows_folder_settings: true,
         }
+    }
+}
+
+/// The apps of this machine that have a window.
+#[derive(Clone, Default)]
+pub struct DesktopApps(BTreeMap<String, DesktopApp>);
+
+#[derive(Clone)]
+pub(crate) struct DesktopApp {
+    pub(crate) name: String,
+    pub(crate) program: PathBuf,
+    pub(crate) desktop_entry: String,
+}
+
+impl DesktopApps {
+    /// `folder` holds the programs that open the windows. `installed` are the
+    /// ID, name and server program of each installed app.
+    pub fn new<'a>(
+        folder: &Path,
+        installed: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>,
+    ) -> Self {
+        let mut apps: BTreeMap<String, DesktopApp> = installed
+            .into_iter()
+            .map(|(app, name, server)| {
+                let server = Path::new(server).file_name();
+                let server = server.and_then(|server| server.to_str()).unwrap_or(app);
+                let stem = server.strip_suffix("_server").unwrap_or(server);
+                let desktop = DesktopApp {
+                    name: name.to_owned(),
+                    program: folder.join(format!("{stem}_app")),
+                    desktop_entry: format!("mycelium-{app}"),
+                };
+                (app.to_owned(), desktop)
+            })
+            .collect();
+        let chats = DesktopApp {
+            name: "Chats".to_owned(),
+            program: folder.join("chats_app"),
+            desktop_entry: "mycelium-chats".to_owned(),
+        };
+        apps.insert(CHAT_TAG.to_owned(), chats);
+
+        Self(apps)
+    }
+
+    /// The app that a chat with these tags belongs to.
+    pub(crate) fn tag_of(&self, tags: &BTreeSet<Tag>) -> Option<String> {
+        let mut known = tags
+            .iter()
+            .map(Tag::as_str)
+            .filter(|tag| self.0.contains_key(*tag));
+        let first = known.next()?;
+        let is_chat = first == CHAT_TAG || known.any(|tag| tag == CHAT_TAG);
+        let tag = if is_chat { CHAT_TAG } else { first };
+
+        Some(tag.to_owned())
+    }
+
+    pub(crate) fn window(&self, tag: &str) -> Option<&DesktopApp> {
+        self.0.get(tag).filter(|app| app.program.is_file())
     }
 }
 
@@ -69,6 +139,8 @@ pub struct Setup {
     pub restic: PathBuf,
     /// Runs a chat whose client did not choose an agent.
     pub default_harness: HarnessId,
+    /// Empty unless this machine has apps that can show a notification.
+    pub desktop_apps: DesktopApps,
 }
 
 impl Setup {
@@ -90,6 +162,7 @@ impl Setup {
             restic,
             data_folder,
             default_harness,
+            desktop_apps: DesktopApps::default(),
         }
     }
 
@@ -227,24 +300,36 @@ impl Setup {
         self.data_folder.join("logins").join(account.to_string())
     }
 
-    /// The same for chats with a policy. Their agents can change what is in it if they
-    /// cannot go without seeing the login, so it is never used outside a sandbox. Without an
-    /// account, all chats of the harness share one.
+    /// The same for chats with a policy, without their sessions. Agents that cannot go
+    /// without seeing the login can change it, so it is never used outside a sandbox.
+    /// Without an account, all chats of the harness share one.
     pub fn sandboxed_login_folder(
         &self,
         harness: &HarnessId,
         account: Option<AccountId>,
     ) -> PathBuf {
-        if Harness::from_id(harness).is_some_and(Harness::can_hide_login) {
-            let owner = login_owner(harness, account);
-            let name = format!("{owner}{HIDDEN}{SANDBOXED}");
-            return self.data_folder.join("logins").join(name);
-        }
-
-        self.earlier_login_folder(harness, account)
+        let kind = match Harness::from_id(harness) {
+            Some(harness) if harness.can_hide_login() => HIDDEN,
+            Some(harness) if harness.can_share_login() => SHARED,
+            _ => return self.earlier_login_folder(harness, account),
+        };
+        let owner = login_owner(harness, account);
+        self.data_folder
+            .join("logins")
+            .join(format!("{owner}{kind}{SANDBOXED}"))
     }
 
-    /// Where every agent with a policy had its login up to version 6 of the protocol.
+    /// The part of a login folder that chats see. Whoever signs in there keeps settings
+    /// beside it, where no chat can change them. `None` if chats see all of the folder or
+    /// nothing.
+    pub fn shared_login(harness: Harness, login: &Path) -> Option<PathBuf> {
+        let name = login.file_name().unwrap_or_default().to_string_lossy();
+        let is_shared = name.ends_with(&format!("{SHARED}{SANDBOXED}"));
+        (harness.can_share_login() && is_shared).then(|| login.join("login"))
+    }
+
+    /// Where agents with a policy had their logins, with the sessions of all chats, before
+    /// each chat got a folder of its own.
     pub fn earlier_login_folder(&self, harness: &HarnessId, account: Option<AccountId>) -> PathBuf {
         let owner = login_owner(harness, account);
         self.data_folder
@@ -270,8 +355,8 @@ impl Setup {
         self.data_folder.join("harnesses").join(chat.to_string())
     }
 
-    /// The login folder of an account that `runtime_sandbox` takes the token from for the
-    /// chat's newest agent of this harness. `None` if that agent has its login itself.
+    /// The login folder of an account that the chat's newest agent of this harness uses
+    /// from a folder of its own. `None` if that agent keeps its login with its sessions.
     pub fn login_outside(
         &self,
         chat: ChatId,

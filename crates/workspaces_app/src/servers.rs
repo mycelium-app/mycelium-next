@@ -2,19 +2,17 @@
 //! one on the machine of each folder it shows.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     mem,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use gpui_kit::{Context, Entity, EventEmitter};
-use runtime_client::Answer;
+use gpui_kit::{Context, Entity, EventEmitter, Task};
+use runtime_client::channel::{Channel, Heard};
 use runtime_protocol::{
-    app::{self, ChannelId},
-    client::RequestError,
-    command::{Command, MachineSummary, Reply as RuntimeReply},
+    app,
+    command::MachineSummary,
     id::{AppId, ChatId, GroupId, MachineId, Timestamp},
-    raw::RawJson,
     settings::Role,
 };
 use tokio::sync::oneshot;
@@ -38,13 +36,8 @@ pub(crate) const ODD_ANSWER: &str = "Workspaces answered something else than it 
 
 pub struct Servers {
     chats: Entity<Chats>,
-    /// Goes up when the connection to Runtime is new, and nothing of the last one
-    /// counts any more.
-    connection: u64,
     is_connected: bool,
     servers: HashMap<On, Server>,
-    /// Channels that closed before Runtime's answer named them.
-    closed_early: HashSet<ChannelId>,
     last_request: u64,
     home: Option<On>,
     records: Records,
@@ -52,6 +45,9 @@ pub struct Servers {
 }
 
 struct Server {
+    channel: Channel,
+    /// Keeps the channel open. Nothing is heard from it once this is dropped.
+    _line: Task<()>,
     link: Link,
     waiting: HashMap<u64, oneshot::Sender<Asked>>,
 }
@@ -59,7 +55,9 @@ struct Server {
 enum Link {
     /// These go out once the channel is open.
     Opening(Vec<FromWindow>),
-    Open(ChannelId),
+    Open,
+    /// It is tried again after a while, or at the next request.
+    Lost,
 }
 
 /// Something that nobody asked for.
@@ -93,16 +91,16 @@ impl Servers {
     pub fn new(chats: Entity<Chats>, cx: &mut Context<Self>) -> Self {
         cx.observe(&chats, |this, _, cx| this.follow_runtime(cx))
             .detach();
-        cx.subscribe(&chats, |this, _, event: &app::Event, cx| {
-            this.receive(event, cx);
+        cx.subscribe(&chats, |this, _, event: &app::Event, _| {
+            for server in this.servers.values() {
+                server.channel.receive(event);
+            }
         })
         .detach();
         Self {
             chats,
-            connection: 0,
             is_connected: false,
             servers: HashMap::new(),
-            closed_early: HashSet::new(),
             last_request: 0,
             home: None,
             records: Records::default(),
@@ -121,7 +119,8 @@ impl Servers {
 
     /// Whether the server with the records can be asked now.
     pub fn is_ready(&self) -> bool {
-        self.is_connected && self.home.is_some()
+        let home = self.home.as_ref().and_then(|on| self.servers.get(on));
+        home.is_some_and(|server| !matches!(server.link, Link::Lost))
     }
 
     /// Shows a change at once, and takes it back if the server refuses it.
@@ -168,7 +167,7 @@ impl Servers {
         self.ask(self.home.clone().unwrap_or_default(), request, cx)
     }
 
-    /// The error is for a person to read.
+    /// The error is for a person to read. A lost server is tried again at once.
     pub fn ask(
         &mut self,
         on: On,
@@ -177,13 +176,22 @@ impl Servers {
     ) -> impl Future<Output = Asked> + use<> {
         let (sender, answer) = oneshot::channel();
         if self.is_connected {
+            let server = self.server(&on, cx);
+            if matches!(server.link, Link::Lost) {
+                server.link = Link::Opening(Vec::new());
+                server.channel.try_now();
+                self.follow_records(on.clone(), cx);
+            }
+
             self.last_request += 1;
-            let message = FromWindow {
-                id: self.last_request,
-                request,
-            };
-            self.server(&on, cx).waiting.insert(message.id, sender);
-            self.send(&on, message, cx);
+            let id = self.last_request;
+            let message = FromWindow { id, request };
+            let server = self.server(&on, cx);
+            server.waiting.insert(id, sender);
+            match &mut server.link {
+                Link::Opening(held) => held.push(message),
+                Link::Open | Link::Lost => server.channel.send(&message),
+            }
         } else {
             let offline = "Mycelium Runtime is not connected. Try again when it is";
             let _ = sender.send(Err(offline.to_owned()));
@@ -225,103 +233,71 @@ impl Servers {
     }
 
     fn server(&mut self, on: &On, cx: &mut Context<Self>) -> &mut Server {
-        if !self.servers.contains_key(on) {
-            self.open(on.clone(), cx);
-        }
-
-        self.servers.entry(on.clone()).or_insert_with(|| Server {
-            link: Link::Opening(Vec::new()),
-            waiting: HashMap::new(),
-        })
-    }
-
-    fn open(&self, on: On, cx: &mut Context<Self>) {
-        let open = app::Command::OpenChannel {
-            app: AppId::new(APP),
-            machine: on.clone(),
-        };
-        let connection = self.connection;
-        let answer = self.request(open, cx);
-        cx.spawn(async move |this, cx| {
-            let answer = answer.await;
-            let _ = this.update(cx, |this, cx| {
-                if this.connection == connection {
-                    this.opened(&on, answer, cx);
-                }
+        let chats = &self.chats;
+        self.servers.entry(on.clone()).or_insert_with(|| {
+            let connection = chats.read(cx).connection().clone();
+            let (mut channel, line) = Channel::new(connection, AppId::new(APP));
+            channel.try_machines(vec![on.clone()]);
+            let on = on.clone();
+            let line = cx.spawn(async move |this, cx| {
+                let executor = cx.background_executor().clone();
+                let hear = |heard| {
+                    let _ = this.update(cx, |this, cx| this.hear(&on, heard, cx));
+                };
+                line.keep_open(|time| executor.timer(time), hear).await;
             });
+            Server {
+                channel,
+                _line: line,
+                link: Link::Opening(Vec::new()),
+                waiting: HashMap::new(),
+            }
         })
-        .detach();
     }
 
-    fn opened(&mut self, on: &On, answer: Answer, cx: &mut Context<Self>) {
-        let channel = match answer {
-            Ok(RuntimeReply::App(app::Reply::ChannelOpened { channel })) => channel,
-            Ok(_) => return self.lose(on, ODD_ANSWER, cx),
-            Err(RequestError::Refused(error)) => return self.lose(on, &error.message, cx),
-            Err(RequestError::Disconnected) => return self.lose(on, LOST, cx),
-        };
-        if self.closed_early.remove(&channel) {
-            return self.lose(on, LOST, cx);
-        }
-
-        let Some(server) = self.servers.get_mut(on) else {
-            return;
-        };
-        let before = mem::replace(&mut server.link, Link::Open(channel));
-        if let Link::Opening(held) = before {
-            for message in held {
-                self.send(on, message, cx);
-            }
+    fn hear(&mut self, on: &On, heard: Heard, cx: &mut Context<Self>) {
+        match heard {
+            Heard::Opened => self.opened(on, cx),
+            Heard::Said(message) => match message.read::<ToWindow>() {
+                Ok(message) => self.take(on.clone(), message, cx),
+                Err(error) => log::warn!("A message of the server cannot be read: {error}"),
+            },
+            Heard::Lost(reason) => self.lose(on, reason.as_deref().unwrap_or(LOST), cx),
         }
     }
 
-    fn send(&mut self, on: &On, message: FromWindow, cx: &mut Context<Self>) {
+    fn opened(&mut self, on: &On, cx: &mut Context<Self>) {
         let Some(server) = self.servers.get_mut(on) else {
             return;
         };
 
-        match &mut server.link {
-            Link::Opening(held) => held.push(message),
-            Link::Open(channel) => {
-                let message = RawJson::of(&message).expect("a message is always valid JSON");
-                let channel = *channel;
-                drop(self.request(app::Command::Send { channel, message }, cx));
+        match mem::replace(&mut server.link, Link::Open) {
+            Link::Opening(held) => {
+                for message in held {
+                    server.channel.send(&message);
+                }
             }
+            Link::Open | Link::Lost => self.follow_records(on.clone(), cx),
         }
     }
 
-    fn request(
-        &self,
-        command: app::Command,
-        cx: &mut Context<Self>,
-    ) -> impl Future<Output = Answer> + use<> {
-        let connection = self.chats.read(cx).connection();
-        connection.request(Command::App(command))
-    }
-
+    /// Only the server with the records is tried again without being asked.
     fn lose(&mut self, on: &On, reason: &str, cx: &mut Context<Self>) {
-        let Some(server) = self.servers.remove(on) else {
+        let Some(server) = self.servers.get_mut(on) else {
             return;
         };
 
-        for (_, waiting) in server.waiting {
+        server.link = Link::Lost;
+        for (_, waiting) in server.waiting.drain() {
             let _ = waiting.send(Err(reason.to_owned()));
         }
 
         cx.emit(Said::Lost(on.clone()));
         if self.home.as_ref() == Some(on) {
-            self.home = None;
             self.is_in_reach = false;
-            let connection = self.connection;
-            cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(TRY_AGAIN).await;
-                let _ = this.update(cx, |this, cx| {
-                    if this.connection == connection {
-                        this.find_home(cx);
-                    }
-                });
-            })
-            .detach();
+            self.find_home(cx);
+        } else {
+            self.servers.remove(on);
         }
 
         cx.notify();
@@ -331,8 +307,6 @@ impl Servers {
         let is_connected = *self.chats.read(cx).link() == RuntimeLink::Connected;
         if is_connected != self.is_connected {
             self.is_connected = is_connected;
-            self.connection += 1;
-            self.closed_early.clear();
             self.home = None;
             for on in self.servers.keys().cloned().collect::<Vec<_>>() {
                 self.lose(&on, LOST, cx);
@@ -358,14 +332,23 @@ impl Servers {
                 None => return,
             },
         };
-        let is_kept = self.home.as_ref().is_some_and(|known| {
-            known.is_some() == home.is_some() && self.servers.contains_key(known)
-        });
-        if is_kept {
-            return;
+        if let Some(known) = &self.home {
+            let server = self.servers.get(known);
+            let is_lost = server.is_none_or(|server| matches!(server.link, Link::Lost));
+            if *known == home || (known.is_some() == home.is_some() && !is_lost) {
+                return;
+            }
+
+            if is_lost {
+                self.servers.remove(known);
+            }
         }
 
         self.home = Some(home.clone());
+        self.follow_records(home, cx);
+    }
+
+    fn follow_records(&mut self, home: On, cx: &mut Context<Self>) {
         self.records.start();
         let followed = self.ask(home, Request::Follow, cx);
         cx.spawn(async move |this, cx| {
@@ -380,36 +363,7 @@ impl Servers {
         .detach();
     }
 
-    fn receive(&mut self, event: &app::Event, cx: &mut Context<Self>) {
-        match event {
-            app::Event::Message { channel, message } => {
-                let Some(on) = self.on(*channel) else {
-                    return;
-                };
-
-                match message.read::<ToWindow>() {
-                    Ok(message) => self.hear(on, message, cx),
-                    Err(error) => log::warn!("A message of the server cannot be read: {error}"),
-                }
-            }
-            app::Event::ChannelClosed { channel, reason } => match self.on(*channel) {
-                Some(on) => self.lose(&on, reason.as_deref().unwrap_or(LOST), cx),
-                None => {
-                    self.closed_early.insert(*channel);
-                }
-            },
-            _ => {}
-        }
-    }
-
-    fn on(&self, channel: ChannelId) -> Option<On> {
-        let mut servers = self.servers.iter();
-        let is_open = |server: &Server| matches!(server.link, Link::Open(open) if open == channel);
-        let (on, _) = servers.find(|(_, server)| is_open(server))?;
-        Some(on.clone())
-    }
-
-    fn hear(&mut self, on: On, message: ToWindow, cx: &mut Context<Self>) {
+    fn take(&mut self, on: On, message: ToWindow, cx: &mut Context<Self>) {
         match message {
             ToWindow::Answer { id, result } => {
                 let server = self.servers.get_mut(&on);

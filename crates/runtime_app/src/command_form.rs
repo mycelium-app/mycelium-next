@@ -6,12 +6,7 @@ use std::{
 };
 
 use gpui_kit::{
-    component::{
-        Sizable, StyledExt, WindowExt,
-        button::{Button, ButtonVariants},
-        checkbox::Checkbox,
-        input::InputState,
-    },
+    component::{StyledExt, WindowExt, button::Button, checkbox::Checkbox, input::InputState},
     *,
 };
 use runtime_protocol::{
@@ -24,7 +19,10 @@ use runtime_protocol::{
     },
 };
 
-use ui_appearance::{palette, spoken};
+use ui_appearance::{
+    TextBox, WIDE_DIALOG, field, footer, icon_button, main_button, palette, pick, problem,
+    quiet_button, select, small_icon_button, spoken, text_field,
+};
 
 use crate::{
     command_line_tools,
@@ -36,13 +34,9 @@ use crate::{
     policies::{check_site, edit_folders, folders_name, whole_paths},
     theme,
     tool_rules::rule_select,
-    widgets::{
-        DialogTitle, all_of, cancel, code, confirm_delete, dialog_button, dialog_footer, field,
-        is_closing, numbered, open_dialog, pencil, pick, problem, select, text_box, text_field,
-    },
+    widgets::{DialogTitle, all_of, code, confirm_delete, is_closing, numbered},
 };
 
-const WIDTH: Pixels = px(580.);
 /// What the window and the dialog need above and below the fields.
 const AROUND: Pixels = px(230.);
 const EVERYTHING: &str = "Everything";
@@ -207,12 +201,9 @@ impl CommandForm {
     fn show(view: Entity<Self>, window: &mut Window, cx: &mut App) {
         let title = DialogTitle::Command(view.read(cx).draft.command.clone().into());
         let submit = view.clone();
-        open_dialog(
-            title,
-            WIDTH,
+        title.form().width(WIDE_DIALOG).open(
             view,
             move |window, cx| submit.update(cx, |this, cx| this.submit(window, cx)),
-            |_| {},
             window,
             cx,
         );
@@ -509,10 +500,14 @@ impl CommandForm {
         let shown = options.iter().find(|(_, kind)| *kind == self.kind);
         let shown = shown.map_or_else(SharedString::default, |(name, _)| name.clone());
         let form = cx.entity();
+        let kind = self.kind;
+        let options = options
+            .into_iter()
+            .map(|(name, login)| (name, login, login == kind))
+            .collect();
         let login = pick(
-            select("login", "Login", shown, cx),
+            select("login", "Login", None, shown, cx),
             options,
-            Some(self.kind),
             move |kind, _, cx| {
                 form.update(cx, |form, cx| {
                     form.kind = kind;
@@ -628,11 +623,17 @@ impl CommandForm {
             select(
                 ("method", number),
                 format!("Action on {path}"),
+                None,
                 name.clone(),
                 cx,
             ),
-            methods,
-            Some(request.method.clone()),
+            methods
+                .into_iter()
+                .map(|(name, method)| {
+                    let is_chosen = method == request.method;
+                    (name, method, is_chosen)
+                })
+                .collect(),
             {
                 let form = form.clone();
                 move |method, _, cx| {
@@ -656,15 +657,16 @@ impl CommandForm {
                 });
             },
         );
-        let remove = Button::new(("remove-request", number))
-            .ghost()
-            .small()
-            .icon(icon(icons::CLOSE))
-            .accessibility_label(format!("Remove {name} {path}"))
-            .on_click(cx.listener(move |form, _, _, cx| {
-                form.requests.retain(|request| request.number != number);
-                cx.notify();
-            }));
+        let remove = small_icon_button(
+            ("remove-request", number),
+            icons::CLOSE,
+            format!("Remove {name} {path}"),
+            cx,
+        )
+        .on_click(cx.listener(move |form, _, _, cx| {
+            form.requests.retain(|request| request.number != number);
+            cx.notify();
+        }));
         let label = numbered("Address", at, self.requests.len());
         let error = request.error.clone();
         let is_wrong = error.is_some();
@@ -682,9 +684,10 @@ impl CommandForm {
                             .child(method),
                     )
                     .child(
-                        text_box(label, &request.path, is_wrong, cx)
+                        div()
                             .flex_1()
-                            .min_w_0(),
+                            .min_w_0()
+                            .child(TextBox::new(label, &request.path).wrong(is_wrong)),
                     )
                     .child(
                         div()
@@ -732,7 +735,7 @@ impl CommandForm {
                     .child(other),
             )
             .child(div().w(px(30.)).flex_none());
-        let add = dialog_button("add-request", "Add", cx)
+        let add = quiet_button("add-request", "Add", cx)
             .icon(icon(icons::ADD))
             .on_click(cx.listener(|form, _, window, cx| {
                 let request = RequestRule {
@@ -760,11 +763,10 @@ impl CommandForm {
         let chosen = self.rule.chat_folder;
         let shown = FILES.iter().find(|(_, folder)| *folder == chosen);
         let shown = shown.map_or("None", |(name, _)| name);
-        let options = FILES.map(|(name, folder)| (name.into(), folder));
+        let options = FILES.map(|(name, folder)| (name.into(), folder, folder == chosen));
         let files = pick(
-            select("files", "Files it can see", shown, cx),
+            select("files", "Files it can see", None, shown, cx),
             options.into(),
-            Some(chosen),
             move |folder, _, cx| {
                 form.update(cx, |form, cx| {
                     form.rule.chat_folder = folder;
@@ -776,38 +778,46 @@ impl CommandForm {
     }
 
     fn folders(&self, cx: &mut Context<Self>) -> Div {
-        let edit = pencil("edit-command-folders", "Edit extra folders").on_click(cx.listener(
-            |this, _, window, cx| {
-                let form = cx.entity();
-                let save = move |folders, _: Option<()>, cx: &mut App| {
-                    form.update(cx, |form, cx| {
-                        form.rule.folders = whole_paths(folders);
-                        cx.notify();
-                    });
-                };
-                let keep = Keep::InForm(Rc::new(save));
-                edit_folders(&this.network, &this.rule.folders, window, cx, keep);
-            },
-        ));
+        let edit = icon_button(
+            "edit-command-folders",
+            icons::EDIT,
+            "Edit extra folders",
+            cx,
+        );
+        let edit = edit.on_click(cx.listener(|this, _, window, cx| {
+            let form = cx.entity();
+            let save = move |folders, _: Option<()>, cx: &mut App| {
+                form.update(cx, |form, cx| {
+                    form.rule.folders = whole_paths(folders);
+                    cx.notify();
+                });
+            };
+            let keep = Keep::InForm(Rc::new(save));
+            edit_folders(&this.network, &this.rule.folders, window, cx, keep);
+        }));
         listed("Extra folders", folders_name(&self.rule.folders), edit, cx)
     }
 
     fn variables(&self, cx: &mut Context<Self>) -> Div {
-        let edit = pencil("edit-command-variables", "Edit environment variables").on_click(
-            cx.listener(|this, _, window, cx| {
-                let form = cx.entity();
-                let names = this.rule.environment.iter();
-                let names = names.map(|name| (name.clone(), ())).collect();
-                let save = move |names: BTreeMap<String, ()>, _: Option<()>, cx: &mut App| {
-                    form.update(cx, |form, cx| {
-                        form.rule.environment = names.into_keys().collect();
-                        cx.notify();
-                    });
-                };
-                let keep = Keep::InForm(Rc::new(save));
-                EntriesForm::open(&VARIABLES, &names, None, window, cx, keep);
-            }),
+        let edit = icon_button(
+            "edit-command-variables",
+            icons::EDIT,
+            "Edit environment variables",
+            cx,
         );
+        let edit = edit.on_click(cx.listener(|this, _, window, cx| {
+            let form = cx.entity();
+            let names = this.rule.environment.iter();
+            let names = names.map(|name| (name.clone(), ())).collect();
+            let save = move |names: BTreeMap<String, ()>, _: Option<()>, cx: &mut App| {
+                form.update(cx, |form, cx| {
+                    form.rule.environment = names.into_keys().collect();
+                    cx.notify();
+                });
+            };
+            let keep = Keep::InForm(Rc::new(save));
+            EntriesForm::open(&VARIABLES, &names, None, window, cx, keep);
+        }));
         let count = match self.rule.environment.len() {
             0 => "None".to_owned(),
             1 => "1 variable".to_owned(),
@@ -840,8 +850,9 @@ impl Render for CommandForm {
             (sites, None)
         };
         let error = self.program_error.clone();
-        let program = text_box("Program", &self.program, error.is_some(), cx)
-            .font_family(theme::code_font(cx));
+        let program = TextBox::new("Program", &self.program)
+            .wrong(error.is_some())
+            .code();
         let program = field("Program", program, cx)
             .children(error.map(|error| problem("program", error, cx)));
         let third = |content: Div| content.flex_1().min_w_0();
@@ -850,26 +861,23 @@ impl Render for CommandForm {
         let is_saved = sets.any(|(id, set)| {
             *id == self.draft.id && set.commands.contains_key(&self.draft.command)
         });
+        let name = self.draft.command.clone();
         let delete = is_saved.then(|| {
-            Button::new("delete-command")
-                .ghost()
-                .label("Delete")
-                .accessibility_label(format!("Delete the rules for {}", self.draft.command))
+            quiet_button("delete-command", "Delete", cx)
+                .accessibility_label(format!("Delete the rules for {name}"))
                 .on_click(cx.listener(|this, _, window, cx| this.delete(window, cx)))
         });
-        let save = Button::new("save")
-            .primary()
-            .label("Save")
+        let save = main_button("save", "Save", cx)
             .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)));
         div()
             .v_flex()
-            .gap_4()
+            .gap(px(14.))
             .child(
                 div()
                     .id("command")
                     .test_support()
                     .v_flex()
-                    .gap_4()
+                    .gap(px(14.))
                     .max_h((window.viewport_size().height - AROUND).max(px(200.)))
                     .overflow_y_scroll()
                     .children(self.shared_with(cx))
@@ -897,11 +905,15 @@ impl Render for CommandForm {
             )
             .children(self.origin.read(cx).problem(cx))
             .child(
-                dialog_footer()
+                footer()
+                    .mt(px(2.))
                     .children(delete)
                     .child(div().flex_1())
-                    .child(cancel(cx))
-                    .child(self.origin.read(cx).button(save)),
+                    .child(
+                        quiet_button("cancel", "Cancel", cx)
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(self.origin.read(cx).button(save, cx)),
             )
     }
 }

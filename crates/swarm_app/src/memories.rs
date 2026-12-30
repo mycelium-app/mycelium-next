@@ -10,12 +10,12 @@ use memory_protocol::{
 };
 use runtime_protocol::id::{AppId, ChatId, Timestamp};
 use swarm_protocol::agent::Agent;
-use ui_appearance::{palette, text};
+use ui_appearance::{link, list_entry, palette, problem, quiet_button, text};
 use ui_chat::chats::Chats;
 
 use crate::{
     channel::{Channel, Heard, To},
-    parts::{entry, open_app, problem, quiet_button},
+    parts::open_app,
     swarm::Swarm,
     words::day_name,
 };
@@ -57,15 +57,13 @@ impl Memories {
             Heard::Opened => {
                 self.problem = None;
                 self.arriving = Some(Everything::default());
-                self.channel
-                    .update(cx, |channel, cx| channel.send(&FromWindow::Open, cx));
+                self.channel.read(cx).send(&FromWindow::Open);
             }
             Heard::Unreachable(reason) => self.problem = Some(reason),
             Heard::Said(ToWindow::Update(update)) => {
                 let everything = self.arriving.as_mut().unwrap_or(&mut self.known);
                 everything.apply(update);
-                self.channel
-                    .update(cx, |channel, cx| channel.send(&FromWindow::Applied, cx));
+                self.channel.read(cx).send(&FromWindow::Applied);
             }
             Heard::Said(ToWindow::Store(store)) => {
                 self.store = Some(store);
@@ -131,7 +129,7 @@ pub fn list(memories: &Memories, agent: &Agent, now: Timestamp, cx: &App) -> Any
                     .child("Nothing learned or used yet"),
             )
         })
-        .children(reason.map(|reason| div().px_4().pt_2().child(problem(reason, cx))))
+        .children(reason.map(|reason| div().px_4().pt_2().child(problem("memories", reason, cx))))
         .child(
             div().flex().px_4().py(px(10.)).child(
                 quiet_button("open-memories", "Open Memories", cx)
@@ -148,7 +146,7 @@ fn row_of(known: &Known<'_>, now: Timestamp, cx: &App) -> impl IntoElement + use
         day @ ("Today" | "Yesterday") => format!("{} {}", known.did, day.to_lowercase()),
         day => format!("{} on {day}", known.did),
     };
-    entry(
+    list_entry(
         format!("memory-{id}"),
         format!("{words}, {detail}"),
         false,
@@ -182,19 +180,7 @@ pub fn saved(id: MemoryId, place: Place, swarm: &Swarm, cx: &App) -> impl IntoEl
         Place::Group(group) => swarm.group_name(Some(group), cx),
     };
     let words = format!("Saved in Memories, for {whom}");
-    let colours = *palette(cx);
-    div()
-        .id("saved")
-        .test_support()
-        .role(Role::Link)
-        .aria_label(words.clone())
-        .focusable()
-        .tab_index(0)
-        .cursor_pointer()
-        .text_size(text(px(13.), cx))
-        .text_color(colours.accent)
-        .hover(|style| style.underline())
-        .focus_visible(|style| style.underline())
+    link("saved", words.clone(), cx)
         .child(words)
         .on_click(move |_, window, cx| open_memories(Some(id), window, cx))
 }

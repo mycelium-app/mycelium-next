@@ -3,22 +3,22 @@
 use gpui_kit::{
     component::{
         StyledExt,
-        input::{InputState, Textarea, TextareaState},
+        input::{InputState, TextareaState},
     },
     *,
 };
 use jiff::{Timestamp as Moment, civil::Date, tz::TimeZone};
 use runtime_protocol::id::{GroupId, Timestamp};
-use ui_appearance::palette;
+use ui_appearance::{
+    TextBox, confirm, delete_button, field, main_button, pick, problem, quiet_button, select,
+    text_field,
+};
 use workspaces_protocol::{
     message::What,
     record::{AssistantId, Repeats, Schedule, ScheduleId},
 };
 
-use crate::{
-    servers::Servers,
-    widgets::{confirm, danger, field, main_button, pick, problem, quiet, select, text_field},
-};
+use crate::servers::Servers;
 
 const DAYS: [&str; 7] = [
     "Monday",
@@ -309,19 +309,18 @@ impl ScheduleForm {
 
     fn repeats(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let this = cx.entity();
-        let options = Every::ALL.map(|(name, every)| (name.into(), every));
+        let chosen = self.every;
+        let options: Vec<(SharedString, Every, bool)> = Every::ALL
+            .iter()
+            .map(|(name, every)| ((*name).into(), *every, *every == chosen))
+            .collect();
         let button = select("repeats", "Repeats", None, self.every.name(), cx);
-        pick(
-            button,
-            options.into(),
-            Some(self.every),
-            move |every, _, cx| {
-                this.update(cx, |this, cx| {
-                    this.every = every;
-                    cx.notify();
-                });
-            },
-        )
+        pick(button, options, move |every, _, cx| {
+            this.update(cx, |this, cx| {
+                this.every = every;
+                cx.notify();
+            });
+        })
     }
 
     /// Which day it is, for what does not repeat each day.
@@ -330,10 +329,14 @@ impl ScheduleForm {
         match self.every {
             Every::Hour | Every::Day | Every::Weekday => None,
             Every::Week => {
-                let options = DAYS.iter().zip(0..);
-                let options = options.map(|(name, day)| ((*name).into(), day)).collect();
+                let chosen = self.week_day;
+                let options: Vec<(SharedString, u8, bool)> = DAYS
+                    .iter()
+                    .zip(0..)
+                    .map(|(name, day)| ((*name).into(), day, day == chosen))
+                    .collect();
                 let button = select("week-day", "Day", None, day_name(self.week_day), cx);
-                let days = pick(button, options, Some(self.week_day), move |day, _, cx| {
+                let days = pick(button, options, move |day, _, cx| {
                     this.update(cx, |this, cx| {
                         this.week_day = day;
                         cx.notify();
@@ -342,9 +345,12 @@ impl ScheduleForm {
                 Some(field("Day", days, cx))
             }
             Every::Month => {
-                let options = (1..=31).map(|day| (day.to_string().into(), day)).collect();
+                let chosen = self.month_day;
+                let options: Vec<(SharedString, u8, bool)> = (1..=31)
+                    .map(|day| (day.to_string().into(), day, day == chosen))
+                    .collect();
                 let button = select("month-day", "Day", None, self.month_day.to_string(), cx);
-                let days = pick(button, options, Some(self.month_day), move |day, _, cx| {
+                let days = pick(button, options, move |day, _, cx| {
                     this.update(cx, |this, cx| {
                         this.month_day = day;
                         cx.notify();
@@ -367,31 +373,30 @@ impl Render for ScheduleForm {
             _ => ("Time (UTC)", &self.time),
         };
         let time = text_field(label, time, self.problems.time.as_ref(), cx);
-        let message = div().rounded(px(8.)).bg(palette(cx).raised).child(
-            Textarea::new(&self.message)
-                .appearance(false)
-                .h(px(92.))
-                .aria_label("Message to send"),
-        );
-        let message = field("Message to send", message, cx).children(
+        let message = field(
+            "Message to send",
+            TextBox::of_lines("Message to send", &self.message).height(px(92.)),
+            cx,
+        )
+        .children(
             self.problems
                 .message
                 .clone()
                 .map(|message| problem("message", message, cx)),
         );
         let delete = self.schedule.map(|schedule| {
-            danger("delete-schedule", "Delete", cx)
-                .ml(px(-10.))
-                .on_click(cx.listener(move |this, _, window, cx| {
+            delete_button("delete-schedule", "Delete", cx).on_click(cx.listener(
+                move |this, _, window, cx| {
                     this.delete(schedule, window, cx);
-                }))
+                },
+            ))
         });
         div()
             .id("schedule-form")
             .v_flex()
             .size_full()
             .overflow_y_scroll()
-            .gap_4()
+            .gap(px(14.))
             .px(px(14.))
             .py(px(6.))
             .child(text_field(
@@ -416,11 +421,11 @@ impl Render for ScheduleForm {
                     .children(delete)
                     .child(div().flex_1())
                     .child(
-                        quiet("cancel-schedule", "Cancel", cx)
+                        quiet_button("cancel-schedule", "Cancel", cx)
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(Done))),
                     )
                     .child(
-                        main_button("save-schedule", "Save")
+                        main_button("save-schedule", "Save", cx)
                             .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
                     ),
             )

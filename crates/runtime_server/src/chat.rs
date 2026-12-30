@@ -12,14 +12,16 @@ use runtime_access::ChatPolicy;
 use runtime_harness::{
     agent::{Agent, AgentError, Batch, Deadline, Moment, StartError},
     harness::Harness,
+    login::forget_account,
     session_files::{SessionFile, SessionFiles},
     spec::{Spec, Start},
+    stored_sessions::remove_folder,
     summary::{NoSummary, Summary, changed_options, introduced, summary},
 };
 use runtime_log::{ChatState, CurrentSession, Interrupted, Log, SessionCopy};
 use runtime_protocol::{
     app::OpenedBy,
-    command::{CommandError, ErrorReason, FollowFrom},
+    command::{CommandError, ErrorReason, FollowFrom, RunningTurn},
     id::{
         ChatId, HarnessId, MachineId, Mark, Position, PromptId, RouteId, SessionId, Tag, Term,
         Timestamp,
@@ -58,13 +60,15 @@ use crate::{
     copying_folders::FolderCopying,
     desktop::{DesktopAccess, RunningDesktop, Viewer},
     files::write_private,
-    folders::make_private,
+    folders::{make_private, make_private_again},
     harness_settings::cannot_start,
     logins::{IfNotMoved, KeptLogin, place_login, prepare_placeholders},
     moves::{
         is_agent_elsewhere, is_session_here, is_session_sandboxed, reason_of_move, unread_move,
     },
     network::{AppInputs, ChatChange, ChatChanged, Network, no_machines_yet},
+    notices::{Told, goes_on_by_itself},
+    notifications::{Notice, Notifications},
     refusal::{left_network, refusal, refused},
     rights::{Right, Stops},
     routing::{Next, RefusedModel, Wanted, is_started_as},
@@ -92,6 +96,7 @@ const SECOND_COPY_WITHIN: Duration = Duration::from_secs(1);
 /// plane is just adding the chat.
 const POLICY_KNOWN_WITHIN: Duration = Duration::from_secs(10);
 const ANSWER_COMMANDS_WITHIN: Duration = Duration::from_secs(10 * 60);
+const FOLDER_SETTINGS_LEFT_OUT: &str = "OpenCode no longer uses the settings in this chat's folder, such as its agents, commands and MCP servers. To use them, turn on \"Use harness settings in the folder\" in the settings of OpenCode.";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Change {
@@ -107,6 +112,7 @@ pub enum Change {
     SendPrompt(PromptQueued),
     WithdrawPrompt(PromptId),
     StopTurn(PromptId),
+    StopOwnTurn(Mark),
     SetOption {
         option: String,
         value: RawJson,
@@ -198,6 +204,7 @@ pub async fn run(
     setup: Arc<Setup>,
     network: Network,
     changes: Changes,
+    notifications: Notifications,
     mut requests: mpsc::Receiver<Request>,
 ) {
     let reading = log.clone();
@@ -223,6 +230,8 @@ pub async fn run(
         network,
         changes,
         is_held: false,
+        notifications,
+        told: Told::new(state.newest),
         state,
         agent: None,
         unconfirmed: Vec::new(),
@@ -247,6 +256,7 @@ pub async fn run(
         commands: None,
         login_outside: None,
         may_see_login_for_a_turn: false,
+        has_outdated_tools: false,
         asking: BTreeMap::new(),
         allowed: Allowed::default(),
         allowed_in: None,
@@ -275,6 +285,7 @@ pub async fn run(
         chat.advance().await;
         chat.tell_agent().await;
         chat.keep_asking().await;
+        chat.notify().await;
         if chat.agent.is_some() {
             chat.keep_copies();
         }
@@ -440,6 +451,9 @@ struct Chat {
     setup: Arc<Setup>,
     network: Network,
     changes: Changes,
+    notifications: Notifications,
+    /// What a person was last told about.
+    told: Told,
     state: ChatState,
     agent: Option<Agent>,
     /// Something failed, so nothing starts by itself until a person writes.
@@ -490,6 +504,8 @@ struct Chat {
     /// Whether the agent had to start with a login that it can see and has had no turn yet.
     /// Replacing it before that could go on for ever.
     may_see_login_for_a_turn: bool,
+    /// Whether the tools changed since the newest agent started.
+    has_outdated_tools: bool,
     asking: BTreeMap<String, Asking>,
     /// What a person allowed for the whole chat.
     allowed: Allowed,
@@ -782,7 +798,8 @@ impl Chat {
                     .await
                     .map_err(refused)?;
             }
-            Change::StopTurn(prompt) => self.stop_turn(prompt).await?,
+            Change::StopTurn(prompt) => self.stop_turn(RunningTurn::Prompt(prompt)).await?,
+            Change::StopOwnTurn(started) => self.stop_turn(RunningTurn::Own(started)).await?,
             Change::SetOption { option, value } => {
                 self.connect().await;
                 if self.is_summing_up() {
@@ -868,19 +885,24 @@ impl Chat {
         Ok(None)
     }
 
-    async fn stop_turn(&mut self, prompt: PromptId) -> Result<(), CommandError> {
+    async fn stop_turn(&mut self, turn: RunningTurn) -> Result<(), CommandError> {
         self.reach_agent().await?;
-        let is_running = self
-            .state
-            .turn
-            .as_ref()
-            .is_some_and(|turn| turn.prompts.contains(&prompt));
-        let is_with_agent = is_running || self.pending_prompt() == Some(prompt);
-        let is_interrupted = self
-            .state
-            .interrupted
-            .as_ref()
-            .is_some_and(|interrupted| interrupted.prompts.contains(&prompt));
+        let state = &self.state;
+        let (is_with_agent, is_interrupted) = match turn {
+            RunningTurn::Prompt(prompt) => {
+                let running = state.turn.as_ref();
+                let is_running = running.is_some_and(|it| it.prompts.contains(&prompt));
+                let interrupted = state.interrupted.as_ref();
+                (
+                    is_running || self.pending_prompt() == Some(prompt),
+                    interrupted.is_some_and(|it| it.prompts.contains(&prompt)),
+                )
+            }
+            RunningTurn::Own(started) => {
+                let running = state.turn.as_ref();
+                (running.is_some_and(|it| it.started == Some(started)), false)
+            }
+        };
         if !is_with_agent && !is_interrupted {
             return Ok(());
         }
@@ -1047,6 +1069,10 @@ impl Chat {
                 let noted = self.append(vec![noted.into()], None).await;
                 noted.map_err(anyhow::Error::from)
             }
+            FromAgent::ToolsChanged => {
+                self.has_outdated_tools = true;
+                Ok(())
+            }
         };
         if let Err(error) = result {
             eprintln!(
@@ -1102,6 +1128,68 @@ impl Chat {
     fn is_command_waiting(&self, request: &str) -> bool {
         let asking = self.asking.get(request);
         asking.is_some_and(|it| it.asker == Asker::Command && !it.answer.is_closed())
+    }
+
+    /// Hands on what a person who is elsewhere should hear about.
+    async fn notify(&mut self) {
+        let newest = self.state.newest;
+        if !self.told.is_new(newest) {
+            return;
+        }
+
+        if self.is_elsewhere() {
+            self.told.pass_over(newest);
+            return;
+        }
+
+        if !self.may_write(self.network.right(self.id)) {
+            return;
+        }
+
+        let status = self.state.status();
+        let saying = match status {
+            Status::Waiting => {
+                let Some(position) = self.told.untold_request(&self.state.open_requests) else {
+                    return;
+                };
+                let entry = self.entry(position).await;
+                entry
+                    .ok()
+                    .flatten()
+                    .and_then(|entry| self.told.question(&entry))
+            }
+            Status::Working | Status::Starting => return,
+            Status::Idle | Status::Failed | Status::Paused => {
+                let is_paused = self.state.paused.is_some();
+                let goes_on = goes_on_by_itself(
+                    self.has_work(),
+                    is_paused,
+                    self.is_held,
+                    self.is_summing_up(),
+                );
+                if goes_on {
+                    return;
+                }
+
+                let since = FollowFrom::After(self.told.since());
+                let Ok(entries) = self.entries(since).await else {
+                    return;
+                };
+                let is_failed = status == Status::Failed;
+                self.told.ending(&entries, newest, is_failed, now())
+            }
+        };
+        let Some(saying) = saying else {
+            return;
+        };
+
+        self.notifications.tell(Notice {
+            chat: self.id,
+            group: self.state.group,
+            tags: self.state.tags.clone(),
+            title: self.state.title().map(str::to_owned),
+            saying,
+        });
     }
 
     /// The end of an agent closes every question in the log, so this asks again what a
@@ -1257,6 +1345,8 @@ impl Chat {
                 agent: self.state.title().unwrap_or(spec.harness.id()).to_owned(),
                 tags: self.state.tags.clone(),
                 answer_within,
+                rereads: spec.harness.rereads_tools(),
+                ran_before: self.agent.is_some(),
             };
             approvals.serve_tools(port, tools);
         }
@@ -1463,7 +1553,7 @@ impl Chat {
             .skip(1);
         let went_on = after
             .filter_map(|entry| entry.read().ok()?)
-            .any(|event| matches!(event, Event::SessionReady(_) | Event::PromptAccepted(_)));
+            .any(|event| matches!(event, Event::SessionReady(_)) || begins_turn(&event));
         Ok((is_current && !went_on).then_some(copy))
     }
 
@@ -1667,15 +1757,12 @@ impl Chat {
                 )
             })?;
             for folder in folders {
-                match fs::remove_dir_all(folder) {
-                    Err(error) if error.kind() != io::ErrorKind::NotFound => {
-                        return Err(refusal(
-                            ErrorReason::Internal,
-                            format!("The chat's folder could not be deleted: {error}"),
-                        ));
-                    }
-                    _ => {}
-                }
+                remove_folder(&folder).map_err(|error| {
+                    refusal(
+                        ErrorReason::Internal,
+                        format!("The chat's folder could not be deleted: {error}"),
+                    )
+                })?;
             }
 
             log.delete_chat(id).map_err(refused)
@@ -1935,9 +2022,25 @@ impl Chat {
         };
         routing.record_refusal(refusal).await;
         self.take_until_end(&mut batch).await?;
-        let is_end = |event: &Event| is_end_without_usage(event) || is_end_by_us(event);
-        leave_ends_out(&mut batch, is_end);
+        if !self.has_only_own_turn(&batch) {
+            let is_end = |event: &Event| is_end_without_usage(event) || is_end_by_us(event);
+            leave_ends_out(&mut batch, is_end);
+        }
+
         Ok(batch)
+    }
+
+    /// Whether the agent started the turn of `batch` by itself and no prompt waits, so that
+    /// nothing goes on elsewhere.
+    fn has_only_own_turn(&self, batch: &Batch) -> bool {
+        let is_own = match &self.state.turn {
+            Some(turn) => turn.prompts.is_empty(),
+            None => {
+                let mut events = batch.events.iter();
+                events.any(|event| matches!(event, Event::TurnStarted(_)))
+            }
+        };
+        is_own && self.state.queue.is_empty() && self.state.interrupted.is_none()
     }
 
     /// Has the router choose something else for the chats that would use the same login.
@@ -2006,14 +2109,12 @@ impl Chat {
     }
 
     /// Has a turn go on elsewhere after a step if its account is nearly full, or in a new
-    /// session if its context is.
+    /// session if its context is. A turn without a prompt cannot go on in another agent.
     async fn look_at_limits(&mut self) {
         let is_between_steps = self.state.open_requests.is_empty()
-            && self
-                .state
-                .turn
-                .as_ref()
-                .is_some_and(|turn| turn.unfinished_tool_calls.is_empty());
+            && self.state.turn.as_ref().is_some_and(|turn| {
+                !turn.prompts.is_empty() && turn.unfinished_tool_calls.is_empty()
+            });
         if !is_between_steps || self.is_summing_up() {
             return;
         }
@@ -2458,8 +2559,9 @@ impl Chat {
     }
 
     /// Whether an agent that has no turn runs with another policy than the chat has or
-    /// without what this machine can enforce now, or for a route that the chat may no longer
-    /// use. While the control plane has not said which policy applies, the agent stays.
+    /// without what this machine can enforce now, for a route that the chat may no longer
+    /// use, or with tools that changed and that it does not read again. While the control
+    /// plane has not said which policy applies, the agent stays.
     async fn has_outdated_agent(&mut self) -> bool {
         let is_starting = self.state.is_starting();
         let is_busy = is_starting || self.state.turn.is_some() || self.pending_prompt().is_some();
@@ -2474,6 +2576,10 @@ impl Chat {
         }
 
         if !self.may_see_login_for_a_turn && self.sees_its_login().await {
+            return true;
+        }
+
+        if self.has_outdated_tools && !self.rereads_tools().await {
             return true;
         }
 
@@ -2492,6 +2598,14 @@ impl Chat {
         sandbox.has_other_policy(self.id, policy.as_ref()).await
     }
 
+    async fn rereads_tools(&mut self) -> bool {
+        let Ok(Some(started)) = self.last_start().await else {
+            return true;
+        };
+        let harness = Harness::from_id(&started.harness);
+        harness.is_none_or(Harness::rereads_tools)
+    }
+
     /// A chat without a sandbox can still turn web search off, because the harness does it.
     fn may_search_web(&self, policy: Option<&ChatPolicy>) -> bool {
         match policy {
@@ -2500,7 +2614,8 @@ impl Chat {
         }
     }
 
-    /// Whether an earlier version started the agent with a login that it does not have to see.
+    /// Whether an earlier version started the agent in a folder with its account's login and
+    /// the sessions of other chats.
     async fn sees_its_login(&mut self) -> bool {
         let Ok(Some(started)) = self.last_start().await else {
             return false;
@@ -2620,9 +2735,9 @@ impl Chat {
             let (setup, id, harness) = (self.setup.clone(), self.id, spec.harness);
             let login =
                 blocking(move || setup.login_outside(id, &HarnessId::new(harness.id()), account));
-            self.login_outside = login
-                .await
-                .map(|login| KeptLogin::new(self.setup.clone(), harness, login));
+            let login = login.await.filter(|_| harness.can_hide_login());
+            self.login_outside =
+                login.map(|login| KeptLogin::new(self.setup.clone(), harness, login));
             let entries = self.entries(FollowFrom::Start).await?;
             let mut tools = self.listen_for_tools(&spec).await?;
             if sandboxed && tools.as_ref().is_some_and(|port| port.is_new) {
@@ -2708,6 +2823,7 @@ impl Chat {
             account.and_then(|account| Some((account, self.network.api_formats(account)?)));
         let needs_no_login = only_free_models || api_account.is_some();
         let mut hidden_login = None;
+        let mut shared_login = None;
         let mut place = None;
         let mut is_login_in_reach = false;
         let login = if sandboxed {
@@ -2729,16 +2845,28 @@ impl Chat {
             }
 
             is_login_in_reach = place.as_ref().is_some_and(|it| it.folder != of_account);
-            let can_hide_login = harness.is_some_and(Harness::can_hide_login) && !is_login_in_reach;
-            let login = if needs_no_login || can_hide_login {
-                hidden_login = (!needs_no_login).then_some(of_account);
+            let harness = harness.filter(|_| !is_login_in_reach);
+            let can_hide_login = harness.is_some_and(Harness::can_hide_login);
+            shared_login = harness.and_then(|it| Setup::shared_login(it, &of_account));
+            shared_login = shared_login.filter(|_| !needs_no_login);
+            let login = if needs_no_login || can_hide_login || shared_login.is_some() {
+                hidden_login = (!needs_no_login && can_hide_login).then_some(of_account);
                 self.setup
                     .own_harness_folder(self.id, &choice.harness, only_free_models)
             } else {
                 place.as_ref().map_or(of_account, |it| it.folder.clone())
             };
-            let folder = login.clone();
-            blocking(move || make_private(&folder)).await?;
+            let (own, shared) = (login.clone(), shared_login.clone());
+            blocking(move || {
+                make_private(&own)?;
+                if let Some(shared) = shared {
+                    make_private_again(&shared)?;
+                    forget_account(&own)?;
+                }
+
+                anyhow::Ok(())
+            })
+            .await?;
             Some(login)
         } else {
             account
@@ -2757,12 +2885,15 @@ impl Chat {
             .into_iter()
             .chain(app_inputs.instructions.clone());
         let all: Vec<_> = all.collect();
+        let earlier = self.setup.given(self.id).await.unwrap_or_default();
+        let is_opencode = Harness::from_id(&choice.harness) == Some(Harness::OpenCode);
         let given = Given {
             instructions: (!all.is_empty()).then(|| all.join("\n\n")),
             app_inputs: app_inputs.digest()?,
             web_search: self.may_search_web(policy.as_ref()),
             sandboxed: policy.is_some(),
             folder: Some(folder.clone()),
+            knows_folder_settings: earlier.knows_folder_settings || is_opencode,
         };
         let mut spec = self
             .spec(
@@ -2780,6 +2911,7 @@ impl Chat {
         spec.environment = app_inputs.environment;
         spec.only_free_models = only_free_models;
         spec.hidden_login = hidden_login.clone();
+        spec.shared_login = shared_login;
         let harness = spec.harness;
         let was_shortened = self.is_shortened().await?;
         let shortened = was_shortened.then_some(MoveReason::Compaction);
@@ -2807,11 +2939,26 @@ impl Chat {
             let refusals = self.setup.sandbox.check_machine().await;
             missing = refusals.of(policy).into_sentences();
             if is_login_in_reach {
-                missing.push("This chat's agent can read the login of its account and could pass it on, because another agent still uses that login where an earlier version of Mycelium Runtime kept it. Each such agent stops 30 minutes after its last turn at the latest. Once the last one has stopped, the login is kept from this chat's next agent. Until then, do not open files or sites in this chat that you do not trust.".to_owned());
+                missing.push(login_in_reach(harness).to_owned());
             }
 
             let routing = self.network.routing();
             routing.tell_sandbox_gaps(refusals.into_sentences());
+        }
+
+        let had_opencode = || {
+            let mut events = entries.iter().filter_map(|entry| entry.read().ok()?);
+            events.any(
+                |event| matches!(event, Event::AgentStarting(it) if it.harness == starting.harness),
+            )
+        };
+        if is_opencode && !earlier.knows_folder_settings && had_opencode() {
+            let spec = spec.clone();
+            let leaves_out = blocking(move || spec.ignores_folder_settings()).await;
+            if leaves_out {
+                let detail = FOLDER_SETTINGS_LEFT_OUT.to_owned();
+                events.push(NotEnforced { detail }.into());
+            }
         }
 
         let left_out = self.network.harness_settings(harness).left_out;
@@ -2826,6 +2973,7 @@ impl Chat {
         let error = match self.launch(spec, policy, &entries).await {
             Ok(agent) => {
                 self.agent = Some(agent);
+                self.has_outdated_tools = false;
                 self.login_outside =
                     hidden_login.map(|login| KeptLogin::new(self.setup.clone(), harness, login));
                 return Ok(());
@@ -3031,6 +3179,7 @@ impl Chat {
             program: None,
             login,
             hidden_login: None,
+            shared_login: None,
             only_free_models: false,
             wrapper: Vec::new(),
             port: None,
@@ -3238,8 +3387,12 @@ fn ends_as_planned(event: &mut Event) {
     }
 }
 
+fn begins_turn(event: &Event) -> bool {
+    matches!(event, Event::PromptAccepted(_) | Event::TurnStarted(_))
+}
+
 fn is_part_of_turn(event: &Event) -> bool {
-    matches!(event, Event::PromptAccepted(_) | Event::TurnEnded(_))
+    begins_turn(event) || matches!(event, Event::TurnEnded(_))
 }
 
 fn no_longer_asked() -> CommandError {
@@ -3301,6 +3454,15 @@ fn images_left_out(count: usize) -> Option<Event> {
     (count > 0).then(|| ImagesLeftOut { count }.into())
 }
 
+/// Until every agent that an earlier version started has stopped.
+fn login_in_reach(harness: Harness) -> &'static str {
+    if harness.can_share_login() {
+        return "This chat's agent can read other chats of its account and change the settings that they load, because another agent still works where an earlier version of Mycelium Runtime kept them together. Each such agent stops 30 minutes after its last turn at the latest. Once the last one has stopped, this chat's next agent gets a folder of its own. Until then, do not open files or sites in this chat that you do not trust.";
+    }
+
+    "This chat's agent can read the login of its account and could pass it on, because another agent still uses that login where an earlier version of Mycelium Runtime kept it. Each such agent stops 30 minutes after its last turn at the latest. Once the last one has stopped, the login is kept from this chat's next agent. Until then, do not open files or sites in this chat that you do not trust."
+}
+
 /// Nothing if the chat has said so before.
 fn git_out_of_reach(git: &Path, entries: &[Entry]) -> Option<Event> {
     let detail = format!(
@@ -3314,12 +3476,14 @@ fn git_out_of_reach(git: &Path, entries: &[Entry]) -> Option<Event> {
 }
 
 /// Says what a chat's policy or settings lack here, unless that was the last thing said
-/// about it.
+/// about it. The notice about folder settings does not count.
 fn not_enforced(missing: &[String], entries: &[Entry]) -> Option<Event> {
     let detail = missing.join(" ");
     let mut said = entries.iter().rev().filter_map(|entry| entry.read().ok()?);
     let newest = said.find_map(|event| match event {
-        Event::NotEnforced(missing) => Some(missing.detail),
+        Event::NotEnforced(missing) if missing.detail != FOLDER_SETTINGS_LEFT_OUT => {
+            Some(missing.detail)
+        }
         _ => None,
     });
     let is_new = !detail.is_empty() && newest.as_ref() != Some(&detail);

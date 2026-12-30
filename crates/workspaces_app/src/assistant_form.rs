@@ -4,14 +4,17 @@ use gpui_kit::{
     component::{
         StyledExt, WindowExt,
         button::{Button, ButtonVariants},
-        input::{InputEvent, InputState, Textarea, TextareaState},
+        input::{InputEvent, InputState, TextareaState},
         popover::Popover,
     },
     prelude::FluentBuilder,
     *,
 };
 use runtime_protocol::id::{GroupId, MachineId, RouteId};
-use ui_appearance::{GROUP_COLOURS, GROUP_ICONS, group_colour, group_icon, palette};
+use ui_appearance::{
+    FormDialog, GROUP_COLOURS, GROUP_ICONS, TextBox, dialog_footer, field, footer, group_colour,
+    group_icon, main_button, palette, pick, quiet_button, select, text_field,
+};
 use ui_chat::{
     chats::{Chats, Membership},
     network::Network,
@@ -24,10 +27,7 @@ use workspaces_protocol::{
 use crate::{
     icons::{self, icon},
     servers::{Servers, running_machines},
-    widgets::{
-        DIALOG_WIDTH, assistant_picture, cancel, dialog_footer, field, main_button, open_dialog,
-        pick, quiet, select, symbol, text_field,
-    },
+    widgets::{assistant_picture, symbol},
 };
 
 /// The person is done with a new assistant, which they may have made.
@@ -178,11 +178,13 @@ impl AssistantForm {
             group.name.clone(),
             cx,
         );
-        let options = network.groups().iter();
-        let options = options.map(|(id, group)| (group.name.clone().into(), *id));
-        let options = options.collect();
+        let options: Vec<(SharedString, Option<GroupId>, bool)> = network
+            .groups()
+            .iter()
+            .map(|(id, group)| (group.name.clone().into(), *id, *id == chosen))
+            .collect();
         let this = cx.entity();
-        let groups = pick(button, options, Some(chosen), move |group, _, cx| {
+        let groups = pick(button, options, move |group, _, cx| {
             this.update(cx, |this, cx| this.choose_group(group, cx));
         });
         Some(groups.into_any_element())
@@ -191,20 +193,23 @@ impl AssistantForm {
     fn routes(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let network = self.network(cx)?;
         let routes = network.routes_of(self.group(cx));
-        let options: Vec<(SharedString, RouteId)> = routes
+        let chosen = self.route(cx);
+        let options: Vec<(SharedString, RouteId, bool)> = routes
             .into_iter()
-            .map(|(id, route)| (route.name.clone().into(), id))
+            .map(|(id, route)| {
+                let is_chosen = chosen == Some(id);
+                (route.name.clone().into(), id, is_chosen)
+            })
             .collect();
         if options.is_empty() {
             return None;
         }
 
-        let chosen = self.route(cx);
-        let name = options.iter().find(|(_, id)| Some(*id) == chosen);
-        let name = name.map_or_else(|| "Choose a route".into(), |(name, _)| name.clone());
+        let name = options.iter().find(|(_, id, _)| Some(*id) == chosen);
+        let name = name.map_or_else(|| "Choose a route".into(), |(name, _, _)| name.clone());
         let button = select("route", "Route", Some(icon(icons::ROUTE)), name, cx);
         let this = cx.entity();
-        let routes = pick(button, options, chosen, move |route, _, cx| {
+        let routes = pick(button, options, move |route, _, cx| {
             this.update(cx, |this, cx| {
                 this.route = Some(route);
                 cx.notify();
@@ -217,11 +222,15 @@ impl AssistantForm {
         let group = self.network(cx)?.group(self.group(cx));
         let machines = running_machines(self.chats.read(cx))
             .filter(|machine| group.is_none_or(|group| group.machines.contains(&machine.machine)));
-        let mut options: Vec<(SharedString, Option<MachineId>)> = machines
-            .map(|machine| (machine.name.clone().into(), Some(machine.machine.clone())))
+        let chosen = self.machine.clone();
+        let mut options: Vec<(SharedString, Option<MachineId>, bool)> = machines
+            .map(|machine| {
+                let id = Some(machine.machine.clone());
+                (machine.name.clone().into(), id.clone(), id == chosen)
+            })
             .collect();
-        options.sort_by_key(|(name, _)| name.to_lowercase());
-        options.insert(0, ("Any".into(), None));
+        options.sort_by_key(|(name, _, _)| name.to_lowercase());
+        options.insert(0, ("Any".into(), None, chosen.is_none()));
         let name = match &self.machine {
             Some(machine) => {
                 let name = self.chats.read(cx).machine_name(machine);
@@ -230,9 +239,8 @@ impl AssistantForm {
             None => "Any".to_owned(),
         };
         let button = select("machine", "Machine", Some(icon(icons::LAPTOP)), name, cx);
-        let chosen = Some(self.machine.clone());
         let this = cx.entity();
-        let machines = pick(button, options, chosen, move |machine, _, cx| {
+        let machines = pick(button, options, move |machine, _, cx| {
             this.update(cx, |this, cx| {
                 this.machine = machine;
                 cx.notify();
@@ -298,9 +306,7 @@ pub fn open_edit(
         }
     });
     let submit = view.clone();
-    open_dialog(
-        "Edit assistant",
-        DIALOG_WIDTH,
+    FormDialog::new("Edit assistant").open(
         view,
         move |window, cx| submit.update(cx, |form, cx| form.submit(window, cx)),
         window,
@@ -324,30 +330,28 @@ impl Render for AssistantForm {
             .child(name.flex_1());
         let instructions = match &self.of {
             Of::New { instructions } => {
-                let input = Textarea::new(instructions)
-                    .appearance(false)
-                    .h(px(200.))
-                    .aria_label("Instructions");
-                let input = div().rounded(px(8.)).bg(palette(cx).raised).child(input);
+                let input = TextBox::of_lines("Instructions", instructions).height(px(200.));
                 Some(field("Instructions", input, cx))
             }
             Of::Known { .. } => None,
         };
         let submit = cx.listener(|this, _: &ClickEvent, window, cx| this.submit(window, cx));
         let footer = match &self.of {
-            Of::New { .. } => dialog_footer()
+            Of::New { .. } => footer()
+                .mt(px(2.))
                 .child(
-                    quiet("cancel-assistant", "Cancel", cx)
+                    quiet_button("cancel-assistant", "Cancel", cx)
                         .on_click(cx.listener(|_, _, _, cx| cx.emit(Left(None)))),
                 )
-                .child(main_button("create-assistant", "Create assistant").on_click(submit)),
-            Of::Known { .. } => dialog_footer()
-                .child(cancel(cx))
-                .child(main_button("save-assistant", "Save").on_click(submit)),
+                .child(main_button("create-assistant", "Create assistant", cx).on_click(submit)),
+            Of::Known { .. } => dialog_footer(
+                main_button("save-assistant", "Save", cx).on_click(submit),
+                cx,
+            ),
         };
         div()
             .v_flex()
-            .gap_4()
+            .gap(px(14.))
             .child(head)
             .children(instructions)
             .children(self.choices(cx))

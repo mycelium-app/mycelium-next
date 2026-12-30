@@ -30,6 +30,7 @@ impl Lines {
             port: None,
             login: None,
             hidden_login: None,
+            shared_login: None,
             only_free_models: false,
             model: model.map(ModelId::new),
             effort: Some("high".to_owned()),
@@ -138,6 +139,11 @@ fn outcomes(events: &[Event]) -> Vec<&TurnOutcome> {
         _ => None,
     });
     ends.collect()
+}
+
+fn own_turns(events: &[Event]) -> usize {
+    let started = |event: &&Event| matches!(event, Event::TurnStarted(_));
+    events.iter().filter(started).count()
 }
 
 fn used(tokens: u64) -> Value {
@@ -549,9 +555,21 @@ fn a_turn_the_agent_starts_by_itself_is_seen() {
     let events = lines.becomes("s1", json!({ "state": "idle" }));
     assert_eq!(outcomes(&events), [] as [&TurnOutcome; 0]);
 
-    lines.becomes("s1", json!({ "state": "running" }));
+    let events = lines.becomes("s1", json!({ "state": "running" }));
+    assert_eq!(own_turns(&events), 1);
+    let events = lines.becomes("s1", json!({ "state": "running" }));
+    assert_eq!(own_turns(&events), 0);
     let events = lines.becomes("s1", json!({ "state": "idle", "stopReason": "end_turn" }));
     assert_eq!(outcomes(&events), [&TurnOutcome::Finished]);
+}
+
+#[test]
+fn a_turn_that_a_prompt_starts_is_not_the_agents_own() {
+    let (mut lines, _) = Lines::opened(Harness::Mock, None, json!([]));
+    lines.prompts();
+
+    let events = lines.becomes("s1", json!({ "state": "running" }));
+    assert_eq!(own_turns(&events), 0);
 }
 
 #[test]
@@ -905,6 +923,47 @@ fn a_turn_that_runs_in_a_resumed_session_is_seen() {
 
     let events = lines.becomes("s1", json!({ "state": "idle", "stopReason": "end_turn" }));
     assert_eq!(outcomes(&events), [&TurnOutcome::Finished]);
+}
+
+#[test]
+fn a_vibe_session_loses_its_timers_when_it_is_opened_again() {
+    let opened = |harness, start| {
+        let mut lines = Lines::new(harness, None);
+        lines.spec.start = start;
+        lines.sends_itself();
+        lines.says(json!({ "id": "initialize", "result": {
+            "protocolVersion": 2,
+            "info": { "name": "agent", "version": "1" },
+            "capabilities": { "session": {} },
+        }}));
+        lines.sends_itself();
+        lines.says(json!({ "id": "open", "result": { "sessionId": "s1" } }));
+        lines
+    };
+    let resumed = || Start::Resume(SessionId::new("s1"));
+    assert!(opened(Harness::Vibe, Start::New).is_quiet());
+    assert!(opened(Harness::Codex, resumed()).is_quiet());
+
+    let error = json!({ "code": -32601, "message": "Method not found" });
+    for answer in [
+        json!({ "result": { "count": 1 } }),
+        json!({ "error": error }),
+    ] {
+        let mut lines = opened(Harness::Vibe, resumed());
+        assert!(lines.conversation.can_take_prompt());
+        let request = lines.conversation.next_message(&lines.spec);
+        let request = request.unwrap().unwrap();
+        let sent: Value = request.read().unwrap();
+        assert_eq!(sent["method"], "_loops/clear");
+        assert_eq!(sent["params"], json!({ "sessionId": "s1" }));
+        assert!(lines.sends(request).is_empty());
+
+        let mut answer = answer;
+        answer["id"] = sent["id"].clone();
+        assert!(lines.says(answer).is_empty());
+        assert!(lines.is_quiet() && lines.conversation.can_take_prompt());
+        assert!(!lines.conversation.has_failed());
+    }
 }
 
 #[test]

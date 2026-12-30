@@ -19,7 +19,7 @@ use swarm_protocol::{
     id::{AgentId, MessageId, TalkId},
     talk::{Ended, Message},
 };
-use ui_appearance::{palette, text};
+use ui_appearance::{confirm, icon_button, list_entry, palette, text, typing_edge};
 use ui_chat::view::chat_title;
 
 use crate::{
@@ -27,7 +27,7 @@ use crate::{
     icons::{self, icon},
     memories::{Memories, saved},
     panel::close_button,
-    parts::{HEADER, MENU, agent_entry, confirm, entry, icon_button, picture_of},
+    parts::{HEADER, MENU, agent_entry, picture_of},
     shown::{Page, Shown},
     swarm::Swarm,
     words::{clock, day_name, last_part},
@@ -141,8 +141,9 @@ impl TalkPage {
         cx.notify();
     }
 
-    fn message_box(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        div()
+    fn message_box(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let is_typing = self.input.focus_handle(cx).is_focused(window);
+        let content = div()
             .v_flex()
             .gap_3()
             .pt(px(13.))
@@ -170,7 +171,8 @@ impl TalkPage {
                         .tooltip("Send")
                         .on_click(cx.listener(|this, _, window, cx| this.send(window, cx))),
                 ),
-            )
+            );
+        typing_edge(content, is_typing, false, cx)
     }
 
     fn message(&self, id: MessageId, message: &Message, cx: &App) -> impl IntoElement + use<> {
@@ -260,7 +262,8 @@ impl TalkPage {
                 .text_color(colours.good)
                 .into_any_element(),
         });
-        entry(format!("link-{message}"), format!("Open {name}"), false, cx)
+        list_entry(format!("link-{message}"), format!("Open {name}"), false, cx)
+            .gap(px(10.))
             .h(px(44.))
             .px(px(14.))
             .max_w(px(600.))
@@ -327,7 +330,7 @@ impl TalkPage {
 }
 
 impl Render for TalkPage {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let book = self.swarm.read(cx).book();
         let messages = self.talk.and_then(|talk| book.messages.get(&talk));
         let mut messages: Vec<_> = messages
@@ -364,7 +367,7 @@ impl Render for TalkPage {
                             .children(ended),
                     ),
             )
-            .child(div().px_3().pb_3().child(self.message_box(cx)))
+            .child(div().px_3().pb_3().child(self.message_box(window, cx)))
     }
 }
 
@@ -405,12 +408,11 @@ pub fn talk_menu(
                 let (swarm, shown) = (deleter.clone(), list.clone());
                 confirm(
                     format!("Delete “{title}”?"),
-                    "Its messages are deleted from all your machines. This cannot be undone."
-                        .to_owned(),
+                    "Its messages are deleted from all your machines. This cannot be undone.",
                     "Delete",
                     window,
                     cx,
-                    move |cx| {
+                    move |_, cx| {
                         let delete = Action::DeleteTalk { talk };
                         swarm.update(cx, |swarm, cx| swarm.act(delete, cx));
                         shown.update(cx, |shown, cx| shown.go(Page::Talks, cx));
@@ -451,7 +453,7 @@ pub fn members(
         .map(|(id, kept, _)| (id, kept.value.name.clone()))
         .collect();
     let inviter = swarm.clone();
-    let bring_in = icon_button("bring-in", icons::ADD, "Bring in another agent")
+    let bring_in = icon_button("bring-in", icons::ADD, "Bring in another agent", cx)
         .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
             let menu = menu.max_w(MENU).scrollable(true);
             if others.is_empty() {
@@ -484,7 +486,7 @@ pub fn members(
                         .child("Taking part"),
                 )
                 .child(bring_in)
-                .child(close_button(shown)),
+                .child(close_button(shown, cx)),
         );
     Some(
         div().v_flex().size_full().child(bar).child(

@@ -15,7 +15,7 @@ use std::{
 use chats_app::window::{self, ChatsWindow};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext, ClipboardEntry, ClipboardItem, Decorations, Entity, Image,
-    ImageFormat, Pixels, Role, ScrollDelta, TestAppContext, Tiling, Window,
+    ImageFormat, Pixels, Role, ScrollDelta, TestAppContext, Tiling, VisualTestContext, Window,
     base::Root,
     component::WindowExt,
     point, px, size,
@@ -31,8 +31,8 @@ use runtime_protocol::{
         HarnessSummary, MachineSummary, Reply, StartChat,
     },
     id::{
-        AccountId, ChatId, GroupId, HarnessId, MachineId, ModelId, PolicyId, Position, PromptId,
-        RouteId, Term, Timestamp,
+        AccountId, ChatId, GroupId, HarnessId, MachineId, Mark, ModelId, PolicyId, Position,
+        PromptId, RouteId, Tag, Term, Timestamp,
     },
     log::{
         AcpMessage, AcpSide, AgentChoice, AgentExited, AgentStarting, ChatCreated, ChatMoved,
@@ -40,7 +40,9 @@ use runtime_protocol::{
         PlaceChanged, PromptAccepted, PromptQueued, PromptWithdrawn, RouteChanged, Status,
         SummaryWritten, TurnEnded, TurnOutcome, WithdrawnBy,
     },
+    notifications::Request as Notification,
     raw::RawJson,
+    search::{Extract, Found, Source},
     settings::{
         Group, GroupPolicy, Internet, Limit, LimitChoices, Limits, Machine, PlaceChoice, Policy,
         Role as MachineRole, Route, RouteChoice, RouteStep, SettingId,
@@ -167,6 +169,12 @@ impl Screen {
         self.runtime.show_network(cx);
     }
 
+    /// Simulates the person moving to another window.
+    fn deactivate(&self, cx: &mut TestAppContext) {
+        let mut window = VisualTestContext::from_window(self.window, cx);
+        window.deactivate_window();
+    }
+
     fn lose(&self, reason: &str, remedy: Option<Remedy>) {
         let reason = reason.to_owned();
         let lost = Update::Disconnected(Lost { reason, remedy });
@@ -246,6 +254,48 @@ fn a_message_shows_at_once_while_the_disk_does_not_finish(cx: &mut TestAppContex
     });
     assert_eq!(left.unwrap_or_default(), "");
     assert!(matches!(screen.runtime.asked().0, Command::StartChat(_)));
+}
+
+#[gpui_kit::test]
+fn the_window_tells_the_server_which_chat_it_has_in_front(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(px(1120.), cx);
+    in_network(&mut screen, &[routes().0], cx);
+    screen.act(cx, |window, cx| {
+        window.input("Hello", cx);
+        window.press("enter", cx);
+    });
+    let activate = |screen: &mut Screen, cx: &mut TestAppContext| {
+        screen.act(cx, |window, _| window.activate_window());
+
+        screen.runtime.notifications()
+    };
+
+    let told = activate(&mut screen, cx);
+    assert!(
+        matches!(told[..], [Notification::InFront { chat: Some(_) }]),
+        "{told:?}"
+    );
+
+    screen.deactivate(cx);
+    assert_eq!(screen.runtime.notifications(), [Notification::NotInFront]);
+
+    let again = activate(&mut screen, cx);
+    assert!(
+        matches!(again[..], [Notification::InFront { chat: Some(_) }]),
+        "{again:?}"
+    );
+
+    screen.lose("The server was stopped", None);
+    cx.run_until_parked();
+    screen.runtime.updates.send(Update::Connected).unwrap();
+    cx.run_until_parked();
+    let back = screen.runtime.notifications();
+    assert!(
+        matches!(back[..], [Notification::InFront { chat: Some(_) }]),
+        "{back:?}"
+    );
+
+    assert!(screen.runtime.notifications().is_empty());
 }
 
 #[gpui_kit::test]
@@ -2331,6 +2381,24 @@ fn an_archived_chat_can_be_deleted(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_chat_stays_when_the_question_to_delete_it_is_refused(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(px(1120.), cx);
+    open_older(&mut screen, true, cx);
+
+    choose_for_chat(&screen, "Delete", cx);
+    assert!(screen.sees("Delete “Older”?", cx));
+    let starts_on_cancel = screen.act(cx, |window, _| {
+        window.find_by_label("Cancel").focused() == Some(true)
+    });
+    assert!(starts_on_cancel);
+    screen.act(cx, |window, cx| window.press("escape", cx));
+
+    assert!(!screen.sees("Delete “Older”?", cx));
+    assert!(screen.runtime.requests.try_recv().is_err());
+    assert!(screen.sees("Restore", cx));
+}
+
+#[gpui_kit::test]
 fn a_chat_that_could_not_start_cannot_be_archived(cx: &mut TestAppContext) {
     let mut screen = Screen::new(px(1120.), cx);
     in_network(&mut screen, &[routes().0], cx);
@@ -2880,6 +2948,9 @@ fn the_look_is_chosen_in_the_app(cx: &mut TestAppContext) {
     screen.click("Light", cx);
     let is_dark = cx.update(|cx| ui_appearance::palette(cx).dark);
     assert!(!is_dark);
+
+    screen.click("Close", cx);
+    assert!(!screen.act(cx, |window, cx| window.has_active_dialog(cx)));
 }
 
 #[gpui_kit::test]
@@ -3056,4 +3127,439 @@ fn an_agent_that_takes_no_images_is_not_sent_any(cx: &mut TestAppContext) {
     screen.click("Remove image 1", cx);
     screen.act(cx, |window, cx| window.press("enter", cx));
     assert!(screen.sees("You: Look", cx));
+}
+
+fn found(chat: ChatId, source: Source, position: u64, extract: &str) -> Found {
+    let start = extract.find("herons").unwrap();
+    Found {
+        chat,
+        source,
+        entry: Mark {
+            position: Position(position),
+            term: Term::FIRST,
+        },
+        at: Timestamp(0),
+        extract: Extract {
+            text: extract.to_owned(),
+            matches: std::iter::once(start..start + "herons".len()).collect(),
+        },
+    }
+}
+
+fn searched(screen: &mut Screen, cx: &mut TestAppContext) -> oneshot::Sender<Answer> {
+    cx.run_until_parked();
+    let mut newest = None;
+    while let Ok(request) = screen.runtime.requests.try_recv() {
+        if let Request::Command {
+            command: Command::SearchChats { .. },
+            answer,
+        } = request
+        {
+            newest = Some(answer);
+        }
+    }
+
+    newest.unwrap()
+}
+
+fn search_for(screen: &mut Screen, text: &str, cx: &mut TestAppContext) -> oneshot::Sender<Answer> {
+    screen.click("Search chats", cx);
+    screen.act(cx, |window, cx| window.input(text, cx));
+    searched(screen, cx)
+}
+
+fn answer_with(answer: oneshot::Sender<Answer>, finds: Vec<Found>) {
+    answer.send(Ok(Reply::Found(finds))).unwrap();
+}
+
+fn two_chats(screen: &mut Screen, cx: &mut TestAppContext) -> (ChatId, ChatId) {
+    let (older, newer) = (summary("Older"), summary("Newer"));
+    let chats = (older.chat, newer.chat);
+    screen.runtime.connect(vec![older, newer], cx);
+    chats
+}
+
+#[gpui_kit::test]
+fn finds_take_the_place_of_the_chats_until_the_search_is_cleared(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(px(1120.), cx);
+    let (older, _) = two_chats(&mut screen, cx);
+
+    let answer = search_for(&mut screen, "herons", cx);
+    let finds = vec![
+        found(older, Source::Person, 1, "count the herons"),
+        found(older, Source::Agent, 2, "two herons"),
+    ];
+    answer_with(answer, finds);
+
+    assert!(screen.sees("You: count the herons", cx));
+    assert!(screen.sees("Agent: two herons", cx));
+    assert!(!is_listed(&screen, "Newer", cx));
+    screen.click("Clear search", cx);
+    assert!(is_listed(&screen, "Newer", cx));
+    assert!(!screen.sees("You: count the herons", cx));
+}
+
+fn tab_to_the_first_find(screen: &Screen, cx: &mut TestAppContext) {
+    screen.tab_to("Clear search", cx);
+    screen.act(cx, |window, cx| window.press("tab", cx));
+    screen.act(cx, |window, cx| window.press("tab", cx));
+}
+
+fn escape_brings_the_list_back(go: fn(&Screen, &mut TestAppContext), cx: &mut TestAppContext) {
+    let mut screen = Screen::new(px(1120.), cx);
+    let (older, _) = two_chats(&mut screen, cx);
+    let answer = search_for(&mut screen, "herons", cx);
+    answer_with(answer, vec![found(older, Source::Person, 1, "herons")]);
+
+    go(&screen, cx);
+    screen.act(cx, |window, cx| window.press("escape", cx));
+
+    assert!(is_listed(&screen, "Newer", cx));
+    let field = screen.act(cx, |window, _| {
+        window.find_by_label("Search chats").focused()
+    });
+    assert_eq!(field, Some(true));
+}
+
+#[gpui_kit::test]
+fn escape_in_the_field_brings_the_list_back(cx: &mut TestAppContext) {
+    escape_brings_the_list_back(|screen, cx| screen.tab_to("Search chats", cx), cx);
+}
+
+#[gpui_kit::test]
+fn escape_on_a_find_brings_the_list_back(cx: &mut TestAppContext) {
+    escape_brings_the_list_back(tab_to_the_first_find, cx);
+}
+
+#[gpui_kit::test]
+fn an_older_search_that_is_answered_last_is_not_shown(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(px(1120.), cx);
+    let (older, newer) = two_chats(&mut screen, cx);
+    let first = search_for(&mut screen, "her", cx);
+    let second = search_for(&mut screen, "ons", cx);
+
+    answer_with(second, vec![found(newer, Source::Person, 1, "new herons")]);
+    cx.run_until_parked();
+    answer_with(first, vec![found(older, Source::Person, 1, "old herons")]);
+
+    assert!(screen.sees("You: new herons", cx));
+    assert!(!screen.sees("You: old herons", cx));
+}
+
+#[gpui_kit::test]
+fn a_search_answered_after_the_field_was_cleared_shows_nothing(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(px(1120.), cx);
+    let (older, _) = two_chats(&mut screen, cx);
+    let answer = search_for(&mut screen, "herons", cx);
+
+    screen.click("Clear search", cx);
+    answer_with(answer, vec![found(older, Source::Person, 1, "herons")]);
+
+    assert!(!screen.sees("You: herons", cx));
+    assert!(is_listed(&screen, "Newer", cx));
+}
+
+#[gpui_kit::test]
+fn the_finds_stay_until_the_next_search_is_answered(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(px(1120.), cx);
+    let (older, newer) = two_chats(&mut screen, cx);
+    let first = search_for(&mut screen, "her", cx);
+    assert!(is_listed(&screen, "Newer", cx));
+    answer_with(first, vec![found(older, Source::Person, 1, "old herons")]);
+
+    let second = search_for(&mut screen, "ons", cx);
+    assert!(screen.sees("You: old herons", cx));
+    answer_with(second, vec![found(newer, Source::Person, 1, "new herons")]);
+
+    assert!(screen.sees("You: new herons", cx));
+    assert!(!screen.sees("You: old herons", cx));
+}
+
+fn thirty_turns() -> Vec<Event> {
+    let turns = (0..30).flat_map(|turn| {
+        let prompt = PromptId::generate();
+        let content = json!([{ "type": "text", "text": format!("question {turn}") }]);
+        let chunk = json!({
+            "jsonrpc": "2.0", "method": "session/update",
+            "params": { "sessionId": "s", "update": {
+                "sessionUpdate": "agent_message_chunk", "messageId": format!("m{turn}"),
+                "content": { "type": "text", "text": "A line.\n\n".repeat(8) }
+            } }
+        });
+        [
+            Event::from(PromptQueued {
+                prompt,
+                content: RawJson::of(&content).unwrap(),
+            }),
+            Event::from(PromptAccepted {
+                prompt,
+                message_id: format!("u{turn}"),
+            }),
+            Event::from(AcpMessage {
+                from: AcpSide::Agent,
+                message: RawJson::of(&chunk).unwrap(),
+            }),
+            Event::from(TurnEnded {
+                outcome: TurnOutcome::Finished,
+                tokens: None,
+            }),
+        ]
+    });
+    turns.collect()
+}
+
+fn message_place(
+    screen: &Screen,
+    label: &str,
+    cx: &mut TestAppContext,
+) -> Option<(Pixels, Pixels)> {
+    screen.act(cx, |window, _| {
+        let mut found = window.find_all_by_label(label).into_iter();
+        let message = found.find(|element| element.role() == Some(Role::Article))?;
+        let bounds = message.bounds();
+        Some((bounds.top(), bounds.bottom()))
+    })
+}
+
+fn open_find(source: Source, position: u64, cx: &mut TestAppContext) -> Screen {
+    let mut screen = Screen::new(px(1120.), cx);
+    let (older, _) = two_chats(&mut screen, cx);
+    let answer = search_for(&mut screen, "herons", cx);
+    answer_with(answer, vec![found(older, source, position, "herons")]);
+    let row = match source {
+        Source::Person => "You: herons",
+        _ => "Agent: herons",
+    };
+    screen.click(row, cx);
+    let (command, answer) = screen.runtime.asked();
+    assert!(matches!(command, Command::Follow { chat, .. } if chat == older));
+    let mut history = thirty_turns();
+    let newest = Mark {
+        position: Position(history.len() as u64),
+        term: Term::FIRST,
+    };
+    let following = Reply::Following {
+        newest: Some(newest),
+        status: Status::Idle,
+    };
+    answer.send(Ok(following)).unwrap();
+    let rest = history.split_off(20);
+    screen.receive(entries(older, 1, history));
+    cx.run_until_parked();
+    screen.receive(entries(older, 21, rest));
+    screen
+}
+
+#[gpui_kit::test]
+fn a_find_of_the_person_opens_its_chat_at_that_message(cx: &mut TestAppContext) {
+    let screen = open_find(Source::Person, 41, cx);
+
+    let (top, _) = message_place(&screen, "You: question 10", cx).unwrap();
+
+    assert!(top >= px(54.) && top < px(120.), "it is at {top:?}");
+    assert!(message_place(&screen, "You: question 29", cx).is_none());
+}
+
+#[gpui_kit::test]
+fn a_find_of_the_agent_opens_its_chat_at_that_message(cx: &mut TestAppContext) {
+    let screen = open_find(Source::Agent, 43, cx);
+
+    let (next, _) = message_place(&screen, "You: question 11", cx).unwrap();
+    let before = message_place(&screen, "You: question 10", cx);
+
+    assert!(next > px(54.) && next < px(500.), "it is at {next:?}");
+    assert!(before.is_none_or(|(_, bottom)| bottom <= px(54.)));
+}
+
+#[gpui_kit::test]
+fn an_archived_chat_is_found_and_opened(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(px(1120.), cx);
+    let stored = ChatSummary {
+        archived: true,
+        ..summary("Stored")
+    };
+    let chat = stored.chat;
+    screen.runtime.connect(vec![stored], cx);
+    let answer = search_for(&mut screen, "herons", cx);
+    answer_with(answer, vec![found(chat, Source::Person, 1, "herons")]);
+
+    screen.click("You: herons", cx);
+
+    let (command, _) = screen.runtime.asked();
+    let from = FollowFrom::Start;
+    assert_eq!(command, Command::Follow { chat, from });
+    assert!(screen.sees("Restore", cx));
+}
+
+#[gpui_kit::test]
+fn the_finds_of_a_deleted_chat_go_away(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(px(1120.), cx);
+    let (older, _) = two_chats(&mut screen, cx);
+    let answer = search_for(&mut screen, "herons", cx);
+    answer_with(answer, vec![found(older, Source::Person, 1, "herons")]);
+    assert!(screen.sees("You: herons", cx));
+
+    screen.receive(FromServer::ChatGone { chat: older });
+
+    assert!(!screen.sees("You: herons", cx));
+    assert!(screen.sees("Nothing found for “herons”", cx));
+}
+
+#[gpui_kit::test]
+fn a_find_of_a_chat_that_is_gone_says_that_it_cannot_be_opened(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(px(1120.), cx);
+    let (older, _) = two_chats(&mut screen, cx);
+    let answer = search_for(&mut screen, "herons", cx);
+    answer_with(answer, vec![found(older, Source::Person, 1, "herons")]);
+    screen.click("You: herons", cx);
+    let (_, following) = screen.runtime.asked();
+
+    let gone = CommandError {
+        reason: ErrorReason::ChatNotFound,
+        message: "There is no such chat".to_owned(),
+    };
+    following.send(Err(RequestError::Refused(gone))).unwrap();
+
+    let told = screen.act(cx, |window, cx| window.notifications(cx).len());
+    assert_eq!(told, 1);
+    assert!(screen.sees("New chat", cx));
+    assert!(screen.sees("Message", cx));
+}
+
+#[gpui_kit::test]
+fn a_find_of_a_chat_of_another_app_is_not_shown(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(px(1120.), cx);
+    two_chats(&mut screen, cx);
+    let answer = search_for(&mut screen, "herons", cx);
+
+    let elsewhere = found(ChatId::generate(), Source::Person, 1, "herons");
+    answer_with(answer, vec![elsewhere]);
+
+    assert!(!screen.sees("You: herons", cx));
+    assert!(screen.sees("Nothing found for “herons”", cx));
+}
+
+#[gpui_kit::test]
+fn a_failed_search_says_why_and_can_be_tried_again(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(px(1120.), cx);
+    let (older, _) = two_chats(&mut screen, cx);
+    let answer = search_for(&mut screen, "herons", cx);
+    answer.send(refused("The index is being built")).unwrap();
+    assert!(screen.sees("The search failed. The index is being built", cx));
+
+    screen.click("Try again", cx);
+    let again = searched(&mut screen, cx);
+    answer_with(again, vec![found(older, Source::Person, 1, "herons")]);
+
+    assert!(screen.sees("You: herons", cx));
+}
+
+#[gpui_kit::test]
+fn a_find_can_be_searched_for_and_opened_with_the_keyboard(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(px(1120.), cx);
+    let (older, _) = two_chats(&mut screen, cx);
+    screen.tab_to("Message", cx);
+
+    screen.act(cx, |window, cx| window.press("ctrl-f", cx));
+    screen.act(cx, |window, cx| window.input("herons", cx));
+    let answer = searched(&mut screen, cx);
+    answer_with(answer, vec![found(older, Source::Person, 1, "herons")]);
+    tab_to_the_first_find(&screen, cx);
+    screen.act(cx, |window, cx| window.press("enter", cx));
+
+    let (command, _) = screen.runtime.asked();
+    assert!(matches!(command, Command::Follow { chat, .. } if chat == older));
+    let find = screen.act(cx, |window, _| {
+        window.find_by_label("You: herons").selected()
+    });
+    assert_eq!(find, Some(true));
+}
+
+#[gpui_kit::test]
+fn a_narrow_window_finds_and_opens_a_chat_and_keeps_the_finds(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(px(360.), cx);
+    let title = "Herons ".repeat(20).trim_end().to_owned();
+    let chat = summary(&title);
+    let id = chat.chat;
+    screen.runtime.connect(vec![chat], cx);
+    screen.tab_to("Message", cx);
+
+    screen.act(cx, |window, cx| window.press("ctrl-f", cx));
+    screen.act(cx, |window, cx| window.input("herons", cx));
+    let answer = searched(&mut screen, cx);
+    let extract = format!("herons{}", "x".repeat(150));
+    let row = format!("You: {extract}");
+    answer_with(answer, vec![found(id, Source::Person, 1, &extract)]);
+
+    assert_fits(&screen, &[&row], cx);
+    assert_fits(&screen, &[&title], cx);
+    screen.click(&row, cx);
+    assert!(!screen.sees(&row, cx));
+    screen.click("Chats", cx);
+    assert!(screen.sees(&row, cx));
+}
+
+#[gpui_kit::test]
+fn the_list_is_where_it_was_after_a_search(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(px(1120.), cx);
+    let list = (0..200).map(|index| ChatSummary {
+        last_active: Timestamp(1_781_000_000_000 - index * 60_000),
+        ..summary(&format!("Chat {index}"))
+    });
+    screen.runtime.connect(list.collect(), cx);
+    screen.act(cx, |window, cx| {
+        let down = ScrollDelta::Pixels(point(px(0.), px(-100_000.)));
+        window.scroll("chats", down, cx);
+    });
+    let place = |screen: &Screen, cx: &mut TestAppContext| {
+        screen.act(cx, |window, _| window.find_by_label("Chat 199").bounds())
+    };
+    let before = place(&screen, cx);
+
+    let answer = search_for(&mut screen, "herons", cx);
+    answer_with(answer, Vec::new());
+    assert!(screen.sees("Nothing found for “herons”", cx));
+    screen.click("Clear search", cx);
+
+    assert_eq!(place(&screen, cx), before);
+}
+
+#[gpui_kit::test]
+fn a_slow_search_shows_that_it_is_waiting_after_half_a_second(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(px(1120.), cx);
+    two_chats(&mut screen, cx);
+    let first = search_for(&mut screen, "her", cx);
+
+    cx.executor().advance_clock(Duration::from_millis(499));
+    assert!(!screen.sees("Searching", cx));
+    cx.executor().advance_clock(Duration::from_millis(1));
+    assert!(screen.sees("Searching", cx));
+
+    let answer = search_for(&mut screen, "ons", cx);
+    assert!(!screen.sees("Searching", cx));
+    answer_with(first, Vec::new());
+    cx.executor().advance_clock(Duration::from_millis(499));
+    assert!(!screen.sees("Searching", cx));
+    cx.executor().advance_clock(Duration::from_millis(1));
+    assert!(screen.sees("Searching", cx));
+    answer_with(answer, Vec::new());
+
+    assert!(!screen.sees("Searching", cx));
+}
+
+#[gpui_kit::test]
+fn a_search_asks_for_the_newest_finds_in_the_chats_of_this_app(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(px(1120.), cx);
+    two_chats(&mut screen, cx);
+
+    screen.click("Search chats", cx);
+    screen.act(cx, |window, cx| window.input("  herons ", cx));
+
+    let (command, _) = screen.runtime.asked();
+    let asked = Command::SearchChats {
+        text: "herons".to_owned(),
+        tags: [Tag::new("chat")].into(),
+        limit: 200,
+    };
+    assert_eq!(command, asked);
 }

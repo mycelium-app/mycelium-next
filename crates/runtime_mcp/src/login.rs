@@ -1,6 +1,6 @@
 use std::{
     sync::{Arc, PoisonError},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use async_trait::async_trait;
@@ -38,6 +38,9 @@ const SIGN_IN_LASTS: Duration = Duration::from_secs(30 * 60);
 const ENDING_LASTS: Duration = Duration::from_secs(10);
 /// The member of a token response with the token for the agents of all groups.
 const NETWORK_TOKEN: &str = "network_token";
+/// A server that refuses a refreshed token this soon does not take the sign-in any more.
+/// Later, the token has run out like any other.
+const NEW_TOKEN_IS_REFUSED_WITHIN: Duration = Duration::from_secs(60);
 
 /// What the ledger keeps for a signed-in server, as one secret.
 #[derive(Clone, Serialize, Deserialize)]
@@ -61,6 +64,10 @@ pub struct Login {
     allow_private_addresses: bool,
     #[serde(default)]
     pub person: Option<Declared>,
+    /// When the access token came from a refresh, in seconds since 1970. `None` for the
+    /// one of the sign-in itself.
+    #[serde(default)]
+    refreshed_at: Option<u64>,
 }
 
 impl Login {
@@ -100,12 +107,28 @@ impl Login {
         let is_for_network =
             [self.sign_in_for, other.sign_in_for].contains(&Some(SignInFor::Network));
         let is_same_sign_in = !is_for_network
+            || (self.refreshes() && other.refreshes())
             || (self.sign_in_for == other.sign_in_for
                 && self.network_token() == other.network_token());
         is_same_sign_in
             && self.address == other.address
             && self.credentials.client_id == other.credentials.client_id
             && self.client_secret == other.client_secret
+    }
+
+    /// Whether another access token can carry this sign-in on, because the server gives
+    /// a new one for a refresh token.
+    pub fn refreshes(&self) -> bool {
+        self.sign_in_for == Some(SignInFor::Network)
+            && self.person_token.is_none()
+            && self.token("refresh_token").is_some()
+    }
+
+    fn was_just_refreshed(&self) -> bool {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        let now = now.unwrap_or_default().as_secs();
+        self.refreshed_at
+            .is_some_and(|at| now.saturating_sub(at) < NEW_TOKEN_IS_REFUSED_WITHIN.as_secs())
     }
 
     /// Puts the network's token where the access token was, and keeps that one as the
@@ -169,6 +192,17 @@ pub enum Adopted {
     Refreshed,
     /// It needs a new connection.
     OtherLogin,
+}
+
+/// What a refresh after a 401 gave.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refreshed {
+    /// A token to go on with.
+    Token(Secret),
+    /// The sign-in has ended: a person has to sign in again.
+    Ended,
+    /// It cannot be told yet.
+    NotNow,
 }
 
 /// One server's login. The ledger holds it, and this is the copy in use.
@@ -335,6 +369,18 @@ impl LoginStore {
             Adopted::OtherLogin
         };
         held.not_acted_on = held.not_acted_on.max(adopted);
+    }
+
+    /// Whether a refused access token of the login in use can be replaced by a refresh.
+    pub async fn refreshes(&self) -> bool {
+        self.refreshing_token().await.is_some()
+    }
+
+    /// The access token of the login in use, if a refresh can replace it.
+    async fn refreshing_token(&self) -> Option<Secret> {
+        let held = self.held.lock().await;
+        let login = held.login.as_ref().filter(|login| login.refreshes());
+        login.and_then(Login::access_token)
     }
 
     /// What the login in use was made for.
@@ -545,6 +591,69 @@ impl LoginStore {
         drop(held);
         Ok((manager, network_token))
     }
+
+    /// The access token for the next request, refreshed if it runs out soon. `None` if
+    /// there is none that can be used. Needs a manager as for
+    /// [`LoginStore::refresh_after`].
+    pub async fn token_to_send(
+        &self,
+        manager: &AuthorizationManager,
+    ) -> Result<Option<Secret>, AuthError> {
+        let before = self.refreshing_token().await;
+        let error = match manager.get_access_token().await {
+            Ok(token) => return Ok(Some(Secret::new(token))),
+            Err(AuthError::AuthorizationRequired) => return Ok(None),
+            Err(error) => error,
+        };
+        let now = self.refreshing_token().await;
+        if now.is_some() && now != before {
+            Ok(now)
+        } else {
+            Err(error)
+        }
+    }
+
+    /// Asks for another access token after the server refused `refused`. A newer token
+    /// that the ledger already holds is used instead, so that two nodes do not refresh
+    /// one sign-in at once. The sign-in has ended if `refused` came from a refresh just
+    /// now, on any node. Needs a manager of [`LoginStore::manager`], which takes the lock
+    /// by itself.
+    pub async fn refresh_after(
+        &self,
+        refused: &Secret,
+        manager: &AuthorizationManager,
+    ) -> Refreshed {
+        let locked = self.lock().await;
+        if locked.is_err() {
+            return Refreshed::NotNow;
+        }
+
+        // The manager takes the lock by itself while it refreshes.
+        drop(locked);
+        let Some(login) = self.current().await else {
+            return Refreshed::Ended;
+        };
+        if !login.refreshes() {
+            return Refreshed::Ended;
+        }
+
+        match login.access_token() {
+            Some(token) if token != *refused => return Refreshed::Token(token),
+            Some(_) if !login.was_just_refreshed() => {}
+            _ => return Refreshed::Ended,
+        }
+
+        let refreshed = manager.refresh_token().await;
+        match (refreshed, self.refreshing_token().await) {
+            (_, Some(token)) if token != *refused => Refreshed::Token(token),
+            (_, None)
+            | (Ok(_), _)
+            | (Err(AuthError::TokenRefreshRejected(_) | AuthError::AuthorizationRequired), _) => {
+                Refreshed::Ended
+            }
+            (Err(_), _) => Refreshed::NotNow,
+        }
+    }
 }
 
 /// The login as one address may use it. One for another address does not exist
@@ -576,6 +685,7 @@ impl CredentialStore for LoginAt {
         let Some(login) = login.filter(|login| self.store.is_for(login, &self.address)) else {
             return Err(AuthError::AuthorizationRequired);
         };
+        login.refreshed_at = credentials.token_received_at;
         login.credentials = credentials;
         self.store.tell(&held);
         held.unsaved = true;
@@ -587,8 +697,16 @@ impl CredentialStore for LoginAt {
         Err(AuthError::AuthorizationRequired)
     }
 
+    /// An error if another node refreshed the sign-in while this one waited: a server
+    /// can end that node's token when a second refresh follows it.
     async fn acquire_refresh_guard(&self) -> Result<Option<CredentialRefreshGuard>, AuthError> {
+        let before = self.store.refreshing_token().await;
         let lock = self.store.lock().await?;
+        if before.is_some() && before != self.store.refreshing_token().await {
+            let reason = "the sign-in has another token already".to_owned();
+            return Err(AuthError::CredentialStoreError(reason));
+        }
+
         Ok(Some(CredentialRefreshGuard::new(lock)))
     }
 }
@@ -713,6 +831,9 @@ async fn new_manager(
 pub enum SignInAs {
     /// All groups, with what the server says about that now.
     Network(Option<PersonOffer>),
+    /// A sign-in for all groups of a router, which only mentions and its own accounts
+    /// use. `machines` are the names that it may show.
+    Router { machines: Vec<String> },
     /// One group, or `None` from an older window.
     Other(Option<SignInFor>),
 }
@@ -726,6 +847,8 @@ pub struct SignIn {
     server_address: Url,
     started: Instant,
     sign_in_for: Option<SignInFor>,
+    /// A router's sign-in, whose token response is kept whole, because it is refreshed.
+    is_router: bool,
     revocation_endpoint: Option<String>,
     allow_private_addresses: bool,
     person: Option<Declared>,
@@ -747,6 +870,10 @@ pub enum SignInError {
         "Signing in did not work: the server did not give both of its tokens. Try again, or update the server"
     )]
     NoTokens,
+    #[error(
+        "Signing in did not work: the server did not give an access token. Try again, or update the server"
+    )]
+    NoAccessToken,
     #[error("This sign-in is over. Sign in again")]
     NoAttempt,
     #[error(
@@ -817,7 +944,15 @@ impl SignIn {
                 let network = settings.network.as_ref();
                 let network = network.ok_or(SignInError::NoNetworkKey)?;
                 let offer = offer.ok_or(SignInError::NotForAllGroups)?;
-                (Some(SignInFor::Network), Some((network, offer)))
+                (Some(SignInFor::Network), Some((network, Some(offer), None)))
+            }
+            SignInAs::Router { machines } => {
+                let network = settings.network.as_ref();
+                let network = network.ok_or(SignInError::NoNetworkKey)?;
+                (
+                    Some(SignInFor::Network),
+                    Some((network, None, Some(machines))),
+                )
             }
             SignInAs::Other(sign_in_for) => (sign_in_for, None),
         };
@@ -842,7 +977,8 @@ impl SignIn {
         };
         let described_client = for_network
             .as_ref()
-            .and_then(|(_, offer)| offer.client_id.clone());
+            .and_then(|(_, offer, _)| offer.as_ref())
+            .and_then(|offer| offer.client_id.clone());
         let client = match (&settings.client, described_client) {
             (Some(client), _) => client.clone(),
             (None, Some(client_id)) => RegisteredClient {
@@ -865,14 +1001,25 @@ impl SignIn {
         let opened = Url::parse(&session.auth_url).ok();
         let opened = opened.filter(|url| matches!(url.scheme(), "http" | "https"));
         let mut opened = opened.ok_or(SignInError::SignInPage)?;
-        if let Some((network, _)) = &for_network {
-            opened
-                .query_pairs_mut()
-                .append_pair("network", &network.network)
-                .append_pair("public_key", &network.public_key);
+        if let Some((network, _, machines)) = &for_network {
+            {
+                let mut parameters = opened.query_pairs_mut();
+                parameters.append_pair("network", &network.network);
+                match machines {
+                    Some(machines) => {
+                        let named = serde_json::to_string(machines).unwrap_or_default();
+                        parameters.append_pair("machines", &named);
+                    }
+                    None => {
+                        parameters.append_pair("public_key", &network.public_key);
+                    }
+                }
+            }
             session.auth_url = opened.into();
         }
 
+        let is_router = matches!(&for_network, Some((_, _, Some(_))));
+        let person = for_network.and_then(|(_, offer, _)| offer);
         Ok(Self {
             session,
             received,
@@ -881,14 +1028,23 @@ impl SignIn {
             server_address: address,
             started: Instant::now(),
             sign_in_for,
+            is_router,
             revocation_endpoint,
             allow_private_addresses: settings.allow_private_addresses,
-            person: for_network.map(|(_, offer)| offer.declared),
+            person: person.map(|offer| offer.declared),
         })
     }
 
     pub fn address(&self) -> &str {
         &self.session.auth_url
+    }
+
+    /// Says that a token response lacked what this sign-in needs, without repeating it.
+    pub fn not_signed_in_error(&self) -> SignInError {
+        match self.is_router {
+            true => SignInError::NoAccessToken,
+            false => SignInError::NoTokens,
+        }
     }
 
     /// Exchanges what the browser came back with for a login, which is not saved yet.
@@ -927,7 +1083,7 @@ impl SignIn {
         let exchanged = self.session.handle_callback_url(returned).await;
         if let Err(error) = exchanged {
             return Err(match error {
-                AuthError::TokenExchangeFailed(_) if is_for_network => SignInError::NoTokens,
+                AuthError::TokenExchangeFailed(_) if is_for_network => self.not_signed_in_error(),
                 AuthError::TokenExchangeFailed(reason)
                     if !reason.starts_with("Server returned error response") =>
                 {
@@ -952,9 +1108,14 @@ impl SignIn {
             revocation_endpoint: self.revocation_endpoint.clone(),
             allow_private_addresses: self.allow_private_addresses,
             person: self.person.clone(),
+            refreshed_at: None,
         };
         store.remember(&login);
-        let is_complete = !is_for_network || login.take_both_tokens();
+        let is_complete = match (is_for_network, self.is_router) {
+            (true, true) => login.access_token().is_some(),
+            (true, false) => login.take_both_tokens(),
+            _ => true,
+        };
         let login = if is_complete { Ok(login) } else { Err(login) };
 
         Ok((lock, login))

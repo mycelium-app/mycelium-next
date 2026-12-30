@@ -43,6 +43,11 @@ use crate::{
     wire::{self, Envelope},
 };
 
+const CLAUDE_FILE: &str = ".credentials.json";
+/// The file can also hold keys of plugins and MCP servers.
+const CLAUDE_LOGIN: &str = "claudeAiOauth";
+/// What else Claude Code remembers, beside its sessions.
+const CLAUDE_STATE_FILE: &str = ".claude.json";
 const CODEX_FILE: &str = "auth.json";
 const CODEX_CLAIMS: &str = "https://api.openai.com/auth";
 const VIBE_KEY_VARIABLE: &str = MISTRAL
@@ -70,6 +75,7 @@ const PLACEHOLDER: &str = "placeholder";
 const FAR_AWAY: u64 = 4_102_444_799;
 /// A longer file or value is no login.
 const LONGEST_LOGIN: u64 = 1024 * 1024;
+const LONGEST_STATE: u64 = 16 * 1024 * 1024;
 /// A sandbox takes up to a minute to start on a busy machine.
 const START_PATIENCE: Duration = Duration::from_secs(3 * 60);
 /// Counts from the start of the renewal: a login can be lost if its renewal is cut off.
@@ -227,7 +233,7 @@ pub async fn write_placeholders(spec: &Spec) -> Result<(), LoginError> {
     Ok(())
 }
 
-/// Moves the login from this folder to [`Spec::login`], and nothing else that is there.
+/// Moves the login from this folder to where the spec has it, and nothing else that is there.
 /// `false` if there is none. A login that the new folder has already stays. If this is
 /// interrupted, one of the folders has the login, and it can be called again, as after an
 /// error that is not [lasting](LoginError::is_lasting). The spec needs
@@ -235,8 +241,23 @@ pub async fn write_placeholders(spec: &Spec) -> Result<(), LoginError> {
 /// not use without seeing it is removed.
 pub async fn move_login(harness: Harness, from: &Path, spec: &Spec) -> Result<bool, LoginError> {
     let name = harness.name();
-    let to = spec.login.as_ref().ok_or(LoginError::NotMoved(name))?;
+    let to = spec.shared_login.as_ref().or(spec.login.as_ref());
+    let to = to.ok_or(LoginError::NotMoved(name))?;
     match harness {
+        Harness::ClaudeCode => {
+            let Some(text) = read(harness, &from.join(CLAUDE_FILE))? else {
+                return Ok(false);
+            };
+            let mut file: Value =
+                serde_json::from_str(&text).map_err(|_| LoginError::Unreadable(name))?;
+            let login = file.get_mut(CLAUDE_LOGIN).map(Value::take);
+            let Some(login) = login.filter(Value::is_object) else {
+                return Ok(false);
+            };
+            if found(&to.join(CLAUDE_FILE))?.is_none() {
+                write(to, CLAUDE_FILE, &json!({ CLAUDE_LOGIN: login }))?;
+            }
+        }
         Harness::Codex => {
             let Some(login) = read(harness, &from.join(CODEX_FILE))? else {
                 return Ok(false);
@@ -301,7 +322,7 @@ pub async fn move_login(harness: Harness, from: &Path, spec: &Spec) -> Result<bo
                 return Err(LoginError::NotMoved(name));
             }
         }
-        Harness::ClaudeCode | Harness::Mock => return Err(LoginError::NotSupported(name)),
+        Harness::Mock => return Err(LoginError::NotSupported(name)),
     }
 
     remove_login(harness, from)?;
@@ -313,6 +334,7 @@ pub async fn move_login(harness: Harness, from: &Path, spec: &Spec) -> Result<bo
 /// nothing without a login or a folder, or for an agent whose login cannot be moved.
 pub fn remove_login(harness: Harness, folder: &Path) -> Result<(), LoginError> {
     match harness {
+        Harness::ClaudeCode => remove(folder, &[CLAUDE_FILE])?,
         Harness::Codex => remove(folder, &[CODEX_FILE])?,
         Harness::Vibe => remove(folder, &[VIBE_KEY_FILE, VIBE_TOKEN_FILE, VIBE_CHOICE_FILE])?,
         Harness::OpenCode => {
@@ -328,10 +350,28 @@ pub fn remove_login(harness: Harness, folder: &Path) -> Result<(), LoginError> {
 
             remove(folder, &[OPENCODE_OLD_FILE])?;
         }
-        Harness::ClaudeCode | Harness::Mock => {}
+        Harness::Mock => {}
     }
 
     Ok(())
+}
+
+/// Makes an agent with a [`Spec::shared_login`] ask again whose login it uses, because
+/// another account can be signed in there by now. `folder` is its [`Spec::login`], and no
+/// agent may run there. What else it remembers stays, unless that cannot be read.
+pub fn forget_account(folder: &Path) -> io::Result<()> {
+    let text = match read_plain(&folder.join(CLAUDE_STATE_FILE), LONGEST_STATE) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        text => text.unwrap_or_default(),
+    };
+    let Ok(Value::Object(mut state)) = serde_json::from_str(&text) else {
+        return remove(folder, &[CLAUDE_STATE_FILE]);
+    };
+    if state.remove("oauthAccount").is_none() {
+        return Ok(());
+    }
+
+    write(folder, CLAUDE_STATE_FILE, &Value::Object(state))
 }
 
 /// Makes the agent renew the login in [`Spec::login`], and returns when the new token

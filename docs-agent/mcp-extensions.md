@@ -71,7 +71,7 @@ The server keeps instructions for the agents of a whole network, for all groups 
 - The server sends something at least every 3 minutes, such as a ping. Otherwise Runtime opens the socket again.
 - Runtime keeps the last message, and uses it while the server cannot be reached.
 
-**A token that stopped working:** the server closes the socket with code 4401, or answers 401 at either address or at its MCP address. If it sent instructions before, the server then needs a login until its settings change. Chats keep the last instructions.
+**A token that stopped working:** the server closes the socket with code 4401, or answers 401 at either address or at its MCP address. If it opened the socket for this token or sent instructions before, the server then needs a login until its settings change. Chats keep the last instructions.
 
 **Signed calls:** a server that sent instructions gets each tool call signed with its chat and group, in `params._meta["mycelium/call"]`.
 
@@ -315,3 +315,159 @@ Runtime writes no path, body or token to a log or to the record of MCP calls.
 - An older Runtime refuses `OpenPersonChannel`. The window then says that Mycelium Runtime has to be updated.
 - An older control plane node uses the network's token for chats as before, and cannot serve windows. The network's token is saved where older versions keep their only one, and the person's in a new field, so an older node never sends the person's token to the MCP address. Update the control plane first.
 - Runtime and windows ignore members and messages they do not know.
+
+## `mycelium/router`
+
+Agreed on 30 December 2026, not built yet.
+
+A router is one MCP server that offers the tools of several accounts, such as a chat service and a mailbox. Runtime shows each account as an entry of its own, with its own access for each group. People add accounts and set rules for mentions on the router's web page, never in Runtime. Several routers can be connected, and several networks can use one router.
+
+### The accounts
+
+Each tool of an account names it in its definition:
+
+```json
+{
+  "name": "studio_chat__send_message",
+  "_meta": {
+    "mycelium/account": {
+      "id": "0c1f4c1e-6f0a-4a53-9d5e-0a4f7f3b2c11",
+      "name": "Studio chat",
+      "tool": "send_message",
+      "service": "Garden Chat",
+      "icon": { "paths": ["M4 5h16v11H9l-5 4z"] },
+      "state": "connected"
+    }
+  }
+}
+```
+
+| Member | Needed | Meaning |
+|---|---|---|
+| `id` | Yes | A UUID that is never used for another account, also not after a deletion. Each group's access belongs to it |
+| `name` | Yes | What the person calls the account. One line of at most 100 characters |
+| `tool` | Yes | The tool's name within the account, which never changes. Each tool's own rule belongs to it, and agents see it. No two tools of an account share one |
+| `service` | Yes | The name of the service, to show. One line of at most 100 characters |
+| `icon` | No | The `d` values of a 24 by 24 icon drawn in lines: at most 16 paths and 2,000 characters. Runtime draws it in its own colour. Without it, or if it is anything else, Runtime shows its plain icon for a server |
+| `state` | Yes | `connected`, or `needs_login` if the service refuses the login or the date on which it ends has passed. Runtime takes an unknown value as `needs_login` |
+| `expires_at` | No | When the login of the account ends, in milliseconds since 1970, UTC. With 14 days or less left, Runtime shows a warning with the date |
+
+- The tools of an account that needs a login stay in the list, so that agents keep them.
+- An account without tools is gone, also one that was turned off. Its entry disappears, and its access comes back if a tool names the same ID again.
+- After each change the router sends `notifications/tools/list_changed`, to clients that listen with `subscriptions/listen` (protocol 2026-07-28). For a router that cannot send it, Runtime reads the list again every minute.
+- The first tool of an account in the list decides what is shown of it.
+- Runtime leaves out a tool whose account it cannot read, and says so in the list of definitions it left out. An account with the ID of another server, or of an account of another router, is left out whole.
+- A tool without an account belongs to the router's own entry.
+- An agent never gets this part of `_meta`.
+
+A tool can act on a second account, such as an email that is moved. It names the arguments that hold an account's ID:
+
+```json
+{ "_meta": { "mycelium/accounts": ["destination_account"] } }
+```
+
+Runtime then reads the rule of the same tool for each of these accounts, and the strictest decides. It refuses an ID that is not one of the router's accounts, without calling the router.
+
+### What the router declares
+
+In the description that can be read before a sign-in, `mycelium/router` stands among the `mycelium/extensions`. In the capabilities:
+
+```json
+{
+  "mycelium/router": {
+    "addresses": {
+      "page": "/",
+      "live": "/api/live/runtime"
+    }
+  }
+}
+```
+
+| Address | Needed | Meaning |
+|---|---|---|
+| `page` | Yes | The web page for "Open router". It opens in a browser, and gets no token |
+| `live` | No | Where mentions come from. Without it Runtime offers no switch for them |
+
+A server that declares this is a router, also without any account. A server whose tools name accounts is one too: without the declaration, "Open router" opens the origin of its MCP address, and there are no mentions.
+
+### Signing in
+
+The server's OAuth sign-in for all groups, with these parameters in the authorization request. Runtime sends them only to a server that names `mycelium/router` before the sign-in.
+
+| Parameter | Value |
+|---|---|
+| `network` | The ID of the network |
+| `machines` | The names of the control plane nodes that reach the router, as a JSON list of at most 20 texts of at most 100 characters. To show only |
+
+The same access token is for the MCP address and for `live`. Calls to a router are not signed.
+
+- The answer to the exchange of the code has `access_token`, `expires_in` and `refresh_token`. Each refresh gives a new refresh token. The old one works until the new access token was used once, so a lost answer locks nobody out.
+- After 401 at the MCP address, or for the opening request of `live`, Runtime refreshes once and tries again. The sign-in has ended when the refresh is refused with `invalid_grant`, or when the socket closes with code 4401. An open socket stays open when its token expires.
+- The authorization server's description names `revocation_endpoint` ([RFC 7009](https://www.rfc-editor.org/rfc/rfc7009)). Either token ends the whole sign-in.
+- When the same person signs in again with the same `network`, the old tokens end and the rules for mentions stay.
+- Without `network` the sign-in is that of an ordinary MCP client, without mentions.
+
+### The live connection
+
+Each control plane node that reaches the router opens a WebSocket to `live` with `Authorization: Bearer <token>`, also while mentions are off. Each message is one JSON object as text, and members that are not known are ignored.
+
+Runtime sends its state first, and again after each change. Each message replaces the one before:
+
+```json
+{
+  "runtime": {
+    "network": "7d0c5b1e-3c43-4a7e-9a39-0b7a5f0e4d21",
+    "machines": ["atlas", "orion"],
+    "groups": [{ "id": "5b1f7a52-9d0c-4d7e-8a34-6f3f1c0b2e90", "name": "Work" }],
+    "mentions": true
+  }
+}
+```
+
+- `groups` are those in which a mention can start a chat. No Group is never one of them. An ID is never used for another group.
+- A network has no name yet. The router names it by its machines.
+- The state belongs to the sign-in, not to the connection. The router keeps the last one while no node is connected.
+- The router sends nothing before it has the state of this connection.
+
+**Mentions.** The router matches its rules, and sends only what a rule matched, with the rule's group:
+
+```json
+{
+  "mention": {
+    "id": "0c1f4c1e-6f0a-4a53-9d5e-0a4f7f3b2c11:1190000000000000301",
+    "group": "5b1f7a52-9d0c-4d7e-8a34-6f3f1c0b2e90",
+    "account": "0c1f4c1e-6f0a-4a53-9d5e-0a4f7f3b2c11",
+    "service": "Garden Chat",
+    "at": 1799064000000,
+    "message": "1190000000000000301",
+    "server": { "id": "1190000000000000001", "name": "Garden club" },
+    "place": { "id": "1190000000000000101", "name": "planting", "parent": null },
+    "author": { "id": "1190000000000000201", "name": "Sam", "bot": false },
+    "text": "when do the beans go in?",
+    "link": "https://chat.example.com/1190000000000000301",
+    "reply_to": null,
+    "attachments": [{ "name": "bed.jpg", "link": "https://cdn.example.com/bed.jpg" }],
+    "context": [
+      { "author": { "id": "1190000000000000202", "name": "Alex" }, "text": "The frost is over.", "at": 1799063940000 }
+    ]
+  }
+}
+```
+
+- `id` is the same each time a mention is sent, and has at most 200 characters. Times are in milliseconds since 1970, UTC. `server` is null for a direct message. `link`, also that of an attachment, is null if the service gives none. `reply_to` holds `message`, `author` and `text`, the last two null if they cannot be read.
+- A message has at most 1 MiB. `context` has at most 10 messages, oldest first.
+- Everything in it but the IDs was written by other people. Runtime gives it to the agent as text from outside, never as the person's own words.
+
+Runtime answers once the mention is stored in the network's ledger:
+
+```json
+{ "accepted": "0c1f4c1e-6f0a-4a53-9d5e-0a4f7f3b2c11:1190000000000000301" }
+```
+
+- One mention starts one chat. Runtime remembers its `id` for 8 days and accepts it again without starting anything.
+- The router sends to the newest connection of a sign-in. After each new connection it sends everything that was not accepted, oldest first. It keeps a mention for 7 days, and at most 100 can wait for an answer.
+- Runtime also accepts a mention that starts nothing: mentions are off, the group is gone, `author.bot` is true, or 50 mentions of the account already wait for their chats. Runtime counts the last kind and shows it with the account.
+- While `mentions` is false, the router sends none, keeps none that arrive, and deletes those that wait.
+- While the group of a rule is not in the state, the router treats the mentions of that rule the same way, and says so at the rule.
+
+**When it ends.** The router sends a ping at least every 30 seconds, and either side counts a connection as lost after 75 seconds without anything. Runtime opens it again after 1 second, then waits longer each time, up to 60 seconds. "Signing in" says when the sign-in itself has ended.

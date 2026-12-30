@@ -19,7 +19,7 @@ use crate::server::{
     agent::{FINISHES, agent},
     network::{
         WITHIN, change, create_network, finished_turns, join, paused, prompt, reason,
-        restart_with_stored, wait_until, wait_until_it_follows,
+        restart_with_stored, start_in, wait_until, wait_until_it_follows,
     },
 };
 
@@ -287,4 +287,65 @@ fn an_agent_that_runs_keeps_answering_when_a_setting_would_keep_it_from_starting
 
     let transcript = finished_turns(&mut on_orion, chat, 2);
     assert_eq!(starts(&transcript), 1);
+}
+
+const OPENCODE: &str = r#"#!/bin/sh
+answer() { printf '{"jsonrpc":"2.0","id":"%s","result":{%s}}\n' "$id" "$1"; }
+while read -r line; do
+  id=${line#*'"id":"'}
+  id=${id%%'"'*}
+  case $line in
+    *'"initialize"'*) answer '"protocolVersion":1,"agentCapabilities":{}' ;;
+    *'"session/new"'* | *'"session/resume"'*) answer '"sessionId":"s1"' ;;
+    *'"session/prompt"'*) answer '"stopReason":"end_turn"' ;;
+  esac
+done
+"#;
+
+#[test]
+fn only_a_chat_from_before_is_told_once_that_opencode_leaves_out_folder_settings() {
+    let folders = Folders::new();
+    folders.install("opencode", OPENCODE);
+    let work = tempfile::tempdir().unwrap();
+    fs::write(work.path().join("opencode.json"), "{}").unwrap();
+    let mut start = start_in(work.path());
+    start.agent = Some(AgentChoice {
+        harness: HarnessId::new("opencode"),
+        model: None,
+    });
+    let chat = start.chat;
+    let mut start = Some(start);
+    let mut notices_after_start = |number: usize| {
+        let server = Server::start(&folders);
+        let mut client = server.connect();
+        client.wait_at_most(WITHIN);
+        if let Some(start) = start.take() {
+            create_network(&mut client, "atlas");
+            client.ask(Command::StartChat(start)).unwrap();
+        }
+
+        prompt(&mut client, chat, "work");
+        let transcript = finished_turns(&mut client, chat, number);
+        assert_eq!(starts(&transcript), number);
+        server.kill();
+        folders.kill_agents();
+        let notices = transcript.pick(|event| match event {
+            Event::NotEnforced(missing) => Some(missing.detail),
+            _ => None,
+        });
+        let is_about_folder = |it: &&String| it.contains("Use harness settings in the folder");
+        notices.iter().filter(is_about_folder).count()
+    };
+    assert_eq!(notices_after_start(1), 0);
+    assert_eq!(notices_after_start(2), 0, "the chat is new");
+
+    let agent = folders.data().join("agents").join(chat.to_string());
+    let file = agent.join("given.json");
+    let mut given: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    let of_this_version = given.as_object_mut().unwrap();
+    assert!(of_this_version.remove("knows_folder_settings").is_some());
+    fs::write(&file, given.to_string()).unwrap();
+
+    assert_eq!(notices_after_start(3), 1);
+    assert_eq!(notices_after_start(4), 1, "it was said before");
 }

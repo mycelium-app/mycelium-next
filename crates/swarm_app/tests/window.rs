@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use gpui_kit::{
     Pixels, Role, ScrollDelta, TestAppContext,
-    component::ActiveTheme,
+    component::{ActiveTheme, WindowExt},
     point, px,
     test::{TestQueryExt, TestWindowExt},
 };
@@ -19,6 +19,7 @@ use runtime_protocol::{
     command::{ChatSummary, CommandError, ErrorReason, FromServer, Reply},
     id::{AppId, ChatId, McpServerId, PromptId, Timestamp},
     log::Status,
+    notifications::Request as Notification,
     raw::RawJson,
     settings::{Group, Route, Rule, SettingId},
 };
@@ -112,7 +113,7 @@ fn a_dialog_says_what_is_missing_and_stays_open(cx: &mut TestAppContext) {
 
     screen.click("Create agent", cx);
 
-    let problems = screen.act(cx, |window, _| window.find_all("problem").len());
+    let problems = screen.act(cx, |window, _| window.find_all("problem-duty-form").len());
     assert_eq!(problems, 1);
     assert!(screen.sees("Create agent", cx));
     assert!(screen.asked.is_empty());
@@ -140,15 +141,62 @@ fn the_last_choice_at_the_foot_of_a_low_dialog_can_be_reached(cx: &mut TestAppCo
     let mut screen = Screen::sized(NARROW, px(480.), cx);
     screen.connect(cx);
     screen.click_id("first-agent", cx);
-    screen.act(cx, |window, cx| {
-        let down = ScrollDelta::Pixels(point(px(0.), px(-2000.)));
-        window.scroll("duty-form", down, cx);
-    });
+    for _dialog_then_fields in 0..2 {
+        screen.act(cx, |window, cx| {
+            let down = ScrollDelta::Pixels(point(px(0.), px(-2000.)));
+            window.scroll("duty-form", down, cx);
+        });
+    }
 
     screen.click("Tokens a day: 20 million", cx);
     screen.click("100 million", cx);
 
     assert!(screen.sees("Tokens a day: 100 million", cx));
+}
+
+#[gpui_kit::test]
+fn a_form_starts_in_the_first_field_to_fill_in(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(WIDE, cx);
+    screen.connect(cx);
+    screen.click_id("first-agent", cx);
+
+    let in_the_name = screen.act(cx, |window, _| {
+        window.find_by_label("Name").focused() == Some(true)
+    });
+    assert!(in_the_name);
+}
+
+#[gpui_kit::test]
+fn escape_leaves_a_form_without_starting_anything(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(WIDE, cx);
+    screen.connect(cx);
+    screen.click_id("first-agent", cx);
+    screen.act(cx, |window, cx| window.input("Disk keeper", cx));
+
+    screen.act(cx, |window, cx| window.press("escape", cx));
+
+    assert!(!screen.act(cx, |window, cx| window.has_active_dialog(cx)));
+    assert!(screen.asked.is_empty());
+}
+
+#[gpui_kit::test]
+fn a_question_starts_on_cancel(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(WIDE, cx);
+    screen.start("Disk keeper", Actor::Person, None);
+    screen.connect(cx);
+    screen.click("Disk keeper, Waits for a message", cx);
+    screen.click("More for Disk keeper", cx);
+    screen.click("Delete", cx);
+
+    let on_cancel = screen.act(cx, |window, _| {
+        window.find_by_label("Cancel").focused() == Some(true)
+    });
+    assert!(on_cancel);
+
+    screen.act(cx, |window, cx| window.press("escape", cx));
+    assert!(!screen.act(cx, |window, cx| window.has_active_dialog(cx)));
+    assert!(screen.asked.is_empty());
+    assert!(screen.sees("Disk keeper, Waits for a message", cx));
 }
 
 #[gpui_kit::test]
@@ -200,6 +248,26 @@ fn an_action_made_while_the_server_was_away_is_sent_once_it_is_back(cx: &mut Tes
             .is_empty()
     );
     assert!(screen.sees("Disk keeper, Paused", cx));
+}
+
+#[gpui_kit::test]
+fn an_action_brings_back_a_server_that_runs_again_without_waiting(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(WIDE, cx);
+    let agent = screen.start("Disk keeper", Actor::Person, None);
+    screen.connect(cx);
+    screen.click("Disk keeper, Waits for a message", cx);
+    screen.closed_for = Some("Swarm does not run on this machine");
+    screen.close_channel();
+    screen.settle(cx);
+
+    screen.closed_for = None;
+    screen.click("Pause", cx);
+    assert_eq!(screen.confirm(cx), Action::Pause { agent });
+    assert!(
+        screen
+            .starting_with("Swarm cannot be reached.", cx)
+            .is_empty()
+    );
 }
 
 #[gpui_kit::test]
@@ -475,6 +543,43 @@ fn an_agreement_says_that_it_was_saved_only_if_memories_has_it(cx: &mut TestAppC
     screen.tell(cx);
     assert!(screen.sees("Agreed: Harbour goes first.", cx));
     assert!(!screen.sees("Saved in Memories, for Work", cx));
+}
+
+#[gpui_kit::test]
+fn the_window_tells_the_server_which_chat_it_has_in_front(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(WIDE, cx);
+    let work = Some(screen.work);
+    let captain = screen.start("Release captain", Actor::Person, work);
+    let keeper = screen.start("Disk keeper", Actor::Person, work);
+    screen.has_chat(captain, Status::Idle);
+    screen.has_chat(keeper, Status::Idle);
+    screen.connect(cx);
+    let chat = screen.book.agent(captain).unwrap().chat;
+    let other = screen.book.agent(keeper).unwrap().chat;
+    screen.act(cx, |window, _| window.activate_window());
+    screen.click("Release captain, Waits for a message", cx);
+
+    assert_eq!(
+        screen.told.last(),
+        Some(&Notification::InFront { chat: Some(chat) })
+    );
+
+    screen.click("Map", cx);
+    assert_eq!(
+        screen.told.last(),
+        Some(&Notification::InFront { chat: None })
+    );
+
+    let told = screen.told.len();
+    screen.click("History", cx);
+    assert_eq!(screen.told.len(), told);
+
+    screen.click("Disk keeper, Waits for a message", cx);
+    assert_eq!(
+        screen.told[told..],
+        [Notification::InFront { chat: Some(other) }],
+        "never the chat that was open before"
+    );
 }
 
 #[gpui_kit::test]
@@ -982,7 +1087,7 @@ fn every_page_fits_a_wide_window(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn the_content_of_the_new_agent_dialog_is_a_group_named_after_it(cx: &mut TestAppContext) {
+fn the_new_agent_dialog_is_named_for_a_screen_reader(cx: &mut TestAppContext) {
     let mut screen = Screen::new(WIDE, cx);
     screen.connect(cx);
 
@@ -990,12 +1095,12 @@ fn the_content_of_the_new_agent_dialog_is_a_group_named_after_it(cx: &mut TestAp
 
     screen.act(cx, |window, _| {
         let mut named = window.find_all_by_label("New agent").into_iter();
-        let group = named.find(|it| it.role() == Some(Role::Group)).unwrap();
+        let dialog = named.find(|it| it.role() == Some(Role::Dialog)).unwrap();
         assert!(
             window
                 .find_by_label("Name")
                 .path()
-                .starts_with(group.path())
+                .starts_with(dialog.path())
         );
     });
 }

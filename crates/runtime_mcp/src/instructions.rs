@@ -64,7 +64,7 @@ impl From<Snapshot> for Instructions {
 /// Why following a server's instructions ended for good.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum End {
-    /// A person disconnected Runtime there.
+    /// The server accepted this token before, and does not any more.
     Disconnected,
     /// The server has no instructions for this token.
     NotOffered,
@@ -97,7 +97,7 @@ pub async fn follow(
     let Some(source) = Source::of(&http, &token, addresses) else {
         return End::NotOffered;
     };
-    let mut retry = Retry(FIRST_RETRY);
+    let mut retry = Retry::first();
     loop {
         let started = Instant::now();
         let lost = source.listen(is_known, &mut groups, &pass_on).await;
@@ -110,10 +110,14 @@ pub async fn follow(
 }
 
 /// How long to wait before the next attempt.
-struct Retry(Duration);
+pub struct Retry(Duration);
 
 impl Retry {
-    fn after(&mut self, connected_for: Duration) -> Duration {
+    pub fn first() -> Self {
+        Self(FIRST_RETRY)
+    }
+
+    pub fn after(&mut self, connected_for: Duration) -> Duration {
         if connected_for > LONGEST_RETRY {
             self.0 = FIRST_RETRY;
         }
@@ -174,7 +178,7 @@ impl Source {
                     let named = groups.borrow_and_update().clone();
                     let answer = self.replace_groups(&named).await;
                     if answer == Some(reqwest::StatusCode::UNAUTHORIZED) {
-                        return refused(*is_known);
+                        return Lost::ForGood(End::Disconnected);
                     }
 
                     let is_told = answer.is_some_and(|status| status.is_success());
@@ -251,7 +255,7 @@ fn refused(is_known: bool) -> Lost {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use runtime_protocol::id::GroupId;
     use tokio::{
@@ -310,6 +314,7 @@ mod tests {
                 login: None,
                 network: None,
                 earlier_logins: Vec::new(),
+                accounts: BTreeSet::new(),
             };
             let token = Secret::new("synthetic");
             let (_groups, current) = watch::channel(Vec::new());

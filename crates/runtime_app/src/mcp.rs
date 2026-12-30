@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use gpui_kit::{
     component::{
-        Sizable, StyledExt, WindowExt,
+        Disableable, StyledExt, WindowExt,
         button::{Button, ButtonVariants},
         input::InputState,
         menu::{DropdownMenu, PopupMenuItem},
@@ -16,28 +16,38 @@ use runtime_protocol::{
     command::{Command, Reply},
     id::{GroupId, McpServerId, Timestamp},
     mcp::{
-        self, CallFilter, CallPages, McpSecrets, PersonState, Secret, ServerState, ServerStatus,
+        self, AccountState, AccountStatus, CallFilter, CallPages, McpSecrets, PersonState,
+        RouterStatus, Secret, ServerState, ServerStatus,
     },
     settings::{McpServer, McpServerKind, Role as MachineRole, Rule, SettingId},
 };
 
-use ui_appearance::{palette, spoken, times::exact};
+use jiff::{ZonedDateTime, tz::TimeZone};
+use ui_appearance::{
+    confirm, dialog_footer, field, footer, icon_button, list_entry, main_button, palette,
+    quiet_button, spoken, text_field, times::exact,
+};
 
 use crate::{
     accounts::{NameForm, Renamed},
     groups,
-    icons::{self, icon},
+    icons::{self, from_paths, icon},
     mcp_calls::CallsPage,
     mcp_person::{can_open, matches_lost, signed_in, where_to_remove},
     mcp_sign_in::{McpSignIn, Wanted, client_of},
     network::{Network, NewMcpServer, without_mcp_server},
     tool_rules::{access_row, rule_select, title_of},
     widgets::{
-        DIALOG_WIDTH, add_button, all_of, banner, cancel, confirm_delete, dialog_button,
-        dialog_footer, field, header, is_closing, list_entry, list_of, list_title, more, now,
-        open_dialog, row, section, text_field,
+        DialogTitle, all_of, badge, banner, confirm_delete, header, header_with, is_closing,
+        list_of, list_title, more, now, row, section, switch, whole,
     },
 };
+
+pub const CONNECTED: &str = "Connected";
+/// What an account is marked with.
+const ROUTER: &str = "Router";
+/// How long before the login of an account ends its date is shown.
+const WARNED_BEFORE_MS: i64 = 14 * 24 * 60 * 60 * 1000;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Shown {
@@ -109,8 +119,15 @@ impl McpPage {
     fn known(&self, cx: &App) -> Vec<McpServerId> {
         let network = self.network.read(cx);
         let internal = network.internal_servers().into_iter().map(|(id, _)| id);
-        let others = network.mcp_servers().into_iter().map(|(id, _)| id);
-        internal.chain(others).collect()
+        let (servers, routers) = network.servers_and_routers();
+        let servers = servers.into_iter().map(|(id, _)| id);
+        let accounts = network.router_accounts().into_iter().map(|(id, ..)| id);
+        let routers = routers.into_iter().map(|(id, _)| id);
+        internal
+            .chain(servers)
+            .chain(accounts)
+            .chain(routers)
+            .collect()
     }
 
     /// The server that was chosen, or else the first in the list.
@@ -260,9 +277,12 @@ impl McpPage {
         let network = self.network.read(cx);
         let shows_calls = self.shown == Shown::Calls;
         let internal = network.internal_servers();
-        let servers = network.mcp_servers();
+        let (servers, routers) = network.servers_and_routers();
+        let accounts = network.router_accounts();
         let has_internal = !internal.is_empty();
+        let has_routers = !routers.is_empty();
         let title = |title| list_title(title, cx).px(px(10.)).pb(px(5.));
+        let picture = |picture: &[u8]| icon(picture).size_4().flex_none().into_any_element();
         let mut entries = Vec::new();
         if has_internal {
             entries.push(title("Internal").pt_1());
@@ -271,53 +291,85 @@ impl McpPage {
         for (id, name) in internal {
             let is_shown = !shows_calls && shown == Some(id);
             entries.push(
-                list_entry(format!("server-{id}"), name, None, is_shown, cx).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        this.show(Shown::Server(id), cx);
-                    },
-                )),
-            );
-        }
-
-        if has_internal && !servers.is_empty() {
-            entries.push(title("Servers").pt_3());
-        }
-
-        for (id, server) in servers {
-            let is_shown = !shows_calls && shown == Some(id);
-            let state = network.mcp_status(id).map(|status| state_of(status, cx));
-            entries.push(
-                list_entry(format!("server-{id}"), server.name, None, is_shown, cx)
-                    .children(state.map(|(picture, colour, text)| {
-                        div()
-                            .id("state")
-                            .role(Role::Image)
-                            .aria_label(text)
-                            .child(icon(picture).size_4().flex_none().text_color(colour))
-                    }))
+                list_entry(format!("server-{id}"), name.clone(), is_shown, cx)
+                    .gap_2()
+                    .child(picture(icons::SERVER))
+                    .child(whole("name", name))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.show(Shown::Server(id), cx);
                     })),
             );
         }
 
+        if has_internal && (!servers.is_empty() || !accounts.is_empty()) {
+            entries.push(title("Servers").pt_3());
+        }
+
+        let server_entry = |id: McpServerId, name: String, picture: AnyElement| {
+            let is_shown = !shows_calls && shown == Some(id);
+            let state = network.mcp_status(id).map(|status| state_of(status, cx));
+            let state = state.map(|(picture, colour, text)| (picture, colour, text.into()));
+            list_entry(format!("server-{id}"), name.clone(), is_shown, cx)
+                .gap_2()
+                .child(picture)
+                .child(whole("name", name))
+                .children(state.map(list_state))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.show(Shown::Server(id), cx);
+                }))
+        };
+        for (id, server) in servers {
+            entries.push(server_entry(id, server.name, picture(icons::SERVER)));
+        }
+
+        for (id, name, account) in accounts {
+            let is_shown = !shows_calls && shown == Some(id);
+            let state = network.mcp_status(id);
+            let state = state.and_then(|status| state_of_account(status, &now(), cx));
+            let drawn = picture(&from_paths(&account.icon));
+            let shown_name = div().id("name").test_support().min_w_0();
+            let named = div()
+                .h_flex()
+                .flex_wrap()
+                .flex_1()
+                .min_w_0()
+                .gap_x_2()
+                .child(shown_name.child(name.clone()))
+                .child(badge(ROUTER, is_shown, cx));
+            entries.push(
+                list_entry(format!("server-{id}"), name.clone(), is_shown, cx)
+                    .gap_2()
+                    .child(drawn)
+                    .child(named)
+                    .children(state.map(list_state))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.show(Shown::Server(id), cx);
+                    })),
+            );
+        }
+
+        for (at, (id, server)) in routers.into_iter().enumerate() {
+            let entry = server_entry(id, server.name, picture(icons::ROUTES));
+            entries.push(entry.when(at == 0, |entry| entry.mt(px(8.))));
+        }
+
         let clock = icon(icons::BACKUP).size_4().flex_none();
+        let calls = SharedString::from("Calls");
         entries.push(
-            list_entry(
-                "calls".to_owned(),
-                "Calls".to_owned(),
-                Some(clock.into_any_element()),
-                shows_calls,
-                cx,
-            )
-            .mt(px(8.))
-            .on_click(cx.listener(|this, _, _, cx| this.show(Shown::Calls, cx))),
+            list_entry("calls".to_owned(), calls.clone(), shows_calls, cx)
+                .gap_2()
+                .child(clock)
+                .child(whole("name", calls))
+                .when(!has_routers, |entry| entry.mt(px(8.)))
+                .on_click(cx.listener(|this, _, _, cx| this.show(Shown::Calls, cx))),
         );
         let add = can_change.then(|| {
-            add_button("Add server").on_click(cx.listener(|this, _, window, cx| {
-                let page = cx.entity();
-                ServerForm::open(page, this.network.clone(), window, cx);
-            }))
+            icon_button("add", icons::ADD, "Add server", cx).on_click(cx.listener(
+                |this, _, window, cx| {
+                    let page = cx.entity();
+                    ServerForm::open(page, this.network.clone(), window, cx);
+                },
+            ))
         });
         list_of("MCP", add, entries, window, cx)
     }
@@ -339,19 +391,14 @@ impl McpPage {
         } else {
             status.as_ref().map(|status| state_of(status, cx))
         };
-        let state = state.map(|(picture, colour, text)| {
-            div()
-                .id("server-state")
-                .test_support()
-                .role(Role::Status)
-                .aria_label(text)
-                .h_flex()
-                .flex_none()
-                .gap(px(7.))
-                .text_color(colour)
-                .child(icon(picture).size_4())
-                .child(text)
-        });
+        let state =
+            state.map(|(picture, colour, text)| shown_state((picture, colour, text.into())));
+        let router = status.as_ref().and_then(|status| status.router.clone());
+        let is_router = router.is_some();
+        let page = status.as_ref().and_then(openable_page);
+        let is_unreachable = status
+            .as_ref()
+            .is_some_and(|status| matches!(status.state, ServerState::Unreachable(_)));
         let needs_login = status
             .as_ref()
             .is_some_and(|status| status.state == ServerState::NeedsLogin);
@@ -366,6 +413,7 @@ impl McpPage {
         let elsewhere = network.reachable_instead();
         let elsewhere = elsewhere.filter(|_| needs_login && has_person);
         let elsewhere = elsewhere.map(sign_in_elsewhere);
+        let is_said_above = is_router && needs_login && elsewhere.is_none();
         let remains = status.as_ref();
         let remains = remains.and_then(|status| status.old_sign_in_remains.as_ref());
         let old_sign_in = remains.map(|remains| {
@@ -392,20 +440,47 @@ impl McpPage {
                 )
             })
         });
+        let mentions_need_sign_in = router
+            .as_ref()
+            .is_some_and(|router| router.mentions_need_sign_in)
+            && matches!(server.kind, McpServerKind::Http { mentions: true, .. })
+            && status
+                .as_ref()
+                .is_some_and(|status| is_connected(&status.state));
         let warning = status.as_ref().and_then(|status| warning(name, status));
+        let warning = warning.or_else(|| {
+            mentions_need_sign_in
+                .then(|| "Mentions can't start chats until you sign in again.".to_owned())
+        });
+        let warning = warning.filter(|_| !is_said_above);
         let warning = warning.map(|text| {
+            let try_again = (is_router && is_unreachable && can_change).then(|| {
+                banner_button("try-again", "Try again", cx).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.network.update(cx, |network, cx| {
+                            network.try_mcp_server_again(id, cx);
+                        });
+                    },
+                ))
+            });
             banner("server-warning", text, cx)
-                .when(needs_login && can_change, |this| {
-                    this.child(
-                        Button::new("sign-in")
-                            .link()
-                            .label("Sign in")
-                            .text_color(colours.on_banner)
-                            .on_click(cx.listener(move |this, _, window, cx| {
+                .children(try_again)
+                .when(
+                    (needs_login || mentions_need_sign_in) && can_change,
+                    |this| {
+                        let label = if mentions_need_sign_in {
+                            "Sign in again"
+                        } else {
+                            "Sign in"
+                        };
+
+                        this.child(banner_button("sign-in", label, cx).on_click(cx.listener(
+                            move |this, _, window, cx| {
                                 this.sign_in(id, Wanted::Login, window, cx);
-                            })),
-                    )
-                })
+                            },
+                        )))
+                    },
+                )
                 .children(elsewhere.map(|sentence| {
                     let shown = div().flex_1().min_w_0().child(sentence.clone());
                     spoken(shown, "sign-in-elsewhere", Role::Note, sentence)
@@ -420,8 +495,39 @@ impl McpPage {
                         }))
                 }))
         });
-        let menu = (can_change && !is_removing).then(|| self.menu(id, server, cx));
-        let access = self.access(id, name, can_change, cx);
+        let is_offered = is_router && needs_login && can_change && !is_removing;
+        let sign_in = is_offered.then(|| {
+            main_button("sign-in-router", "Sign in", cx).on_click(cx.listener(
+                move |this, _, window, cx| {
+                    this.sign_in(id, Wanted::Login, window, cx);
+                },
+            ))
+        });
+        let open = page
+            .filter(|_| !is_offered)
+            .map(|page| open_router_button(page, cx));
+        let menu = (can_change && !is_removing).then(|| {
+            if is_router {
+                self.router_menu(id, server, cx).into_any_element()
+            } else {
+                self.menu(id, server, cx).into_any_element()
+            }
+        });
+        let title = if is_router {
+            header_with(name.clone(), None::<Div>, cx)
+        } else {
+            header(name.clone(), cx)
+        };
+        let body = match &router {
+            Some(router) => vec![
+                self.router_body(id, server, router, can_change, cx)
+                    .into_any_element(),
+            ],
+            None => vec![
+                self.facts(id, server, cx).into_any_element(),
+                self.access(id, name, can_change, cx).into_any_element(),
+            ],
+        };
         div()
             .v_flex()
             .flex_1()
@@ -429,9 +535,158 @@ impl McpPage {
             .h_full()
             .children(warning)
             .children(old_sign_in)
-            .child(header(name.clone(), cx).children(state).children(menu))
-            .child(self.facts(id, server, cx))
-            .child(access)
+            .child(
+                title
+                    .children(state)
+                    .children(sign_in)
+                    .children(open)
+                    .children(menu),
+            )
+            .children(body)
+    }
+
+    fn account_details(
+        &self,
+        status: &ServerStatus,
+        account: &AccountStatus,
+        can_change: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let colours = *palette(cx);
+        let (id, router) = (status.server, account.router);
+        let network = self.network.read(cx);
+        let name = account_name(account);
+        let setting = network.setting::<McpServer>(&SettingId::McpServer(router));
+        let router_name = setting.map(|setting| setting.name).unwrap_or_default();
+        let page = network.mcp_status(router).and_then(openable_page);
+        let state = state_of_account(status, &now(), cx).map(shown_state);
+        let warning = match status.state {
+            ServerState::Unreachable(_) => {
+                let text =
+                    format!("{router_name} is not answering, so agents cannot use this account.");
+                let button = banner_button("try-again", "Try again", cx).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.network.update(cx, |network, cx| {
+                            network.try_mcp_server_again(router, cx);
+                        });
+                    },
+                ));
+                Some((text, button))
+            }
+            ServerState::NeedsLogin => {
+                let text =
+                    format!("Chats can't use this account until you sign in to {router_name}.");
+                let button = banner_button("sign-in", "Sign in", cx).on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        this.sign_in(router, Wanted::Login, window, cx);
+                    },
+                ));
+                Some((text, button))
+            }
+            _ => None,
+        };
+        let warning = warning.map(|(text, button)| {
+            banner("server-warning", text, cx).children(can_change.then_some(button))
+        });
+        let last = self.last_calls.get(&id).copied().flatten();
+        let last = last.map(|at| fact("Last call", exact(at.0, &now()) + " UTC", cx));
+        let lost = status.lost_mentions.as_deref().map(one_line);
+        let lost = lost.filter(|lost| !lost.is_empty()).map(|lost| {
+            let shown = div().flex_none().px(px(20.)).pb(px(6.));
+            let shown = shown.text_color(colours.muted).child(lost.clone());
+            spoken(shown, "lost-mentions", Role::Note, lost)
+        });
+        let title = header_with(name.clone(), Some(badge(ROUTER, false, cx)), cx);
+        div()
+            .v_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .children(warning)
+            .child(
+                title
+                    .children(state)
+                    .children(page.map(|page| open_router_button(page, cx))),
+            )
+            .child(
+                facts_row()
+                    .child(fact("Router", router_name, cx))
+                    .children(last),
+            )
+            .children(lost)
+            .child(self.access(id, &name, can_change, cx))
+    }
+
+    /// What a router's page shows below its title.
+    fn router_body(
+        &self,
+        id: McpServerId,
+        server: &McpServer,
+        router: &RouterStatus,
+        can_change: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let colours = *palette(cx);
+        let network = self.network.read(cx);
+        let status = network.mcp_status(id);
+        let address = status.and_then(|status| status.shown_address.clone());
+        let address = address.map(|address| fact("Address", without_scheme(address), cx));
+        let login = status.and_then(login_of).unwrap_or("Not signed in");
+        let through = router.reached_through.join(", ");
+        let through = (!through.is_empty()).then(|| fact("Reached through", through, cx));
+        let answered = router.last_answered_at;
+        let answered = answered.map(|at| exact(at.0, &now()) + " UTC");
+        let answered = answered.map(|at| fact("Last answered", at, cx));
+        let has_accounts = network.accounts_of(id) > 0;
+        let has_tools = status.is_some_and(|status| !status.tools.is_empty());
+        let is_connected = status.is_some_and(|status| is_connected(&status.state));
+        let is_on = matches!(server.kind, McpServerKind::Http { mentions: true, .. });
+        let mentions = (router.offers_mentions && has_accounts).then(|| {
+            let label = "Mentions can start chats";
+            div()
+                .h_flex()
+                .flex_none()
+                .gap_4()
+                .px(px(20.))
+                .py_4()
+                .child(div().flex_1().min_w_0().child(label))
+                .child(
+                    switch("mentions", label, is_on)
+                        .disabled(!can_change)
+                        .on_change(cx.listener(move |this, is_on: &bool, _, cx| {
+                            let is_on = *is_on;
+                            let change = move |server: &mut McpServer| {
+                                if let McpServerKind::Http { mentions, .. } = &mut server.kind {
+                                    *mentions = is_on;
+                                }
+                            };
+                            this.network.update(cx, |network, cx| {
+                                network.change(SettingId::McpServer(id), change, cx);
+                            });
+                        })),
+                )
+        });
+        let empty = (is_connected && !has_accounts).then(|| {
+            let text = "No accounts yet. Add them on the router's page.";
+            let shown = div().flex_none().px(px(20.)).py_4();
+            let shown = shown.text_color(colours.muted).child(text);
+            spoken(shown, "no-accounts", Role::Note, text)
+        });
+        let access = has_tools.then(|| self.access(id, &server.name, can_change, cx));
+        div()
+            .v_flex()
+            .flex_1()
+            .min_h_0()
+            .child(
+                facts_row()
+                    .children(address)
+                    .child(fact("Login", login.to_owned(), cx))
+                    .children(through)
+                    .children(answered),
+            )
+            .children(mentions)
+            .children(empty)
+            .children(access)
     }
 
     fn facts(
@@ -445,11 +700,7 @@ impl McpPage {
         let place = match &server.kind {
             McpServerKind::Http { .. } => {
                 let shown = status.and_then(|status| status.shown_address.clone());
-                let shown = shown.map(|address| {
-                    let short = address.strip_prefix("https://");
-                    short.map(ToOwned::to_owned).unwrap_or(address)
-                });
-                shown.map(|address| ("Address", address))
+                shown.map(|address| ("Address", without_scheme(address)))
             }
             McpServerKind::Program { command, arguments } => {
                 let mut line = vec![command.clone()];
@@ -462,31 +713,18 @@ impl McpPage {
         let last = last.map(|at| ("Last call", exact(at.0, &now()) + " UTC"));
         let person = status.and_then(|status| status.person.as_ref());
         let chats = status.filter(|_| person.is_some());
-        let chats = chats.and_then(|status| match status.state {
-            ServerState::Ready | ServerState::NeedsPermissions { .. } => Some("Signed in"),
-            ServerState::NeedsLogin if status.tools.is_empty() => Some("Not signed in"),
-            ServerState::NeedsLogin => Some("Login expired"),
-            _ => status.signed_in_for.map(|_| "Signed in"),
-        });
+        let chats = chats.and_then(login_of);
         let you = person.map(|person| match person.state {
             PersonState::NotSignedIn => "Not signed in",
             PersonState::SignedIn => "Signed in",
             PersonState::Expired => "Login expired",
         });
         let present = status.filter(|_| !network.is_removing(id));
-        let is_connected = present.is_some_and(|status| {
-            matches!(
-                status.state,
-                ServerState::Ready | ServerState::NeedsPermissions { .. }
-            )
-        });
+        let is_present = present.is_some_and(|status| is_connected(&status.state));
         let is_offered =
-            is_connected && person.is_some_and(|person| person.state != PersonState::SignedIn);
+            is_present && person.is_some_and(|person| person.state != PersonState::SignedIn);
         let mut offer = is_offered.then(|| match network.reachable_instead() {
-            None => Button::new("sign-in-you")
-                .secondary()
-                .small()
-                .label("Sign in")
+            None => quiet_button("sign-in-you", "Sign in", cx)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.sign_in(id, Wanted::Login, window, cx);
                 }))
@@ -595,7 +833,7 @@ impl McpPage {
         let page = cx.entity();
         let network = self.network.clone();
         let server = server.clone();
-        more("more-server", server.name.clone()).dropdown_menu(move |menu, _, cx| {
+        more("more-server", server.name.clone(), cx).dropdown_menu(move |menu, _, cx| {
             let has_address = matches!(server.kind, McpServerKind::Http { .. });
             let status = network.read(cx).mcp_status(id);
             let is_invalid =
@@ -612,11 +850,7 @@ impl McpPage {
             let delete = (network.clone(), server.name.clone());
             let replace = (page.clone(), server.name.clone());
             menu.when(has_address && !is_invalid, |menu| {
-                menu.item(
-                    PopupMenuItem::new("Sign in again").on_click(move |_, window, cx| {
-                        page.update(cx, |page, cx| page.sign_in(id, Wanted::Login, window, cx));
-                    }),
-                )
+                menu.item(sign_in_again(page, id))
             })
             .when_some(match_groups, |menu, address| {
                 menu.item(
@@ -668,6 +902,49 @@ impl McpPage {
             )
         })
     }
+
+    fn router_menu(
+        &self,
+        id: McpServerId,
+        server: &McpServer,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let page = cx.entity();
+        let network = self.network.clone();
+        let name = server.name.clone();
+        more("more-server", name.clone(), cx).dropdown_menu(move |menu, _, cx| {
+            let status = network.read(cx).mcp_status(id);
+            let is_invalid =
+                status.is_some_and(|status| matches!(status.state, ServerState::Invalid(_)));
+            let replace = (page.clone(), name.clone());
+            let remove = (network.clone(), name.clone());
+            menu.when(!is_invalid, |menu| {
+                menu.item(sign_in_again(page.clone(), id))
+            })
+            .item(
+                PopupMenuItem::new("Change address").on_click(move |_, window, cx| {
+                    let (page, name) = replace.clone();
+                    AddressForm::open(page, id, name, window, cx);
+                }),
+            )
+            .item(
+                PopupMenuItem::new("Remove")
+                    .danger()
+                    .on_click(move |_, window, cx| {
+                        let (network, name) = remove.clone();
+                        let consequence = match network.read(cx).accounts_of(id) {
+                            0 => "Agents can no longer use it.".to_owned(),
+                            1 => "Agents lose its account, and each group’s access to it is deleted. The account and its login stay on the router.".to_owned(),
+                            count => format!("Agents lose its {count} accounts, and each group’s access to them is deleted. The accounts and their logins stay on the router."),
+                        };
+                        let title = format!("Remove {name}?");
+                        confirm(title, consequence, "Remove", window, cx, move |_, cx| {
+                            network.update(cx, |network, cx| network.remove_mcp_server(id, cx));
+                        });
+                    }),
+            )
+        })
+    }
 }
 
 impl Render for McpPage {
@@ -687,6 +964,8 @@ impl Render for McpPage {
         let shown = self.selected(cx);
         let mut internal = network.internal_servers().into_iter();
         let internal = internal.find(|(id, _)| shown == Some(*id));
+        let account = shown.and_then(|id| network.router_account(id));
+        let account = account.and_then(|status| Some((status.account.clone()?, status.clone())));
         let list = self.list(shown, can_change, window, cx);
         let details = match self.server(cx) {
             _ if self.shown == Shown::Calls => Some(
@@ -703,6 +982,11 @@ impl Render for McpPage {
                 let details = self.details(id, &server, can_change, cx);
                 Some(details.into_any_element())
             }
+            None if account.is_some() => account.map(|(account, status)| {
+                self.read_last_call(status.server, cx);
+                let details = self.account_details(&status, &account, can_change, cx);
+                details.into_any_element()
+            }),
             None if internal.is_some() => internal.map(|(id, name)| {
                 div()
                     .v_flex()
@@ -738,7 +1022,7 @@ pub fn state_of(status: &ServerStatus, cx: &App) -> (&'static [u8], Hsla, &'stat
     match &status.state {
         ServerState::Connecting => (icons::REFRESH, colours.muted, "Connecting"),
         ServerState::Ready | ServerState::NeedsPermissions { .. } => {
-            (icons::CHECK, colours.good, "Connected")
+            (icons::CHECK, colours.good, CONNECTED)
         }
         ServerState::NeedsLogin if status.tools.is_empty() => {
             (icons::WARNING, colours.bad, "Not signed in")
@@ -748,6 +1032,172 @@ pub fn state_of(status: &ServerStatus, cx: &App) -> (&'static [u8], Hsla, &'stat
         ServerState::Unreachable(_) => (icons::WARNING, colours.bad, "Can't be reached"),
         ServerState::Invalid(_) => (icons::WARNING, colours.bad, "Doesn't work"),
     }
+}
+
+/// The state of an account of a router at this time. `None` while the router is not
+/// connected, as nothing is then known about its accounts.
+pub fn state_of_account(
+    status: &ServerStatus,
+    now: &ZonedDateTime,
+    cx: &App,
+) -> Option<(&'static [u8], Hsla, SharedString)> {
+    let account = status.account.as_ref()?;
+    if !is_connected(&status.state) {
+        return None;
+    }
+
+    let colours = *palette(cx);
+    let now = now.timestamp().as_millisecond();
+    let ends = account.expires_at;
+    let ends = ends.map(|at| i64::try_from(at.0).unwrap_or(i64::MAX));
+    let has_ended = ends.is_some_and(|ends| ends <= now);
+    if account.state == AccountState::NeedsLogin || has_ended {
+        return Some((icons::WARNING, colours.bad, "Not signed in".into()));
+    }
+
+    let soon = ends.filter(|ends| ends.saturating_sub(now) <= WARNED_BEFORE_MS);
+    let soon = soon.and_then(|ends| jiff::Timestamp::from_millisecond(ends).ok());
+    Some(match soon {
+        Some(ends) => {
+            let day = ends.to_zoned_datetime(TimeZone::UTC).strftime("%-d %b %Y");
+            let text = format!("Token expires {day} UTC").into();
+            (icons::WARNING, colours.warning, text)
+        }
+        None => (icons::CHECK, colours.good, CONNECTED.into()),
+    })
+}
+
+pub fn is_connected(state: &ServerState) -> bool {
+    matches!(
+        state,
+        ServerState::Ready | ServerState::NeedsPermissions { .. }
+    )
+}
+
+/// Whether chats are signed in, as far as the state of the server tells.
+fn login_of(status: &ServerStatus) -> Option<&'static str> {
+    match status.state {
+        ServerState::Ready | ServerState::NeedsPermissions { .. } => Some("Signed in"),
+        ServerState::NeedsLogin if status.tools.is_empty() => Some("Not signed in"),
+        ServerState::NeedsLogin => Some("Login expired"),
+        _ => status.signed_in_for.map(|_| "Signed in"),
+    }
+}
+
+/// One line of a text that a router gave, without anything that could hide or reorder
+/// a part of it.
+pub fn one_line(text: &str) -> String {
+    let spaced = text
+        .chars()
+        .map(|it| if it.is_whitespace() { ' ' } else { it });
+    let kept: String = spaced
+        .filter(|it| {
+            let is_format = matches!(
+                it,
+                '\u{ad}'
+                    | '\u{34f}'
+                    | '\u{600}'..='\u{605}'
+                    | '\u{61c}'
+                    | '\u{6dd}'
+                    | '\u{70f}'
+                    | '\u{890}'..='\u{891}'
+                    | '\u{8e2}'
+                    | '\u{180b}'..='\u{180f}'
+                    | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{206f}'
+                    | '\u{fe00}'..='\u{fe0f}'
+                    | '\u{feff}'
+                    | '\u{fff9}'..='\u{fffb}'
+                    | '\u{110bd}'
+                    | '\u{110cd}'
+                    | '\u{13430}'..='\u{1343f}'
+                    | '\u{1bca0}'..='\u{1bca3}'
+                    | '\u{1d173}'..='\u{1d17a}'
+                    | '\u{e0000}'..='\u{e007f}'
+                    | '\u{e0100}'..='\u{e01ef}'
+            );
+            !it.is_control() && !is_format
+        })
+        .collect();
+    kept.trim().to_owned()
+}
+
+/// The name to show for an account, in one line.
+pub fn account_name(account: &AccountStatus) -> String {
+    let mut names = [&account.name, &account.service]
+        .into_iter()
+        .map(|name| one_line(name));
+    let name = names.find(|name| !name.is_empty());
+    name.unwrap_or_else(|| "Account".to_owned())
+}
+
+fn list_state(
+    (picture, colour, text): (&'static [u8], Hsla, SharedString),
+) -> impl IntoElement + use<> {
+    let shown = div().child(icon(picture).size_4().flex_none().text_color(colour));
+    spoken(shown, "state", Role::Image, text)
+}
+
+fn shown_state(
+    (picture, colour, text): (&'static [u8], Hsla, SharedString),
+) -> impl IntoElement + use<> {
+    let shown = div()
+        .h_flex()
+        .flex_none()
+        .gap(px(7.))
+        .text_color(colour)
+        .child(icon(picture).size_4())
+        .child(text.clone());
+    spoken(shown, "server-state", Role::Status, text)
+}
+
+/// The web page of a router, if it may be opened.
+fn openable_page(status: &ServerStatus) -> Option<String> {
+    let router = status.router.as_ref()?;
+    can_open(&router.page).then(|| router.page.clone())
+}
+
+fn open_router_button(page: String, cx: &App) -> Button {
+    quiet_button("open-router", "Open router", cx)
+        .icon(icon(icons::OPEN))
+        .on_click(move |_, _, cx| cx.open_url(&page))
+}
+
+fn banner_button(id: &'static str, label: &'static str, cx: &App) -> Button {
+    Button::new(id)
+        .link()
+        .label(label)
+        .text_color(palette(cx).on_banner)
+}
+
+fn sign_in_again(page: Entity<McpPage>, id: McpServerId) -> PopupMenuItem {
+    PopupMenuItem::new("Sign in again").on_click(move |_, window, cx| {
+        page.update(cx, |page, cx| page.sign_in(id, Wanted::Login, window, cx));
+    })
+}
+
+fn facts_row() -> Div {
+    let row = div().flex().flex_wrap().flex_none().gap_4();
+    row.px(px(20.)).pt_1().pb(px(6.))
+}
+
+/// A fact that goes on in the next line, and is never cut off.
+fn fact(label: &'static str, value: String, cx: &App) -> impl IntoElement + use<> {
+    let name = SharedString::from(format!("{label}: {value}"));
+    field(label, div().child(value), cx)
+        .id(label)
+        .test_support()
+        .role(Role::Group)
+        .aria_label(name)
+        .flex_basis(px(0.))
+        .flex_grow(1.)
+        .min_w(px(100.))
+}
+
+fn without_scheme(address: String) -> String {
+    let short = address.strip_prefix("https://");
+    short.map(ToOwned::to_owned).unwrap_or(address)
 }
 
 fn warning(name: &str, status: &ServerStatus) -> Option<String> {
@@ -802,15 +1252,14 @@ impl PrivateAddress {
     ) {
         let view = cx.new(|_| Self { page, server, host });
         let submit = view.clone();
-        open_dialog(
-            "Connect to a private network?",
-            DIALOG_WIDTH,
-            view,
-            move |window, cx| submit.update(cx, |this, cx| this.connect(window, cx)),
-            |_| {},
-            window,
-            cx,
-        );
+        DialogTitle::from("Connect to a private network?")
+            .form()
+            .open(
+                view,
+                move |window, cx| submit.update(cx, |this, cx| this.connect(window, cx)),
+                window,
+                cx,
+            );
     }
 
     fn connect(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -859,9 +1308,13 @@ impl Render for PrivateAddress {
             "{host} is on a private network. Runtime will send requests to it from {}. If the address is wrong, they reach another device on that network.",
             all_of(&machines)
         );
+        let back = quiet_button("back", "Back", cx)
+            .on_click(cx.listener(|this, _, window, cx| this.back(window, cx)));
+        let connect = main_button("connect-private", "Connect", cx)
+            .on_click(cx.listener(|this, _, window, cx| this.connect(window, cx)));
         div()
             .v_flex()
-            .gap_4()
+            .gap(px(14.))
             .child(
                 div()
                     .id("private-address")
@@ -870,19 +1323,7 @@ impl Render for PrivateAddress {
                     .aria_label(SharedString::from(text.clone()))
                     .child(text),
             )
-            .child(
-                dialog_footer()
-                    .child(
-                        dialog_button("back", "Back", cx)
-                            .on_click(cx.listener(|this, _, window, cx| this.back(window, cx))),
-                    )
-                    .child(
-                        Button::new("connect-private")
-                            .primary()
-                            .label("Connect")
-                            .on_click(cx.listener(|this, _, window, cx| this.connect(window, cx))),
-                    ),
-            )
+            .child(footer().mt(px(2.)).child(back).child(connect))
     }
 }
 
@@ -935,17 +1376,12 @@ impl AddressForm {
     fn show(view: Entity<Self>, window: &mut Window, cx: &mut App) {
         let title = format!("Replace the address of {}", view.read(cx).name);
         let submit = view.clone();
-        let address = view.read(cx).address.clone();
-        open_dialog(
-            title,
-            DIALOG_WIDTH,
+        DialogTitle::from(title).form().open(
             view,
             move |window, cx| submit.update(cx, |this, cx| this.submit(window, cx)),
-            |_| {},
             window,
             cx,
         );
-        address.update(cx, |address, cx| address.focus(window, cx));
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -994,9 +1430,11 @@ impl Render for AddressForm {
             consequence.push_str(" This also applies to every tool at the new address.");
         }
 
+        let replace = main_button("replace", "Replace address", cx)
+            .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)));
         div()
             .v_flex()
-            .gap_4()
+            .gap(px(14.))
             .child(text_field(
                 "New address",
                 &self.address,
@@ -1009,14 +1447,7 @@ impl Render for AddressForm {
                 Role::Note,
                 consequence,
             ))
-            .child(
-                dialog_footer().child(cancel(cx)).child(
-                    Button::new("replace")
-                        .primary()
-                        .label("Replace address")
-                        .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
-                ),
-            )
+            .child(dialog_footer(replace, cx))
     }
 }
 
@@ -1047,17 +1478,12 @@ impl ServerForm {
 
     fn show(view: Entity<Self>, window: &mut Window, cx: &mut App) {
         let submit = view.clone();
-        let name = view.read(cx).name.clone();
-        open_dialog(
-            "Add an MCP server",
-            DIALOG_WIDTH,
+        DialogTitle::from("Add an MCP server").form().open(
             view,
             move |window, cx| submit.update(cx, |this, cx| this.submit(window, cx)),
-            |_| {},
             window,
             cx,
         );
-        name.update(cx, |name, cx| name.focus(window, cx));
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1087,6 +1513,7 @@ impl ServerForm {
                 kind: McpServerKind::Http {
                     allow_private_addresses: false,
                     client_id: None,
+                    mentions: false,
                 },
             },
             secrets: McpSecrets {
@@ -1151,9 +1578,11 @@ impl Render for ServerForm {
             .overflow_y_scroll()
             .children(rows)
             .child(div().border_b_1().border_color(colours.line));
+        let onward = main_button("continue", "Continue", cx)
+            .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)));
         div()
             .v_flex()
-            .gap_4()
+            .gap(px(14.))
             .child(text_field("Name", &self.name, self.name_error.as_ref(), cx))
             .child(text_field(
                 "Address",
@@ -1162,13 +1591,6 @@ impl Render for ServerForm {
                 cx,
             ))
             .child(field("Every tool, for each group", rules, cx))
-            .child(
-                dialog_footer().child(cancel(cx)).child(
-                    Button::new("continue")
-                        .primary()
-                        .label("Continue")
-                        .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
-                ),
-            )
+            .child(dialog_footer(onward, cx))
     }
 }

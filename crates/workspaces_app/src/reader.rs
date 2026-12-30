@@ -7,7 +7,7 @@ use gpui_kit::{
     component::{
         IconName, Sizable, StyledExt,
         button::{Button, ButtonVariants},
-        input::{InputEvent, InputState},
+        input::{Input, InputEvent, InputState},
         spinner::Spinner,
     },
     prelude::FluentBuilder,
@@ -15,7 +15,7 @@ use gpui_kit::{
 };
 use jiff::Timestamp;
 use runtime_protocol::id::Timestamp as At;
-use ui_appearance::{palette, text};
+use ui_appearance::{icon_button, list_entry, main_button, palette, problem, text, typing_edge};
 use ui_artefacts::{
     draw::{self, Shown, kind_icon, kind_name},
     library::Entry,
@@ -28,7 +28,7 @@ use crate::{
     reach::Reach,
     servers::{ODD_ANSWER, SLOW},
     shelf::{AnotherPerson, Shelf},
-    widgets::{link, main_button, one_line, picture_button, problem, text_box, title},
+    widgets::{one_line, title},
 };
 
 /// What shows under the artefact.
@@ -312,7 +312,7 @@ impl Reader {
             Below::History => ("versions", icons::HISTORY, "History"),
         };
         let reader = reader.clone();
-        picture_button(id, picture, label)
+        icon_button(id, picture, label, cx)
             .toggled(is_shown)
             .on_click(move |_, _, cx| reader.update(cx, |this, cx| this.toggle(below, cx)))
     }
@@ -320,7 +320,7 @@ impl Reader {
     pub fn open_button(reader: &Entity<Self>, cx: &App) -> Button {
         let this = reader.read(cx);
         let (shelf, target) = (this.shelf.clone(), this.target);
-        picture_button("open-in-artefacts", icons::OPEN_IN, "Open in Artefacts").on_click(
+        icon_button("open-in-artefacts", icons::OPEN_IN, "Open in Artefacts", cx).on_click(
             move |_, _, cx| {
                 shelf.update(cx, |shelf, cx| shelf.open_in_browser(target, cx));
             },
@@ -374,20 +374,21 @@ impl Reader {
     fn all_comments(&self, cx: &App) -> Div {
         let colours = *palette(cx);
         let shown = draw::comments(&self.comments, |at| moment(at, &self.reach, cx), cx);
-        let sending = self.sending.iter().map(|(id, body, is_slow)| {
+        let sending = self.sending.iter().map(|(id, body, _)| {
             div()
                 .id(("sending", *id))
                 .test_support()
                 .role(Role::ListItem)
                 .aria_label(SharedString::from(format!("You: {body}")))
-                .when(*is_slow, |this| this.opacity(0.6))
                 .child(body.clone())
         });
+        let is_slow = self.sending.iter().any(|(_, _, is_slow)| *is_slow);
         let has_none = self.comments.iter().all(|comment| comment.resolved);
         let has_none = has_none && self.sending.is_empty();
         div()
             .v_flex()
             .gap(px(12.))
+            .children(is_slow.then(|| Spinner::new().small()))
             .child(shown)
             .children(sending)
             .when(has_none, |this| {
@@ -416,8 +417,7 @@ impl Reader {
             let detail = [author].into_iter().chain(said).collect::<Vec<_>>();
             let detail = detail.join(", ");
             let label = format!("Version {number}, {when}, {detail}");
-            link(("version", number), label, shown == Some(number), cx)
-                .px(px(10.))
+            list_entry(("version", number), label, shown == Some(number), cx)
                 .py(px(6.))
                 .child(
                     div()
@@ -445,7 +445,7 @@ impl Reader {
             .children(rows)
     }
 
-    fn write_comment(&self, cx: &mut Context<Self>) -> Div {
+    fn write_comment(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let failed = self.comment_problem.clone();
         let send = Button::new("send-comment")
             .primary()
@@ -454,22 +454,28 @@ impl Reader {
             .accessibility_label("Send comment")
             .tooltip("Send comment")
             .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)));
+        let is_typing = self.input.focus_handle(cx).is_focused(window);
+        let composer = div()
+            .h_flex()
+            .min_h(px(42.))
+            .pr(px(5.))
+            .rounded(px(9.))
+            .bg(palette(cx).raised)
+            .child(
+                div().flex_1().min_w_0().child(
+                    Input::new(&self.input)
+                        .appearance(false)
+                        .aria_label("Comment"),
+                ),
+            )
+            .child(send);
         div()
             .v_flex()
             .flex_none()
             .gap_2()
             .p(px(12.))
             .children(failed.map(|failed| problem("comment", failed, cx)))
-            .child(
-                div()
-                    .h_flex()
-                    .min_h(px(42.))
-                    .pr(px(5.))
-                    .rounded(px(9.))
-                    .bg(palette(cx).raised)
-                    .child(text_box("Comment", &self.input, cx).flex_1().min_w_0())
-                    .child(send),
-            )
+            .child(typing_edge(composer, is_typing, false, cx))
     }
 
     fn restore_button(&self, cx: &mut Context<Self>) -> Option<Div> {
@@ -481,14 +487,14 @@ impl Reader {
             }
             Target::Artefact(_) => false,
         };
-        let button = main_button("restore-version", "Restore this version")
+        let button = main_button("restore-version", "Restore this version", cx)
             .on_click(cx.listener(move |this, _, _, cx| this.restore(version, cx)));
         (!is_read_only).then(|| div().flex().flex_none().p(px(12.)).child(button))
     }
 }
 
 impl Render for Reader {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let raised = palette(cx).raised;
         let Some(entry) = self.entry(cx) else {
             return empty("This was deleted, or you can no longer open it", cx)
@@ -516,7 +522,7 @@ impl Render for Reader {
         });
         let foot = match self.below {
             Some(Below::History) => self.restore_button(cx),
-            Some(Below::Comments) | None => Some(self.write_comment(cx)),
+            Some(Below::Comments) | None => Some(self.write_comment(window, cx)),
         };
         div()
             .v_flex()

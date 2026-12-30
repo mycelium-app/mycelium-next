@@ -10,13 +10,13 @@ use gpui_kit::{
     *,
 };
 use runtime_protocol::{id::ChatId, log::Status};
-use ui_appearance::{palette, row, text, times::distance};
+use ui_appearance::{list_entry, palette, row, text, times::distance};
 use workspaces_protocol::{message::What, record::Flag};
 
 use crate::{
     icons::{self, icon},
     listing::{self, Entry, Stage},
-    widgets::{PAGE_WIDTH, assistant_picture, link, one_line, page, sign, symbol, title},
+    widgets::{PAGE_WIDTH, assistant_picture, one_line, page, sign, symbol, title},
     window::WorkspacesWindow,
 };
 
@@ -159,14 +159,13 @@ impl WorkspacesWindow {
                 .child(waits);
             div().v_flex().child(name).child(details)
         };
-        let head = link(
+        let head = list_entry(
             ElementId::Name(format!("needs-{chat}").into()),
             format!("Open {}", entry.name),
             false,
             cx,
         )
         .gap(px(9.))
-        .min_h(row(px(26.), cx))
         .text_size(text(px(13.), cx))
         .text_color(colours.muted)
         .child(picture)

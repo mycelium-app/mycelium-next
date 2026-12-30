@@ -472,8 +472,12 @@ impl Server {
     }
 
     pub fn start_with_variable(folders: &Folders, name: &str, value: &str) -> Self {
+        Self::start_with_variables(folders, &[(name, value)])
+    }
+
+    pub fn start_with_variables(folders: &Folders, variables: &[(&str, &str)]) -> Self {
         let mut command = folders.command();
-        command.env(name, value);
+        command.envs(variables.iter().copied());
         Self::run(folders, command)
     }
 

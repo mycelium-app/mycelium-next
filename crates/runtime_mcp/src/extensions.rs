@@ -9,6 +9,7 @@ use crate::address;
 
 pub const INSTRUCTIONS: &str = "mycelium/instructions";
 pub const PERSON: &str = "mycelium/person";
+pub const ROUTER: &str = "mycelium/router";
 const DESCRIPTION: &str = "/.well-known/oauth-protected-resource";
 /// The member of that description that names extensions.
 const OFFERED: &str = "mycelium/extensions";
@@ -47,9 +48,20 @@ pub struct PersonDeclaration {
     pub left_out: Vec<AddressRefused>,
 }
 
+/// What a router says about itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RouterDeclaration {
+    /// Its web page, on its own origin.
+    pub page: String,
+    /// Where mentions come from.
+    pub live: Option<Url>,
+    pub left_out: Vec<AddressRefused>,
+}
+
 /// What a server says without a login.
 pub struct Offers {
     pub instructions: bool,
+    pub router: bool,
     pub person: Option<PersonOffer>,
 }
 
@@ -129,6 +141,33 @@ pub fn person(
     Some(declaration)
 }
 
+/// `None` if the server is not a router by its own word. `server` is its own address.
+pub fn router(capabilities: &ServerCapabilities, server: &Url) -> Option<RouterDeclaration> {
+    let settings = capabilities.extensions.as_ref()?.get(ROUTER)?;
+    let mut left_out = Vec::new();
+    let page = address_of(settings, "page", server);
+    let page = page.map(String::from).unwrap_or_else(|refused| {
+        left_out.push(refused);
+        origin_page(server)
+    });
+    let declares_live = settings.get("addresses").and_then(|all| all.get("live"));
+    let live = declares_live.and_then(|_| {
+        let live = address_of(settings, "live", server);
+        live.map_err(|refused| left_out.push(refused)).ok()
+    });
+
+    Some(RouterDeclaration {
+        page,
+        live,
+        left_out,
+    })
+}
+
+/// The page to open for a router that declares none.
+pub fn origin_page(server: &Url) -> String {
+    format!("{}/", server.origin().ascii_serialization())
+}
+
 fn address_of(
     settings: &JsonObject,
     name: &'static str,
@@ -159,6 +198,7 @@ pub async fn offers(client: &reqwest::Client, server: &Url) -> Option<Offers> {
                 |name: &str| offered.is_some_and(|offered| offered.iter().any(|it| it == name));
             return Some(Offers {
                 instructions: names(INSTRUCTIONS),
+                router: names(ROUTER),
                 person: names(PERSON)
                     .then(|| person_offer(&description[PERSON]))
                     .flatten(),
@@ -291,6 +331,35 @@ mod tests {
             Some("https://notes.example.com/settings/groups")
         );
         assert_eq!(read.left_out, [AddressRefused::Elsewhere("live")]);
+    }
+
+    fn declared_by_a_router(addresses: Value) -> RouterDeclaration {
+        let extensions = json!({ ROUTER: { "addresses": addresses } });
+        let capabilities = serde_json::from_value(json!({ "extensions": extensions })).unwrap();
+        let server = Url::parse("https://router.example.com/tools/mcp").unwrap();
+        router(&capabilities, &server).unwrap()
+    }
+
+    #[test]
+    fn a_routers_unusable_addresses_are_left_out_one_by_one() {
+        let read = declared_by_a_router(json!({ "page": "/accounts", "live": "/api/live" }));
+        assert_eq!(read.page, "https://router.example.com/accounts");
+        assert_eq!(
+            read.live.unwrap().as_str(),
+            "https://router.example.com/api/live"
+        );
+        assert!(read.left_out.is_empty());
+
+        let read = declared_by_a_router(json!({ "live": "https://example.org/live" }));
+        assert_eq!(read.page, "https://router.example.com/");
+        assert_eq!(read.live, None);
+        assert_eq!(
+            read.left_out,
+            [
+                AddressRefused::Missing("page"),
+                AddressRefused::Elsewhere("live")
+            ]
+        );
     }
 
     #[test]

@@ -12,16 +12,20 @@ workspace = true
 testing = []
 
 [dependencies]
+agent-client-protocol.workspace = true
 base64 = "0.23.1"
+log = "0.4"
 runtime_protocol = { workspace = true, features = ["client", "signed_call"] }
-rustix = { version = "1.1.7", features = ["process"] }
+rustix = { version = "1.1.7", features = ["fs", "process"] }
 serde.workspace = true
 serde_json.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
 runtime_client = { path = ".", features = ["testing"] }
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [[test]]
 name = "app_connect"

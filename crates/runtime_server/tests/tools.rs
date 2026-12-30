@@ -14,8 +14,8 @@ use std::{
 
 use runtime_protocol::{
     command::{Command, CommandError, ErrorReason, Reply, SecretChange, StartChat, VERSION},
-    id::{AppId, ChatId, GroupId, Mark, McpServerId, Tag, Timestamp},
-    log::{AcpSide, ChatFolder, Event, Status},
+    id::{AppId, ChatId, GroupId, HarnessId, Mark, McpServerId, Tag, Timestamp},
+    log::{AcpSide, AgentChoice, ChatFolder, Event, SessionOrigin, Status},
     mcp::{
         self, CallFilter, CallPages, CallPosition, McpSecrets, MissingCalls, MissingReason,
         Outcome, RecordedCall, Request, Secret, ServerState, ServerStatus,
@@ -98,11 +98,17 @@ const KEEPS_WHAT_IT_HEARS: &str = r#"#!/bin/sh
 while IFS= read -r line; do printf '%s\n' "$line" >> "$0.heard"; done
 "#;
 
-/// Calls the tool that the last part of the prompt names, and says what came back.
+/// Calls the tool that the last part of the prompt names, and says what came back. For
+/// `wait_for_other_tools` it waits until it hears that its tools changed. For `read_tools`
+/// it connects only to list its tools, and hangs up, as Vibe does.
 const CALLS_A_TOOL: &str = r#"answer '"messageId":"m1"'
       state '"running"'
       tool=${line##*'"text":"'}
       tool=${tool%%'"'*}
+      if [ "$tool" = read_tools ]; then
+        exec 3>&- 4<&-
+        connected=
+      fi
       if [ -z "$connected" ]; then
         program=${session#*'"command":"'}
         program=${program%%'"'*}
@@ -111,10 +117,25 @@ const CALLS_A_TOOL: &str = r#"answer '"messageId":"m1"'
         /bin/rm -f to_tools from_tools
         /usr/bin/mkfifo to_tools from_tools
         "$program" attach "$file" < to_tools > from_tools &
+        attached=$!
         exec 3> to_tools 4< from_tools
         connected=yes
       fi
-      case $session in
+      case $session/$tool in
+        *'"attach"'*/wait_for_other_tools)
+          while read -r reply <&4; do
+            case $reply in *'tools/list_changed'*) break ;; esac
+          done
+          say "other tools;" ;;
+        *'"attach"'*/read_tools)
+          printf '{"jsonrpc":"2.0","id":8,"method":"tools/list"}\n' >&3
+          while read -r reply <&4; do
+            case $reply in *'"id":8'*) break ;; esac
+          done
+          exec 3>&- 4<&-
+          connected=
+          wait "$attached"
+          say "read;" ;;
         *'"attach"'*)
           printf '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"%s","arguments":{"to":"Sam"}}}\n' "$tool" >&3
           while read -r reply <&4; do
@@ -1033,6 +1054,148 @@ fn a_group_that_gets_its_first_tool_has_it_from_the_next_message_on() {
     assert!(said(&mut client, chat, 2).ends_with(&format!("{KEY}/1;")));
 }
 
+/// A chat with this agent that has called the one tool that it may use, `show` of the
+/// returned server.
+fn chat_with_one_tool(client: &mut Client, harness: &str) -> (ChatId, McpServerId) {
+    client.wait_at_most(WITHIN);
+    create_network(client, "atlas");
+    free_throwaway_chats(client);
+    let post = add_server(client);
+    allow(client, post, &[("show", Rule::Allow)]);
+    let chat = ChatId::generate();
+    let start = StartChat {
+        chat,
+        folder: ChatFolder::Throwaway,
+        agent: Some(AgentChoice {
+            harness: HarnessId::new(harness),
+            model: None,
+        }),
+        ..start_in(Path::new("/"))
+    };
+    client.ask(Command::StartChat(start)).unwrap();
+    prompt(client, chat, "post__show");
+    assert_eq!(said(client, chat, 1), format!("{KEY}/1;"));
+    (chat, post)
+}
+
+fn wait_until_agent_is_gone(client: &mut Client, chat: ChatId) {
+    let exits = |event| matches!(event, Event::AgentExited(_)).then_some(());
+    client.follow_until(chat, |it| !it.pick(exits).is_empty());
+}
+
+fn origins(transcript: &Transcript) -> Vec<SessionOrigin> {
+    transcript.pick(|event| match event {
+        Event::SessionReady(ready) => Some(ready.origin),
+        _ => None,
+    })
+}
+
+#[test]
+fn an_idle_agent_that_never_reads_its_tools_again_is_replaced_once_they_change() {
+    let folders = folders();
+    folders.install("codex-acp", &agent(CALLS_A_TOOL));
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    let (chat, post) = chat_with_one_tool(&mut client, "codex");
+
+    let more = [("show", Rule::Allow), ("send", Rule::Allow)];
+    allow(&mut client, post, &more);
+    wait_until_agent_is_gone(&mut client, chat);
+    prompt(&mut client, chat, "post__send");
+
+    let transcript = finished_turns(&mut client, chat, 2);
+    assert_eq!(transcript.spoken(), format!("{KEY}/1;{KEY}/1;"));
+    assert_eq!(
+        origins(&transcript),
+        [SessionOrigin::New, SessionOrigin::Resumed]
+    );
+}
+
+#[test]
+fn an_idle_agent_that_hung_up_after_reading_its_tools_is_replaced_once_they_change() {
+    let folders = folders();
+    folders.install("codex-acp", &agent(CALLS_A_TOOL));
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    let (chat, post) = chat_with_one_tool(&mut client, "codex");
+    prompt(&mut client, chat, "read_tools");
+    let transcript = finished_turns(&mut client, chat, 2);
+    assert!(transcript.spoken().ends_with("read;"));
+    assert_eq!(starts(&transcript).len(), 1);
+
+    let more = [("show", Rule::Allow), ("send", Rule::Allow)];
+    allow(&mut client, post, &more);
+    wait_until_agent_is_gone(&mut client, chat);
+    prompt(&mut client, chat, "post__send");
+
+    let transcript = finished_turns(&mut client, chat, 3);
+    assert!(transcript.spoken().ends_with(&format!("{KEY}/1;")));
+    assert_eq!(
+        origins(&transcript),
+        [SessionOrigin::New, SessionOrigin::Resumed]
+    );
+}
+
+#[test]
+fn an_idle_agent_that_hung_up_before_the_server_restarted_is_replaced_once_its_tools_change() {
+    let folders = folders();
+    folders.install("codex-acp", &agent(CALLS_A_TOOL));
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    let (chat, post) = chat_with_one_tool(&mut client, "codex");
+    prompt(&mut client, chat, "read_tools");
+    finished_turns(&mut client, chat, 2);
+
+    drop(client);
+    server.kill();
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    wait_until_ready(&mut client);
+    let more = [("show", Rule::Allow), ("send", Rule::Allow)];
+    allow(&mut client, post, &more);
+
+    wait_until_agent_is_gone(&mut client, chat);
+}
+
+#[test]
+fn an_agent_that_never_reads_its_tools_again_finishes_its_turn_before_it_is_replaced() {
+    let folders = folders();
+    folders.install("codex-acp", &agent(CALLS_A_TOOL));
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    let (chat, post) = chat_with_one_tool(&mut client, "codex");
+    prompt(&mut client, chat, "wait_for_other_tools");
+    client.wait_for_status(chat, Status::Working);
+
+    let more = [("show", Rule::Allow), ("send", Rule::Allow)];
+    allow(&mut client, post, &more);
+
+    let transcript = finished_turns(&mut client, chat, 2);
+    assert!(transcript.spoken().ends_with("other tools;"));
+    assert_eq!(starts(&transcript).len(), 1);
+    wait_until_agent_is_gone(&mut client, chat);
+}
+
+#[test]
+fn an_agent_that_reads_its_tools_again_goes_on_when_they_change() {
+    let folders = folders();
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    let (chat, post) = chat_with_one_tool(&mut client, "mock");
+    prompt(&mut client, chat, "wait_for_other_tools");
+    client.wait_for_status(chat, Status::Working);
+
+    let more = [("show", Rule::Allow), ("send", Rule::Allow)];
+    allow(&mut client, post, &more);
+    finished_turns(&mut client, chat, 2);
+    prompt(&mut client, chat, "post__send");
+
+    let transcript = finished_turns(&mut client, chat, 3);
+    assert!(transcript.spoken().ends_with(&format!("{KEY}/2;")));
+    assert_eq!(starts(&transcript).len(), 1);
+}
+
 #[test]
 fn an_agent_in_the_sandbox_uses_its_tools_also_after_the_server_restarts() {
     let folders = folders().with_sandbox();
@@ -1153,6 +1316,7 @@ fn a_server_without_an_address_says_so_and_only_a_machine_that_may_change_settin
         kind: McpServerKind::Http {
             allow_private_addresses: true,
             client_id: None,
+            mentions: false,
         },
     };
     change(&mut atlas, SettingId::McpServer(id), &server).unwrap();
@@ -1200,6 +1364,7 @@ fn a_server_with_another_address_keeps_its_rules_and_needs_a_new_permission_for_
         kind: McpServerKind::Http {
             allow_private_addresses,
             client_id: None,
+            mentions: false,
         },
     };
     let at = |address| McpSecrets {
@@ -1237,6 +1402,7 @@ fn changing_the_secret_of_a_client_id_keeps_everything_else_that_was_entered() {
         kind: McpServerKind::Http {
             allow_private_addresses: true,
             client_id: Some("runtime".to_owned()),
+            mentions: false,
         },
     };
     let set = |client: &mut Client, server, secret| {
@@ -1288,6 +1454,7 @@ fn changing_the_token_of_a_server_keeps_everything_else_that_was_entered() {
         kind: McpServerKind::Http {
             allow_private_addresses: true,
             client_id: Some("runtime".to_owned()),
+            mentions: false,
         },
     };
     let set = |client: &mut Client, token: &str| {

@@ -12,13 +12,12 @@ use memory_protocol::{
     memory::{Memory, MemoryId, Place},
     message::Request,
 };
-use ui_appearance::{palette, text};
+use ui_appearance::{confirm, icon_button, list_entry, palette, text};
 
 use crate::{
     form::{JoinForm, RenameForm},
     icons::{self, icon},
     inline,
-    widgets::{confirm, entry, more},
     window::{Layout, MemoriesWindow},
 };
 
@@ -108,13 +107,13 @@ impl MemoriesWindow {
         let id = memory.id;
         let (shown, code) = inline::split_code(&memory.text);
         let is_open = self.selected == Some(id);
-        entry(
+        list_entry(
             ElementId::Name(format!("memory-{id}").into()),
             shown.clone(),
             is_open,
             cx,
         )
-        .flex()
+        .text_color(palette(cx).text)
         .items_start()
         .gap(px(9.))
         .px(px(6.))
@@ -149,7 +148,7 @@ impl MemoriesWindow {
         cx: &Context<Self>,
     ) -> AnyElement {
         let view = cx.entity();
-        more("subject-menu", &name)
+        icon_button("subject-menu", icons::MORE, format!("More for {name}"), cx)
             .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
                 let act = |act: fn(&mut Self, Place, &str, &mut Window, &mut Context<Self>)| {
                     let (view, name) = (view.clone(), name.clone());
@@ -194,7 +193,7 @@ impl MemoriesWindow {
                             "Forget",
                             window,
                             cx,
-                            move |cx| {
+                            move |_, cx| {
                                 let request = Request::Forget { ids: ids.clone() };
                                 view.update(cx, |this, cx| this.ask(request, cx));
                             },

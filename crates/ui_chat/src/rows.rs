@@ -7,9 +7,9 @@ use agent_client_protocol::v2::schema::{
 use gpui_kit::{
     component::{
         ActiveTheme, Icon, IconName, Sizable, StyledExt,
-        button::{Button, ButtonVariants, DropdownButton},
+        button::Button,
         clipboard::Clipboard,
-        menu::PopupMenuItem,
+        menu::{PopupMenu, PopupMenuItem},
         spinner::Spinner,
         text::{TextView, TextViewStyle},
         tooltip::Tooltip,
@@ -24,7 +24,8 @@ use runtime_protocol::{
     raw::RawJson,
 };
 use ui_appearance::{
-    Times, appearance, code_size, palette, row, text,
+    Times, appearance, code_size, filled_button, focus_line_inside, main_button, palette,
+    quiet_button, row, split_button, text,
     times::{absolute, has_passed, moment},
 };
 
@@ -55,6 +56,7 @@ impl Place {
 
 pub const ARCHIVE: &[u8] = include_bytes!("../icons/archive.svg");
 pub const ATTACH: &[u8] = include_bytes!("../icons/attach.svg");
+pub const CLOSE: &[u8] = include_bytes!("../icons/close.svg");
 pub const DELETE: &[u8] = include_bytes!("../icons/delete.svg");
 pub const FOLDER: &[u8] = include_bytes!("../icons/folder.svg");
 pub const MACHINE: &[u8] = include_bytes!("../icons/machine.svg");
@@ -62,6 +64,7 @@ pub const NO_WEB: &[u8] = include_bytes!("../icons/no_web.svg");
 pub const RESTORE: &[u8] = include_bytes!("../icons/restore.svg");
 pub const ROUTE: &[u8] = include_bytes!("../icons/route.svg");
 pub const SANDBOX: &[u8] = include_bytes!("../icons/sandbox.svg");
+pub const SEARCH: &[u8] = include_bytes!("../icons/search.svg");
 const THOUGHT: &[u8] = include_bytes!("../icons/thought.svg");
 pub const WEB: &[u8] = include_bytes!("../icons/web.svg");
 
@@ -171,14 +174,13 @@ fn turned_away(
 ) -> AnyElement {
     let again = message.clone();
     let resend = offered.then(|| {
-        Button::new(place.id("resend"))
-            .small()
-            .label("Send again")
-            .on_click(cx.listener(move |this, _, _, cx| {
+        quiet_button(place.id("resend"), "Send again", cx).on_click(cx.listener(
+            move |this, _, _, cx| {
                 this.chats().clone().update(cx, |chats, cx| {
                     chats.send(place.chat, again.clone(), cx);
                 });
-            }))
+            },
+        ))
     });
     let note = note(cx)
         .min_h(px(24.))
@@ -213,11 +215,9 @@ pub fn waiting(
     let chat = place.chat;
     let message = waiting.message.clone();
     let queued = message.clone();
-    let discard = Button::new(place.id("discard"))
-        .ghost()
-        .small()
-        .label(if has_started { "Discard" } else { "Edit" })
-        .on_click(cx.listener(move |this, _, window, cx| {
+    let name = if has_started { "Discard" } else { "Edit" };
+    let discard = quiet_button(place.id("discard"), name, cx).on_click(cx.listener(
+        move |this, _, window, cx| {
             if !has_started {
                 this.keep_as_draft(None, &message, window, cx);
             }
@@ -226,19 +226,18 @@ pub fn waiting(
                 chats.discard(chat, id, cx);
             });
             this.write(window, cx);
-        }));
+        },
+    ));
     let note = note(cx);
     let note = match &waiting.delivery {
         Delivery::Sending if !connected => note.child("Not sent yet").child(discard),
         Delivery::Sending | Delivery::Withdrawn => note.child("Sending"),
         Delivery::Queued => note.child("Waiting for its turn").child(
-            Button::new(place.id("withdraw"))
-                .ghost()
-                .small()
-                .label("Take back")
-                .on_click(cx.listener(move |this, _, window, cx| {
+            quiet_button(place.id("withdraw"), "Take back", cx).on_click(cx.listener(
+                move |this, _, window, cx| {
                     this.act(Action::Withdraw(chat, id, queued.clone()), window, cx);
-                })),
+                },
+            )),
         ),
         Delivery::Refused(message) => note
             .text_color(cx.theme().danger)
@@ -252,15 +251,14 @@ pub fn waiting(
                     .child(format!("Not sent. {message}")),
             )
             .child(
-                Button::new(place.id("again"))
-                    .small()
-                    .label("Try again")
-                    .on_click(cx.listener(move |this, _, window, cx| {
+                quiet_button(place.id("again"), "Try again", cx).on_click(cx.listener(
+                    move |this, _, window, cx| {
                         this.chats().clone().update(cx, |chats, cx| {
                             chats.send_again(chat, id, cx);
                         });
                         this.write(window, cx);
-                    })),
+                    },
+                )),
             )
             .child(discard),
     };
@@ -337,35 +335,33 @@ impl FoldLine {
             Some(icon) => (icon, Some(chevron)),
             None => (chevron, None),
         };
+        let line = div()
+            .id(self.id)
+            .test_support()
+            .role(Role::Button)
+            .aria_label(SharedString::from(self.label))
+            .aria_expanded(self.open)
+            .focusable()
+            .tab_index(0)
+            .h_flex()
+            .min_w_0()
+            .gap(px(7.))
+            .min_h(row(px(27.), cx))
+            .px(px(6.))
+            .ml(px(-6.))
+            .rounded(px(7.))
+            .cursor_pointer()
+            .text_size(text(px(13.), cx))
+            .text_color(colours.muted)
+            .hover(|style| style.bg(colours.hover).text_color(colours.text))
+            .child(first)
+            .child(div().min_w_0().truncate().child(self.title))
+            .children(self.state)
+            .children(last)
+            .on_click(cx.listener(move |this, _, _, cx| fold(this, cx)));
         div()
             .h_flex()
-            .child(
-                div()
-                    .id(self.id)
-                    .test_support()
-                    .role(Role::Button)
-                    .aria_label(SharedString::from(self.label))
-                    .aria_expanded(self.open)
-                    .focusable()
-                    .tab_index(0)
-                    .h_flex()
-                    .min_w_0()
-                    .gap(px(7.))
-                    .min_h(row(px(27.), cx))
-                    .px(px(6.))
-                    .ml(px(-6.))
-                    .rounded(px(7.))
-                    .cursor_pointer()
-                    .text_size(text(px(13.), cx))
-                    .text_color(colours.muted)
-                    .hover(|style| style.bg(colours.hover).text_color(colours.text))
-                    .focus_visible(|style| style.bg(colours.hover).text_color(colours.text))
-                    .child(first)
-                    .child(div().min_w_0().truncate().child(self.title))
-                    .children(self.state)
-                    .children(last)
-                    .on_click(cx.listener(move |this, _, _, cx| fold(this, cx))),
-            )
+            .child(focus_line_inside(line, cx))
             .into_any_element()
     }
 }
@@ -493,11 +489,11 @@ fn controls(
     let chat = place.chat;
     let request = question.request;
     let buttons = div().h_flex().flex_wrap().gap_2();
-    let decline = Button::new(place.id("decline"))
-        .label("Decline")
-        .on_click(cx.listener(move |this, _, window, cx| {
+    let decline = quiet_button(place.id("decline"), "Decline", cx).on_click(cx.listener(
+        move |this, _, window, cx| {
             this.answer(chat, request, form::decline(), window, cx);
-        }));
+        },
+    ));
     let shown = div().v_flex().gap_4();
     match (&question.ask, form) {
         (Ask::Choice(options), _) => {
@@ -506,27 +502,25 @@ fn controls(
         }
         (Ask::Form(_), Some(form)) => {
             let filled = form.clone();
-            let submit = Button::new(place.id("submit"))
-                .primary()
-                .label("Submit")
-                .on_click(cx.listener(move |this, _, window, cx| {
+            let submit = main_button(place.id("submit"), "Submit", cx).on_click(cx.listener(
+                move |this, _, window, cx| {
                     let result = filled.update(cx, |form, cx| form.accept(window, cx));
                     this.remeasure(place, cx);
                     this.answer(chat, request, result, window, cx);
-                }));
+                },
+            ));
             shown
                 .child(form)
                 .child(buttons.child(submit).child(decline))
         }
         (Ask::Link(url), _) if opens_in_browser(url) => {
             let address = url.clone();
-            let open = Button::new(place.id("open"))
-                .primary()
-                .label("Open link")
-                .on_click(cx.listener(move |this, _, window, cx| {
+            let open = main_button(place.id("open"), "Open link", cx).on_click(cx.listener(
+                move |this, _, window, cx| {
                     cx.open_url(&address);
                     this.answer(chat, request, form::accept_link(), window, cx);
-                }));
+                },
+            ));
             shown
                 .child(div().min_w_0().child(url.clone()))
                 .child(buttons.child(open).child(decline))
@@ -555,17 +549,24 @@ fn choices(
     let first = allow.or_else(|| (!others.is_empty()).then(|| others.remove(0)));
 
     let chat = place.chat;
-    let button = |part: &str, option: &PermissionOption, cx: &mut Context<ChatView>| {
+    let answering = |button: Button, option: &PermissionOption, cx: &mut Context<ChatView>| {
         let result = chosen(option);
-        Button::new(place.id(part))
-            .label(option.name.clone())
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.answer(chat, request, result.clone(), window, cx);
-            }))
+        button.on_click(cx.listener(move |this, _, window, cx| {
+            this.answer(chat, request, result.clone(), window, cx);
+        }))
     };
-    let deny = deny.map(|deny| button("deny", deny, cx).into_any_element());
+    let deny = deny.map(|deny| {
+        let button = quiet_button(place.id("deny"), deny.name.clone(), cx);
+        answering(button, deny, cx).into_any_element()
+    });
     let first = first.map(|first| {
-        let first = button("allow", first, cx).when(is_allowed_once, Button::primary);
+        let (id, name) = (place.id("allow"), first.name.clone());
+        let button = if is_allowed_once {
+            main_button(id, name, cx)
+        } else {
+            quiet_button(id, name, cx)
+        };
+        let first = answering(button, first, cx);
         if others.is_empty() {
             return first.into_any_element();
         }
@@ -586,27 +587,35 @@ fn choices(
             .map(|option| (option.name.clone().into(), chosen(option)))
             .collect();
         let view = cx.entity();
-        DropdownButton::new(place.id("answers"))
-            .button(first)
-            .menu_accessibility_label(name)
-            .dropdown_menu(move |menu, _, _| {
-                others
-                    .iter()
-                    .fold(menu.max_w(px(320.)), |menu, (name, result)| {
-                        let (view, result) = (view.clone(), result.clone());
-                        let (label, name) = (name.clone(), name.clone());
-                        let item = PopupMenuItem::element(move |_, _| {
-                            div().flex_1().min_w_0().py_1().child(name.clone())
+        let colours = *palette(cx);
+        let (colour, hover, front) = if is_allowed_once {
+            (colours.accent, colours.accent_hover, colours.on_accent)
+        } else {
+            (
+                colours.dialog_button,
+                colours.dialog_button_hover,
+                colours.text,
+            )
+        };
+        let more = filled_button(place.id("answers"), colour, hover, front, cx);
+        let menu = move |menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
+            others
+                .iter()
+                .fold(menu.max_w(px(320.)), |menu, (name, result)| {
+                    let (view, result) = (view.clone(), result.clone());
+                    let (label, name) = (name.clone(), name.clone());
+                    let item = PopupMenuItem::element(move |_, _| {
+                        div().flex_1().min_w_0().py_1().child(name.clone())
+                    });
+                    let item = item.accessibility_label(label);
+                    menu.item(item.on_click(move |_, window, cx| {
+                        view.update(cx, |this, cx| {
+                            this.answer(chat, request, result.clone(), window, cx);
                         });
-                        let item = item.accessibility_label(label);
-                        menu.item(item.on_click(move |_, window, cx| {
-                            view.update(cx, |this, cx| {
-                                this.answer(chat, request, result.clone(), window, cx);
-                            });
-                        }))
-                    })
-            })
-            .into_any_element()
+                    }))
+                })
+        };
+        split_button(first, more, name, menu, cx).into_any_element()
     });
     first.into_iter().chain(deny).collect()
 }

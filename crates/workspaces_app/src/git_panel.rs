@@ -5,7 +5,7 @@ use std::rc::Rc;
 use gpui_kit::{
     base::ObservedElement,
     component::{
-        Disableable, Sizable, StyledExt,
+        Sizable, StyledExt,
         button::{Button, ButtonVariants},
         checkbox::Checkbox,
         input::Textarea,
@@ -16,7 +16,10 @@ use gpui_kit::{
     prelude::FluentBuilder,
     *,
 };
-use ui_appearance::{palette, row, text};
+use ui_appearance::{
+    filled_button, icon_button, list_entry, main_button, palette, problem, quiet_button, row,
+    split_button, text, typing_edge, unavailable,
+};
 use workspaces_protocol::git::{
     ChangedFile, CommitSummary, FileChange, HistoryOf, OutOfReach, PullRequest, PullRequestState,
     Repository, Request, Side, StackBranch, State,
@@ -27,10 +30,7 @@ use crate::{
     git::{Blocked, Git, Look, Open, files},
     icons::{self, icon},
     lanes,
-    widgets::{
-        entry, filled, heading, link, main_button, one_line, picture_button, problem, quiet,
-        segments, split,
-    },
+    widgets::{entry, heading, one_line, segments},
 };
 
 const LOOKS: [(&str, Look); 4] = [
@@ -48,9 +48,9 @@ const MOST_LANES: usize = 7;
 type Act = Rc<dyn Fn(&mut Window, &mut App)>;
 
 impl Render for Git {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let again = |cx: &mut Context<Self>| {
-            quiet("read-again", "Try again", cx).on_click(cx.listener(|this, _, _, cx| {
+            quiet_button("read-again", "Try again", cx).on_click(cx.listener(|this, _, _, cx| {
                 this.problem = None;
                 this.read(cx);
                 cx.notify();
@@ -91,7 +91,7 @@ impl Render for Git {
             cx,
         );
         let body = match self.look {
-            Look::Changes => self.changes(&repository, cx),
+            Look::Changes => self.changes(&repository, window, cx),
             Look::History => self.history(HistoryOf::CurrentBranch, cx),
             Look::Graph => self.history(HistoryOf::AllBranches, cx),
             Look::Stack => self.stack(cx),
@@ -189,7 +189,7 @@ impl Git {
                 .item(entry("Push", icons::PUSH, pushes.clone()))
                 .item(entry("Force push", icons::PUSH, force.clone()).danger())
         };
-        let button = quiet("push", "Push", cx)
+        let button = quiet_button("push", "Push", cx)
             .icon(icon(icons::PUSH))
             .on_click(move |_, window, cx| push(window, cx));
         div()
@@ -203,17 +203,18 @@ impl Git {
             .child(branches)
             .child(div().flex_1())
             .children(state.map(|state| div().min_w_0().text_color(colours.muted).child(state)))
-            .child(split(
+            .child(split_button(
                 button,
-                filled(
+                filled_button(
                     "more-remote",
                     colours.dialog_button,
                     colours.dialog_button_hover,
+                    colours.text,
                     cx,
-                )
-                .h(row(px(30.), cx)),
+                ),
                 "More remote actions",
                 more,
+                cx,
             ))
     }
 
@@ -248,21 +249,21 @@ impl Git {
                             .child(problem("server", message, cx)),
                     )
                     .child(
-                        picture_button("dismiss-block", icons::CLOSE, "Close this message")
+                        icon_button("dismiss-block", icons::CLOSE, "Close this message", cx)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.blocked = None;
                                 cx.notify();
                             })),
                     ),
             )
-            .child(
-                quiet("open-policy", "Open its policy", cx).on_click(move |_, window, cx| {
+            .child(quiet_button("open-policy", "Open its policy", cx).on_click(
+                move |_, window, cx| {
                     view.update(cx, |view, cx| view.open_policy(chat, window, cx));
-                }),
-            )
+                },
+            ))
     }
 
-    fn changes(&self, repository: &Repository, cx: &mut Context<Self>) -> Div {
+    fn changes(&self, repository: &Repository, window: &Window, cx: &mut Context<Self>) -> Div {
         let whole = div().v_flex().flex_1().min_h_0();
         let is_clean = repository.staged.is_empty() && repository.unstaged.is_empty();
         let body = if is_clean {
@@ -280,7 +281,7 @@ impl Git {
                 )
                 .child(self.preview(cx))
         };
-        body.child(self.commit_box(repository, cx))
+        body.child(self.commit_box(repository, window, cx))
     }
 
     /// The changed files under their headings.
@@ -373,13 +374,10 @@ impl Git {
                     .on_change(stage),
             )
             .child(
-                link(key("file"), label, false, cx)
+                list_entry(key("file"), label, is_shown, cx)
                     .flex_1()
-                    .min_h(row(px(31.), cx))
                     .gap(px(9.))
-                    .px(px(6.))
                     .text_size(text(px(13.), cx))
-                    .when(is_shown, |this| this.text_color(colours.text))
                     .child(one_line(file.path.clone()).flex_1())
                     .when(file.change == FileChange::Conflicted, |this| {
                         this.child(div().text_color(colours.warning).child("Conflict"))
@@ -408,7 +406,7 @@ impl Git {
                     .text_size(text(px(13.), cx))
                     .child(one_line(shown.path.clone()).flex_1())
                     .child(
-                        quiet("view-diff", "View diff", cx)
+                        quiet_button("view-diff", "View diff", cx)
                             .icon(icon(icons::DIFF))
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(Open::Changes))),
                     ),
@@ -436,7 +434,8 @@ impl Git {
         }
     }
 
-    fn commit_box(&self, repository: &Repository, cx: &mut Context<Self>) -> Div {
+    fn commit_box(&self, repository: &Repository, window: &Window, cx: &mut Context<Self>) -> Div {
+        let is_typing = self.message.focus_handle(cx).is_focused(window);
         let colours = *palette(cx);
         let last = repository.last_commit.as_ref().map(|title| {
             one_line(format!("Last: {title}"))
@@ -444,7 +443,7 @@ impl Git {
                 .text_color(colours.muted)
         });
         let undo = repository.can_undo.then(|| {
-            quiet("undo-commit", "Undo", cx)
+            quiet_button("undo-commit", "Undo", cx)
                 .accessibility_label("Undo the last commit")
                 .on_click(cx.listener(|this, _, window, cx| this.undo_commit(window, cx)))
         });
@@ -483,8 +482,15 @@ impl Git {
                     git.skips_hooks = !git.skips_hooks;
                 }))
         };
-        let commit = main_button("commit", "Commit")
+        let commit = main_button("commit", "Commit", cx)
             .on_click(cx.listener(|this, _, window, cx| this.commit(false, false, window, cx)));
+        let options_button = filled_button(
+            "commit-options",
+            colours.accent,
+            colours.accent_hover,
+            colours.on_accent,
+            cx,
+        );
         div()
             .v_flex()
             .flex_none()
@@ -493,14 +499,17 @@ impl Git {
             .pt(px(10.))
             .pb(px(12.))
             .text_size(text(px(13.), cx))
-            .child(
+            .child(typing_edge(
                 div().rounded(px(9.)).bg(colours.raised).child(
                     Textarea::new(&self.message)
                         .appearance(false)
                         .accessibility_id("commit-message")
                         .aria_label("Commit message"),
                 ),
-            )
+                is_typing,
+                false,
+                cx,
+            ))
             .children(
                 self.message_problem
                     .map(|message| problem("commit", message, cx)),
@@ -512,11 +521,12 @@ impl Git {
                     .children(last)
                     .children(undo)
                     .child(div().flex_1())
-                    .child(split(
+                    .child(split_button(
                         commit,
-                        Button::new("commit-options").primary(),
+                        options_button,
                         "Commit options",
                         options,
+                        cx,
                     )),
             )
     }
@@ -548,7 +558,7 @@ impl Git {
         let rows: Vec<_> = rows.collect();
         let more = commits.has_more.then(|| {
             div().p(px(12.)).child(
-                quiet("more-commits", "Show more", cx)
+                quiet_button("more-commits", "Show more", cx)
                     .on_click(cx.listener(move |this, _, _, cx| this.read_commits(of, true, cx))),
             )
         });
@@ -591,7 +601,7 @@ impl Git {
         let has_picture = picture.is_some();
         let opened = commit.clone();
         let id = ElementId::Name(format!("commit-{}", commit.id).into());
-        link(id, format!("{}, {by}", commit.title), false, cx)
+        list_entry(id, format!("{}, {by}", commit.title), false, cx)
             .min_h(COMMIT_ROW)
             .mx(px(4.))
             .pl(if has_picture { px(8.) } else { px(12.) })
@@ -631,12 +641,13 @@ impl Git {
             .iter()
             .map(|branch| self.stack_row(branch, cx))
             .collect();
-        let sync = quiet("sync-stack", "Sync stack", cx)
-            .icon(icon(icons::SYNC))
-            .disabled(self.doing.is_some())
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.change(Request::SyncStack, window, cx);
-            }));
+        let sync = unavailable(
+            quiet_button("sync-stack", "Sync stack", cx).icon(icon(icons::SYNC)),
+            self.doing.is_some(),
+        )
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.change(Request::SyncStack, window, cx);
+        }));
         whole.child(
             div()
                 .id("stack")
@@ -679,13 +690,15 @@ impl Git {
         let propose = can_propose.then(|| {
             let id = ElementId::Name(format!("propose-{name}").into());
             let branch = name.clone();
-            quiet(id, "Propose", cx)
-                .accessibility_label(format!("Open a pull request for {name}"))
-                .disabled(self.proposing.is_some())
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    let branch = branch.clone();
-                    this.change(Request::Propose { branch }, window, cx);
-                }))
+            unavailable(
+                quiet_button(id, "Propose", cx)
+                    .accessibility_label(format!("Open a pull request for {name}")),
+                self.proposing.is_some(),
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                let branch = branch.clone();
+                this.change(Request::Propose { branch }, window, cx);
+            }))
         });
         let label = [name.as_str(), state.as_str()];
         let label = label.map(str::to_owned).into_iter();
@@ -693,7 +706,7 @@ impl Git {
         let switch = (!branch.is_current).then(|| {
             let id = ElementId::Name(format!("switch-{name}").into());
             let branch = name.clone();
-            quiet(id, "Switch", cx)
+            quiet_button(id, "Switch", cx)
                 .accessibility_label(format!("Switch to {name}"))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     let branch = branch.clone();

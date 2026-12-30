@@ -1,17 +1,16 @@
 //! The images above the text in the message box.
 
 use gpui_kit::{
-    component::{
-        Icon, IconName, Sizable, StyledExt,
-        button::{Button, ButtonVariants},
-        spinner::Spinner,
-    },
+    component::{Sizable, StyledExt, spinner::Spinner},
     prelude::FluentBuilder,
     *,
 };
-use ui_appearance::palette;
+use ui_appearance::{palette, small_icon_button};
 
-use crate::images::{LARGEST_MESSAGE_BYTES, Picture};
+use crate::{
+    images::{LARGEST_MESSAGE_BYTES, Picture},
+    rows,
+};
 
 /// Agents refuse a message with more.
 pub const MOST_IMAGES: usize = 8;
@@ -173,14 +172,9 @@ impl Render for Attached {
                 })
                 .child(
                     div().absolute().right(px(4.)).top(px(4.)).child(
-                        Button::new(("remove-image", number))
-                            .ghost()
-                            .size(px(24.))
-                            .rounded(px(7.))
+                        small_icon_button(("remove-image", number), rows::CLOSE, label, cx)
                             .bg(colours.side.opacity(0.85))
                             .text_color(colours.text)
-                            .icon(Icon::new(IconName::Close).small())
-                            .accessibility_label(label)
                             .tooltip("Remove image")
                             .on_click(cx.listener(move |this, _, _, cx| this.remove(number, cx))),
                     ),

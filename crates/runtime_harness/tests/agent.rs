@@ -57,6 +57,7 @@ impl Place {
             port: None,
             login: None,
             hidden_login: None,
+            shared_login: None,
             only_free_models: false,
             model: None,
             effort: None,

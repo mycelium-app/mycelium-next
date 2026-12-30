@@ -49,6 +49,8 @@ struct Behaviour {
     accepts: usize,
     /// How many of the first lists of groups it answers with an error.
     fails: usize,
+    /// It answers each list of groups with 401.
+    refuses_groups: bool,
     /// The addresses it declares, if any.
     declares: Option<Value>,
     /// Its MCP address answers 401 too.
@@ -60,6 +62,7 @@ impl Default for Behaviour {
         Self {
             accepts: 1,
             fails: 0,
+            refuses_groups: false,
             declares: Some(json!({ "groups": GROUPS, "live": LIVE })),
             refuses_token: false,
         }
@@ -95,6 +98,7 @@ impl InstructionsServer {
             let Behaviour {
                 accepts: mut left,
                 mut fails,
+                refuses_groups,
                 refuses_token,
                 ..
             } = behaviour;
@@ -121,7 +125,9 @@ impl InstructionsServer {
                 } else if head.starts_with(&format!("put {GROUPS} ")) {
                     assert!(head.contains("\r\nauthorization: bearer synthetic\r\n"));
                     let _ = to_replacements.send(serde_json::from_slice(&body).unwrap());
-                    if fails > 0 {
+                    if refuses_groups {
+                        "401 Unauthorized"
+                    } else if fails > 0 {
                         fails -= 1;
                         "500 Internal Server Error"
                     } else {
@@ -448,6 +454,22 @@ async fn a_token_that_was_revoked_while_the_socket_was_closed_ends_it_too() {
     received(&mut runtime).await;
 
     drop(socket);
+
+    disconnected(&mut runtime).await;
+}
+
+#[tokio::test]
+async fn a_token_that_was_revoked_before_the_first_instructions_came_ends_it_too() {
+    let mut notes = InstructionsServer::start_with(Behaviour {
+        refuses_groups: true,
+        ..Behaviour::default()
+    })
+    .await;
+    let (mut runtime, _folder) = start(notes.server()).await;
+    runtime
+        .send(ToMcp::FollowInstructions(Some(Vec::new())))
+        .await;
+    let _socket = notes.sockets.recv().await.unwrap();
 
     disconnected(&mut runtime).await;
 }

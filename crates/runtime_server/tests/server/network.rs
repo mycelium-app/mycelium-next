@@ -1,15 +1,18 @@
 use std::{
+    collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
     process::Command as Program,
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
 
 use runtime_ledger::{Ledger, LedgerKey};
+use runtime_mesh::{JoinCode, Mesh, SecretKey, Settings};
 use runtime_protocol::{
     command::{Command, CommandError, ErrorReason, FromServer, MachineSummary, Reply, StartChat},
-    id::{AccountId, ChatId, GroupId, HarnessId, MachineId, ModelId, PromptId, RouteId},
+    id::{AccountId, ChatId, GroupId, HarnessId, MachineId, ModelId, PromptId, RouteId, Tag},
     log::{ChatFolder, Event, MoveReason},
     mcp::ServerStatus,
     raw::RawJson,
@@ -67,6 +70,51 @@ pub fn join(inviter: &mut Client, newcomer: &mut Client, name: &str, role: Role)
     assert_eq!(let_in, Ok(Reply::Done));
     assert_eq!(joined, Ok(Reply::Done));
     machine
+}
+
+/// Joins a machine that is only a mesh to the network of `inviter`. Returns it
+/// and the machine that let it in.
+pub fn join_as_arbiter(
+    inviter: &mut Client,
+    running: &Runtime,
+    secret: SecretKey,
+    name: &str,
+) -> (Arc<Mesh>, MachineId) {
+    inviter.wait_at_most(WITHIN);
+    let code: JoinCode = invite(inviter).parse().unwrap();
+    let settings = Settings {
+        secret,
+        local_discovery: true,
+    };
+    let mesh = Arc::new(running.block_on(Mesh::start(settings)).unwrap());
+    let finding = async { timeout(WITHIN, mesh.join(&code, None)).await };
+    let joining = running.block_on(finding).unwrap().unwrap();
+    let (machine, _) = inviter.next_machine_joining();
+    let admission = Command::ConfirmMachine {
+        machine,
+        name: name.to_owned(),
+        role: Role::Arbiter,
+    };
+    let (let_in, there) = thread::scope(|scope| {
+        let let_in = scope.spawn(|| inviter.ask(admission));
+        let confirming = async {
+            let confirmed = timeout(WITHIN, joining.confirm()).await;
+            let there = confirmed.unwrap().unwrap();
+            mesh.set_network(runtime_mesh::Network {
+                machines: [there.clone()].into(),
+                ..runtime_mesh::Network::default()
+            });
+            let mut links = mesh.links();
+            let linked = links.wait_for(|links| links.contains_key(&there));
+            timeout(WITHIN, linked).await.unwrap().unwrap();
+            there
+        };
+        let there = running.block_on(confirming);
+        (let_in.join().unwrap(), there)
+    });
+    assert_eq!(let_in, Ok(Reply::Done));
+
+    (mesh, there)
 }
 
 pub fn wait_until<T>(mut read: impl FnMut() -> T, is_right: impl Fn(&T) -> bool) -> T
@@ -351,9 +399,19 @@ pub fn start_in_group(client: &mut Client, group: Option<GroupId>) -> ChatId {
 }
 
 pub fn found(client: &mut Client, text: &str) -> Vec<Found> {
+    found_with_tags(client, text, BTreeSet::new(), 10)
+}
+
+pub fn found_with_tags(
+    client: &mut Client,
+    text: &str,
+    tags: BTreeSet<Tag>,
+    limit: u32,
+) -> Vec<Found> {
     let search = Command::SearchChats {
         text: text.to_owned(),
-        limit: 10,
+        tags,
+        limit,
     };
     match client.ask(search).unwrap() {
         Reply::Found(found) => found,

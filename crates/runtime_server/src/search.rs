@@ -9,10 +9,10 @@ use std::{
 };
 
 use runtime_index::{Among, Index};
-use runtime_log::{Log, QueuedPrompt};
+use runtime_log::{ChatState, Log, QueuedPrompt};
 use runtime_protocol::{
     command::{CommandError, ErrorReason, FollowFrom},
-    id::{ChatId, GroupId},
+    id::ChatId,
     search::Found,
 };
 use tokio::{
@@ -70,14 +70,14 @@ impl Search {
         }
     }
 
-    /// Asks `is_open` about each chat with the group that its log names, because the index can
-    /// be behind. One search runs at a time.
+    /// Asks `is_wanted` about each chat with the state in its log, because the index can be
+    /// behind. Chats it refuses take no place in `limit`. One search runs at a time.
     pub async fn find(
         &self,
         text: String,
         among: Among,
         limit: usize,
-        is_open: impl Fn(ChatId, Option<GroupId>) -> bool + Send + 'static,
+        is_wanted: impl Fn(ChatId, &ChatState) -> bool + Send + 'static,
     ) -> Result<Vec<InChat>, CommandError> {
         let unavailable = || {
             refusal(
@@ -94,14 +94,14 @@ impl Search {
             loop {
                 let found = index.search(&text, &among, asked_for)?;
                 let is_everything = found.len() < asked_for;
-                let in_open_chats = found.into_iter().filter_map(|found| {
+                let wanted = found.into_iter().filter_map(|found| {
                     let state = log.state(found.chat).ok()?;
                     let title = state.title().map(str::to_owned);
-                    is_open(found.chat, state.group).then_some(InChat { found, title })
+                    is_wanted(found.chat, &state).then_some(InChat { found, title })
                 });
-                let in_open_chats: Vec<InChat> = in_open_chats.take(limit).collect();
-                if is_everything || in_open_chats.len() == limit {
-                    return runtime_index::Result::Ok(in_open_chats);
+                let wanted: Vec<InChat> = wanted.take(limit).collect();
+                if is_everything || wanted.len() == limit {
+                    return runtime_index::Result::Ok(wanted);
                 }
 
                 asked_for = asked_for.saturating_mul(2);

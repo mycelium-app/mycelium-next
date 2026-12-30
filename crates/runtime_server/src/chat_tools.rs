@@ -6,6 +6,7 @@ use std::{
     fs, io,
     net::Ipv4Addr,
     path::{Path, PathBuf},
+    pin::Pin,
     time::Duration,
 };
 
@@ -17,6 +18,7 @@ use runtime_protocol::{
     mcp::{PersonAnswer, ToolCall, ToolId},
     raw::RawJson,
 };
+use serde::Deserialize;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{
@@ -132,6 +134,9 @@ async fn admit(stream: TcpStream, token: blake3::Hash) -> Option<Admitted> {
     (shown == token).then_some(Admitted { read, write })
 }
 
+/// What is left of a connection once the agent hung up.
+type Listening = Pin<Box<dyn Future<Output = ()> + Send>>;
+
 /// Whose tools they are, and where to get them.
 #[derive(Clone)]
 pub struct ChatTools {
@@ -141,12 +146,22 @@ pub struct ChatTools {
     pub agent: String,
     pub tags: BTreeSet<Tag>,
     pub answer_within: Duration,
+    /// Whether the agent lists its tools again when they change. For any other agent the
+    /// chat hears of a change also while the agent has no connection.
+    pub rereads: bool,
+    /// Whether the agent ran before this server, and may have hung up already.
+    pub ran_before: bool,
 }
 
 impl ChatTools {
     pub async fn serve(self, port: ToolsPort, to_chat: mpsc::Sender<FromAgent>) {
         let mut strangers = JoinSet::new();
         let mut attached = JoinSet::new();
+        let mut listening = JoinSet::new();
+        if self.ran_before && !self.rereads {
+            listening.spawn(self.clone().listen(None, to_chat.clone()));
+        }
+
         loop {
             tokio::select! {
                 stream = accept(|| port.listener.accept()), if strangers.len() < STRANGERS_AT_MOST => {
@@ -160,18 +175,76 @@ impl ChatTools {
                     attached.spawn(async move {
                         // Closing the stream has `runtime_mcp attach` tell the agent
                         // which calls were lost, and connect again.
-                        let _ = tools.attach(agent, to_chat).await;
+                        tools.attach(agent, to_chat).await.ok().flatten()
                     });
                 }
-                Some(_) = attached.join_next() => {}
+                Some(ended) = attached.join_next() => {
+                    if let Ok(Some(left)) = ended {
+                        listening = JoinSet::new();
+                        listening.spawn(self.clone().listen(Some(left), to_chat.clone()));
+                    }
+                }
             }
         }
     }
 
     /// Until the agent or the node hangs up. The agent's messages wait while no
-    /// node can be reached.
-    async fn attach(self, agent: Admitted, to_chat: mpsc::Sender<FromAgent>) -> Result<()> {
-        let ToolsStream { from, to } = loop {
+    /// node can be reached. Gives what is left to listen to if the agent only read a list
+    /// of tools that it does not read again.
+    async fn attach(
+        self,
+        agent: Admitted,
+        to_chat: mpsc::Sender<FromAgent>,
+    ) -> Result<Option<Listening>> {
+        let ToolsStream { from, to } = self.open().await?;
+        let Admitted { read, write } = agent;
+        let (to_node, messages) = mpsc::channel(MESSAGES_WAITING);
+        let mut sending = Box::pin(send_to_node(to, messages));
+        let mut hearing = Box::pin(hear_node(from, write, to_node.clone(), to_chat));
+        let mut requests = Requests::default();
+        tokio::select! {
+            ended = &mut sending => return ended.map(|()| None),
+            ended = &mut hearing => return ended.map(|()| None),
+            _ = hear_agent(read, to_node, &mut requests) => {}
+        }
+
+        if self.rereads || !requests.has_listed_tools || requests.has_called_tool {
+            return Ok(None);
+        }
+
+        Ok(Some(Box::pin(async move {
+            tokio::select! {
+                _ = sending => {}
+                _ = hearing => {}
+            }
+        })))
+    }
+
+    /// Tells the chat once the tools change, first on what the agent left. A node that
+    /// was not asked for a list on this stream tells of any change.
+    async fn listen(self, left: Option<Listening>, to_chat: mpsc::Sender<FromAgent>) -> Result<()> {
+        if let Some(left) = left {
+            left.await;
+        }
+
+        loop {
+            let ToolsStream { mut from, to: _to } = self.open().await?;
+            while let Ok(heard) = from.next().await {
+                if let ToChat::Message(message) = heard
+                    && says_tools_changed(&message)
+                {
+                    to_chat.send(FromAgent::ToolsChanged).await?;
+                    return Ok(());
+                }
+            }
+
+            sleep(TRY_AGAIN).await;
+        }
+    }
+
+    /// Waits until a node can be reached.
+    async fn open(&self) -> Result<ToolsStream> {
+        loop {
             if let Right::Owned { term, .. } = self.network.right(self.chat) {
                 let open = OpenTools {
                     chat: self.chat,
@@ -181,18 +254,11 @@ impl ChatTools {
                     tags: Some(self.tags.clone()),
                 };
                 if let Ok(stream) = self.network.open_tools(open).await {
-                    break stream;
+                    return Ok(stream);
                 }
             }
 
             sleep(TRY_AGAIN).await;
-        };
-        let Admitted { read, write } = agent;
-        let (to_node, messages) = mpsc::channel(MESSAGES_WAITING);
-        tokio::select! {
-            ended = send_to_node(to, messages) => ended,
-            ended = hear_agent(read, to_node.clone()) => ended,
-            ended = hear_node(from, write, to_node, to_chat) => ended,
         }
     }
 }
@@ -205,9 +271,27 @@ async fn send_to_node(mut to: ToTools, mut messages: mpsc::Receiver<FromChat>) -
     Ok(())
 }
 
+/// What the agent asked for on one connection.
+#[derive(Default)]
+struct Requests {
+    has_listed_tools: bool,
+    has_called_tool: bool,
+}
+
+impl Requests {
+    fn note(&mut self, message: &RawJson) {
+        match method(message).as_deref() {
+            Some("tools/list") => self.has_listed_tools = true,
+            Some("tools/call") => self.has_called_tool = true,
+            _ => {}
+        }
+    }
+}
+
 async fn hear_agent(
     mut read: BufReader<OwnedReadHalf>,
     to_node: mpsc::Sender<FromChat>,
+    requests: &mut Requests,
 ) -> Result<()> {
     loop {
         let mut line = String::new();
@@ -215,6 +299,7 @@ async fn hear_agent(
         limited.read_line(&mut line).await?;
         ensure!(line.ends_with('\n'), "the agent hung up");
         let message: RawJson = serde_json::from_str(&line)?;
+        requests.note(&message);
         to_node.send(FromChat::Message(message)).await?;
     }
 }
@@ -232,7 +317,13 @@ async fn hear_node(
     let mut answering = JoinSet::new();
     loop {
         match from.next().await? {
-            ToChat::Message(message) => write_line(&mut write, &message).await?,
+            ToChat::Message(message) => {
+                if says_tools_changed(&message) {
+                    asked.to_chat.send(FromAgent::ToolsChanged).await?;
+                }
+
+                write_line(&mut write, &message).await?;
+            }
             ToChat::Ask { id, call } => {
                 let (answer, answered) = oneshot::channel();
                 let question = ask(call, answer);
@@ -261,6 +352,20 @@ async fn hear_node(
 
         while answering.try_join_next().is_some() {}
     }
+}
+
+fn says_tools_changed(message: &RawJson) -> bool {
+    method(message).as_deref() == Some("notifications/tools/list_changed")
+}
+
+fn method(message: &RawJson) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Named {
+        method: String,
+    }
+
+    let named = message.read::<Named>().ok()?;
+    Some(named.method)
 }
 
 /// Withdraws what is still open once the connection ends.
@@ -293,8 +398,20 @@ fn ask(call: ToolCall, answer: oneshot::Sender<bool>) -> Asked {
         description,
         arguments,
         app_asks,
+        other_accounts,
     } = call;
-    let mut lines = vec![format!("It would be called with {}", arguments.as_str())];
+    let mut lines = Vec::new();
+    let is_for_one_call = app_asks || !other_accounts.is_empty();
+    if let Some((last, first)) = other_accounts.split_last() {
+        let names = if first.is_empty() {
+            last.clone()
+        } else {
+            format!("{} and {last}", first.join(", "))
+        };
+        lines.push(format!("It also acts on {names}"));
+    }
+
+    lines.push(format!("It would be called with {}", arguments.as_str()));
     let said = [title, description].into_iter().flatten();
     let said: Vec<_> = said.collect();
     if !said.is_empty() {
@@ -304,7 +421,7 @@ fn ask(call: ToolCall, answer: oneshot::Sender<bool>) -> Asked {
 
     let ToolId { server, tool } = tool;
     let title = format!("Mycelium Runtime asks: may this chat use {tool} of {server_name}?");
-    let (question, server_name) = if app_asks {
+    let (question, server_name) = if is_for_one_call {
         (Question::AppAsks { server, tool }, None)
     } else {
         (Question::Tool { server, tool }, Some(server_name))
@@ -323,4 +440,49 @@ fn ask(call: ToolCall, answer: oneshot::Sender<bool>) -> Asked {
 async fn write_line(write: &mut OwnedWriteHalf, message: &RawJson) -> io::Result<()> {
     let line = format!("{}\n", message.as_str());
     write.write_all(line.as_bytes()).await
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use runtime_protocol::id::McpServerId;
+
+    use super::*;
+    use crate::approvals::{Allowed, Decision};
+
+    #[test]
+    fn a_call_on_other_accounts_names_them_and_asks_again_after_being_allowed_for_the_chat() {
+        let server = McpServerId::generate();
+        let tool = "move_message".to_owned();
+        let mut allowed = Allowed::default();
+        let for_chat = Question::Tool {
+            server,
+            tool: tool.clone(),
+        };
+        allowed.remember(for_chat, Decision::ForChat);
+        allowed.remember(
+            Question::Tool {
+                server,
+                tool: tool.clone(),
+            },
+            Decision::ServerForChat(server),
+        );
+        let call = ToolCall {
+            tool: ToolId { server, tool },
+            server_name: "Studio mail".to_owned(),
+            title: None,
+            description: None,
+            arguments: RawJson::of(&serde_json::json!({})).unwrap(),
+            app_asks: false,
+            other_accounts: vec!["Sam mail".to_owned(), "Home calendar".to_owned()],
+        };
+
+        let asked = ask(call, oneshot::channel().0);
+
+        let first = asked.description.lines().next().unwrap();
+        assert_eq!(first, "It also acts on Sam mail and Home calendar");
+        assert!(!allowed.covers(&asked.question));
+        assert_eq!(asked.server_name, None);
+    }
 }

@@ -10,6 +10,7 @@ use runtime_protocol::{
 use tokio::time::Instant;
 
 use super::*;
+use crate::own_tools;
 
 pub(super) const STORE: &str = "store";
 pub(super) const STORE_NEWS: &str = "store_news";
@@ -336,6 +337,7 @@ impl Place {
         app: &AppId,
         command: app::Command,
     ) -> Answer<app::Reply> {
+        check_store(app)?;
         let ledger = self.ledger()?;
         let facts = self.facts()?;
         match command {
@@ -437,6 +439,7 @@ impl Place {
     }
 
     fn news_now(&self, asker: &MachineId, question: &NewsQuestion) -> Answer<News> {
+        check_store(&question.app)?;
         let ledger = self.ledger()?;
         let facts = self.facts()?;
         let scopes = readable(&facts, asker, None)?;
@@ -474,6 +477,18 @@ impl Place {
             since = None;
         }
     }
+}
+
+/// Runtime keeps messages of its own there, which no other machine may read or change.
+fn check_store(app: &AppId) -> Answer<()> {
+    if *app == own_tools::id() {
+        return Err(refusal(
+            ErrorReason::NotAllowed,
+            "Only Mycelium Runtime uses this store",
+        ));
+    }
+
+    Ok(())
 }
 
 /// The scopes in which this machine may read and write, or only `scope`, which is refused

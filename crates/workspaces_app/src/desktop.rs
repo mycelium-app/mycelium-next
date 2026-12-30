@@ -16,7 +16,7 @@ use runtime_protocol::{
     id::ChatId,
 };
 use tokio::sync::{mpsc, watch};
-use ui_appearance::{palette, row, text};
+use ui_appearance::{busy, icon_button, main_button, palette, row, text};
 
 use crate::{
     changes::back_button,
@@ -26,7 +26,7 @@ use crate::{
     reach::Reach,
     screen::{Picture, Screen},
     servers::TRY_AGAIN,
-    widgets::{entry, main_button, one_line, picture_button, title, title_bar},
+    widgets::{entry, one_line, title, title_bar},
     window::WorkspacesWindow,
 };
 
@@ -331,7 +331,7 @@ impl Desktop {
         let warning = || sign(icons::NEEDS_INPUT, colours.warning);
         let desktop = || sign(icons::DESKTOP, colours.muted);
         let ask = |id: &'static str, name: &'static str, command: Command| {
-            main_button(id, name).on_click(cx.listener(move |this, _, _, cx| {
+            main_button(id, name, cx).on_click(cx.listener(move |this, _, _, cx| {
                 this.ask(command, cx);
             }))
         };
@@ -348,7 +348,7 @@ impl Desktop {
         }
 
         if let Some(refused) = self.refused.clone() {
-            let again = main_button("open-desktop-again", "Try again")
+            let again = main_button("open-desktop-again", "Try again", cx)
                 .on_click(cx.listener(|this, _, _, cx| this.open(cx)));
             return Some(Notice {
                 sign: warning(),
@@ -365,7 +365,7 @@ impl Desktop {
             State::Idle | State::Agent | State::TakenOver => return None,
             State::Off => {
                 let machine = name.unwrap_or_else(|| "this machine".to_owned());
-                let open = main_button("open-settings", "Open Runtime settings")
+                let open = main_button("open-settings", "Open Runtime settings", cx)
                     .icon(icon(icons::RUNTIME))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.reach.view.update(cx, |view, cx| {
@@ -401,7 +401,7 @@ impl Desktop {
                     sign: warning(),
                     title: format!("{machine} needs these programs for a desktop").into(),
                     detail: Some(programs.into_any_element()),
-                    action: Some(check.loading(is_checking)),
+                    action: Some(busy(check, is_checking)),
                 }
             }
             State::None => Notice {
@@ -507,7 +507,7 @@ impl Desktop {
             let stop = entry("Stop desktop", icons::STOP, act(Command::Stop));
             menu.min_w(px(200.)).item(restart).item(stop)
         };
-        let button = picture_button("desktop-menu", icons::MORE, "More for this desktop");
+        let button = icon_button("desktop-menu", icons::MORE, "More for this desktop", cx);
         let button = button.dropdown_menu_with_anchor(Anchor::TopRight, menu);
         Some(button.into_any_element())
     }
@@ -521,7 +521,7 @@ impl Desktop {
         let hand = icon(icons::TAKE_OVER);
         match self.shown()? {
             (State::Idle | State::Agent, _) => {
-                let button = main_button("take-over", "Take over").icon(hand);
+                let button = main_button("take-over", "Take over", cx).icon(hand);
                 Some(button.on_click(cx.listener(|this, _, _, cx| {
                     if this.ask(Command::TakeOver, cx) {
                         cx.emit(Wish::Expand);
@@ -529,7 +529,7 @@ impl Desktop {
                 })))
             }
             (State::TakenOver, true) => {
-                let button = main_button("hand-back", "Hand back").icon(hand);
+                let button = main_button("hand-back", "Hand back", cx).icon(hand);
                 Some(button.on_click(cx.listener(|this, _, _, cx| {
                     this.ask(Command::HandBack, cx);
                 })))
@@ -593,7 +593,7 @@ impl Render for Desktop {
 
         let is_out_of_reach = self.is_out_of_reach(cx);
         let expand = (!is_out_of_reach).then(|| {
-            picture_button("expand-desktop", icons::EXPAND, "Expand the desktop")
+            icon_button("expand-desktop", icons::EXPAND, "Expand the desktop", cx)
                 .on_click(cx.listener(|_, _, _, cx| cx.emit(Wish::Expand)))
         });
         let bar = div()
@@ -659,7 +659,7 @@ impl WorkspacesWindow {
             .w_full()
             .min_w_0()
             .gap(px(10.))
-            .child(back_button().on_click(cx.listener(|this, _, _, cx| {
+            .child(back_button(cx).on_click(cx.listener(|this, _, _, cx| {
                 this.main = None;
                 cx.notify();
             })))

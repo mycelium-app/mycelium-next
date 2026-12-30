@@ -10,7 +10,9 @@ use gpui_kit::{
     *,
 };
 use runtime_protocol::id::{ChatId, GroupId, Timestamp};
-use ui_appearance::{palette, row, text, times::distance};
+use ui_appearance::{
+    confirm, icon_button, list_entry, main_button, palette, row, text, times::distance,
+};
 use ui_chat::network::Network;
 use workspaces_protocol::{
     message::What,
@@ -23,8 +25,7 @@ use crate::{
     icons::{self, icon},
     listing::{self, Stage, short_age},
     widgets::{
-        PAGE_WIDTH, assistant_picture, confirm, entry as item, heading, link, main_button,
-        one_line, page, picture_button, stage_sign, title,
+        PAGE_WIDTH, assistant_picture, entry as item, heading, one_line, page, stage_sign, title,
     },
     window::{Page, WorkspacesWindow},
 };
@@ -111,8 +112,7 @@ impl WorkspacesWindow {
             let is_shown = self.page == Page::Assistants;
             ("Show all assistants", "Show all", is_shown)
         };
-        let beside = link("all-assistants", label, is_shown, cx)
-            .px(px(7.))
+        let beside = list_entry("all-assistants", label, is_shown, cx)
             .py(px(2.))
             .text_size(text(px(12.5), cx))
             .text_color(colours.muted)
@@ -158,15 +158,13 @@ impl WorkspacesWindow {
                 .child(age.clone())
                 .into_any_element()
         });
-        link(
+        list_entry(
             ElementId::Name(format!("assistant-{chat}").into()),
             assistant.label(group.as_deref(), &age),
             is_shown,
             cx,
         )
         .gap(px(9.))
-        .min_h(row(px(32.), cx))
-        .px_2()
         .child(assistant_picture(&known.icon, &known.colour, px(22.), cx))
         .child(
             div()
@@ -198,7 +196,7 @@ impl WorkspacesWindow {
                 .child("No assistants yet")
         });
         let rows: Vec<_> = rows.iter().map(|row| self.assistant_row(row, cx)).collect();
-        let new = main_button("new-assistant", "New assistant")
+        let new = main_button("new-assistant", "New assistant", cx)
             .icon(icon(icons::ADD).size_4())
             .on_click(cx.listener(|this, _, window, cx| this.write_assistant(window, cx)));
         div()
@@ -243,7 +241,7 @@ impl WorkspacesWindow {
                 .child(age.clone())
                 .into_any_element()
         });
-        link(
+        list_entry(
             ElementId::Name(format!("open-assistant-{chat}").into()),
             assistant.label(group.as_deref(), &age),
             false,
@@ -251,7 +249,6 @@ impl WorkspacesWindow {
         )
         .gap_3()
         .min_h(row(px(60.), cx))
-        .px(px(10.))
         .child(assistant_picture(&known.icon, &known.colour, px(34.), cx))
         .child(
             div()
@@ -337,10 +334,11 @@ impl WorkspacesWindow {
             .child(div().flex_1())
             .when(can_show_panel, |this| this.child(Self::show_panel(cx)))
             .child(
-                picture_button(
+                icon_button(
                     "assistant-menu",
                     icons::MORE,
                     format!("More for {}", known.name),
+                    cx,
                 )
                 .dropdown_menu_with_anchor(Anchor::TopRight, menu),
             )

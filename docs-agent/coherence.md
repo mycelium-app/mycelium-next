@@ -319,8 +319,8 @@ Agreed: sandbox options and rules for single commands form one thing, a **policy
 - System programs and libraries stay readable, or no command could run.
 - **The login of a sandboxed chat** (proposed). A chat with a policy never uses a login folder that a chat without one uses, and never the harness's own login. Its agent can write to that folder, which also holds the harness's settings, so it could add a hook that a later chat runs outside the sandbox.
   - Each account then needs one more sign-in on each machine.
-  - Not chosen: opening only the login file. Codex replaces that file when it renews the login, and Claude Code seems to, so the folder has to be open. A copy of the login for each chat was not tried: when one copy renews it, the others would probably be signed out.
-  - Limit: chats with a policy share that folder. They can read each other's sessions and change each other's harness settings, also when one policy allows more than the other.
+  - Each chat keeps its sessions, settings, skills and plugins in a folder of its own. Codex, OpenCode and Vibe never see the login. Claude Code does, in a folder that all chats of the account share. That folder holds only logins, also those of plugins and MCP servers.
+  - Not chosen: opening only the login file. Codex and Claude Code replace that file when they renew the login, so its folder has to be open. Nor a copy of the login for each chat: when one copy of a Claude login is renewed, the others are signed out.
 
 **No policy means no sandbox.** The agent runs as an ordinary program with the access of the account that starts it, and `nono` is not started. A policy is the only way to turn the sandbox on.
 

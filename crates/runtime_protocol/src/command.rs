@@ -18,6 +18,7 @@ use crate::{
     import,
     log::{AgentChoice, ChatFolder, Entry, Status},
     mcp::{self, McpSecrets, Secret, ServerStatus},
+    notifications,
     raw::RawJson,
     search::Found,
     settings::{self, AccountKind, LimitChoices, PlaceChoice, Role, SettingId},
@@ -81,6 +82,31 @@ pub enum FromServer {
     App(app::Event),
 }
 
+/// A turn that has not ended, by what it can be stopped with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunningTurn {
+    /// The newest prompt that the turn works on.
+    Prompt(PromptId),
+    /// The entry that says the agent started it by itself.
+    Own(Mark),
+}
+
+impl RunningTurn {
+    pub fn prompt(self) -> Option<PromptId> {
+        match self {
+            Self::Prompt(prompt) => Some(prompt),
+            Self::Own(_) => None,
+        }
+    }
+
+    pub fn stop(self, chat: ChatId) -> Command {
+        match self {
+            Self::Prompt(prompt) => Command::StopTurn { chat, prompt },
+            Self::Own(started) => Command::StopOwnTurn { chat, started },
+        }
+    }
+}
+
 /// Everything a client can ask for. Each command is safe to send again.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -95,9 +121,11 @@ pub enum Command {
         tags: BTreeSet<Tag>,
     },
     /// Chats with a title or message that has every word of `text`, or a word that begins
-    /// with it. Newest first, at most `limit` finds.
+    /// with it. Only chats that have all of `tags`. Newest first, at most `limit` finds.
     SearchChats {
         text: String,
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        tags: BTreeSet<Tag>,
         limit: u32,
     },
     /// Answers as `list_chats` does, and then reports each change to a chat
@@ -145,6 +173,8 @@ pub enum Command {
     /// only control plane node. The other machines go on listing this one until
     /// somebody removes it there.
     LeaveNetwork,
+    /// What a person sees and does not need to hear about. Answered by `Done`.
+    Notifications(notifications::Request),
     /// Reports each change to the network as [`FromServer::NetworkChanged`], for as
     /// long as this connection is open. Works outside a network too, and then
     /// reports when this machine joins or starts one.
@@ -278,6 +308,12 @@ pub enum Command {
     StopTurn {
         chat: ChatId,
         prompt: PromptId,
+    },
+    /// Stops a turn that the agent started by itself. Does nothing once that turn is over.
+    StopOwnTurn {
+        chat: ChatId,
+        /// The entry that says it started.
+        started: Mark,
     },
     /// Answers a request the agent made, such as for permission.
     AnswerAgent {

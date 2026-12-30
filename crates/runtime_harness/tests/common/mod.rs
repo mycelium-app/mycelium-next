@@ -28,6 +28,7 @@ const PATIENCE: Duration = Duration::from_secs(40);
 /// Whether these settings keep OpenCode from planned work and from other chats.
 pub fn is_opencode_apart(config: &str) -> bool {
     let config: Value = serde_json::from_str(config).unwrap();
+    let denied = |tool: &str| json!({ "action": "tool.use", "resource": format!("{tool}:*"), "effect": "deny" });
     config
         == json!({
             "automations": false,
@@ -37,6 +38,12 @@ pub fn is_opencode_apart(config: &str) -> bool {
                 "opencode_session_move": "deny",
                 "opencode_session_prompt": "deny",
             },
+            "policies": [
+                denied("opencode_api"),
+                denied("opencode_session_interrupt"),
+                denied("opencode_session_move"),
+                denied("opencode_session_prompt"),
+            ],
         })
 }
 
@@ -156,6 +163,7 @@ pub fn plain(harness: Harness, folder: &Path) -> Spec {
         port: None,
         login: None,
         hidden_login: None,
+        shared_login: None,
         only_free_models: false,
         provider: None,
         web_search: true,

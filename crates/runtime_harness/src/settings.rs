@@ -92,7 +92,7 @@ pub async fn installed_version(harness: Harness, program: Option<&Path>) -> Opti
         environment.insert(name.into(), home.join(place).into());
     }
 
-    use_places(harness, Some(&login), None, &mut environment);
+    use_places(harness, Some(&login), None, None, &mut environment);
     turn_usage_data_off(harness, &mut environment);
     for name in [CLAUDE_NO_UPDATES, OPENCODE_NO_UPDATES] {
         environment.insert(name.into(), "1".into());
@@ -470,6 +470,7 @@ fn main_fields(harness: Harness) -> &'static [&'static str] {
             "subagents",
             "questions",
             "extra_instructions",
+            "folder_settings",
             "skills",
             "updates",
         ],

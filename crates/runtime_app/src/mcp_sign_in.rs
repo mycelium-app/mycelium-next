@@ -3,7 +3,6 @@
 use gpui_kit::{
     component::{
         StyledExt, WindowExt,
-        button::{Button, ButtonVariants},
         clipboard::Clipboard,
         input::{InputState, Textarea, TextareaState},
         spinner::Spinner,
@@ -20,17 +19,17 @@ use runtime_protocol::{
     settings::{McpServer, McpServerKind},
 };
 
-use ui_appearance::{palette, spoken};
+use ui_appearance::{
+    busy, field, footer, main_button, palette, pick, problem, quiet_button, select, spoken,
+    text_field, typing_edge,
+};
 
 use crate::{
     icons::{self, icon},
     mcp_person::{MatchGroups, ask_to_replace, match_groups_after, matches_lost, signed_in},
     network::Network,
     theme,
-    widgets::{
-        DIALOG_WIDTH, DialogTitle, busy, dialog_button, dialog_footer, field, is_closing,
-        open_dialog, pick, problem, select, text_field,
-    },
+    widgets::{DialogTitle, is_closing},
 };
 
 /// Stands in the field of a secret that is saved, which nobody can read back.
@@ -214,15 +213,15 @@ impl McpSignIn {
             }
             _ => changes_client.then(|| this.client_id.clone()),
         });
-        open_dialog(
-            title,
-            DIALOG_WIDTH,
-            view,
-            move |window, cx| submit.update(cx, |this, cx| this.submit(window, cx)),
-            move |cx| closed.update(cx, |this, cx| this.cancel(cx)),
-            window,
-            cx,
-        );
+        title
+            .form()
+            .on_close(move |cx| closed.update(cx, |this, cx| this.cancel(cx)))
+            .open(
+                view,
+                move |window, cx| submit.update(cx, |this, cx| this.submit(window, cx)),
+                window,
+                cx,
+            );
         if let Some(first) = first {
             first.update(cx, |first, cx| first.focus(window, cx));
         }
@@ -610,15 +609,18 @@ impl McpSignIn {
         let groups =
             groups.filter_map(|(id, group)| Some((group.name.into(), SignInFor::Group(Some(id?)))));
         let all = ("All groups".into(), SignInFor::Network);
-        let options: Vec<(SharedString, SignInFor)> = std::iter::once(all).chain(groups).collect();
+        let options: Vec<(SharedString, SignInFor, bool)> = std::iter::once(all)
+            .chain(groups)
+            .map(|(name, access)| (name, access, access == chosen))
+            .collect();
         let mut named = options.iter();
-        let name = named.find(|(_, access)| *access == chosen);
-        let name = name.map(|(name, _)| name.clone()).unwrap_or_default();
-        let button = select("access", label, name, cx);
+        let name = named.find(|(_, _, is_chosen)| *is_chosen);
+        let name = name.map(|(name, ..)| name.clone()).unwrap_or_default();
+        let button = select("access", label, None, name, cx);
         let choose = cx.listener(|this, access: &SignInFor, window, cx| {
             this.choose_access(*access, window, cx);
         });
-        let menu = pick(button, options, Some(chosen), move |access, window, cx| {
+        let menu = pick(button, options, move |access, window, cx| {
             choose(&access, window, cx);
         });
         field(label, menu, cx)
@@ -648,7 +650,7 @@ impl McpSignIn {
         let error = self.error_of(Field::Token);
         div()
             .v_flex()
-            .gap_4()
+            .gap(px(14.))
             .child(text)
             .children(copied)
             .children(self.signs_out(cx))
@@ -669,8 +671,6 @@ impl McpSignIn {
             .flex_1()
             .min_w_0()
             .bg(colours.raised)
-            .border_b_1()
-            .border_color(colours.control)
             .font_family(theme::code_font(cx))
             .child(
                 Textarea::new(text)
@@ -679,7 +679,8 @@ impl McpSignIn {
                     .h(ui_appearance::row(px(height), cx))
                     .aria_label(label),
             );
-        let copy = dialog_button(ElementId::Name(format!("copy-{label}").into()), "Copy", cx)
+        let shown = typing_edge(shown, false, false, cx);
+        let copy = quiet_button(ElementId::Name(format!("copy-{label}").into()), "Copy", cx)
             .accessibility_label(format!("Copy {label}"))
             .on_click(move |_, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(value.to_string()));
@@ -700,7 +701,7 @@ impl McpSignIn {
         });
         div()
             .v_flex()
-            .gap_4()
+            .gap(px(14.))
             .child(text)
             .child(field(
                 format!("New access {name} asks for"),
@@ -718,22 +719,20 @@ impl McpSignIn {
         let returned = "Opened it on another device? Paste the address it ended on";
         div()
             .v_flex()
-            .gap_4()
+            .gap(px(14.))
             .child(
                 div()
                     .h_flex()
                     .gap(px(7.))
                     .when(is_web(address), |this| {
                         this.child(
-                            Button::new("open-page")
-                                .primary()
+                            main_button("open-page", "Open sign-in page", cx)
                                 .icon(icon(icons::OPEN))
-                                .label("Open sign-in page")
                                 .on_click(move |_, _, cx| cx.open_url(&open)),
                         )
                     })
                     .child(
-                        dialog_button("copy-link", "Copy link", cx)
+                        quiet_button("copy-link", "Copy link", cx)
                             .icon(icon(icons::COPY))
                             .on_click(move |_, _, cx| {
                                 let link = ClipboardItem::new_string(link.clone());
@@ -785,7 +784,7 @@ impl McpSignIn {
             );
         div()
             .v_flex()
-            .gap_4()
+            .gap(px(14.))
             .child(text)
             .child(field("Redirect address to register", code, cx))
             .child(self.client(cx))
@@ -795,7 +794,7 @@ impl McpSignIn {
     fn client(&self, cx: &App) -> Div {
         div()
             .v_flex()
-            .gap_4()
+            .gap(px(14.))
             .child(text_field(
                 "Client ID",
                 &self.client_id,
@@ -904,7 +903,7 @@ impl Render for McpSignIn {
                 });
                 div()
                     .v_flex()
-                    .gap_4()
+                    .gap(px(14.))
                     .children(refused)
                     .child(self.client(cx))
                     .into_any_element()
@@ -913,7 +912,7 @@ impl Render for McpSignIn {
                 let error = self.error_of(Field::Token);
                 div()
                     .v_flex()
-                    .gap_4()
+                    .gap(px(14.))
                     .children(self.signs_out(cx))
                     .child(text_field("Token", &self.token, error, cx))
                     .into_any_element()
@@ -933,20 +932,17 @@ impl Render for McpSignIn {
                     true => "Reconnect",
                     false => "Connect",
                 };
-                Some(Button::new("go-on").primary().label(label))
+                Some(main_button("go-on", label, cx))
             }
-            Step::Choose | Step::Explain { .. } => Some(
-                Button::new("go-on")
-                    .primary()
-                    .icon(icon(icons::OPEN))
-                    .label("Open sign-in page"),
-            ),
+            Step::Choose | Step::Explain { .. } => {
+                Some(main_button("go-on", "Open sign-in page", cx).icon(icon(icons::OPEN)))
+            }
             Step::Starting => None,
-            Step::Browser { .. } => Some(dialog_button("go-on", "Finish", cx)),
-            Step::Register { .. } => Some(Button::new("go-on").primary().label("Continue")),
-            Step::ChangeClient => Some(Button::new("go-on").primary().label("Sign in")),
-            Step::Token => Some(Button::new("go-on").primary().label("Save")),
-            Step::Failed(_) => Some(Button::new("go-on").primary().label("Try again")),
+            Step::Browser { .. } => Some(quiet_button("go-on", "Finish", cx)),
+            Step::Register { .. } => Some(main_button("go-on", "Continue", cx)),
+            Step::ChangeClient => Some(main_button("go-on", "Sign in", cx)),
+            Step::Token => Some(main_button("go-on", "Save", cx)),
+            Step::Failed(_) => Some(main_button("go-on", "Try again", cx)),
         };
         let submit = submit.map(|submit| {
             let click = cx.listener(|this, _, window, cx| this.submit(window, cx));
@@ -957,28 +953,27 @@ impl Render for McpSignIn {
             _ => "Cancel",
         };
         let dismiss =
-            dialog_button("cancel", words, cx).on_click(cx.listener(|this, _, window, cx| {
+            quiet_button("cancel", words, cx).on_click(cx.listener(|this, _, window, cx| {
                 this.cancel(cx);
                 window.close_dialog(cx);
             }));
         div()
             .v_flex()
-            .gap_4()
+            .gap(px(14.))
             .children(disconnected)
             .children(access)
             .child(content)
             .children(failure.map(|failure| problem("sign-in-form", failure, cx)))
             .child(
-                dialog_footer()
+                footer()
+                    .mt(px(2.))
                     .when(can_use_token, |this| {
                         this.child(
-                            Button::new("use-token")
-                                .ghost()
-                                .label("Use a token instead")
-                                .text_color(colours.muted)
-                                .on_click(cx.listener(|this, _, window, cx| {
+                            quiet_button("use-token", "Use a token instead", cx).on_click(
+                                cx.listener(|this, _, window, cx| {
                                     this.use_token(window, cx);
-                                })),
+                                }),
+                            ),
                         )
                     })
                     .child(dismiss)

@@ -62,6 +62,7 @@ What they can use is in [apps](apps.md).
 | `runtime_harness` | Speaks ACP to each agent, signs in to it, and maps global settings onto it. Contains everything specific to one agent | `keeper` (client half), `protocol` |
 | `runtime_import` | Optional. Reads chats of Mycelium into Runtime's log entries | `harness`, `protocol`, and `log` in tests |
 | `runtime_mesh` | Our connection layer, with iroh behind it | `protocol` |
+| `runtime_notify` | Shows notifications on the desktop of this machine, and says what a person clicked | None of ours |
 | `runtime_backup` | Optional. Backs up a control plane node to a restic repository, and restores from one. See [backup](backup.md) | `protocol` |
 | `runtime_protocol` | Shared types: IDs, log and ledger entries, messages between programs | None of ours |
 

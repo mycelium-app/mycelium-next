@@ -3,22 +3,18 @@
 use std::{collections::BTreeMap, rc::Rc};
 
 use gpui_kit::{
-    component::{
-        Sizable, StyledExt, WindowExt,
-        button::{Button, ButtonVariants},
-        input::InputState,
-    },
+    component::{StyledExt, WindowExt, input::InputState},
     *,
+};
+use ui_appearance::{
+    TextBox, dialog_footer, icon_button, main_button, pick, problem, quiet_button, select,
 };
 
 use crate::{
     icons::{self, icon},
     network::Edit,
     origin::Origin,
-    widgets::{
-        DIALOG_WIDTH, dialog_button, dialog_footer, is_closing, numbered, open_dialog, pick,
-        problem, select, text_box,
-    },
+    widgets::{DialogTitle, is_closing, numbered},
 };
 
 /// How a list speaks about its entries.
@@ -103,12 +99,9 @@ impl<T: Copy + PartialEq + 'static, R: Copy + PartialEq + 'static> EntriesForm<T
         view.update(cx, |this, _| this.is_over = false);
         let title = view.read(cx).words.title;
         let submit = view.clone();
-        open_dialog(
-            title,
-            DIALOG_WIDTH,
+        DialogTitle::from(title).form().open(
             view,
             move |window, cx| submit.update(cx, |this, cx| this.submit(window, cx)),
-            |_| {},
             window,
             cx,
         );
@@ -210,13 +203,13 @@ impl<T: Copy + PartialEq + 'static, R: Copy + PartialEq + 'static> Render for En
                 let access = select(
                     ("access", number),
                     format!("Access to {name}"),
+                    None,
                     named(words.options, &entry.choice),
                     cx,
                 );
                 let access = pick(
                     access,
-                    options_of(words.options),
-                    Some(entry.choice),
+                    options_of(words.options, entry.choice),
                     move |choice, _, cx| {
                         form.update(cx, |form, cx| {
                             let mut entries = form.entries.iter_mut();
@@ -227,28 +220,29 @@ impl<T: Copy + PartialEq + 'static, R: Copy + PartialEq + 'static> Render for En
                         });
                     },
                 );
-                let remove = Button::new(("remove", number))
-                    .ghost()
-                    .small()
-                    .icon(icon(icons::CLOSE))
-                    .accessibility_label(format!("Remove {name}"))
-                    .on_click(cx.listener(move |form, _, _, cx| {
-                        form.entries.retain(|entry| entry.number != number);
-                        cx.notify();
-                    }));
+                let remove = icon_button(
+                    ("remove", number),
+                    icons::CLOSE,
+                    format!("Remove {name}"),
+                    cx,
+                )
+                .on_click(cx.listener(move |form, _, _, cx| {
+                    form.entries.retain(|entry| entry.number != number);
+                    cx.notify();
+                }));
                 let label = numbered(words.entry, at, self.entries.len());
                 let is_wrong = entry.error.is_some();
                 let error = entry.error.clone();
+                let typed = div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(TextBox::new(label, &entry.name).wrong(is_wrong));
                 div()
                     .v_flex()
                     .gap_1()
                     .child(
                         line()
-                            .child(
-                                text_box(label, &entry.name, is_wrong, cx)
-                                    .flex_1()
-                                    .min_w_0(),
-                            )
+                            .child(typed)
                             .children(has_choice.then(|| choices(access.into_any_element())))
                             .child(end().child(remove)),
                     )
@@ -260,13 +254,13 @@ impl<T: Copy + PartialEq + 'static, R: Copy + PartialEq + 'static> Render for En
             let access = select(
                 "rest",
                 format!("Access to {}", rest.label.to_lowercase()),
+                None,
                 named(rest.options, &rest.chosen),
                 cx,
             );
             let access = pick(
                 access,
-                options_of(rest.options),
-                Some(rest.chosen),
+                options_of(rest.options, rest.chosen),
                 move |choice, _, cx| {
                     form.update(cx, |form, cx| {
                         if let Some(rest) = &mut form.rest {
@@ -281,20 +275,18 @@ impl<T: Copy + PartialEq + 'static, R: Copy + PartialEq + 'static> Render for En
                 .child(choices(access.into_any_element()))
                 .child(end())
         });
-        let mut save = Button::new("save")
-            .primary()
-            .label("Save")
+        let mut save = main_button("save", "Save", cx)
             .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)));
         let mut changed = None;
         if let Keep::InSettings(origin, _) = &self.keep {
             let origin = origin.read(cx);
             changed = origin.problem(cx);
-            save = origin.button(save);
+            save = origin.button(save, cx);
         }
 
         div()
             .v_flex()
-            .gap_4()
+            .gap(px(14.))
             .child(
                 div()
                     .id("entries")
@@ -307,20 +299,13 @@ impl<T: Copy + PartialEq + 'static, R: Copy + PartialEq + 'static> Render for En
             )
             .child(
                 div().h_flex().child(
-                    dialog_button("add-entry", words.add, cx)
+                    quiet_button("add-entry", words.add, cx)
                         .icon(icon(icons::ADD))
                         .on_click(cx.listener(|this, _, window, cx| this.add_empty(window, cx))),
                 ),
             )
             .children(changed)
-            .child(
-                dialog_footer()
-                    .child(
-                        dialog_button("cancel", "Cancel", cx)
-                            .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
-                    )
-                    .child(save),
-            )
+            .child(dialog_footer(save, cx))
     }
 }
 
@@ -349,10 +334,13 @@ impl<T: Copy + PartialEq> Edits<T> {
     }
 }
 
-fn options_of<T: Copy>(options: &[(&'static str, T)]) -> Vec<(SharedString, T)> {
+fn options_of<T: Copy + PartialEq>(
+    options: &[(&'static str, T)],
+    chosen: T,
+) -> Vec<(SharedString, T, bool)> {
     let options = options.iter();
     options
-        .map(|(name, value)| ((*name).into(), *value))
+        .map(|(name, value)| ((*name).into(), *value, *value == chosen))
         .collect()
 }
 

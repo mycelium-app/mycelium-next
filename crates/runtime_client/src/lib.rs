@@ -2,8 +2,11 @@
 //! thread of its own.
 
 pub mod app;
+pub mod arguments;
 pub mod browser;
+pub mod channel;
 pub mod desktop;
+pub mod instance;
 
 use std::{
     cmp::Ordering,

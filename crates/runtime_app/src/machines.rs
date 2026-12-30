@@ -1,10 +1,7 @@
 //! The machines of the network, how they reach each other, and a page for each.
 
 use gpui_kit::{
-    component::{
-        Disableable, StyledExt,
-        button::{Button, ButtonVariants},
-    },
+    component::{Disableable, StyledExt, button::Button},
     prelude::FluentBuilder,
     *,
 };
@@ -16,7 +13,8 @@ use runtime_protocol::{
 };
 
 use ui_appearance::{
-    Times, agent_icon, appearance, palette, spoken,
+    Times, agent_icon, appearance, confirm, field, focus_line_inside, icon_button, main_button,
+    palette, quiet_button, spoken,
     times::{absolute, date_and_time, distance},
 };
 
@@ -30,7 +28,7 @@ use crate::{
     network::{Network, subscription, without_machine},
     relays::{ConnectionOrder, confirm_remove, host, relay_state},
     theme,
-    widgets::{cell, confirm, field, header, now, row, section, state, switch},
+    widgets::{cell, header, now, row, section, state, switch},
     window::side_width,
 };
 
@@ -165,17 +163,15 @@ impl MachinesPage {
             .size_full()
             .child(header("Network", cx).when(can_change, |this| {
                 this.child(
-                    Button::new("connection-order")
-                        .label("Connection order")
-                        .on_click(cx.listener(|this, _, window, cx| {
+                    quiet_button("connection-order", "Connection order", cx).on_click(cx.listener(
+                        |this, _, window, cx| {
                             ConnectionOrder::open(this.network.clone(), window, cx);
-                        })),
+                        },
+                    )),
                 )
                 .child(
-                    Button::new("add-node")
-                        .primary()
+                    main_button("add-node", "Add node", cx)
                         .icon(icon(icons::ADD))
-                        .label("Add node")
                         .on_click(cx.listener(|this, _, window, cx| {
                             AddNode::open(this.network.clone(), window, cx);
                         })),
@@ -208,17 +204,12 @@ impl MachinesPage {
         remove: Option<Button>,
         cx: &mut Context<Self>,
     ) -> Div {
-        let colours = *palette(cx);
         div()
             .h_flex()
             .flex_none()
             .pl(px(20.))
             .child(
-                Button::new("back")
-                    .ghost()
-                    .icon(icon(icons::BACK).text_color(colours.muted))
-                    .accessibility_label("Back to Network")
-                    .tooltip("Back to Network")
+                icon_button("back", icons::BACK, "Back to Network", cx)
                     .on_click(cx.listener(|this, _, _, cx| this.show(None, cx))),
             )
             .child(
@@ -244,16 +235,16 @@ impl MachinesPage {
         let state = relay_state(network, address, cx).map(IntoElement::into_any_element);
         let remove = can_change.then(|| {
             let address = address.to_owned();
-            Button::new("remove")
-                .label("Remove relay")
-                .on_click(cx.listener(move |this, _, window, cx| {
+            quiet_button("remove", "Remove relay", cx).on_click(cx.listener(
+                move |this, _, window, cx| {
                     let page = cx.entity();
                     let network = this.network.clone();
                     let address = address.clone();
                     confirm_remove(network, address, window, cx, move |cx| {
                         page.update(cx, |page, cx| page.show(None, cx));
                     });
-                }))
+                },
+            ))
         });
         div()
             .v_flex()
@@ -318,11 +309,11 @@ impl MachinesPage {
         let state = spoken(state, "state", Role::Status, text).into_any_element();
         let remove = (can_change && !summary.is_this_machine).then(|| {
             let summary = summary.clone();
-            Button::new("remove")
-                .label("Remove node")
-                .on_click(cx.listener(move |this, _, window, cx| {
+            quiet_button("remove", "Remove node", cx).on_click(cx.listener(
+                move |this, _, window, cx| {
                     this.remove(&summary, role, window, cx);
-                }))
+                },
+            ))
         });
         let runs_chats = matches!(role, NodeRole::ControlPlane | NodeRole::Worker);
         let running = runs_chats.then(|| self.running(summary, cx));
@@ -451,9 +442,8 @@ impl MachinesPage {
                 None => div().text_color(colour).child(text),
             };
             let button = |label: &'static str| {
-                Button::new(ElementId::Name(format!("sign-{id}").into()))
+                quiet_button(ElementId::Name(format!("sign-{id}").into()), label, cx)
                     .min_w(ui_appearance::text(px(78.), cx))
-                    .label(label)
                     .accessibility_label(format!("{label}: {harness_name}, {account}"))
             };
             let action = match signed {
@@ -554,7 +544,7 @@ impl MachinesPage {
             format!("Remove {name}"),
             window,
             cx,
-            move |cx| {
+            move |_, cx| {
                 let machine = machine.clone();
                 let remove = move |network: &Network| Some(without_machine(network, &machine));
                 network.update(cx, |network, cx| network.save(remove, cx));
@@ -701,7 +691,7 @@ fn node_box(node: &Node, cx: &App) -> gpui_kit::base::ObservedElement<Stateful<D
     };
     let shown_state = node.state.as_ref();
     let shown_state = shown_state.map(|(picture, colour, text)| state(picture, *colour, text));
-    div()
+    let box_of_node = div()
         .id(ElementId::Name(id.into()))
         .test_support()
         .role(Role::Link)
@@ -719,7 +709,6 @@ fn node_box(node: &Node, cx: &App) -> gpui_kit::base::ObservedElement<Stateful<D
         .bg(colour)
         .cursor_pointer()
         .hover(|style| style.bg(colours.hover))
-        .focus_visible(|style| style.bg(colours.hover))
         .child(
             div()
                 .truncate()
@@ -729,7 +718,8 @@ fn node_box(node: &Node, cx: &App) -> gpui_kit::base::ObservedElement<Stateful<D
         )
         .child(div().text_color(colours.muted).child(node.kind))
         .children(shown_state)
-        .children(node.last.clone())
+        .children(node.last.clone());
+    focus_line_inside(box_of_node, cx)
 }
 
 /// The lines between the boxes, and what stands on them.

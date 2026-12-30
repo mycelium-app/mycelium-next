@@ -10,7 +10,9 @@ use artefacts_client::{
     Artefact, Collection, Comment, Connection, Level, Match, Page, Reader, Sharing, Version,
 };
 use gpui_kit::{
-    Pixels, Role, TestAppContext, px,
+    Pixels, Role, TestAppContext,
+    component::WindowExt,
+    px,
     test::{TestQueryExt, TestWindowExt},
 };
 use runtime_protocol::{
@@ -430,7 +432,7 @@ fn a_page_is_renamed_and_deleted_unless_it_is_refused(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn the_content_of_the_rename_dialog_is_a_group_named_after_it(cx: &mut TestAppContext) {
+fn the_rename_dialog_is_named_by_its_title(cx: &mut TestAppContext) {
     let (mut world, _) = with_page(WIDE, cx);
     world.click("More for this page", cx);
 
@@ -438,7 +440,7 @@ fn the_content_of_the_rename_dialog_is_a_group_named_after_it(cx: &mut TestAppCo
 
     world.act(cx, |window, _| {
         let named = window.find_all_by_label("Rename");
-        assert!(named.iter().any(|it| it.role() == Some(Role::Group)));
+        assert!(named.iter().any(|it| it.role() == Some(Role::Dialog)));
     });
 }
 
@@ -491,6 +493,44 @@ fn a_page_is_shared_with_a_group_and_made_public(cx: &mut TestAppContext) {
     let publish = format!("PUT /addresses/page/{page}");
     assert_eq!(world.sent(&publish), [json!({ "isPublic": true })]);
     assert!(world.sees("Copy the public link", cx));
+}
+
+#[gpui_kit::test]
+fn a_share_dialog_is_named_by_its_title(cx: &mut TestAppContext) {
+    let (mut world, _) = with_page(WIDE, cx);
+    world.artefacts.sharing = Some(sharing(Uuid::new_v4(), Uuid::new_v4()));
+    world.click("Share", cx);
+
+    let told = world.heard(cx);
+    let names: Vec<_> = told
+        .values()
+        .filter(|node| node["role"] == "Dialog")
+        .map(|node| node["label"].as_str().unwrap_or_default().to_owned())
+        .collect();
+    assert_eq!(names, ["Share Releasing"]);
+}
+
+#[gpui_kit::test]
+fn a_question_about_deleting_starts_on_cancel(cx: &mut TestAppContext) {
+    let (mut world, _) = with_page(WIDE, cx);
+    world.click("More for this page", cx);
+    world.click("Delete", cx);
+
+    let is_on_cancel = world.act(cx, |window, _| {
+        let cancel = window.find_all_by_label("Cancel");
+        cancel.iter().any(|found| found.focused() == Some(true))
+    });
+    assert!(is_on_cancel);
+
+    world.press("enter", cx);
+    let is_open = world.act(cx, |window, cx| window.has_active_dialog(cx));
+    assert!(!is_open, "the question is closed");
+    let mut asked = world
+        .artefacts
+        .asked
+        .iter()
+        .map(|(asked, _)| asked.as_str());
+    assert!(!asked.any(|asked| asked.starts_with("DELETE")));
 }
 
 #[gpui_kit::test]

@@ -53,6 +53,21 @@ fn list_chats() -> Command {
     }
 }
 
+#[test]
+fn a_search_without_tags_reads_and_writes_as_before_there_were_any() {
+    let before = r#"{"search_chats":{"text":"harbour","limit":200}}"#;
+
+    let search: Command = serde_json::from_str(before).unwrap();
+
+    let without_tags = Command::SearchChats {
+        text: "harbour".to_owned(),
+        tags: BTreeSet::new(),
+        limit: 200,
+    };
+    assert_eq!(search, without_tags);
+    assert_eq!(serde_json::to_string(&search).unwrap(), before);
+}
+
 #[tokio::test]
 async fn an_answer_arrives_after_every_message_before_it() {
     const WAITING: usize = 10_000;

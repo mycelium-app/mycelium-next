@@ -2,10 +2,7 @@
 
 use std::ops::Range;
 
-use gpui_kit::{
-    component::{StyledExt, button::Button},
-    *,
-};
+use gpui_kit::{component::StyledExt, *};
 use runtime_client::Answer;
 use runtime_protocol::{
     command::{Command, Reply},
@@ -17,15 +14,16 @@ use runtime_protocol::{
     settings,
 };
 
-use ui_appearance::{palette, spoken, times::exact};
+use ui_appearance::{palette, pick, problem, quiet_button, select, spoken, times::exact};
 
 use crate::{
     groups,
     icons::{self, icon},
+    mcp::one_line,
     network::Network,
     theme,
     tool_rules::title_of,
-    widgets::{header, listed, now, pick, problem, row, select},
+    widgets::{header, listed, now, row},
 };
 
 const AT_ONCE: u32 = 100;
@@ -273,10 +271,9 @@ impl CallsPage {
                 let machine = network.machine_name(&call.worker).unwrap_or("Removed node");
                 let time = exact(call.at.0, &now());
                 let (picture_of_result, colour, result) = outcome(call.outcome, cx);
-                let label = format!(
-                    "{time} UTC, {}, {tool}, {group_name}, {machine}, {result}",
-                    call.server_name
-                );
+                let server = one_line(&call.server_name);
+                let label =
+                    format!("{time} UTC, {server}, {tool}, {group_name}, {machine}, {result}");
                 let group = div()
                     .h_flex()
                     .gap(px(7.))
@@ -290,7 +287,7 @@ impl CallsPage {
                     .child(result);
                 let cells = [
                     div().child(time),
-                    div().truncate().child(call.server_name.clone()),
+                    div().truncate().child(server),
                     div().truncate().child(tool),
                     group,
                     div().truncate().child(machine.to_owned()),
@@ -326,26 +323,31 @@ impl CallsPage {
         }));
 
         let page = cx.entity();
-        let group = select("group", "Group", name_of(&groups, &self.group), cx);
-        let group = pick(group, groups, Some(self.group), move |group, _, cx| {
+        let chosen = self.group;
+        let group = select("group", "Group", None, name_of(&groups, &chosen), cx);
+        let options: Vec<(SharedString, GroupFilter, bool)> = groups
+            .iter()
+            .map(|(name, filter)| (name.clone(), *filter, *filter == chosen))
+            .collect();
+        let group = pick(group, options, move |group, _, cx| {
             page.update(cx, |page, cx| {
                 page.group = group;
                 page.read_filtered(cx);
             });
         });
         let page = cx.entity();
-        let node = select("node", "Node", name_of(&nodes, &self.worker), cx);
-        let node = pick(
-            node,
-            nodes,
-            Some(self.worker.clone()),
-            move |worker, _, cx| {
-                page.update(cx, |page, cx| {
-                    page.worker = worker;
-                    page.read_filtered(cx);
-                });
-            },
-        );
+        let chosen = self.worker.clone();
+        let node = select("node", "Node", None, name_of(&nodes, &chosen), cx);
+        let options: Vec<(SharedString, Option<MachineId>, bool)> = nodes
+            .iter()
+            .map(|(name, worker)| (name.clone(), worker.clone(), *worker == chosen))
+            .collect();
+        let node = pick(node, options, move |worker, _, cx| {
+            page.update(cx, |page, cx| {
+                page.worker = worker;
+                page.read_filtered(cx);
+            });
+        });
         [group.into_any_element(), node.into_any_element()]
     }
 }
@@ -398,8 +400,7 @@ impl Render for CallsPage {
                 .children(failure)
                 .children(lines)
                 .children(can_try_again.then(|| {
-                    Button::new("read-again")
-                        .label("Try again")
+                    quiet_button("read-again", "Try again", cx)
                         .on_click(cx.listener(|this, _, _, cx| this.read_whole(None, cx)))
                 }))
         });

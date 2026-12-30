@@ -4,11 +4,12 @@ mod support;
 
 use std::time::Duration;
 
-use gpui_kit::{Pixels, TestAppContext, px};
+use gpui_kit::{Pixels, TestAppContext, component::WindowExt, px, test::TestQueryExt};
 use runtime_protocol::{
     command::{Command, FromServer},
     id::{HarnessId, Timestamp},
     log::Status,
+    notifications::Request as Notification,
     settings::Role,
 };
 use support::{NOW, World, machine, workspace};
@@ -45,6 +46,41 @@ fn workspaces_are_listed_by_where_they_stand(cx: &mut TestAppContext) {
     assert!(!world.sees(row, cx));
     world.click("Settled (1)", cx);
     assert!(world.sees(row, cx));
+}
+
+#[gpui_kit::test]
+fn the_window_tells_the_server_which_chat_it_has_in_front(cx: &mut TestAppContext) {
+    let ready = workspace("Update image library", "/code/tidepool", Status::Idle, 40);
+    let settled = workspace("Tag the release", "/code/harbour", Status::Idle, 90);
+    let (chat, other) = (ready.chat, settled.chat);
+    let mut world = World::new(vec![ready, settled]);
+    world.open(WIDE, cx);
+    world.act(cx, |window, _| window.activate_window());
+    world.open_workspace(chat, cx);
+    world.settle(cx);
+
+    assert_eq!(
+        world.told().last(),
+        Some(&Notification::InFront { chat: Some(chat) })
+    );
+
+    world.click("History", cx);
+    world.settle(cx);
+    assert_eq!(
+        world.told().last(),
+        Some(&Notification::InFront { chat: None })
+    );
+
+    world.click("Tag the release, harbour, 28 Dec", cx);
+    world.settle(cx);
+    assert_eq!(
+        world.told(),
+        [Notification::InFront { chat: Some(other) }],
+        "never the chat that was open before"
+    );
+
+    world.settle(cx);
+    assert!(world.told().is_empty());
 }
 
 #[gpui_kit::test]
@@ -217,6 +253,37 @@ fn the_records_are_followed_again_after_a_new_connection(cx: &mut TestAppContext
 }
 
 #[gpui_kit::test]
+fn a_server_that_was_away_brings_the_records_again_and_takes_changes(cx: &mut TestAppContext) {
+    let working = workspace("Rename the tables", "/code/ledger", Status::Working, 1);
+    let chat = working.chat;
+    let mut world = World::new(vec![working]);
+    world.records = vec![(None, Key::Goal(chat), Item::Goal(goal("Every test passes")))];
+    world.open(WIDE, cx);
+    world.open_workspace(chat, cx);
+
+    world.closed_for = Some("Workspaces does not run on this machine");
+    world.close_servers(cx);
+    world.click("Pause", cx);
+    let paused = What::PauseGoal { chat };
+    assert!(!world.changes().iter().any(|change| change.what == paused));
+    assert!(world.sees("Pause", cx), "it runs on");
+
+    world.closed_for = None;
+    let renamed = Workspace {
+        name: Some("Ledger names".to_owned()),
+        ..Workspace::default()
+    };
+    let renamed = (None, Key::Workspace(chat), Item::Workspace(renamed));
+    world.records.push(renamed);
+    cx.executor().advance_clock(Duration::from_secs(5));
+    world.settle(cx);
+    assert!(world.sees("Ledger names", cx));
+    world.click("Pause", cx);
+    assert!(world.changes().iter().any(|change| change.what == paused));
+    assert!(world.sees("Resume", cx));
+}
+
+#[gpui_kit::test]
 fn a_new_workspace_needs_a_folder_that_exists(cx: &mut TestAppContext) {
     let mut world = World::new(Vec::new());
     world
@@ -250,6 +317,29 @@ fn a_narrow_window_shows_the_list_or_the_page(cx: &mut TestAppContext) {
     world.open_workspace(chat, cx);
     assert!(!world.sees("Groups: All groups", cx));
     assert!(world.sees("More for this workspace", cx));
+}
+
+#[gpui_kit::test]
+fn a_rename_starts_in_the_name_it_shows(cx: &mut TestAppContext) {
+    let working = workspace("Rename the tables", "/code/ledger", Status::Working, 1);
+    let chat = working.chat;
+    let mut world = World::new(vec![working]);
+    world.open(WIDE, cx);
+    world.open_workspace(chat, cx);
+
+    world.click("More for this workspace", cx);
+    world.click("Rename", cx);
+    let is_on_name = world.act(cx, |window, _| {
+        let name = window.find_by_label("Name");
+        name.focused() == Some(true)
+    });
+    assert!(is_on_name, "the name has the keyboard");
+
+    world.type_text("Renaming the tables", cx);
+    world.press("escape", cx);
+    let is_open = world.act(cx, |window, cx| window.has_active_dialog(cx));
+    assert!(!is_open, "the dialog is closed");
+    assert!(world.changes().is_empty(), "nothing was renamed");
 }
 
 #[gpui_kit::test]

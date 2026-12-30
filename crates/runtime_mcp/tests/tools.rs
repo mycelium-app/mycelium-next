@@ -432,6 +432,40 @@ async fn a_server_that_comes_back_is_found_again() {
 }
 
 #[tokio::test]
+async fn an_agent_hears_only_of_changes_to_its_own_tools() {
+    let folder = tempfile::tempdir().unwrap();
+    let docs = WebServer::start(vec![tool("read")]).await;
+    let deploys = WebServer::start(vec![tool("deploy")]).await;
+    let servers = vec![http_server("docs", &docs.mcp_address())];
+    let mut runtime = Runtime::start(&folder.path().join("calls.db"), servers.clone()).await;
+    runtime.rules.insert("read".to_owned(), Rule::Allow);
+    runtime.open_chat().await;
+    runtime.ready("docs").await;
+    assert_eq!(runtime.list_tools().await, ["docs__read"]);
+    runtime.unread.clear();
+
+    let added = http_server("deploys", &deploys.mcp_address());
+    let servers = servers.into_iter().chain([added]).collect();
+    runtime.send(ToMcp::Servers(servers)).await;
+    runtime.ready("deploys").await;
+    assert_eq!(runtime.list_tools().await, ["docs__read"]);
+    let is_told = |message: &FromMcp| match message {
+        FromMcp::ToAgent { message, .. } => message.as_str().contains("list_changed"),
+        _ => false,
+    };
+    assert!(!runtime.unread.iter().any(is_told));
+
+    runtime.rules.insert("deploy".to_owned(), Rule::Ask);
+    runtime.send(ToMcp::RulesChanged).await;
+    runtime
+        .agent_gets(|message| message["method"] == "notifications/tools/list_changed")
+        .await;
+    let tools = runtime.list_tools().await;
+    assert_eq!(tools.len(), 2, "{tools:?}");
+    assert!(tools.contains(&"deploys__deploy".to_owned()), "{tools:?}");
+}
+
+#[tokio::test]
 async fn tokens_and_headers_reach_the_server_and_stay_out_of_messages() {
     let folder = tempfile::tempdir().unwrap();
     let web = WebServer::start(vec![tool("read")]).await;

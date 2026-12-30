@@ -1,5 +1,6 @@
-//! Keeps logins out of sandboxes. The agent of a chat gets placeholders in a folder of its
-//! own, and `runtime_sandbox` asks this program for the token that belongs in a request.
+//! Keeps logins out of sandboxes, except for agents that share theirs. The agent of a chat
+//! gets placeholders in a folder of its own, and `runtime_sandbox` asks this program for the
+//! token that belongs in a request.
 
 use std::{
     collections::BTreeMap,
@@ -38,7 +39,7 @@ use crate::{
     chats::login_spec,
     clock::{now, since_boot},
     files::write_private,
-    folders::make_private,
+    folders::{make_private, make_private_again},
     moves::is_agent_elsewhere,
     setup::Setup,
 };
@@ -186,10 +187,10 @@ pub struct HeldLogin {
     pub _sandbox: Option<TempDir>,
 }
 
-/// Moves the login that chats of an earlier version could see to a folder that no chat ever
-/// saw, once. Nothing else goes along, because those chats could change it. While an agent
-/// that sees the login runs, it stays where it is, for every chat. One that can never be
-/// moved is never used again.
+/// Moves the login that chats of an earlier version kept their sessions with to a folder
+/// of its own, once. Nothing else goes along, because those chats could change it. While an
+/// agent that they started runs, it stays where it is, for every chat. One that can never
+/// be moved is never used again.
 pub async fn place_login(
     setup: &Arc<Setup>,
     log: Arc<Log>,
@@ -244,6 +245,8 @@ pub async fn place_login(
     }
 
     let mut spec = login_spec(harness, Some(login.clone()), String::new());
+    let shared = spec.shared_login.clone();
+    blocking(move || shared.iter().try_for_each(|it| make_private_again(it))).await?;
     setup.sandbox.prepare_login(&login, &mut spec).await?;
     if let Err(error) = move_login(harness, &earlier, &spec).await {
         if !error.is_lasting() && if_not_moved == IfNotMoved::TryAgain {

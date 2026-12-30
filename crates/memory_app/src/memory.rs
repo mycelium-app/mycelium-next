@@ -13,12 +13,12 @@ use memory_protocol::{
     memory::{Memory, MemoryId},
     message::Request,
 };
-use ui_appearance::{palette, text};
+use ui_appearance::{icon_button, link, palette, quiet_button, text};
 
 use crate::{
     form::MemoryForm,
     icons, inline,
-    widgets::{icon_button, list_heading, more, quiet, title},
+    widgets::{list_heading, title},
     window::{MemoriesWindow, PANEL_WIDTH},
     words::{self, Names, Part},
 };
@@ -30,23 +30,21 @@ impl MemoriesWindow {
         let colours = *palette(cx);
         let shows_history = self.shows_history;
         let view = cx.entity();
-        let menu = more("memory-menu", "this memory").dropdown_menu_with_anchor(
-            Anchor::TopRight,
-            move |menu, _, _| {
-                let view = view.clone();
-                let name = if shows_history {
-                    "Details"
-                } else {
-                    "How it changed"
-                };
-                menu.item(PopupMenuItem::new(name).on_click(move |_, _, cx| {
-                    view.update(cx, |this, cx| {
-                        this.shows_history = !shows_history;
-                        cx.notify();
-                    });
-                }))
-            },
-        );
+        let more = icon_button("memory-menu", icons::MORE, "More for this memory", cx);
+        let menu = more.dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+            let view = view.clone();
+            let name = if shows_history {
+                "Details"
+            } else {
+                "How it changed"
+            };
+            menu.item(PopupMenuItem::new(name).on_click(move |_, _, cx| {
+                view.update(cx, |this, cx| {
+                    this.shows_history = !shows_history;
+                    cx.notify();
+                });
+            }))
+        });
         let bar = TitleBar::new()
             .h(px(54.))
             .pl(SIDE)
@@ -62,7 +60,7 @@ impl MemoriesWindow {
                     .child(title("Memory", px(15.), cx))
                     .child(menu)
                     .child(
-                        icon_button("close-panel", icons::CLOSE, "Close side panel").on_click(
+                        icon_button("close-panel", icons::CLOSE, "Close side panel", cx).on_click(
                             cx.listener(|this, _, window, cx| this.close_panel(window, cx)),
                         ),
                     ),
@@ -148,14 +146,16 @@ impl MemoriesWindow {
             )
         });
         let id = memory.id;
-        let edit = quiet("edit", "Edit", cx).on_click(cx.listener(move |this, _, window, cx| {
-            MemoryForm::open(this, Some(id), None, window, cx);
-        }));
-        let forget =
-            quiet("forget", "Forget", cx).on_click(cx.listener(move |this, _, window, cx| {
+        let edit =
+            quiet_button("edit", "Edit", cx).on_click(cx.listener(move |this, _, window, cx| {
+                MemoryForm::open(this, Some(id), None, window, cx);
+            }));
+        let forget = quiet_button("forget", "Forget", cx).on_click(cx.listener(
+            move |this, _, window, cx| {
                 this.ask(Request::Forget { ids: vec![id] }, cx);
                 this.close_panel(window, cx);
-            }));
+            },
+        ));
         div().v_flex().children(details).child(
             div()
                 .flex()
@@ -217,7 +217,6 @@ impl MemoriesWindow {
         cx: &Context<Self>,
     ) -> ObservedElement<Stateful<Div>> {
         let id = id.into();
-        let colours = *palette(cx);
         let said = parts.iter().map(|part| match part {
             Part::Text(text) | Part::Chat(_, text) => text.as_str(),
         });
@@ -229,22 +228,18 @@ impl MemoriesWindow {
                 words.map(IntoElement::into_any_element).collect::<Vec<_>>()
             }
             Part::Chat(chat, title) => {
-                let link = div()
-                    .id(ElementId::Name(format!("{id}-{chat}").into()))
-                    .test_support()
-                    .role(Role::Link)
-                    .aria_label(title.clone())
-                    .focusable()
-                    .tab_index(0)
-                    .max_w_full()
-                    .cursor_pointer()
-                    .text_color(colours.accent)
-                    .hover(|style| style.underline())
-                    .focus_visible(|style| style.bg(colours.hover).underline())
-                    .child(title)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_chat(chat, window, cx);
-                    }));
+                let link = link(
+                    ElementId::Name(format!("{id}-{chat}").into()),
+                    title.clone(),
+                    cx,
+                )
+                .min_h_0()
+                .underline()
+                .max_w_full()
+                .child(title)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_chat(chat, window, cx);
+                }));
                 vec![link.into_any_element()]
             }
         });

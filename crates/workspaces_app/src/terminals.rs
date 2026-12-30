@@ -3,7 +3,7 @@
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use gpui_kit::{component::StyledExt, prelude::FluentBuilder, *};
 use runtime_protocol::id::ChatId;
-use ui_appearance::{palette, row, text};
+use ui_appearance::{filled_button, icon_button, palette, problem, quiet_button, row, text};
 use workspaces_protocol::message::{Reply, Request, Size, TerminalId};
 
 use crate::{
@@ -12,7 +12,6 @@ use crate::{
     reach::Reach,
     servers::{ODD_ANSWER, On, Said},
     terminal::{Sent, Terminal},
-    widgets::{filled, picture_button, problem, quiet},
 };
 
 pub struct Terminals {
@@ -277,21 +276,26 @@ impl Terminals {
             let number = tab.number;
             let close = is_shown.then(|| {
                 let label = format!("Close {}", tab.name);
-                picture_button(("close-terminal", number), icons::CLOSE, label)
+                icon_button(("close-terminal", number), icons::CLOSE, label, cx)
                     .on_click(cx.listener(move |this, _, _, cx| this.close(number, cx)))
             });
-            let button = filled(("terminal-tab", number), colour, colours.hover, cx)
-                .h(row(px(30.), cx))
-                .px(px(10.))
-                .text_size(text(px(13.), cx))
-                .text_color(text_colour)
-                .label(tab.name.clone())
-                .toggled(is_shown)
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.shown = place;
-                    this.focus(window, cx);
-                    cx.notify();
-                }));
+            let button = filled_button(
+                ("terminal-tab", number),
+                colour,
+                colours.hover,
+                text_colour,
+                cx,
+            )
+            .h(row(px(30.), cx))
+            .px(px(10.))
+            .text_size(text(px(13.), cx))
+            .label(tab.name.clone())
+            .toggled(is_shown)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.shown = place;
+                this.focus(window, cx);
+                cx.notify();
+            }));
             div().h_flex().flex_none().child(button).children(close)
         });
         let tabs: Vec<_> = tabs.collect();
@@ -305,7 +309,7 @@ impl Terminals {
             .overflow_x_scroll()
             .children(tabs)
             .child(
-                picture_button("new-terminal", icons::ADD, "New terminal").on_click(cx.listener(
+                icon_button("new-terminal", icons::ADD, "New terminal", cx).on_click(cx.listener(
                     |this, _, window, cx| {
                         this.open(cx);
                         this.focus(window, cx);
@@ -332,7 +336,7 @@ impl Render for Terminals {
                 .py(px(10.))
                 .child(problem("terminal", message, cx))
                 .child(
-                    quiet("open-terminal-again", "Try again", cx)
+                    quiet_button("open-terminal-again", "Try again", cx)
                         .on_click(cx.listener(move |this, _, _, cx| this.start(number, cx))),
                 )
         });

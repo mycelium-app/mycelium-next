@@ -67,6 +67,7 @@ impl Artefacts {
             kind: McpServerKind::Http {
                 allow_private_addresses: false,
                 client_id: None,
+                mentions: false,
             },
         };
         change(client, SettingId::McpServer(self.server), &server).unwrap();

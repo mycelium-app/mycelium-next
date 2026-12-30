@@ -6,16 +6,13 @@ use gpui_kit::{
     component::{StyledExt, WindowExt, input::InputState},
     *,
 };
+use ui_appearance::{FormDialog, dialog_footer, field, main_button, pick, select, text_field};
 use uuid::Uuid;
 
 use crate::{
     artefacts::Request,
     icons::{self, icon},
     shelf::{AnotherPerson, Forgotten, Shelf},
-    widgets::{
-        DIALOG_WIDTH, cancel, dialog_footer, field, main_button, open_dialog, pick, select,
-        text_field,
-    },
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -42,7 +39,6 @@ pub fn open_name(shelf: Entity<Shelf>, named: Named, window: &mut Window, cx: &m
         }
     };
     let name = cx.new(|cx| InputState::new(window, cx).default_value(known));
-    name.update(cx, |input, cx| input.focus(window, cx));
     let view = cx.new(|cx| {
         cx.subscribe_in(&shelf, window, |_, _, _: &AnotherPerson, window, cx| {
             window.close_dialog(cx);
@@ -56,9 +52,7 @@ pub fn open_name(shelf: Entity<Shelf>, named: Named, window: &mut Window, cx: &m
         }
     });
     let submit = view.clone();
-    open_dialog(
-        title,
-        DIALOG_WIDTH,
+    FormDialog::new(title).open(
         view,
         move |window, cx| submit.update(cx, |form, cx| form.submit(window, cx)),
         window,
@@ -103,19 +97,18 @@ impl Render for NameForm {
         };
         div()
             .v_flex()
-            .gap_4()
+            .gap(px(14.))
             .child(text_field(
                 label,
                 &self.name,
                 self.name_problem.as_ref(),
                 cx,
             ))
-            .child(
-                dialog_footer().child(cancel(cx)).child(
-                    main_button("save-name", action)
-                        .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
-                ),
-            )
+            .child(dialog_footer(
+                main_button("save-name", action, cx)
+                    .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
+                cx,
+            ))
     }
 }
 
@@ -167,9 +160,7 @@ pub fn open_place(shelf: Entity<Shelf>, placed: Placed, window: &mut Window, cx:
         }
     });
     let submit = view.clone();
-    open_dialog(
-        title,
-        DIALOG_WIDTH,
+    FormDialog::new(title).open(
         view,
         move |window, cx| submit.update(cx, |form, cx| form.submit(window, cx)),
         window,
@@ -226,18 +217,18 @@ impl PlaceForm {
             cx,
         );
         let this = cx.entity();
-        pick(
-            button,
-            options,
-            Some(self.collection),
-            move |collection, _, cx| {
-                this.update(cx, |this, cx| {
-                    this.collection = collection;
-                    this.parent = None;
-                    cx.notify();
-                });
-            },
-        )
+        let chosen = self.collection;
+        let options: Vec<(SharedString, Option<Uuid>, bool)> = options
+            .into_iter()
+            .map(|(name, id)| (name, id, id == chosen))
+            .collect();
+        pick(button, options, move |collection, _, cx| {
+            this.update(cx, |this, cx| {
+                this.collection = collection;
+                this.parent = None;
+                cx.notify();
+            });
+        })
     }
 
     /// `None` where a page can only go at the top.
@@ -264,17 +255,17 @@ impl PlaceForm {
         let name = chosen_name(&options, self.parent, "Top of the collection");
         let button = select("inside", "Inside", Some(icon(icons::FILE)), name, cx);
         let this = cx.entity();
-        Some(pick(
-            button,
-            options,
-            Some(self.parent),
-            move |parent, _, cx| {
-                this.update(cx, |this, cx| {
-                    this.parent = parent;
-                    cx.notify();
-                });
-            },
-        ))
+        let chosen = self.parent;
+        let options: Vec<(SharedString, Option<Uuid>, bool)> = options
+            .into_iter()
+            .map(|(name, id)| (name, id, id == chosen))
+            .collect();
+        Some(pick(button, options, move |parent, _, cx| {
+            this.update(cx, |this, cx| {
+                this.parent = parent;
+                cx.notify();
+            });
+        }))
     }
 }
 
@@ -297,14 +288,13 @@ impl Render for PlaceForm {
         let parents = self.parents(cx);
         div()
             .v_flex()
-            .gap_4()
+            .gap(px(14.))
             .child(field("Collection", collections, cx))
             .children(parents.map(|parents| field("Inside", parents, cx)))
-            .child(
-                dialog_footer().child(cancel(cx)).child(
-                    main_button("save-place", action)
-                        .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
-                ),
-            )
+            .child(dialog_footer(
+                main_button("save-place", action, cx)
+                    .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
+                cx,
+            ))
     }
 }

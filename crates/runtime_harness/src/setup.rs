@@ -24,7 +24,8 @@ use tempfile::NamedTempFile;
 
 use crate::{
     harness::Harness,
-    needs::{Places, own_folder},
+    needs::{Places, own_folder, variable},
+    opencode_folder::{self, WITHOUT_PROJECT},
     plain_file::read_plain,
     settings::{chosen, own},
     spec::{GIVEN_PREFIX, Provider, Spec, VariableError},
@@ -45,6 +46,8 @@ const CLAUDE_READS_ADDED_FOLDERS: &str = "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLA
 const LONGEST_INSTRUCTIONS: u64 = 256 * 1024;
 const USUAL_COMMAND_SECONDS: u32 = 120;
 const CODEX_CHARACTERS_PER_TOKEN: u32 = 4;
+/// Vibe's tools that make it start turns nobody asked for.
+const VIBE_TURN_TOOLS: [&str; 4] = ["cron", "create_goal", "get_goal", "update_goal"];
 /// Codex's own commands do not read `CODEX_CONFIG`.
 const CODEX_COMMAND_WITHOUT_USAGE_DATA: [&str; 4] = [
     "-c",
@@ -59,6 +62,9 @@ pub(crate) const OPENCODE_CONFIG: &str = "OPENCODE_CONFIG_CONTENT";
 /// What OpenCode itself uses as its key without a login. With it, OpenCode turns off
 /// every model of its provider that costs something.
 const OPENCODE_FREE_KEY: &str = "public";
+/// Claude Code keeps its logins there, also those of plugins and MCP servers, and nothing
+/// else. Anthropic does not document it.
+const CLAUDE_LOGIN_FOLDER: &str = "CLAUDE_SECURESTORAGE_CONFIG_DIR";
 /// Claude Code lists the model in it, also if its own list leaves that model out.
 const CLAUDE_NAMED_MODEL: &str = "ANTHROPIC_CUSTOM_MODEL_OPTION";
 const CLAUDE_WITHOUT_USAGE_DATA: [(&str, &str); 2] =
@@ -77,13 +83,20 @@ pub(crate) fn set_environment(spec: &Spec, environment: &mut BTreeMap<OsString, 
         environment.retain(|name, _| !picks_claudes_provider(name));
     }
 
-    use_places(spec.harness, spec.login.as_deref(), spec.port, environment);
+    use_places(
+        spec.harness,
+        spec.login.as_deref(),
+        spec.shared_login.as_deref(),
+        spec.port,
+        environment,
+    );
 
     keep_usage_data_back(spec, environment);
 
     keep_keys_back(spec, environment);
 
     let settings = chosen(spec);
+    let home = variable(environment, "HOME").map(PathBuf::from);
     let mut set = |name: &str, value: String| environment.insert(name.into(), value.into());
     match spec.harness {
         Harness::ClaudeCode => {
@@ -115,6 +128,23 @@ pub(crate) fn set_environment(spec: &Spec, environment: &mut BTreeMap<OsString, 
         }
         Harness::OpenCode => {
             let mut config = opencode_config(spec, &settings);
+            let own = config["instructions"].as_array().cloned();
+            let own = own.unwrap_or_default();
+            let folder = Path::new(&spec.folder);
+            let home = home.as_deref();
+            let instructions = if settings.folder_settings == Some(false) {
+                for name in WITHOUT_PROJECT {
+                    set(name, "1".to_owned());
+                }
+
+                opencode_folder::instructions(folder, home, &own)
+            } else {
+                opencode_folder::added_instructions(folder, home, &own)
+            };
+            if !instructions.is_empty() {
+                config["instructions"] = json!(instructions);
+            }
+
             if settings.updates == Some(Updates::Off) {
                 set(OPENCODE_NO_UPDATES, "1".to_owned());
             }
@@ -244,6 +274,7 @@ pub(crate) fn launch(spec: &Spec, program: &Path, arguments: &[&str]) -> io::Res
     use_places(
         spec.harness,
         spec.login.as_deref(),
+        spec.shared_login.as_deref(),
         spec.port,
         &mut environment,
     );
@@ -256,6 +287,7 @@ pub(crate) fn launch(spec: &Spec, program: &Path, arguments: &[&str]) -> io::Res
         }
 
         environment.insert(OPENCODE_CONFIG.into(), config.to_string().into());
+        environment.extend(WITHOUT_PROJECT.map(|name| (name.into(), "1".into())));
     }
 
     if spec.is_wrapped() {
@@ -279,6 +311,7 @@ pub(crate) fn launch(spec: &Spec, program: &Path, arguments: &[&str]) -> io::Res
 pub(crate) fn use_places(
     harness: Harness,
     login: Option<&Path>,
+    shared_login: Option<&Path>,
     port: Option<u16>,
     environment: &mut BTreeMap<OsString, OsString>,
 ) {
@@ -286,6 +319,10 @@ pub(crate) fn use_places(
         environment.retain(|name, _| !picks_a_login(harness, name));
         let variables = harness.login_variables(login).into_iter();
         environment.extend(variables.map(|(name, value)| (name.into(), value)));
+    }
+
+    if let Some(login) = shared_login {
+        environment.insert(CLAUDE_LOGIN_FOLDER.into(), login.into());
     }
 
     if harness == Harness::OpenCode
@@ -463,6 +500,7 @@ fn claude_settings(spec: &Spec, chosen: &MainSettings) -> Map<String, Value> {
 
     if spec.is_wrapped() {
         set("disableClaudeAiConnectors", json!(true));
+        set("autoUploadSessions", json!(false));
     }
 
     if chosen.credit_in_commits == Some(false) {
@@ -498,11 +536,16 @@ fn claude_tools_without(chosen: &MainSettings) -> Vec<&'static str> {
 
 /// What Runtime decides for Claude Code with a variable. It has to be in the settings too,
 /// where it outranks the settings of the person and of the chat's folder: those outrank the
-/// environment. Settings can be on a command line, so no key is among these.
+/// environment. What is not here, such as a key or an address that a command wrote into such
+/// a file, they can still set. Settings can be on a command line, so no key is among these.
 fn claude_variables(spec: &Spec, chosen: &MainSettings) -> BTreeMap<String, String> {
     let mut variables = BTreeMap::new();
     let mut set = |name: &str, value: String| variables.insert(name.to_owned(), value);
     set("CLAUDE_CODE_DISABLE_CRON", "1".to_owned());
+    if let Some(login) = &spec.shared_login {
+        set(CLAUDE_LOGIN_FOLDER, login.display().to_string());
+    }
+
     if !sends_usage_data(spec) {
         for (name, value) in CLAUDE_WITHOUT_USAGE_DATA {
             set(name, value.to_owned());
@@ -604,15 +647,35 @@ fn keep_keys_back(spec: &Spec, environment: &mut BTreeMap<OsString, OsString>) {
 /// reaching the sessions of other chats. Any OpenCode with the same database can run what
 /// another chat left there, so every start needs them.
 pub(crate) fn opencode_apart_from_others() -> Value {
-    json!({
-        "automations": false,
-        "permission": {
-            "opencode_api": "deny",
-            "opencode_session_interrupt": "deny",
-            "opencode_session_move": "deny",
-            "opencode_session_prompt": "deny",
-        },
-    })
+    let mut config = json!({ "automations": false, "policies": [] });
+    deny_opencode(
+        &mut config,
+        &[
+            "opencode_api",
+            "opencode_session_interrupt",
+            "opencode_session_move",
+            "opencode_session_prompt",
+        ],
+    );
+    config
+}
+
+/// An agent file can allow again what `permission` denies, but not what `policies` denies.
+/// OpenCode 1 only knows the first, and OpenCode 2 has new names for two of the tools.
+fn deny_opencode(config: &mut Value, tools: &[&str]) {
+    for &tool in tools {
+        config["permission"][tool] = json!("deny");
+        let name = match tool {
+            "bash" => "shell",
+            "task" => "subagent",
+            _ => tool,
+        };
+        let resource = format!("{name}:*");
+        let policy = json!({ "action": "tool.use", "resource": resource, "effect": "deny" });
+        if let Some(policies) = config["policies"].as_array_mut() {
+            policies.push(policy);
+        }
+    }
 }
 
 fn offer_only_free_models(spec: &Spec, config: &mut Value) {
@@ -657,6 +720,7 @@ fn codex_config(spec: &Spec, chosen: &MainSettings) -> Value {
     let mut config = Value::Object(own(spec));
     let limit = own_limit(chosen).map_or(100, whole_percent);
     config["model_post_turn_compact_threshold_percent"] = json!(limit);
+    config["features"]["goals"] = json!(false);
     if let Some(text) = &chosen.compaction_instructions {
         config["compact_prompt"] = json!(text);
     }
@@ -749,8 +813,8 @@ fn opencode_config(spec: &Spec, chosen: &MainSettings) -> Value {
         (chosen.skills, &["skill"]),
     ];
     let off = groups.iter().filter(|(is_on, _)| *is_on == Some(false));
-    for tool in off.flat_map(|(_, tools)| tools.iter()) {
-        config["permission"][tool] = json!("deny");
+    for (_, tools) in off {
+        deny_opencode(&mut config, tools);
     }
 
     config
@@ -793,10 +857,9 @@ fn vibe_variables(spec: &Spec, chosen: &MainSettings) -> Vec<(String, String)> {
         (chosen.questions, &["ask_user_question"]),
     ];
     let off = groups.iter().filter(|(is_on, _)| *is_on == Some(false));
-    let off: Vec<_> = off.flat_map(|(_, tools)| tools.iter()).collect();
-    if !off.is_empty() {
-        set("disabled_tools", json!(off));
-    }
+    let off = off.flat_map(|(_, tools)| tools.iter());
+    let off: Vec<_> = off.chain(&VIBE_TURN_TOOLS).collect();
+    set("disabled_tools", json!(off));
 
     if chosen.skills == Some(false) {
         set("enabled_skills", json!([]));
@@ -869,7 +932,7 @@ fn picks_a_login(harness: Harness, variable: &OsStr) -> bool {
         Harness::ClaudeCode => &[
             "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
             "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
-            "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+            CLAUDE_LOGIN_FOLDER,
         ],
         Harness::Codex => &[
             "CODEX_ACCESS_TOKEN",
@@ -912,6 +975,7 @@ mod tests {
             port: None,
             login: None,
             hidden_login: None,
+            shared_login: None,
             only_free_models: false,
             provider: Some(Provider {
                 format,
@@ -1055,18 +1119,17 @@ mod tests {
     }
 
     #[test]
-    fn a_sandboxed_claude_code_leaves_the_persons_connectors_alone() {
+    fn a_sandboxed_claude_code_uses_no_connectors_and_uploads_no_sessions() {
         let mut spec = on_its_own_login(Harness::ClaudeCode);
-        let setting = |spec: &Spec| {
+        let settings = |spec: &Spec| {
             let options = claude_options(spec);
-            options["settings"]
-                .get("disableClaudeAiConnectors")
-                .cloned()
+            let settings = &options["settings"];
+            ["disableClaudeAiConnectors", "autoUploadSessions"].map(|name| settings[name].clone())
         };
-        assert_eq!(setting(&spec), None);
+        assert_eq!(settings(&spec), [Value::Null, Value::Null]);
 
         spec.wrapper = vec!["sandbox".into()];
-        assert_eq!(setting(&spec), Some(json!(true)));
+        assert_eq!(settings(&spec), [json!(true), json!(false)]);
     }
 
     #[test]
@@ -1165,6 +1228,7 @@ mod tests {
                 spec.provider = spec.provider.filter(|_| has_provider);
                 spec.settings.main = settings.clone();
                 spec.settings.main.folder_settings = Some(true);
+                spec.shared_login = Some("/accounts/willow".into());
                 let server = McpServerStdio::new("tools", "/bin/tools");
                 spec.mcp_servers = vec![McpServer::Stdio(server)];
                 let mut environment = given(&spec);
@@ -1228,7 +1292,9 @@ mod tests {
                 "service_tier": "default",
                 "analytics": { "enabled": false }, "feedback": { "enabled": false },
                 "agents": { "max_concurrent_threads_per_session": 4 },
-                "features": { "memories": false, "plugins": false, "hooks": false },
+                "features": {
+                    "goals": false, "memories": false, "plugins": false, "hooks": false,
+                },
             })
         );
 
@@ -1249,8 +1315,8 @@ mod tests {
                 "skills": { "include_instructions": false },
                 "agents": { "enabled": false, "max_concurrent_threads_per_session": 4 },
                 "features": {
-                    "multi_agent_v2": false, "memories": false, "plugins": false,
-                    "hooks": false, "shell_tool": false, "unified_exec": false,
+                    "goals": false, "multi_agent_v2": false, "memories": false,
+                    "plugins": false, "hooks": false, "shell_tool": false, "unified_exec": false,
                 },
             })
         );
@@ -1284,15 +1350,26 @@ mod tests {
             json!({
                 "automations": false, "compaction": { "auto": false },
                 "tool_output": { "max_bytes": 30_000 },
+                "instructions": ["/work/AGENTS.md"],
                 "permission": {
                     "opencode_api": "deny", "opencode_session_interrupt": "deny",
                     "opencode_session_move": "deny", "opencode_session_prompt": "deny",
                 },
+                "policies": denied(&OPENCODE_APART),
             })
         );
+        for name in WITHOUT_PROJECT {
+            assert_eq!(given(&spec)[name], "1");
+        }
 
         spec.settings.main = all_off();
+        spec.settings.main.folder_settings = Some(true);
         assert_eq!(given(&spec)["OPENCODE_DISABLE_AUTOUPDATE"], "1");
+        assert!(
+            !WITHOUT_PROJECT
+                .iter()
+                .any(|name| given(&spec).contains_key(*name))
+        );
         assert_eq!(
             json_in(&spec, "OPENCODE_CONFIG_CONTENT"),
             json!({
@@ -1305,8 +1382,29 @@ mod tests {
                     "opencode_api": "deny", "opencode_session_interrupt": "deny",
                     "opencode_session_move": "deny", "opencode_session_prompt": "deny",
                 },
+                "policies": denied(&[
+                    &OPENCODE_APART[..],
+                    &[
+                        "read", "edit", "glob", "grep", "shell", "websearch", "webfetch",
+                        "subagent", "question", "skill",
+                    ],
+                ].concat()),
             })
         );
+    }
+
+    const OPENCODE_APART: [&str; 4] = [
+        "opencode_api",
+        "opencode_session_interrupt",
+        "opencode_session_move",
+        "opencode_session_prompt",
+    ];
+
+    fn denied(tools: &[&str]) -> Value {
+        let policies = tools.iter().map(|tool| {
+            json!({ "action": "tool.use", "resource": format!("{tool}:*"), "effect": "deny" })
+        });
+        policies.collect()
     }
 
     #[test]
@@ -1319,7 +1417,7 @@ mod tests {
             [
                 (
                     "VIBE_DISABLED_TOOLS",
-                    r#"["read_file","write_file","edit","grep","bash","web_search","web_fetch","ask_user_question"]"#,
+                    r#"["read_file","write_file","edit","grep","bash","web_search","web_fetch","ask_user_question","cron","create_goal","get_goal","update_goal"]"#,
                 ),
                 ("VIBE_DISABLED_SKILLS", r#"["*"]"#),
                 ("VIBE_ENABLE_BACKGROUND_PROCESSES", "false"),
@@ -1334,6 +1432,18 @@ mod tests {
             ]
             .map(|(name, value)| (name.to_owned(), value.to_owned()))
             .into()
+        );
+    }
+
+    #[test]
+    fn codex_and_vibe_start_no_turns_of_their_own_without_any_choice() {
+        let codex = json_in(&on_its_own_login(Harness::Codex), "CODEX_CONFIG");
+        assert_eq!(codex["features"]["goals"], false);
+
+        let vibe = given(&on_its_own_login(Harness::Vibe));
+        assert_eq!(
+            vibe["VIBE_DISABLED_TOOLS"],
+            r#"["cron","create_goal","get_goal","update_goal"]"#
         );
     }
 
@@ -1483,6 +1593,26 @@ mod tests {
     }
 
     #[test]
+    fn claude_code_keeps_only_its_login_in_a_shared_folder() {
+        let mut spec = on_its_own_login(Harness::ClaudeCode);
+        spec.login = Some("/chats/fern".into());
+        assert!(!given(&spec).contains_key(CLAUDE_LOGIN_FOLDER));
+
+        spec.shared_login = Some("/accounts/willow".into());
+        assert_eq!(given(&spec)["CLAUDE_CONFIG_DIR"], "/chats/fern");
+        assert_eq!(given(&spec)[CLAUDE_LOGIN_FOLDER], "/accounts/willow");
+        assert!(spec.variables().contains(&CLAUDE_LOGIN_FOLDER.to_owned()));
+
+        let arguments = ["--cli", "auth", "logout"];
+        let (_, _, environment) = launch(&spec, "/bin/agent".as_ref(), &arguments).unwrap();
+        assert_eq!(environment[OsStr::new("CLAUDE_CONFIG_DIR")], "/chats/fern");
+        assert_eq!(
+            environment[OsStr::new(CLAUDE_LOGIN_FOLDER)],
+            "/accounts/willow"
+        );
+    }
+
+    #[test]
     fn claude_code_waits_for_a_person() {
         let mut spec = on_a_provider(Harness::ClaudeCode, ApiFormat::AnthropicMessages);
         spec.provider = None;
@@ -1544,8 +1674,12 @@ mod tests {
                     "opencode_api": "deny", "opencode_session_interrupt": "deny",
                     "opencode_session_move": "deny", "opencode_session_prompt": "deny",
                 },
+                "policies": denied(&OPENCODE_APART),
             })
         );
+        for name in WITHOUT_PROJECT {
+            assert_eq!(launched[OsStr::new(name)], "1");
+        }
     }
 
     #[test]

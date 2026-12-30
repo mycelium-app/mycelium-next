@@ -17,7 +17,7 @@ use std::{
 use common::{is_opencode_apart, program};
 use runtime_harness::{
     harness::Harness,
-    stored_sessions::{StoredSessions, StoredSessionsError, has_sessions, remove_copies},
+    stored_sessions::{StoredSessions, StoredSessionsError, has_sessions, remove_folder},
 };
 use runtime_protocol::id::{SessionId, Timestamp};
 use rusqlite::Connection;
@@ -209,8 +209,8 @@ fn copies_that_were_left_behind_are_removed_without_following_links() {
     symlink(&own, copies.join("link")).unwrap();
     write_as_vibe(&copies.join("sessions-one"));
 
-    remove_copies(&copies).unwrap();
-    remove_copies(&copies).unwrap();
+    remove_folder(&copies).unwrap();
+    remove_folder(&copies).unwrap();
 
     assert!(!copies.exists());
     let mode = own.metadata().unwrap().permissions().mode();

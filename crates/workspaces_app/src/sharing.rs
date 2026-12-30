@@ -10,7 +10,10 @@ use gpui_kit::{
     },
     *,
 };
-use ui_appearance::{group_symbol, palette, row, text};
+use ui_appearance::{
+    FormDialog, TextBox, footer, group_symbol, icon_button, main_button, palette, pick, problem,
+    quiet_button, row, text,
+};
 use uuid::Uuid;
 
 use crate::{
@@ -18,10 +21,7 @@ use crate::{
     icons::{self, icon},
     servers::ODD_ANSWER,
     shelf::{Forgotten, Shelf},
-    widgets::{
-        DIALOG_WIDTH, choice, dialog_footer, main_button, one_line, open_dialog, pick,
-        picture_button, problem, quiet, text_box,
-    },
+    widgets::{choice, one_line},
 };
 
 const LEVELS: [(&str, Option<Level>); 4] = [
@@ -66,9 +66,7 @@ pub fn open_sharing(shelf: Entity<Shelf>, target: Target, window: &mut Window, c
         form
     });
     let submit = view.clone();
-    open_dialog(
-        format!("Share {}", entry.title),
-        DIALOG_WIDTH,
+    FormDialog::new(format!("Share {}", entry.title)).open(
         view,
         move |window, cx| {
             submit.update(cx, |form, cx| {
@@ -250,28 +248,26 @@ impl ShareForm {
         let chosen = Some(access.level);
         let level = LEVELS.iter().find(|(_, level)| *level == chosen);
         let level = level.map_or("Can view", |(name, _)| *name);
-        let options = LEVELS.map(|(name, level)| (SharedString::from(name), level));
+        let options: Vec<(SharedString, Option<Level>, bool)> = LEVELS
+            .iter()
+            .map(|(name, level)| (SharedString::from(*name), *level, *level == chosen))
+            .collect();
         let (id, label) = match &access.reader {
             Reader::Group(group) => (group.to_string(), &access.name),
             Reader::Chat(chat) => (chat.clone(), &access.name),
         };
-        let button = quiet(ElementId::Name(format!("level-{id}").into()), level, cx)
+        let button = quiet_button(ElementId::Name(format!("level-{id}").into()), level, cx)
             .accessibility_label(format!("Access for {label}: {level}"));
         let (this, reader, target) = (cx.entity(), access.reader.clone(), self.target);
-        let levels = pick(
-            button,
-            options.to_vec(),
-            Some(chosen),
-            move |level, window, cx| {
-                let reader = reader.clone();
-                let share = Request::Share {
-                    target,
-                    reader,
-                    level,
-                };
-                this.update(cx, |this, cx| this.ask(share, window, cx));
-            },
-        );
+        let levels = pick(button, options, move |level, window, cx| {
+            let reader = reader.clone();
+            let share = Request::Share {
+                target,
+                reader,
+                level,
+            };
+            this.update(cx, |this, cx| this.ask(share, window, cx));
+        });
         Self::line()
             .min_h(row(px(34.), cx))
             .child(symbol.size_4().flex_none())
@@ -287,8 +283,8 @@ impl ShareForm {
                 .any(|row| row.reader == Reader::Group(id))
         };
         let groups = sharing.groups.iter().filter(|group| !has_access(group.id));
-        let options: Vec<(SharedString, Uuid)> = groups
-            .map(|group| (group.name.clone().into(), group.id))
+        let options: Vec<(SharedString, Uuid, bool)> = groups
+            .map(|group| (group.name.clone().into(), group.id, false))
             .collect();
         if options.is_empty() {
             return None;
@@ -296,7 +292,7 @@ impl ShareForm {
 
         let button = choice("add-group", icon(icons::ADD), "Access", "Add a group", cx);
         let (this, target) = (cx.entity(), self.target);
-        let add = pick(button, options, None, move |group, window, cx| {
+        let add = pick(button, options, move |group, window, cx| {
             let share = Request::Share {
                 target,
                 reader: Reader::Group(group),
@@ -324,21 +320,26 @@ impl ShareForm {
                 )
                 .child(
                     Self::line()
-                        .rounded(px(8.))
-                        .bg(palette(cx).raised)
-                        .pr(px(11.))
-                        .child(text_box("Address", input, cx).flex_1().min_w_0())
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(TextBox::new("Address", input)),
+                        )
                         .child(div().flex_none().text_color(muted).child(end)),
                 )
                 .child(
-                    dialog_footer()
-                        .child(quiet("keep-link", "Cancel", cx).on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.name = None;
-                                cx.notify();
-                            },
-                        )))
-                        .child(main_button("save-link", "Save").on_click(
+                    footer()
+                        .mt(px(2.))
+                        .child(
+                            quiet_button("keep-link", "Cancel", cx).on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.name = None;
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                        .child(main_button("save-link", "Save", cx).on_click(
                             cx.listener(|this, _, window, cx| this.save_name(window, cx)),
                         )),
                 );
@@ -353,14 +354,14 @@ impl ShareForm {
                 .bg(palette(cx).raised)
                 .child(one_line(shown).flex_1())
                 .child(
-                    picture_button("change-link", icons::EDIT, "Change the address").on_click(
+                    icon_button("change-link", icons::EDIT, "Change the address", cx).on_click(
                         cx.listener(move |this, _, window, cx| {
                             this.write_name(name.clone(), window, cx);
                         }),
                     ),
                 )
                 .child(
-                    picture_button("copy-public-link", icons::LINK, "Copy the public link")
+                    icon_button("copy-public-link", icons::LINK, "Copy the public link", cx)
                         .on_click(move |_, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
                         }),
@@ -383,7 +384,7 @@ impl ShareForm {
             .then(|| format!("Includes {now}any page added inside {title} later."));
         let private = sharing.link.private_artefacts.iter().map(|artefact| {
             let target = Target::Artefact(artefact.id);
-            let publish = quiet(
+            let publish = quiet_button(
                 ElementId::Name(format!("publish-{}", artefact.id).into()),
                 "Make public",
                 cx,
@@ -444,7 +445,7 @@ impl ShareForm {
 impl Render for ShareForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let failed = self.refused.clone().map(|(message, request)| {
-            let again = quiet("share-again", "Try again", cx).on_click(
+            let again = quiet_button("share-again", "Try again", cx).on_click(
                 cx.listener(move |this, _, window, cx| this.ask(request.clone(), window, cx)),
             );
             Self::line()
@@ -464,11 +465,14 @@ impl Render for ShareForm {
         };
         div()
             .v_flex()
-            .gap_4()
+            .gap(px(14.))
             .children(failed)
             .children(body)
-            .child(dialog_footer().child(
-                quiet("close-share", "Close", cx).on_click(|_, window, cx| window.close_dialog(cx)),
-            ))
+            .child(
+                footer().mt(px(2.)).child(
+                    quiet_button("close-share", "Close", cx)
+                        .on_click(|_, window, cx| window.close_dialog(cx)),
+                ),
+            )
     }
 }

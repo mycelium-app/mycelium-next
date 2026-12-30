@@ -7,7 +7,7 @@ use runtime_protocol::settings::{
     CommandRule, Internet, Login, RequestRule, Rule, Runner, TokenLogin,
 };
 
-use ui_appearance::palette;
+use ui_appearance::{focus_line_inside, palette};
 
 use crate::{
     map::{Link, diagram},
@@ -343,12 +343,13 @@ pub fn command_rules(
                     .child(detail)
             }))
             .when(can_open, |this| {
-                this.focusable()
+                let box_of = this
+                    .focusable()
                     .tab_index(0)
                     .cursor_pointer()
                     .hover(|style| style.bg(colours.hover))
-                    .focus_visible(|style| style.bg(colours.selected))
-                    .on_click(move |_, window, cx| open(&shape, window, cx))
+                    .on_click(move |_, window, cx| open(&shape, window, cx));
+                focus_line_inside(box_of, cx)
             });
         (place, content.into_any_element())
     });

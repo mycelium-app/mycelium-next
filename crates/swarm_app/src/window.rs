@@ -4,8 +4,8 @@ use std::{path::PathBuf, rc::Rc, time::Duration};
 
 use gpui_kit::{
     component::{
-        ActiveTheme, IconName, StyledExt, Theme, TitleBar, WindowExt,
-        button::{Button, ButtonVariants},
+        ActiveTheme, StyledExt, Theme, TitleBar, WindowExt,
+        button::Button,
         menu::{DropdownMenu, PopupMenuItem},
         notification::{Notification, NotificationSettings},
         spinner::Spinner,
@@ -17,7 +17,7 @@ use jiff::ZonedDateTime;
 use runtime_client::Remedy;
 use runtime_protocol::id::ChatId;
 use swarm_protocol::{action::Action, id::AgentId, window::Reach};
-use ui_appearance::{palette, row, text};
+use ui_appearance::{icon_button, main_button, palette, problem, text};
 use ui_chat::{
     chats::{Chats, Link},
     transcript::Delivery,
@@ -32,7 +32,7 @@ use crate::{
     icons::{self, icon},
     map::live_map,
     panel::{self, Panel},
-    parts::{HEADER, icon_button, picture_of, problem, title},
+    parts::{HEADER, picture_of, title},
     shown::{Page, Shown},
     sidebar::{self, all_talks, sidebar},
     swarm::{Deed, Refused, Swarm},
@@ -53,6 +53,8 @@ pub struct SwarmWindow {
     panel: Entity<Panel>,
     talk: Entity<TalkPage>,
     history: Entity<HistoryPage>,
+    /// The chat that a start of the app named, until the book says which agent has it.
+    wanted: Option<ChatId>,
 }
 
 impl SwarmWindow {
@@ -112,11 +114,32 @@ impl SwarmWindow {
             panel,
             talk,
             history,
+            wanted: None,
         }
+    }
+
+    /// Opens the chat, also before the book says which agent has it.
+    pub fn open(&mut self, chat: ChatId, _: &mut Window, cx: &mut Context<Self>) {
+        self.wanted = Some(chat);
+        self.open_wanted(cx);
+    }
+
+    /// Shows the agent that has the wanted chat, once the book says which.
+    fn open_wanted(&mut self, cx: &mut Context<Self>) {
+        let Some(wanted) = self.wanted else {
+            return;
+        };
+        let Some(agent) = self.swarm.read(cx).book().agent_of(wanted) else {
+            return;
+        };
+        self.wanted = None;
+        self.shown
+            .update(cx, |shown, cx| shown.go(Page::Agent(agent), cx));
     }
 
     /// Opens what belongs to the page.
     fn follow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_wanted(cx);
         let page = self.shown.read(cx).page;
         let picked = self.shown.read(cx).picked;
         let agent = match page {
@@ -136,7 +159,10 @@ impl SwarmWindow {
             _ => {}
         }
 
-        self.chat.update(cx, |_, cx| cx.notify());
+        self.chat.update(cx, |chat, cx| {
+            chat.tell_in_front(cx);
+            cx.notify();
+        });
         cx.notify();
     }
 
@@ -222,7 +248,7 @@ impl SwarmWindow {
                 let name = known.map_or("Deleted talk", |talk| talk.title.as_str());
                 let name = SharedString::from(name.to_owned());
                 let (swarm, shown) = (self.swarm.clone(), self.shown.clone());
-                let more = icon_button("more", icons::MORE, "More for this talk")
+                let more = icon_button("more", icons::MORE, "More for this talk", cx)
                     .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, cx| {
                         talk_menu(menu, talk, &swarm, &shown, cx)
                     });
@@ -241,30 +267,24 @@ impl SwarmWindow {
             .gap(px(10.))
             .when(is_narrow, |this| {
                 this.child(
-                    Button::new("show-list")
-                        .ghost()
-                        .icon(IconName::Menu)
-                        .accessibility_label("Agents and talks")
-                        .tooltip("Agents and talks")
-                        .on_click(move |_, _, cx| {
+                    icon_button("show-list", icons::MENU, "Agents and talks", cx).on_click(
+                        move |_, _, cx| {
                             list.update(cx, |shown, cx| {
                                 shown.list_in_front = true;
                                 cx.notify();
                             });
-                        }),
+                        },
+                    ),
                 )
             })
             .children(content)
             .when(panel_is_closed, |this| {
                 this.child(
-                    Button::new("open-panel")
-                        .ghost()
-                        .icon(IconName::PanelRightOpen)
-                        .accessibility_label("Open side panel")
-                        .tooltip("Open side panel")
-                        .on_click(move |_, _, cx| {
+                    icon_button("open-panel", icons::OPEN_PANEL, "Open side panel", cx).on_click(
+                        move |_, _, cx| {
                             opener.update(cx, |shown, cx| shown.set_panel(true, cx));
-                        }),
+                        },
+                    ),
                 )
             });
         TitleBar::new()
@@ -287,16 +307,13 @@ impl SwarmWindow {
         let round = round.filter(|_| !needs_you(agent, swarm, cx));
         if let Some(round) = round {
             let shown = self.shown.clone();
-            let back = Button::new("back")
-                .ghost()
-                .icon(IconName::ChevronLeft)
-                .accessibility_label("Back to all rounds")
-                .tooltip("Back to all rounds")
-                .on_click(move |_, _, cx| {
+            let back = icon_button("back", icons::BACK, "Back to all rounds", cx).on_click(
+                move |_, _, cx| {
                     shown.update(cx, |shown, cx| shown.go(Page::Agent(agent), cx));
-                });
+                },
+            );
             let chat = swarm.book().agent(agent).map(|agent| agent.chat);
-            let more = icon_button("more", icons::MORE, "More for this round")
+            let more = icon_button("more", icons::MORE, "More for this round", cx)
                 .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
                     menu.when_some(chat, |menu, chat| {
                         menu.item(
@@ -315,7 +332,7 @@ impl SwarmWindow {
         }
 
         let (acts, shown) = (self.swarm.clone(), self.shown.clone());
-        let more = icon_button("more", icons::MORE, format!("More for {name}"))
+        let more = icon_button("more", icons::MORE, format!("More for {name}"), cx)
             .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
                 agent_menu(menu, agent, &acts, &shown, window, cx)
             });
@@ -393,25 +410,24 @@ impl SwarmWindow {
         };
         let needs_a_network = swarm.reach() == Some(Reach::NoNetwork) && remedy.is_none();
         let remedy = remedy.map(|remedy| {
-            Button::new("bring-back-runtime")
-                .primary()
-                .label(match remedy {
-                    Remedy::Start => "Start Runtime",
-                    Remedy::Restart => "Restart Runtime",
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
+            let label = match remedy {
+                Remedy::Start => "Start Runtime",
+                Remedy::Restart => "Restart Runtime",
+            };
+            main_button("bring-back-runtime", label, cx).on_click(cx.listener(
+                move |this, _, _, cx| {
                     this.chats
                         .update(cx, |chats, cx| chats.bring_back_runtime(remedy, cx));
-                }))
+                },
+            ))
         });
         let settings = needs_a_network.then(|| {
-            Button::new("open-settings")
-                .primary()
-                .label("Open Runtime settings")
-                .on_click(cx.listener(|this, _, window, cx| {
+            main_button("open-settings", "Open Runtime settings", cx).on_click(cx.listener(
+                |this, _, window, cx| {
                     this.chat
                         .update(cx, |chat, cx| chat.open_settings("network", window, cx));
-                }))
+                },
+            ))
         });
         Some(
             div()
@@ -424,7 +440,12 @@ impl SwarmWindow {
                 .p_3()
                 .rounded(px(14.))
                 .bg(palette(cx).raised)
-                .child(div().flex_1().min_w(px(200.)).child(problem(reason, cx)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(200.))
+                        .child(problem("trouble", reason, cx)),
+                )
                 .children(remedy)
                 .children(settings),
         )
@@ -471,14 +492,9 @@ impl SwarmWindow {
                     .child("It works in rounds on its own, and asks you when it needs an answer."),
             )
             .child(
-                Button::new("first-agent")
-                    .primary()
-                    .h(row(px(32.), cx))
-                    .rounded(px(8.))
-                    .label("New agent")
-                    .on_click(move |_, window, cx| {
-                        DutyForm::open_new(swarm.clone(), shown.clone(), window, cx);
-                    }),
+                main_button("first-agent", "New agent", cx).on_click(move |_, window, cx| {
+                    DutyForm::open_new(swarm.clone(), shown.clone(), window, cx);
+                }),
             )
     }
 }

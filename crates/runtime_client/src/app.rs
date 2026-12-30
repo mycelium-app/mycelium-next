@@ -1,6 +1,9 @@
 //! What the server of an app built on Runtime uses: the connection, the app's
-//! store and its tools for agents. `docs-agent/apps.md` has the rules.
+//! store, its tools for agents, and the answers and files of chats.
+//! `docs-agent/apps.md` has the rules.
 
+pub mod answer;
+pub mod folder;
 #[cfg(feature = "testing")]
 pub mod testing;
 mod tools;

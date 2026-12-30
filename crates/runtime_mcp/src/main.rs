@@ -23,6 +23,9 @@ enum Command {
         /// When to try again for earlier sign-ins that could not be handled.
         #[arg(long, hide = true, default_value_t = 60 * 1000)]
         retry_earlier_after_ms: u64,
+        /// When to read the list of a router again that cannot say that it changed.
+        #[arg(long, hide = true, default_value_t = 60 * 1000)]
+        reread_router_after_ms: u64,
     },
     /// Runs beside an agent, which starts it as its MCP server.
     Attach {
@@ -38,10 +41,12 @@ async fn main() -> anyhow::Result<()> {
             audit,
             answer_within_ms,
             retry_earlier_after_ms,
+            reread_router_after_ms,
         } => {
             let waits = Waits {
                 answer: Duration::from_millis(answer_within_ms),
                 earlier: Duration::from_millis(retry_earlier_after_ms),
+                reread: Duration::from_millis(reread_router_after_ms),
             };
             runtime_mcp::serve(tokio::io::stdin(), tokio::io::stdout(), &audit, waits).await
         }

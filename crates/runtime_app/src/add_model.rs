@@ -4,10 +4,9 @@
 use gpui_kit::{
     base::{ObservedElement, actions::Confirm},
     component::{
-        Sizable, StyledExt, WindowExt,
+        StyledExt, WindowExt,
         button::{Button, ButtonVariants},
         input::{Input, InputEvent, InputState},
-        menu::{DropdownMenu, PopupMenuItem},
         spinner::Spinner,
         switch::Switch,
     },
@@ -20,7 +19,11 @@ use runtime_protocol::{
     settings::{Account, AccountKind, Route, RouteChoice, RouteStep, SettingId},
 };
 
-use ui_appearance::{agent_icon, appearance, palette, short_model_name, times::moment};
+use ui_appearance::{
+    TWO_PANE_DIALOG, agent_icon, appearance, dialog_footer, field, focus_line_inside, icon_button,
+    list_entry, main_button, palette, pick, problem, quiet_button, select, short_model_name,
+    text_field, times::moment,
+};
 
 use crate::{
     icons::{self, icon},
@@ -28,13 +31,9 @@ use crate::{
     origin::Origin,
     routes::{self, Place, Seen, Target},
     theme,
-    widgets::{
-        self, DIALOG_WIDTH, cancel, choice, dialog_button, dialog_footer, dollars, field,
-        open_dialog, problem, select, state, text_field, whole,
-    },
+    widgets::{self, DialogTitle, choice, dollars, state, whole},
 };
 
-const LIST_WIDTH: Pixels = px(840.);
 const ABOUT_OPENCODE_FREE: &str = "https://opencode.ai/v2/docs/console/models/";
 /// More than anyone reads. A search narrows it down.
 const MOST_SHOWN: usize = 100;
@@ -122,12 +121,9 @@ impl AddModel {
         };
         let search = this.search.clone();
         let submit = view.clone();
-        open_dialog(
-            title,
-            LIST_WIDTH,
+        DialogTitle::from(title).form().width(TWO_PANE_DIALOG).open(
             view,
             move |window, cx| submit.update(cx, |this, cx| this.next(window, cx)),
-            |_| {},
             window,
             cx,
         );
@@ -247,12 +243,9 @@ impl AddModel {
             cx.observe(&view, |_, _, cx| cx.notify()).detach();
             RunSettings(view.clone())
         });
-        open_dialog(
-            title,
-            DIALOG_WIDTH,
+        DialogTitle::from(title).form().open(
             settings,
             move |window, cx| view.update(cx, |this, cx| this.save(window, cx)),
-            |_| {},
             window,
             cx,
         );
@@ -345,13 +338,15 @@ impl AddModel {
                 AccountKind::ApiKey { address, .. } => (icons::of_address(address, cx), None, 1),
                 AccountKind::Free { harness } => (agent_icon(harness.as_str(), cx), None, 2),
             };
-            let entry = widgets::list_entry(
+            let entry = list_entry(
                 format!("models-of-{id}"),
                 account.name.clone(),
-                Some(picture.size_4().flex_none().into_any_element()),
                 is_shown,
                 cx,
             )
+            .gap_2()
+            .child(picture.size_4().flex_none())
+            .child(whole("name", account.name.clone()))
             .children(kind.map(|kind| {
                 div()
                     .flex_none()
@@ -436,7 +431,7 @@ impl AddModel {
             .child(problem("models", reason, cx))
             .child(
                 div().flex().child(
-                    dialog_button("list-again", "Get the list again", cx)
+                    quiet_button("list-again", "Get the list again", cx)
                         .icon(icon(icons::REFRESH))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.network.update(cx, |network, cx| {
@@ -552,11 +547,6 @@ impl AddModel {
                         )
                     }),
             )
-            .children(
-                self.entered_error
-                    .clone()
-                    .map(|error| problem("model", error, cx)),
-            )
             .when(is_free, |this| {
                 this.child(
                     div()
@@ -591,6 +581,11 @@ impl AddModel {
                         })),
                 )
             })
+            .children(
+                self.entered_error
+                    .clone()
+                    .map(|error| problem("model", error, cx)),
+            )
             .into_any_element()
     }
 
@@ -621,7 +616,7 @@ impl AddModel {
         let context = model.context_tokens.map_or_else(String::new, tokens);
         let prices = [model.input_price, model.output_price];
         let prices = prices.map(|price| price.map_or_else(String::new, dollars));
-        div()
+        let row = div()
             .id(ElementId::Name(format!("model-{id}").into()))
             .test_support()
             .role(Role::ListBoxOption)
@@ -637,7 +632,6 @@ impl AddModel {
             .rounded_md()
             .cursor_pointer()
             .hover(|style| style.bg(colours.hover))
-            .focus_visible(|style| style.bg(colours.hover))
             .when(chosen, |this| this.bg(colours.selected))
             .child(beside_numbers(
                 whole("name", name).children(unconfirmed),
@@ -660,7 +654,8 @@ impl AddModel {
                 if event.click_count() > 1 {
                     this.next(window, cx);
                 }
-            }))
+            }));
+        focus_line_inside(row, cx)
     }
 
     /// Where the list came from, and when. `None` if the list is not shown.
@@ -686,17 +681,13 @@ impl AddModel {
             .text_color(colours.muted)
             .child(format!("From {name}, {when}"))
             .child(
-                Button::new("list-again")
-                    .ghost()
-                    .small()
-                    .icon(icon(icons::REFRESH))
-                    .accessibility_label("Get the list again")
-                    .tooltip("Get the list again")
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                icon_button("list-again", icons::REFRESH, "Get the list again", cx).on_click(
+                    cx.listener(move |this, _, _, cx| {
                         this.network.update(cx, |network, cx| {
                             network.load_models(account, true, cx);
                         });
-                    })),
+                    }),
+                ),
             );
         Some(line)
     }
@@ -705,9 +696,11 @@ impl AddModel {
 impl Render for AddModel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let height = (window.viewport_size().height - px(240.)).clamp(px(180.), px(380.));
+        let next = main_button("next", "Next", cx)
+            .on_click(cx.listener(|this, _, window, cx| this.next(window, cx)));
         div()
             .v_flex()
-            .gap_4()
+            .gap(px(14.))
             .child(
                 div()
                     .flex()
@@ -719,18 +712,10 @@ impl Render for AddModel {
             .child(
                 div()
                     .h_flex()
+                    .mt(px(2.))
                     .children(self.source(cx))
                     .child(div().flex_1())
-                    .child(
-                        dialog_footer().child(cancel(cx)).child(
-                            Button::new("next")
-                                .primary()
-                                .label("Next")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.next(window, cx);
-                                })),
-                        ),
-                    ),
+                    .child(dialog_footer(next, cx).mt_0()),
             )
     }
 }
@@ -851,24 +836,21 @@ impl RunSettings {
         cx: &mut Context<Self>,
     ) -> Div {
         let form = self.0.clone();
-        let menu = select(id, label, value, cx).dropdown_menu(move |menu, _, _| {
-            choices
-                .iter()
-                .fold(menu.scrollable(true), |menu, (name, value)| {
-                    let (form, value) = (form.clone(), value.clone());
-                    menu.item(
-                        PopupMenuItem::new(name.clone())
-                            .checked(value == chosen)
-                            .on_click(move |_, _, cx| {
-                                form.update(cx, |form, cx| {
-                                    choose(form, value.clone());
-                                    cx.notify();
-                                });
-                            }),
-                    )
-                })
+        let button = select(id, label, None, value, cx);
+        let options: Vec<(SharedString, T, bool)> = choices
+            .into_iter()
+            .map(|(name, value)| {
+                let is_chosen = value == chosen;
+                (name.into(), value, is_chosen)
+            })
+            .collect();
+        let control = pick(button, options, move |value, _, cx| {
+            form.update(cx, |form, cx| {
+                choose(form, value);
+                cx.notify();
+            });
         });
-        field(label, menu, cx)
+        field(label, control, cx)
     }
 }
 
@@ -883,16 +865,13 @@ impl Render for RunSettings {
         let origin = form.origin.read(cx);
         let back = self.0.clone();
         let save = self.0.clone();
-        let save = Button::new("save")
-            .primary()
-            .label(action)
-            .on_click(move |_, window, cx| {
-                save.update(cx, |form, cx| form.save(window, cx));
-            });
-        let (changed, save) = (origin.problem(cx), origin.button(save));
+        let save = main_button("save", action, cx).on_click(move |_, window, cx| {
+            save.update(cx, |form, cx| form.save(window, cx));
+        });
+        let (changed, save) = (origin.problem(cx), origin.button(save, cx));
         div()
             .v_flex()
-            .gap_4()
+            .gap(px(14.))
             .children(account)
             .child(field("Run it in", self.runners(cx), cx))
             .children(self.effort(cx))
@@ -901,13 +880,14 @@ impl Render for RunSettings {
             .child(
                 div()
                     .h_flex()
+                    .mt(px(2.))
                     .child(
-                        dialog_button("back", "Back", cx).on_click(move |_, window, cx| {
+                        quiet_button("back", "Back", cx).on_click(move |_, window, cx| {
                             back.update(cx, |form, cx| form.back(window, cx));
                         }),
                     )
                     .child(div().flex_1())
-                    .child(dialog_footer().child(cancel(cx)).child(save)),
+                    .child(dialog_footer(save, cx).mt_0()),
             )
     }
 }

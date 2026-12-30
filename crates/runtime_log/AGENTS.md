@@ -40,6 +40,8 @@ Depends on: `runtime_protocol`.
   copy in `chats.state` is written in the same transaction as the entries and
   can always be worked out again. `support::TestLog::state` compares the two
   in every test that uses it.
+- **A turn that the agent started by itself** has no prompt until one joins it, and
+  `Turn::started` names it. If its agent goes away it is over, not interrupted.
 - **Queued prompts do not make a chat Working.** After a stop they stay queued
   while nothing runs.
 - **A question is what a person must answer:** any request from Runtime, and

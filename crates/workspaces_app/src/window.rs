@@ -22,7 +22,7 @@ use runtime_protocol::{
     id::{ChatId, GroupId, Timestamp},
     settings::Group,
 };
-use ui_appearance::{palette, text};
+use ui_appearance::{confirm, palette, text};
 use ui_chat::{
     chats::{Action, Chats, Membership},
     network::Network,
@@ -52,7 +52,7 @@ use crate::{
     side::{Ask, Side},
     terminal,
     walkthrough::WalkthroughPage,
-    widgets::{confirm, title_bar},
+    widgets::title_bar,
 };
 
 actions!(workspaces_app, [NewWorkspace, ToggleSidebar]);
@@ -591,6 +591,7 @@ impl WorkspacesWindow {
 
     pub(crate) fn show_page(&mut self, page: Page, cx: &mut Context<Self>) {
         self.page = page;
+        self.tell_in_front(cx);
         self.sidebar.step_back();
         self.panel.step_back();
         self.main = None;
@@ -616,6 +617,7 @@ impl WorkspacesWindow {
 
     pub(crate) fn write_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.page = Page::Workspaces;
+        self.tell_in_front(cx);
         self.last = None;
         self.opened_at = None;
         self.sidebar.step_back();
@@ -626,8 +628,9 @@ impl WorkspacesWindow {
         cx.notify();
     }
 
-    pub(crate) fn open(&mut self, chat: ChatId, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open(&mut self, chat: ChatId, window: &mut Window, cx: &mut Context<Self>) {
         self.page = Page::Workspaces;
+        self.tell_in_front(cx);
         self.last = Some(chat);
         self.opened_at = None;
         self.sidebar.step_back();
@@ -637,6 +640,12 @@ impl WorkspacesWindow {
         self.view.update(cx, |view, cx| view.write(window, cx));
         self.see_open(window, cx);
         cx.notify();
+    }
+
+    /// Waits until this window can be read, because its page says what is in front.
+    fn tell_in_front(&self, cx: &mut Context<Self>) {
+        let view = self.view.clone();
+        cx.defer(move |cx| view.update(cx, |view, cx| view.tell_in_front(cx)));
     }
 
     /// The chat of an assistant may still have to be started.

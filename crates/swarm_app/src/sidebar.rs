@@ -2,21 +2,18 @@
 
 use gpui_kit::{
     base::ObservedElement,
-    component::{
-        StyledExt, TitleBar,
-        button::{Button, ButtonVariants},
-    },
+    component::{StyledExt, TitleBar},
     prelude::FluentBuilder,
     *,
 };
 use swarm_protocol::{id::TalkId, talk::Talk};
-use ui_appearance::{palette, row, text};
+use ui_appearance::{icon_button, list_entry, palette, pick, row, select, text};
 
 use crate::{
     duty_form::DutyForm,
     icons::{self, icon},
     moment::shows,
-    parts::{HEADER, agent_entry, entry, heading, icon_button, pick, picture_of, two_lines},
+    parts::{HEADER, agent_entry, heading, picture_of, two_lines},
     shown::{Page, Shown},
     swarm::Swarm,
     words::ago,
@@ -55,9 +52,13 @@ pub fn sidebar(
                         .font_semibold()
                         .child("Swarm"),
                 )
-                .child(icon_button("new-agent", icons::ADD, "New agent").on_click(
-                    move |_, window, cx| DutyForm::open_new(form.clone(), list.clone(), window, cx),
-                )),
+                .child(
+                    icon_button("new-agent", icons::ADD, "New agent", cx).on_click(
+                        move |_, window, cx| {
+                            DutyForm::open_new(form.clone(), list.clone(), window, cx)
+                        },
+                    ),
+                ),
         );
     let read = shown.read(cx);
     let page = read.page;
@@ -104,7 +105,7 @@ pub fn sidebar(
                 .children(recent)
                 .child(
                     to(
-                        entry("all-talks", "All talks", page == Page::Talks, cx),
+                        list_entry("all-talks", "All talks", page == Page::Talks, cx),
                         Page::Talks,
                         shown,
                     )
@@ -172,7 +173,7 @@ fn link(
     cx: &App,
 ) -> impl IntoElement + use<> {
     let is_open = shown.read(cx).page == page;
-    to(entry(id, name, is_open, cx), page, shown)
+    to(list_entry(id, name, is_open, cx), page, shown)
         .h(row(px(32.), cx))
         .gap(px(9.))
         .child(
@@ -203,24 +204,8 @@ fn group_filter(
     }
 
     let shown = shown.clone();
-    let colours = *palette(cx);
-    let button = Button::new("group-filter")
-        .ghost()
-        .w_full()
-        .h(row(px(36.), cx))
-        .px_2()
-        .rounded(px(7.))
-        .accessibility_label(format!("Show: {name}"))
-        .child(
-            div()
-                .h_flex()
-                .w_full()
-                .gap(px(10.))
-                .text_color(colours.soft)
-                .child(icon(icons::ALL_GROUPS).size(px(17.)))
-                .child(div().flex_1().min_w_0().truncate().child(name))
-                .child(icon(icons::DOWN).size(px(16.))),
-        );
+    let picture = icon(icons::ALL_GROUPS).size(px(17.));
+    let button = select("group-filter", "Show", Some(picture), name, cx);
     let choice = pick(button, options, move |filter, _, cx| {
         shown.update(cx, |shown, cx| {
             shown.filter = filter;
@@ -263,8 +248,9 @@ pub fn talk_entry(
         picture_of(*member, px(20.), swarm, cx).when(at > 0, |this| this.ml(px(-5.)))
     });
     let label = format!("{}, {detail}", talk.title);
-    let entry = entry(format!("talk-{id}"), label, page == Page::Talk(id), cx);
+    let entry = list_entry(format!("talk-{id}"), label, page == Page::Talk(id), cx);
     to(entry, Page::Talk(id), shown)
+        .gap(px(10.))
         .py(px(6.))
         .child(two_lines(talk.title.clone(), detail, cx))
         .child(div().flex().flex_none().children(pictures))

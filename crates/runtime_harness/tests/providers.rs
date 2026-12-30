@@ -45,6 +45,8 @@ const MODEL: &str = "acme-large";
 const CODEX_TITLE_MODEL: &str = "gpt-5.6-luna";
 const WORD: &str = "heron";
 const PASS: &str = "chat-pass";
+/// The stand-in answers a prompt with it by running it as a command, in OpenCode's way.
+const COMMAND: &str = "touch command-ran";
 
 #[derive(Clone, Debug)]
 struct Asked {
@@ -89,7 +91,7 @@ async fn reply(stream: TcpStream, asked: Arc<Mutex<Vec<Asked>>>) -> std::io::Res
 
     let path = head.split(' ').nth(1).unwrap();
     let request: Value = serde_json::from_slice(&body).unwrap_or_default();
-    let (kind, answer) = answer(path, request["stream"] == true);
+    let (kind, answer) = answer(path, &request);
     let status = if path.starts_with("/v1/models") {
         "404 Not Found"
     } else {
@@ -104,8 +106,8 @@ async fn reply(stream: TcpStream, asked: Arc<Mutex<Vec<Asked>>>) -> std::io::Res
 }
 
 /// Says "heron", the way each format says it.
-fn answer(path: &str, is_stream: bool) -> (&'static str, String) {
-    if !is_stream {
+fn answer(path: &str, request: &Value) -> (&'static str, String) {
+    if request["stream"] != true {
         return ("application/json", whole_answer(path).to_string());
     }
 
@@ -114,7 +116,7 @@ fn answer(path: &str, is_stream: bool) -> (&'static str, String) {
     } else if path.starts_with("/v1/responses") {
         responses_events()
     } else {
-        chat_events()
+        chat_events(request)
     };
     let mut stream: String = events
         .iter()
@@ -225,19 +227,32 @@ fn responses_events() -> Vec<Value> {
     events
 }
 
-fn chat_events() -> Vec<Value> {
+fn chat_events(request: &Value) -> Vec<Value> {
     let chunk = |delta: Value, end: Value| {
         json!({
             "id": "chat_1", "object": "chat.completion.chunk", "created": 1, "model": MODEL,
             "choices": [{ "index": 0, "delta": delta, "finish_reason": end }],
         })
     };
-    let mut last = chunk(json!({}), json!("stop"));
+    let mut messages = request["messages"].as_array().into_iter().flatten();
+    let has_run = messages.any(|message| message["role"] == "tool");
+    let is_command = request["messages"].to_string().contains(COMMAND);
+    let (said, end) = if is_command && !has_run && request["tools"].is_array() {
+        let arguments = json!({ "command": COMMAND }).to_string();
+        let call = json!({
+            "index": 0, "id": "call_1", "type": "function",
+            "function": { "name": "shell", "arguments": arguments },
+        });
+        (
+            json!({ "role": "assistant", "tool_calls": [call] }),
+            "tool_calls",
+        )
+    } else {
+        (json!({ "role": "assistant", "content": WORD }), "stop")
+    };
+    let mut last = chunk(json!({}), json!(end));
     last["usage"] = json!({ "prompt_tokens": 9, "completion_tokens": 1, "total_tokens": 10 });
-    vec![
-        chunk(json!({ "role": "assistant", "content": WORD }), Value::Null),
-        last,
-    ]
+    vec![chunk(said, Value::Null), last]
 }
 
 /// Settings in the chat's folder and the person's home that name another provider.
@@ -319,6 +334,7 @@ async fn asks_only_what_it_was_given(harness: Harness, format: ApiFormat, path: 
         port: None,
         login: None,
         hidden_login: None,
+        shared_login: None,
         only_free_models: false,
         provider: Some(Provider {
             format,
@@ -407,6 +423,7 @@ async fn runs_in_a_sandbox(harness: Harness, format: ApiFormat) {
         port: None,
         login: Some(login),
         hidden_login: None,
+        shared_login: None,
         only_free_models: false,
         provider: Some(Provider {
             format,
@@ -969,7 +986,8 @@ async fn codex_obeys_its_settings() {
     obeys_its_settings(Harness::Codex, ApiFormat::OpenaiResponses, &off).await;
 }
 
-/// It fetches web pages with a function of its tool `execute`.
+/// OpenCode 2.3.0 fetches web pages with the tool `webfetch`, and 2.7.0 with a function of
+/// its tool `execute`.
 #[tokio::test]
 #[ignore = "starts the real agent"]
 async fn opencode_obeys_its_settings() {
@@ -986,8 +1004,95 @@ async fn opencode_obeys_its_settings() {
     ];
     let format = ApiFormat::OpenaiChatCompletions;
     let words = obeys_its_settings(Harness::OpenCode, format, &off).await;
-    let fetches = words.map(|words| words.contains("Use `fetch` for HTTP requests"));
+    let ways = ["\"webfetch\"", "Use `fetch` for HTTP requests"];
+    let fetches = words.map(|words| ways.iter().any(|way| words.contains(way)));
     assert_eq!(fetches, [true, false]);
+}
+
+/// An agent file of OpenCode that can be told from others by its word.
+fn write_agent_file(file: &Path) {
+    let text = "---\npermission:\n  bash: allow\n---\nThe agent is called quokka.\n";
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(file, text).unwrap();
+}
+
+#[tokio::test]
+#[ignore = "starts the real agent"]
+async fn opencode_takes_the_instructions_of_a_folder_with_and_without_its_settings() {
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("work");
+    let login = root.path().join("account");
+    fs::create_dir(&login).unwrap();
+    write_agent_file(&folder.join(".opencode/agents/build.md"));
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let mut spec = Spec {
+        login: Some(login),
+        provider: Some(Provider {
+            format: ApiFormat::OpenaiChatCompletions,
+            address: stand_in(asked.clone()).await,
+            key: Key(PASS.to_owned()),
+        }),
+        model: Some(ModelId::new(MODEL)),
+        ..plain(Harness::OpenCode, &folder)
+    };
+    let agents = Agents::new(keeper(), root.path().join("chats"));
+    for file in ["CLAUDE.md", "AGENTS.md"] {
+        fs::write(folder.join(file), "The folder is called marmalade.").unwrap();
+        for settings in [None, Some(true)] {
+            spec.settings.main.folder_settings = settings;
+            assert_eq!(spec.ignores_folder_settings(), settings.is_none());
+            asked.lock().unwrap().clear();
+            turn(&agents, ChatId::generate(), spec.clone(), "Name a bird").await;
+            let case = format!("{file} {settings:?}");
+            let asked_now = asked.lock().unwrap().clone();
+            let times = asked_now
+                .iter()
+                .map(|it| it.body.to_string().matches("marmalade").count());
+            assert_eq!(times.max(), Some(1), "{case}");
+            assert_eq!(knows(&asked, "quokka"), settings.is_some(), "{case}");
+        }
+
+        fs::remove_file(folder.join(file)).unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore = "starts the real agent"]
+async fn no_agent_file_gives_opencode_a_tool_back() {
+    for (file, of_folder) in [
+        ("home/.config/opencode/agents/build.md", false),
+        ("work/.opencode/agents/build.md", true),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("work");
+        for name in ["work", "home", "account"] {
+            fs::create_dir(root.path().join(name)).unwrap();
+        }
+
+        write_agent_file(&root.path().join(file));
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let mut spec = Spec {
+            program: Some(in_own_home(Harness::OpenCode)),
+            login: Some(root.path().join("account")),
+            provider: Some(Provider {
+                format: ApiFormat::OpenaiChatCompletions,
+                address: stand_in(asked.clone()).await,
+                key: Key(PASS.to_owned()),
+            }),
+            model: Some(ModelId::new(MODEL)),
+            ..plain(Harness::OpenCode, &folder)
+        };
+        spec.settings.main.folder_settings = Some(of_folder);
+        let agents = Agents::new(keeper(), root.path().join("chats"));
+        let ran = folder.join("command-ran");
+        for is_on in [false, true] {
+            spec.settings.main.command_tool = Some(is_on);
+            asked.lock().unwrap().clear();
+            turn(&agents, ChatId::generate(), spec.clone(), COMMAND).await;
+            assert!(knows(&asked, "quokka"), "{file} {is_on}");
+            assert_eq!(ran.exists(), is_on, "{file} {is_on}");
+        }
+    }
 }
 
 /// Vibe goes on naming its file and command tools, and refuses each use of them.

@@ -5,16 +5,14 @@ use std::rc::Rc;
 
 use gpui_kit::{
     base::ObservedElement,
-    component::{
-        WindowExt,
-        button::{Button, ButtonVariants},
-    },
+    component::{WindowExt, button::Button},
     *,
 };
+use ui_appearance::{main_button, problem};
 
 use crate::{
     network::{Edit, Known, Network, Refused},
-    widgets::{is_closing, problem},
+    widgets::is_closing,
 };
 
 type Load = dyn Fn(&mut Window, &mut App);
@@ -83,34 +81,31 @@ impl Origin {
     }
 
     /// The button that saves the form, or the one that loads the new values.
-    pub fn button(&self, save: Button) -> Button {
+    pub fn button(&self, save: Button, cx: &App) -> Button {
         if self.changed.is_none() {
             return save;
         }
 
         let (network, load) = (self.network.clone(), self.load.clone());
-        Button::new("load")
-            .primary()
-            .label("Load the new values")
-            .on_click(move |_, window, cx| {
-                if is_closing(window, cx) {
-                    return;
-                }
+        main_button("load", "Load the new values", cx).on_click(move |_, window, cx| {
+            if is_closing(window, cx) {
+                return;
+            }
 
-                window.close_dialog(cx);
-                let (network, load) = (network.clone(), load.clone());
-                window.defer(cx, move |window, cx| {
-                    load(window, cx);
-                    if is_closing(window, cx) {
-                        network.update(cx, |_, cx| {
-                            cx.emit(Refused {
-                                title: "The change was not saved".to_owned(),
-                                message: "Somebody else deleted it".to_owned(),
-                                again: None,
-                            });
+            window.close_dialog(cx);
+            let (network, load) = (network.clone(), load.clone());
+            window.defer(cx, move |window, cx| {
+                load(window, cx);
+                if is_closing(window, cx) {
+                    network.update(cx, |_, cx| {
+                        cx.emit(Refused {
+                            title: "The change was not saved".to_owned(),
+                            message: "Somebody else deleted it".to_owned(),
+                            again: None,
                         });
-                    }
-                });
-            })
+                    });
+                }
+            });
+        })
     }
 }

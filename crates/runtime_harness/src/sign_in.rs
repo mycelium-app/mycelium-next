@@ -306,8 +306,9 @@ pub async fn sign_out(spec: &Spec) -> Result<(), SignInError> {
 fn has_file(spec: &Spec, name: &str) -> bool {
     let mut environment = env::vars_os().collect();
     let login = spec.login.as_deref();
-    use_places(spec.harness, login, spec.port, &mut environment);
-    let folder = own_folder(spec.harness, &environment);
+    use_places(spec.harness, login, None, spec.port, &mut environment);
+    let own = own_folder(spec.harness, &environment);
+    let folder = spec.shared_login.clone().or(own);
     folder.is_some_and(|folder| folder.join(name).exists())
 }
 

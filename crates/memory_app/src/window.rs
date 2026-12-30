@@ -32,14 +32,16 @@ use memory_protocol::{
 };
 use runtime_client::Remedy;
 use runtime_protocol::id::{ChatId, Timestamp};
-use ui_appearance::{Sizes, palette, row, text};
+use ui_appearance::{
+    Sizes, icon_button, list_entry, main_button, palette, quiet_button, row, text,
+};
 
 use crate::{
     form::MemoryForm,
     icons::{self, icon},
     import::{ImportForm, ReadMycelium},
     memories::{Link, Memories, Refused},
-    widgets::{banner, entry, icon_button, list_heading, main_button, quiet, title},
+    widgets::{banner, list_heading, title},
     words::Names,
 };
 
@@ -473,7 +475,7 @@ impl MemoriesWindow {
         cx: &App,
     ) -> ObservedElement<Stateful<Div>> {
         let label = count.map_or_else(|| name.to_owned(), |count| format!("{name}, {count}"));
-        entry(id, label, is_shown, cx)
+        list_entry(id, label, is_shown, cx)
             .h_flex()
             .flex_none()
             .h(row(px(32.), cx))
@@ -534,7 +536,7 @@ impl MemoriesWindow {
     }
 
     fn back_to_list(&self, cx: &Context<Self>) -> Button {
-        icon_button("show-list", icons::BACK, "Back to all memories").on_click(cx.listener(
+        icon_button("show-list", icons::BACK, "Back to all memories", cx).on_click(cx.listener(
             |this, _, _, cx| {
                 this.list_in_front = Some(true);
                 this.selected = None;
@@ -543,7 +545,7 @@ impl MemoriesWindow {
         ))
     }
 
-    fn page_content(&self, layout: Layout, cx: &Context<Self>) -> AnyElement {
+    fn page_content(&self, layout: Layout, window: &Window, cx: &Context<Self>) -> AnyElement {
         match self.memories.read(cx).store() {
             None => return self.reading(layout, cx),
             Some(Store::NoNetwork) => return self.no_network(layout, cx),
@@ -553,7 +555,7 @@ impl MemoriesWindow {
         match self.page(cx) {
             None => self.empty(layout, cx),
             Some(Page::Subject(place, name)) => self.subject(place, &name, layout, cx),
-            Some(Page::Search) => self.search(layout, cx),
+            Some(Page::Search) => self.search(layout, window, cx),
             Some(Page::ToCheck) => self.to_check(layout, cx),
             Some(Page::Access) => self.access(layout, cx),
             Some(Page::Forgotten) => self.forgotten(layout, cx),
@@ -581,7 +583,7 @@ impl MemoriesWindow {
         } else {
             Anchor::TopLeft
         };
-        icon_button("new", icons::ADD, "New").dropdown_menu_with_anchor(
+        icon_button("new", icons::ADD, "New", cx).dropdown_menu_with_anchor(
             anchor,
             move |menu, _, _| {
                 let act = |act: fn(&mut Self, &mut Window, &mut Context<Self>)| {
@@ -631,7 +633,7 @@ impl MemoriesWindow {
                 .on_click(cx.listener(|this, _, window, cx| this.import(window, cx)))
         });
         let new = match can_import {
-            true => quiet("first-memory", "New memory", cx),
+            true => quiet_button("first-memory", "New memory", cx),
             false => main_button("first-memory", "New memory", cx),
         };
         let new = new.on_click(cx.listener(|this, _, window, cx| this.new_memory(window, cx)));
@@ -715,7 +717,7 @@ impl MemoriesWindow {
                     Remedy::Start => "Start Runtime",
                     Remedy::Restart => "Restart Runtime",
                 };
-                quiet("bring-back-runtime", label, cx).on_click(cx.listener(
+                quiet_button("bring-back-runtime", label, cx).on_click(cx.listener(
                     move |this, _, _, cx| {
                         this.memories.update(cx, |memories, cx| {
                             memories.bring_back_runtime(remedy, cx);
@@ -769,7 +771,7 @@ impl Render for MemoriesWindow {
         };
 
         let trouble = self.trouble(cx);
-        let content = (!list_only && !covers_page).then(|| self.page_content(layout, cx));
+        let content = (!list_only && !covers_page).then(|| self.page_content(layout, window, cx));
         let content = content.map(|content| div().flex_1().min_h_0().child(content));
         let main = content.map(|content| {
             div()

@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, rc::Rc};
 
 use gpui_kit::{
     component::{
-        Disableable, Sizable, StyledExt, WindowExt,
+        StyledExt, WindowExt,
         button::{Button, ButtonVariants},
         input::InputState,
     },
@@ -14,25 +14,22 @@ use gpui_kit::{
 use runtime_protocol::{
     app::Kind,
     id::{GroupId, McpServerId},
-    mcp::{ServerState, ToolSummary},
+    mcp::ToolSummary,
     settings::{Group, McpServer, Rule, SettingId},
 };
 
-use ui_appearance::palette;
+use ui_appearance::{
+    TextBox, dialog_footer, main_button, palette, pick, select, small_icon_button, unavailable,
+};
 
 use crate::{
     icons::{self, icon},
-    mcp::state_of,
+    mcp::{CONNECTED, is_connected, state_of, state_of_account},
     network::{Edit, Network, set},
     origin::Origin,
-    widgets::{
-        DIALOG_WIDTH, cancel, dialog_footer, is_closing, list_title, open_dialog, pick, row,
-        select, text_box,
-    },
+    widgets::{DialogTitle, is_closing, list_title, now, row},
 };
 
-/// The width of the dialog for an internal server.
-const INTERNAL_WIDTH: Pixels = px(460.);
 const RULES: [Rule; 3] = [Rule::Allow, Rule::Ask, Rule::Deny];
 
 pub fn rule_name(rule: Rule) -> &'static str {
@@ -80,7 +77,7 @@ fn changing_rules(
     change: impl Fn(&mut Group) + 'static,
 ) -> Edit {
     Rc::new(move |network: &Network| {
-        if !is_internal {
+        if !is_internal && network.router_account(server).is_none() {
             network.setting::<McpServer>(&SettingId::McpServer(server))?;
         }
 
@@ -100,13 +97,14 @@ pub fn rule_select(
     cx: &App,
     choose: impl Fn(Rule, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    let button =
-        select(ElementId::Name(id.into()), label, rule_name(rule), cx).disabled(!can_change);
-    pick(button, options(), Some(rule), choose).into_any_element()
+    let button = select(ElementId::Name(id.into()), label, None, rule_name(rule), cx);
+    let button = unavailable(button, !can_change);
+    pick(button, options(Some(rule)), choose).into_any_element()
 }
 
-fn options() -> Vec<(SharedString, Rule)> {
-    RULES.map(|rule| (rule_name(rule).into(), rule)).into()
+fn options(chosen: Option<Rule>) -> Vec<(SharedString, Rule, bool)> {
+    let options = RULES.map(|rule| (rule_name(rule).into(), rule, chosen == Some(rule)));
+    options.to_vec()
 }
 
 /// The part of a group's page about MCP tools, with a line for each server.
@@ -120,7 +118,18 @@ pub fn tools_of_group<F: Fn(McpServerId, &mut App) + Clone + 'static>(
 ) -> impl IntoElement + use<F> {
     let colours = *palette(cx);
     let internal = network.read(cx).internal_servers();
-    let servers = network.read(cx).mcp_servers();
+    let known = network.read(cx);
+    let (servers, routers) = known.servers_and_routers();
+    let has_own_tools = |id| {
+        let status = known.mcp_status(id);
+        status.is_some_and(|status| !status.tools.is_empty())
+    };
+    let routers = routers.into_iter().filter(|(id, _)| has_own_tools(*id));
+    let accounts = known.router_accounts().into_iter();
+    let accounts = accounts.map(|(id, name, _)| (id, name));
+    let named = |(id, server): (McpServerId, McpServer)| (id, server.name);
+    let servers = servers.into_iter().map(named).chain(accounts);
+    let servers: Vec<(McpServerId, String)> = servers.chain(routers.map(named)).collect();
     let has_internal = !internal.is_empty();
     let has_servers = !servers.is_empty();
     let is_empty = !has_internal && !has_servers;
@@ -136,25 +145,25 @@ pub fn tools_of_group<F: Fn(McpServerId, &mut App) + Clone + 'static>(
         .collect();
     let rows: Vec<AnyElement> = servers
         .into_iter()
-        .map(|(server, details)| {
+        .map(|(server, name)| {
             let status = network.read(cx).mcp_status(server);
-            let apart = status.filter(|status| {
-                let state = &status.state;
-                !matches!(
-                    state,
-                    ServerState::Ready | ServerState::NeedsPermissions { .. }
-                )
-            });
-            let name = details.name;
-            let apart = apart.map(|status| {
+            let apart = status.and_then(|status| {
+                if status.account.is_some() {
+                    let state = state_of_account(status, &now(), cx);
+                    return state.filter(|(_, _, text)| text != CONNECTED);
+                }
+
                 let (picture, colour, text) = state_of(status, cx);
+                (!is_connected(&status.state)).then(|| (picture, colour, text.into()))
+            });
+            let apart = apart.map(|(picture, colour, text)| {
                 let open_server = open_server.clone();
                 Button::new(ElementId::Name(format!("state-{server}").into()))
                     .link()
                     .px_0()
                     .flex_none()
                     .icon(icon(picture).text_color(colour))
-                    .label(text)
+                    .label(text.clone())
                     .accessibility_label(format!("{name}: {text}"))
                     .on_click(move |_, _, cx| open_server(server, cx))
             });
@@ -228,22 +237,22 @@ pub fn access_row(
     let select = shared_select(key("tools"), label, shared, can_change, cx, choose);
     let each = (network.clone(), group.clone(), name.to_owned());
     let choose_tools = (can_change && has_tools).then(|| {
-        Button::new(key("choose-tools"))
-            .ghost()
-            .small()
-            .icon(icon(icons::RIGHT))
-            .accessibility_label(format!("Choose {name} tools{whose}"))
-            .on_click(move |_, window, cx| {
+        let label = format!("Choose {name} tools{whose}");
+        small_icon_button(key("choose-tools"), icons::RIGHT, label, cx).on_click(
+            move |_, window, cx| {
                 let (network, group, name) = each.clone();
                 let tools = tools.clone();
                 ToolsForm::open(network, (id, group), (server, name), tools, window, cx);
-            })
+            },
+        )
     });
     row(cx)
+        .flex_wrap()
         .child(title.flex_1().min_w_0())
         .child(
             div()
                 .w(ui_appearance::text(px(220.), cx))
+                .max_w_full()
                 .flex_none()
                 .py(px(5.))
                 .child(select),
@@ -261,8 +270,9 @@ fn shared_select(
     choose: impl Fn(Rule, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let shown = shared.map_or("Chosen for each tool", rule_name);
-    let button = select(id, label, shown, cx).disabled(!can_change);
-    pick(button, options(), shared, choose).into_any_element()
+    let button = select(id, label, None, shown, cx);
+    let button = unavailable(button, !can_change);
+    pick(button, options(shared), choose).into_any_element()
 }
 
 /// The rule of the server, unless a tool has another one. That also counts for a
@@ -354,18 +364,10 @@ impl ToolsForm {
     fn show(view: Entity<Self>, window: &mut Window, cx: &mut App) {
         let this = view.read(cx);
         let title = this.title.to_string();
-        let width = if this.is_internal {
-            INTERNAL_WIDTH
-        } else {
-            DIALOG_WIDTH
-        };
         let submit = view.clone();
-        open_dialog(
-            title,
-            width,
+        DialogTitle::from(title).form().open(
             view,
             move |window, cx| submit.update(cx, |this, cx| this.save(window, cx)),
-            |_| {},
             window,
             cx,
         );
@@ -459,13 +461,11 @@ impl Render for ToolsForm {
                     .into_any_element()
             })
             .collect();
-        let save = Button::new("save")
-            .primary()
-            .label("Save")
+        let save = main_button("save", "Save", cx)
             .on_click(cx.listener(|this, _, window, cx| this.save(window, cx)));
         div()
             .v_flex()
-            .gap_4()
+            .gap(px(14.))
             .child(
                 div()
                     .mx(px(-20.))
@@ -487,7 +487,7 @@ impl Render for ToolsForm {
                                 .py_3()
                                 .border_t_1()
                                 .border_color(colours.line)
-                                .child(text_box("Find a tool", &self.search, false, cx)),
+                                .child(TextBox::new("Find a tool", &self.search)),
                         )
                     })
                     .child(
@@ -505,10 +505,6 @@ impl Render for ToolsForm {
                     ),
             )
             .children(self.origin.read(cx).problem(cx))
-            .child(
-                dialog_footer()
-                    .child(cancel(cx))
-                    .child(self.origin.read(cx).button(save)),
-            )
+            .child(dialog_footer(self.origin.read(cx).button(save, cx), cx))
     }
 }

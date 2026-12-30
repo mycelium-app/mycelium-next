@@ -10,7 +10,7 @@ use std::{
 
 use runtime_harness::{
     harness::Harness,
-    stored_sessions::{StoredSession, StoredSessions, has_sessions, remove_copies},
+    stored_sessions::{StoredSession, StoredSessions, has_sessions, remove_folder},
 };
 use runtime_import::{ImportedChat, Session, images, read, read_session};
 use runtime_log::Log;
@@ -129,7 +129,7 @@ impl Imports {
     pub fn open(data_folder: &Path) -> Self {
         let file = data_folder.join("import.json");
         let copies = data_folder.join("import");
-        if let Err(error) = remove_copies(&copies) {
+        if let Err(error) = remove_folder(&copies) {
             eprintln!("The copies of an earlier import could not be removed: {error}");
         }
 

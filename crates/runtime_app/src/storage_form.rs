@@ -6,7 +6,7 @@ use runtime_protocol::{
     mcp::Secret,
 };
 
-use crate::widgets::text_field;
+use ui_appearance::text_field;
 
 /// What an error is about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
