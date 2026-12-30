@@ -14,7 +14,10 @@ use gpui_kit::{
     },
     *,
 };
-use runtime_protocol::id::{ChatId, GroupId};
+use runtime_protocol::{
+    id::{ChatId, GroupId, HarnessId},
+    variables::is_refused_for,
+};
 use ui_appearance::{palette, text};
 use workspaces_protocol::{
     message::{SecretValue, What},
@@ -23,6 +26,7 @@ use workspaces_protocol::{
 
 use crate::{
     icons::{self, icon},
+    records::Records,
     servers::Servers,
     shelf::Shelf,
     widgets::{folder_name, main_button, problem, quiet, split, text_box},
@@ -189,6 +193,31 @@ impl Cards {
     ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static + use<> {
         change(&self.servers, group, what)
     }
+}
+
+/// The saved secrets that keep this agent from starting, because of their names.
+pub fn refused_secrets(
+    assistant: AssistantId,
+    agent: &HarnessId,
+    records: &Records,
+    cx: &App,
+) -> Vec<AnyElement> {
+    let secrets = records.secrets(assistant).filter(|(name, secret)| {
+        matches!(secret, Secret::Saved { .. }) && is_refused_for(agent, name)
+    });
+    let cards = secrets.map(|(name, _)| {
+        let what = "Mycelium Runtime does not let an app give this agent a variable of that name. \
+                    Remove the secret under Secrets, and save its value under another name.";
+        card(
+            ElementId::Name(format!("refused-{name}").into()),
+            icons::KEY,
+            format!("The agent cannot start with the secret {name}").into(),
+            cx,
+        )
+        .child(div().text_color(palette(cx).soft).child(what))
+        .into_any_element()
+    });
+    cards.collect()
 }
 
 /// What an agent asked Artefacts for.

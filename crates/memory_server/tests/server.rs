@@ -105,7 +105,10 @@ impl Window {
     }
 
     async fn send(&self, message: FromWindow) {
-        let message = RawJson::of(&message).unwrap();
+        self.send_raw(RawJson::of(&message).unwrap()).await;
+    }
+
+    async fn send_raw(&self, message: RawJson) {
         let channel = self.channel;
         let send = app::Command::Send { channel, message };
         self.runtime.request(Command::App(send)).await.unwrap();
@@ -309,6 +312,33 @@ async fn a_window_neither_sees_nor_changes_groups_that_its_machine_may_not_use()
         panic!("{answer:?}");
     };
     assert!(matches!(reply, Reply::Refused(_)));
+}
+
+#[tokio::test]
+async fn a_request_that_the_server_cannot_read_is_answered_with_an_error() {
+    let network = Network::new();
+    let mut window = Window::open(&network, &network.orion).await;
+    assert_eq!(window.next().await, ToWindow::Store(Store::InReach));
+    let unknown = r#"{"ask":{"id":7,"request":"reboot"}}"#.to_owned();
+
+    window.send_raw(RawJson::parse(unknown).unwrap()).await;
+
+    let heard = window.next().await;
+    let ToWindow::Answer {
+        id: 7,
+        reply: Reply::Refused(refused),
+    } = heard
+    else {
+        panic!("{heard:?}");
+    };
+    let start = "The Memories server is a different version";
+    assert!(refused.message.starts_with(start));
+    let request = Request::Forget { ids: Vec::new() };
+    window.send(FromWindow::Ask { id: 8, request }).await;
+    assert!(matches!(
+        window.next().await,
+        ToWindow::Answer { id: 8, .. }
+    ));
 }
 
 #[tokio::test]

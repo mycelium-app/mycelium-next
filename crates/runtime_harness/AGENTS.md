@@ -49,7 +49,8 @@ Depends on: `runtime_keeper` (client half) and `runtime_protocol`.
 - An app's variables reach a wrapper only with `GIVEN_PREFIX` before their names, because a
   sandbox program starts outside the sandbox and `LD_PRELOAD` or `PATH` would count there.
   `runtime_sandbox` gives them their names inside. A name that could move a login, send it
-  elsewhere or change a setting is refused: `is_reserved` lists them for each agent.
+  elsewhere or change a setting is refused: `runtime_protocol::variables` lists them for
+  each agent.
 - `sign_in` runs an agent's own sign-in in a pseudo-terminal of 120 by 40. It finds the
   page of Claude Code, Codex and Vibe. `vibe --setup` shows three screens first and has
   no option to skip them, so `sign_in` presses Enter once at each that it knows by its

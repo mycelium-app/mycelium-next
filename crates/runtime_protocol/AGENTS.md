@@ -22,3 +22,5 @@ Depends on: no other runtime crate.
   has its default.
 - Ledger types arrive with `runtime_ledger`.
 - Log entries and commands ignore fields they do not know.
+- `variables` is the one list of names that an app may not give an agent. A new
+  agent or a new variable that Runtime sets goes there.

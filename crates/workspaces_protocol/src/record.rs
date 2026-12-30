@@ -6,6 +6,7 @@ use runtime_protocol::{
     app::{Address, Scope},
     id::{ChatId, GroupId, HarnessId, MachineId, PromptId, RouteId, Timestamp},
     raw::RawJson,
+    variables::is_refused_for_any,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use uuid::Uuid;
@@ -247,6 +248,14 @@ pub struct Goal {
     /// Whether a turn ended without its tokens. Its limit on tokens cannot be checked then.
     #[serde(default)]
     pub has_unknown_tokens: bool,
+    /// Whether the usage of the short window could not be read when the goal was
+    /// last about to go on. Its limit on that window cannot be checked then.
+    #[serde(default)]
+    pub has_unknown_short_window: bool,
+    /// Whether the usage of the weekly window could not be read when the goal was
+    /// last about to go on. Its limit on that window cannot be checked then.
+    #[serde(default)]
+    pub has_unknown_weekly_window: bool,
     /// How many messages the goal has sent.
     #[serde(default)]
     pub turns: u32,
@@ -389,11 +398,8 @@ impl<'de> Deserialize<'de> for Assistant {
 /// The environment of an assistant, by name. Runtime gives it to the agent.
 pub type Environment = BTreeMap<String, String>;
 
-/// These decide how programs run, so a secret never replaces them.
-const TAKEN_NAMES: [&str; 5] = ["PATH", "HOME", "SHELL", "USER", "TMPDIR"];
-const TAKEN_STARTS: [&str; 4] = ["LD_", "DYLD_", "GIT_", "MYCELIUM_"];
-
-/// Why this cannot be the name of a secret, for a person to read.
+/// Why this cannot be the name of a secret, for a person to read. A name that any agent
+/// refuses cannot be one, because the chat of an assistant can move to another agent.
 pub fn secret_name_problem(name: &str) -> Option<String> {
     let mut letters = name.chars();
     let is_letter = |letter: char| letter.is_ascii_uppercase() || letter == '_';
@@ -405,9 +411,8 @@ pub fn secret_name_problem(name: &str) -> Option<String> {
         return Some(how.to_owned());
     }
 
-    let is_taken =
-        TAKEN_NAMES.contains(&name) || TAKEN_STARTS.iter().any(|start| name.starts_with(start));
-    is_taken.then(|| format!("{name} already has a meaning for programs. Choose another name"))
+    is_refused_for_any(name)
+        .then(|| format!("{name} already has a meaning for programs. Choose another name"))
 }
 
 /// Everything about a secret but its value.

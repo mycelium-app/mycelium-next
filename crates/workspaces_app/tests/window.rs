@@ -283,6 +283,8 @@ fn goal(text: &str) -> Goal {
         prompt: None,
         tokens: None,
         has_unknown_tokens: false,
+        has_unknown_short_window: false,
+        has_unknown_weekly_window: false,
         turns: 1,
     }
 }
@@ -320,6 +322,53 @@ fn a_goal_says_that_its_token_limit_cannot_be_checked(cx: &mut TestAppContext) {
     world.open_workspace(other, cx);
     assert!(world.sees("Pause", cx));
     assert!(!world.sees(why, cx));
+}
+
+#[gpui_kit::test]
+fn a_goal_says_which_usage_limits_cannot_be_checked(cx: &mut TestAppContext) {
+    const NARROW: Pixels = px(360.);
+    let short = "This account does not report its 5-hour usage, so that limit cannot be checked";
+    let weekly = "This account does not report its weekly usage, so that limit cannot be checked";
+    let limited = workspace("Rename the tables", "/code/ledger", Status::Working, 1);
+    let unlimited = workspace("Fix the timer", "/code/allotment", Status::Working, 5);
+    let met = workspace("Retry failed webhooks", "/code/harbour", Status::Working, 9);
+    let (chat, other, done) = (limited.chat, unlimited.chat, met.chat);
+    let without_limit = Goal {
+        has_unknown_short_window: true,
+        has_unknown_weekly_window: true,
+        ..goal("Every test passes")
+    };
+    let limits = GoalLimits {
+        short_window: Some(80),
+        weekly_window: Some(50),
+        ..GoalLimits::default()
+    };
+    let with_limit = Goal {
+        limits,
+        ..without_limit.clone()
+    };
+    let is_done = Goal {
+        state: GoalState::Done("All pass".to_owned()),
+        ..with_limit.clone()
+    };
+    let mut world = World::new(vec![limited, unlimited, met]);
+    world.records = vec![
+        (None, Key::Goal(chat), Item::Goal(with_limit)),
+        (None, Key::Goal(other), Item::Goal(without_limit)),
+        (None, Key::Goal(done), Item::Goal(is_done)),
+    ];
+    world.open(NARROW, cx);
+    world.click("Show sidebar", cx);
+    world.open_workspace(chat, cx);
+    assert_eq!(world.cut_off(&[short, weekly], NARROW, cx), [""; 0]);
+
+    for without_notes in [other, done] {
+        world.click("Show sidebar", cx);
+        world.open_workspace(without_notes, cx);
+        assert!(world.sees("More for this goal", cx));
+        assert!(!world.sees(short, cx));
+        assert!(!world.sees(weekly, cx));
+    }
 }
 
 #[gpui_kit::test]

@@ -22,6 +22,7 @@ use runtime_protocol::{
     raw::RawJson,
     settings::{Group, SettingId},
 };
+use serde_json::Value;
 use tokio::{
     net::unix::pipe,
     sync::{Notify, mpsc},
@@ -61,6 +62,25 @@ pub async fn connect() -> Result<(Runtime, mpsc::UnboundedReceiver<FromServer>),
 
     let link = Link::Client(client);
     Ok((Runtime { link, shared }, received))
+}
+
+/// The number of a request that a server could not read, and what to answer the
+/// person with. The number is the unsigned one in `number`, at the top of the
+/// message or else in its only variant. `None` if there is none.
+pub fn refuse_unread(message: &RawJson, number: &str, app: &str) -> Option<(u64, String)> {
+    let message: Value = message.read().ok()?;
+    let fields = message.as_object()?;
+    let found = fields.get(number).or_else(|| {
+        let only = fields.values().next().filter(|_| fields.len() == 1)?;
+        only.get(number)
+    });
+    let found = found?.as_u64()?;
+    let words = format!(
+        "The {app} server is a different version from the app that asked and does not know \
+         this request. Update and restart Mycelium Runtime on the server's machine, then open \
+         the app again."
+    );
+    Some((found, words))
 }
 
 /// The connection to Runtime. Clones share it.

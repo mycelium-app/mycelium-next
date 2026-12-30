@@ -6,7 +6,7 @@ use gpui_kit::{Pixels, TestAppContext, px};
 use runtime_protocol::{
     app::ChannelId,
     command::{ChatSummary, Command, FromServer},
-    id::{ChatId, Tag, Timestamp},
+    id::{ChatId, HarnessId, Tag, Timestamp},
     log::{ChatFolder, Status},
 };
 use support::{NOW, World, workspace};
@@ -292,6 +292,30 @@ fn a_secret_that_an_assistant_asked_for_is_typed_in_its_chat(cx: &mut TestAppCon
     };
     assert_eq!(whats(&world), [saved]);
     assert!(!world.sees("Release captain needs SITE_TOKEN", cx));
+}
+
+#[gpui_kit::test]
+fn the_chat_names_a_saved_secret_that_keeps_its_agent_from_starting(cx: &mut TestAppContext) {
+    let refused = "The agent cannot start with the secret OPENAI_API_KEY";
+    let (mut world, id) = world(Vec::new());
+    for name in ["OPENAI_API_KEY", "SITE_TOKEN"] {
+        let saved = Item::Secret(Secret::Saved { at: Timestamp(NOW) });
+        let key = Key::Secret(id, name.to_owned());
+        world.records.push((None, key, saved));
+    }
+
+    let on = |agent: &str| ChatSummary {
+        agent: Some(HarnessId::new(agent)),
+        ..chat_of(id, Status::Idle)
+    };
+    world.list = vec![on("codex")];
+    open(&mut world, cx);
+    assert!(world.sees(refused, cx));
+    assert!(!world.sees("The agent cannot start with the secret SITE_TOKEN", cx));
+
+    world.receive(FromServer::ChatChanged(on("claude")));
+    world.settle(cx);
+    assert!(!world.sees(refused, cx));
 }
 
 #[gpui_kit::test]

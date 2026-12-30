@@ -4,7 +4,10 @@ use std::{fs, io, path::PathBuf, process::Stdio, time::Duration};
 
 use anyhow::{Context, Result, bail};
 use runtime_proxy::messages::{self, Command, Reply};
-use rustix::process::{Pid, Signal, kill_process};
+use rustix::{
+    io::Errno,
+    process::{Pid, Signal, kill_process},
+};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     net::{UnixListener, UnixStream},
@@ -27,7 +30,8 @@ pub struct Proxy {
     folder: PathBuf,
     /// Where the proxy keeps what each account's requests used.
     spending: PathBuf,
-    starting: Mutex<()>,
+    /// The proxy that this server started last. It can be a child of the program.
+    started: Mutex<Option<Pid>>,
 }
 
 struct Running {
@@ -42,7 +46,7 @@ impl Proxy {
             program,
             folder,
             spending,
-            starting: Mutex::default(),
+            started: Mutex::default(),
         }
     }
 
@@ -59,23 +63,46 @@ impl Proxy {
     }
 
     /// The port on 127.0.0.1 where agents send their requests. Starts the proxy
-    /// if none runs, and replaces one of another version, which first finishes
-    /// its replies.
+    /// if none runs. One that this server did not start and that runs from another
+    /// program file than the one it would start is replaced, and first finishes its
+    /// replies. If the files cannot be compared, one of another version is replaced.
     pub async fn port(&self) -> Result<u16> {
-        let _starting = self.starting.lock().await;
+        let mut started = self.started.lock().await;
+        let mut port_before = None;
         if let Ok(running) = self.running().await {
-            if running.version == env!("CARGO_PKG_VERSION") {
+            let process = running.process;
+            if process.is_some() && process == *started {
                 return Ok(running.port);
             }
 
-            let process = running
-                .process
+            let program = self.program.clone();
+            let files = blocking(move || {
+                let id = process?.as_raw_nonzero();
+                let running = fs::read_link(format!("/proc/{id}/exe")).ok()?;
+                Some((running, program.canonicalize().ok()?))
+            })
+            .await;
+            let is_same_program = match files {
+                Some((theirs, own)) => theirs == own,
+                None => running.version == env!("CARGO_PKG_VERSION"),
+            };
+            if is_same_program {
+                return Ok(running.port);
+            }
+
+            let process = process
                 .context("the old proxy cannot be stopped, because its process is not known")?;
-            kill_process(process, Signal::TERM)?;
+            match kill_process(process, Signal::TERM) {
+                Ok(()) | Err(Errno::SRCH) => {}
+                Err(error) => return Err(error.into()),
+            }
+
+            port_before = Some(running.port);
         }
 
         // Agents that still run know only the port that was used before.
-        let port = self.start_again().await?;
+        let port = self.start_again(port_before).await?;
+        *started = self.running().await.ok().and_then(|it| it.process);
         let (file, text) = (self.port_file(), port.to_string());
         blocking(move || write_private(&file, text.as_bytes())).await?;
         Ok(port)
@@ -116,11 +143,12 @@ impl Proxy {
         }
     }
 
-    async fn start_again(&self) -> Result<u16> {
+    /// On this port, or else the one that was written down.
+    async fn start_again(&self, before: Option<u16>) -> Result<u16> {
         let file = self.port_file();
-        let before = blocking(move || fs::read_to_string(file).ok()).await;
-        let before: Option<u16> = before.and_then(|port| port.parse().ok());
-        if let Some(port) = before {
+        let saved = blocking(move || fs::read_to_string(file).ok()).await;
+        let saved: Option<u16> = saved.and_then(|port| port.parse().ok());
+        if let Some(port) = before.or(saved) {
             let mut tries = interval(LOOK_AGAIN);
             let started = timeout(STARTS_WITHIN, async {
                 loop {

@@ -18,7 +18,7 @@ use workspaces_protocol::{STARTED, record::AssistantId};
 
 use crate::{
     assistant_panel::started_row,
-    cards::{Cards, access_card},
+    cards::{Cards, access_card, refused_secrets},
     goal::{goal_card, todo_card},
     icons::{self, icon},
     listing,
@@ -174,10 +174,15 @@ impl Host for Desk {
         };
         let todos = (!todos.is_empty()).then(|| todo_card(todos, is_open, toggle, cx));
         let schedules = assistant.and_then(|id| self.schedules(id, cx));
+        let summary = self.chats.read(cx).summary(chat);
+        let agent = summary.and_then(|summary| summary.agent.as_ref());
+        let refused = assistant.zip(agent);
+        let refused = refused.map(|(id, agent)| refused_secrets(id, agent, records, cx));
+        let refused = refused.unwrap_or_default();
         let cards = self
             .cards
             .show(chat, group, assistant.is_none(), window, cx);
-        let above = goal.into_iter().chain(todos).chain(cards);
+        let above = goal.into_iter().chain(todos).chain(refused).chain(cards);
         above.chain(schedules).collect()
     }
 

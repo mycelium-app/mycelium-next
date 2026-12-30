@@ -95,16 +95,35 @@ pub fn goal_card(
             sign("goal", icons::GOAL, px(16.), colours.text, "Goal")
         }
     };
-    let is_unchecked = goal.limits.tokens.is_some() && goal.has_unknown_tokens;
-    let unchecked = (is_unchecked && !matches!(goal.state, GoalState::Done(_))).then(|| {
-        let why = "This agent does not report all of its tokens, so the token limit cannot be \
-                   checked";
-        below(why, cx)
-            .id("goal-tokens")
-            .test_support()
-            .role(Role::Note)
-            .aria_label(why)
-    });
+    let limits = &goal.limits;
+    let unchecked = [
+        (
+            "goal-tokens",
+            limits.tokens.is_some() && goal.has_unknown_tokens,
+            "This agent does not report all of its tokens, so the token limit cannot be checked",
+        ),
+        (
+            "goal-short-window",
+            limits.short_window.is_some() && goal.has_unknown_short_window,
+            "This account does not report its 5-hour usage, so that limit cannot be checked",
+        ),
+        (
+            "goal-weekly-window",
+            limits.weekly_window.is_some() && goal.has_unknown_weekly_window,
+            "This account does not report its weekly usage, so that limit cannot be checked",
+        ),
+    ];
+    let is_done = matches!(goal.state, GoalState::Done(_));
+    let unchecked = unchecked
+        .into_iter()
+        .filter(|(_, is_unchecked, _)| *is_unchecked && !is_done)
+        .map(|(id, _, why)| {
+            below(why, cx)
+                .id(id)
+                .test_support()
+                .role(Role::Note)
+                .aria_label(why)
+        });
     let is_note_long = !matches!(goal.state, GoalState::Active | GoalState::Paused);
     let is_note_below = is_note_long || window.viewport_size().width < FITS_NOTE;
     let button = act.map(|(name, what)| {

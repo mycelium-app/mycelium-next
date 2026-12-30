@@ -72,6 +72,24 @@ Apps follow the network with `FollowNetwork` and read it with `ReadSettings`: th
 
 **Refused for a server:** changing settings or secrets, networks and joining, signing in, backup, `AnswerAgent`, and choosing a chat's machine, sandbox or limits with `SetPlace`, `SetLimits`, `StartChat.place` or `StartChat.limits`. Importing chats, checking accounts and logins, and listing relays, MCP servers or harness settings are refused too. Only a person does these, in a window. A tool can therefore not approve its own call, or leave the sandbox.
 
+**When `VERSION` goes up.** Two programs talk only if both have the same number, so each change of `runtime_protocol` either keeps the number and works with every program that has it, or raises it.
+
+Raise it when a program with today's number would:
+
+- get something it cannot read without having asked for it: a new kind of `FromServer` or `app::Event`, or a new value in an enum inside one. A client ends the connection at a line it cannot read.
+- get an answer it cannot read to a command that it knows, such as a new value in an enum of the reply
+- have to send a field that it does not know, or miss one that was removed or renamed
+- understand a message in another way than it is meant, also if it can read it
+- ignore a new field that limits, denies or protects something
+
+Keep it for:
+
+- a new command, with its own reply. A Runtime that does not know it answers with an error, and the app says that Runtime has to be updated.
+- a new optional field with a default, if a program that ignores it does nothing that the sender would not accept
+- a new kind of entry in a chat's log. An older program can still read the chat, but cannot go on with it until it is updated.
+
+One release raises the number at most once. The commit that raises it says which change made it necessary.
+
 `ChatSummary.machine` is new: the machine that runs the chat and has its folder. It is `None` in no network, where that is always this machine. `ChatSummary.path` is new too: where that folder is now, also after a move.
 
 **Tokens.** `TurnEnded.tokens` is new: everything a turn used. It is `None` for an agent that does not report it. Show that as not reported, never as 0.

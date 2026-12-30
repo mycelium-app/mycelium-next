@@ -34,7 +34,8 @@ use runtime_router::{
     Current, MachineState, Obstacle, Placement, Request, Router, RunningChat, Usage, Verdict, Wait,
     When,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Map, Value};
 use tokio::sync::watch;
 
 use crate::{
@@ -52,6 +53,7 @@ const DELETED_ROUTE: &str = "This chat's route was deleted. Choose another route
 const NO_ROUTES: &str = "There are no routes yet. Set one up in Runtime settings to continue.";
 const LOST_ROUTE: &str =
     "This chat's group can no longer use its route. Choose another route to continue.";
+const UNREAD_REASON: &str = "The machine has another version of Mycelium Runtime, and this one cannot read whether it can enforce policies. Update Mycelium Runtime on all machines";
 const MOST_USABLE_FIRST: [ChoiceState; 6] = [
     ChoiceState::Available,
     ChoiceState::NearLimit,
@@ -85,6 +87,8 @@ struct Known {
     sandbox_gaps: Vec<String>,
     server_changes: u64,
     others: BTreeMap<MachineId, Heard>,
+    /// What of the reports of each machine was logged as left out.
+    left_out: BTreeMap<MachineId, BTreeSet<&'static str>>,
     usage: Usage,
 }
 
@@ -95,33 +99,64 @@ struct Heard {
 }
 
 /// One machine's part.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Report {
     harnesses: BTreeMap<HarnessId, FoundHarness>,
     /// Why the machine cannot enforce any policy.
-    #[serde(default)]
     no_policies: Option<String>,
     /// The newest of each account.
     readings: BTreeMap<AccountId, UsageReading>,
     /// The newest of each kind.
     refusals: Vec<UsageRefusal>,
     /// Those that an agent of this machine refused.
-    #[serde(default)]
     refused_models: Vec<RefusedModel>,
-    #[serde(default)]
     keys: BTreeMap<AccountId, KnownKey>,
     /// Grows when an MCP server that runs there has another status.
-    #[serde(default)]
     server_changes: u64,
-    #[serde(default)]
     spending: BTreeMap<AccountId, KnownSpending>,
     /// Those of the chats with a turn in progress.
     running: Vec<RunningAs>,
-    #[serde(default)]
     about: About,
 }
 
 impl Report {
+    /// Reads what arrived, so that a newer version can say things that this one
+    /// does not know. Each entry of a map or list, and each single value, that
+    /// cannot be read is left out by itself. If that is why the machine cannot
+    /// enforce policies, it still counts as unable to. Also names the fields of
+    /// which something was left out.
+    fn read(arrived: Value) -> (Self, BTreeSet<&'static str>) {
+        let Value::Object(mut fields) = arrived else {
+            return (Self::default(), BTreeSet::from(["everything"]));
+        };
+        let mut left_out = BTreeSet::new();
+        let out = &mut left_out;
+        let mut about: Map<String, Value> = value_of(&mut fields, "about", out);
+        let mut report = Self {
+            harnesses: map_of(&mut fields, "harnesses", out),
+            no_policies: value_of(&mut fields, "no_policies", out),
+            readings: map_of(&mut fields, "readings", out),
+            refusals: list_of(&mut fields, "refusals", out),
+            refused_models: list_of(&mut fields, "refused_models", out),
+            keys: map_of(&mut fields, "keys", out),
+            server_changes: value_of(&mut fields, "server_changes", out),
+            spending: map_of(&mut fields, "spending", out),
+            running: list_of(&mut fields, "running", out),
+            about: About {
+                version: value_of(&mut about, "version", out),
+                joined_at: value_of(&mut about, "joined_at", out),
+                chats: list_of(&mut about, "chats", out),
+                links: list_of(&mut about, "links", out),
+                sandbox_gaps: list_of(&mut about, "sandbox_gaps", out),
+            },
+        };
+        if left_out.contains("no_policies") {
+            report.no_policies = Some(UNREAD_REASON.to_owned());
+        }
+
+        (report, left_out)
+    }
+
     /// A round trip takes a little longer or shorter each time. That is no news.
     fn says_the_same_as(&self, other: &Self) -> bool {
         let [one, other] = [self, other].map(|report| {
@@ -137,14 +172,12 @@ impl Report {
 }
 
 /// What a machine tells about itself, for people to see.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct About {
     pub version: Option<String>,
     pub joined_at: Option<Timestamp>,
     pub chats: Vec<MachineChat>,
-    #[serde(default)]
     pub links: Vec<MachineLink>,
-    #[serde(default)]
     pub sandbox_gaps: Vec<String>,
 }
 
@@ -210,7 +243,7 @@ struct FoundLogin {
 }
 
 /// A report, and how long ago its machine made it.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Told {
     machine: MachineId,
     report: Report,
@@ -222,9 +255,8 @@ impl Routing {
     pub async fn open(file: PathBuf) -> Self {
         let path = file.clone();
         let saved = blocking(move || std::fs::read(path).ok()).await;
-        let own: Report = saved
-            .and_then(|saved| serde_json::from_slice(&saved).ok())
-            .unwrap_or_default();
+        let saved = saved.and_then(|saved| serde_json::from_slice(&saved).ok());
+        let (own, _) = saved.map(Report::read).unwrap_or_default();
         let mut known = Known::default();
         known.count_news(&Report::default(), &own);
         known.own = own;
@@ -318,14 +350,38 @@ impl Routing {
         told.collect()
     }
 
-    pub fn hear_all(&self, told: Vec<Told>, me: &MachineId) {
-        for told in told.into_iter().filter(|told| told.machine != *me) {
-            let age = Duration::from_millis(told.age_ms);
-            self.hear(told.machine, told.report, age);
+    /// Takes in a list as [`Routing::tell`] makes it. An entry that does not say
+    /// whose report it is, or how old, is left out.
+    pub fn hear_all(&self, told: Vec<Value>, me: &MachineId) {
+        for told in told {
+            let Value::Object(mut told) = told else {
+                continue;
+            };
+            let machine = told.remove("machine");
+            let machine =
+                machine.and_then(|machine| serde_json::from_value::<MachineId>(machine).ok());
+            let age_ms = told.remove("age_ms").and_then(|age| age.as_u64());
+            let (Some(machine), Some(age_ms)) = (machine, age_ms) else {
+                continue;
+            };
+            if machine != *me {
+                let report = told.remove("report").unwrap_or_default();
+                self.hear(machine, report, Duration::from_millis(age_ms));
+            }
         }
     }
 
-    pub fn hear(&self, machine: MachineId, report: Report, age: Duration) {
+    /// Counts the machine as heard of, however much of the report can be read.
+    pub fn hear(&self, machine: MachineId, report: Value, age: Duration) {
+        let (report, left_out) = Report::read(report);
+        let not_logged = self.lock().not_logged(&machine, left_out);
+        if !not_logged.is_empty() {
+            let names = not_logged.join(", ");
+            eprintln!(
+                "Machine {machine} reported something that this version cannot read. Left out: {names}"
+            );
+        }
+
         let at = since_boot().saturating_sub(age);
         let mut known = self.lock();
         let earlier = known.others.get(&machine);
@@ -748,6 +804,17 @@ impl Known {
             links,
             sandbox_gaps: self.sandbox_gaps.clone(),
         }
+    }
+
+    /// Those of `left_out` that were not logged for this machine yet.
+    fn not_logged(
+        &mut self,
+        machine: &MachineId,
+        left_out: BTreeSet<&'static str>,
+    ) -> Vec<&'static str> {
+        let logged = self.left_out.entry(machine.clone()).or_default();
+        let new = left_out.into_iter().filter(|name| logged.insert(*name));
+        new.collect()
     }
 
     /// Counts each reading and refusal once, however often it is told.
@@ -1478,6 +1545,54 @@ impl Known {
     }
 }
 
+/// The default if the field is missing or cannot be read.
+fn value_of<T: DeserializeOwned + Default>(
+    fields: &mut Map<String, Value>,
+    name: &'static str,
+    left_out: &mut BTreeSet<&'static str>,
+) -> T {
+    let Some(value) = fields.remove(name) else {
+        return T::default();
+    };
+    serde_json::from_value(value).unwrap_or_else(|_| {
+        left_out.insert(name);
+        T::default()
+    })
+}
+
+fn list_of<T: DeserializeOwned>(
+    fields: &mut Map<String, Value>,
+    name: &'static str,
+    left_out: &mut BTreeSet<&'static str>,
+) -> Vec<T> {
+    let entries: Vec<Value> = value_of(fields, name, left_out);
+    let read = entries.into_iter().filter_map(|entry| {
+        let entry = serde_json::from_value(entry).ok();
+        if entry.is_none() {
+            left_out.insert(name);
+        }
+
+        entry
+    });
+    read.collect()
+}
+
+fn map_of<K: DeserializeOwned + Ord, V: DeserializeOwned>(
+    fields: &mut Map<String, Value>,
+    name: &'static str,
+    left_out: &mut BTreeSet<&'static str>,
+) -> BTreeMap<K, V> {
+    let entries: Map<String, Value> = value_of(fields, name, left_out);
+    let read = entries.into_iter().flat_map(|entry| {
+        let alone = Value::Object(Map::from_iter([entry]));
+        serde_json::from_value::<BTreeMap<K, V>>(alone).unwrap_or_else(|_| {
+            left_out.insert(name);
+            BTreeMap::new()
+        })
+    });
+    read.collect()
+}
+
 /// Whether the chats that may use the route have a policy. Both for a route that no
 /// group has yet.
 fn chats_on(route: RouteId, settings: &[(SettingId, RawJson)]) -> BTreeSet<bool> {
@@ -1570,6 +1685,9 @@ pub fn is_started_as(started: &AgentStarting, choice: &RouteChoice) -> bool {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use runtime_protocol::usage::RefusalReason;
+    use serde_json::json;
+
     use super::*;
 
     fn reading(account: AccountId) -> UsageReading {
@@ -1622,5 +1740,127 @@ mod tests {
 
         routing.replace_key(account, Timestamp(4)).await;
         assert_eq!(credits(), None);
+    }
+
+    /// A report as JSON with one good harness and one good refusal, and beside
+    /// them what a newer version might send.
+    fn report_of_a_newer_version() -> Value {
+        let installed = FoundHarness {
+            is_installed: true,
+            ..FoundHarness::default()
+        };
+        let refusal = UsageRefusal {
+            account: AccountId::generate(),
+            model: None,
+            at: Timestamp(1),
+            reason: RefusalReason::UsedUp,
+            until: None,
+        };
+        let report = Report {
+            harnesses: BTreeMap::from([(HarnessId::new("codex"), installed)]),
+            refusals: vec![refusal],
+            ..Report::default()
+        };
+        let mut report = serde_json::to_value(report).unwrap();
+        report["something_new"] = true.into();
+        report["harnesses"]["another"] = "made differently".into();
+        let mut unknown = report["refusals"][0].clone();
+        unknown["reason"] = "something_else".into();
+        report["refusals"].as_array_mut().unwrap().push(unknown);
+        report
+    }
+
+    fn assert_is_online_with_the_rest_known(routing: &Routing, machine: &MachineId) {
+        assert!(routing.about(machine).is_some());
+        let known = routing.lock();
+        let heard = &known.others[machine];
+        assert!(heard.is_fresh());
+        let harnesses: Vec<_> = heard.report.harnesses.keys().collect();
+        assert_eq!(harnesses, [&HarnessId::new("codex")]);
+        let reasons = heard.report.refusals.iter().map(|it| it.reason);
+        assert_eq!(reasons.collect::<Vec<_>>(), [RefusalReason::UsedUp]);
+    }
+
+    #[tokio::test]
+    async fn what_cannot_be_read_of_a_report_is_left_out_by_itself() {
+        let folder = tempfile::tempdir().unwrap();
+        let routing = Routing::open(folder.path().join("usage.json")).await;
+        let machine = MachineId::new("orion");
+
+        routing.hear(machine.clone(), report_of_a_newer_version(), Duration::ZERO);
+
+        assert_is_online_with_the_rest_known(&routing, &machine);
+    }
+
+    #[tokio::test]
+    async fn a_machine_whose_reason_cannot_be_read_enforces_no_policies() {
+        let folder = tempfile::tempdir().unwrap();
+        let [me, machine] = ["atlas", "orion"].map(MachineId::new);
+        let unable = async |no_policies: Option<Value>| {
+            let routing = Routing::open(folder.path().join("usage.json")).await;
+            let mut report = report_of_a_newer_version();
+            let fields = report.as_object_mut().unwrap();
+            fields.remove("no_policies");
+            fields.extend(no_policies.map(|value| ("no_policies".to_owned(), value)));
+            routing.hear(machine.clone(), report, Duration::ZERO);
+            let known = routing.lock();
+            known.cannot_enforce(&me).into_keys().collect::<Vec<_>>()
+        };
+
+        let codex = (machine.clone(), HarnessId::new("codex"));
+        assert_eq!(
+            unable(Some(json!({ "code": 7 }))).await,
+            std::slice::from_ref(&codex)
+        );
+        assert_eq!(unable(Some("No sandbox".into())).await, [codex]);
+        assert!(unable(Some(Value::Null)).await.is_empty());
+        assert!(unable(None).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_other_machines_of_a_list_stay_known() {
+        let folder = tempfile::tempdir().unwrap();
+        let routing = Routing::open(folder.path().join("usage.json")).await;
+        let [me, newer, other] = ["atlas", "orion", "willow"].map(MachineId::new);
+        let told = |machine: &MachineId, report: Value| {
+            let age_ms = 0;
+            json!({ "machine": machine, "report": report, "age_ms": age_ms })
+        };
+        let good = serde_json::to_value(Report::default()).unwrap();
+
+        let list = vec![
+            told(&newer, report_of_a_newer_version()),
+            "not an entry".into(),
+            told(&other, good),
+        ];
+        routing.hear_all(list, &me);
+
+        assert_is_online_with_the_rest_known(&routing, &newer);
+        assert!(routing.about(&other).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_machine_that_sends_no_report_at_all_still_counts_as_heard() {
+        let folder = tempfile::tempdir().unwrap();
+        let routing = Routing::open(folder.path().join("usage.json")).await;
+        let machine = MachineId::new("orion");
+
+        routing.hear(machine.clone(), Value::Null, Duration::ZERO);
+
+        assert_eq!(routing.about(&machine), Some(About::default()));
+    }
+
+    #[test]
+    fn what_was_left_out_of_the_reports_of_a_machine_is_logged_once() {
+        let mut known = Known::default();
+        let machine = MachineId::new("orion");
+        let first = BTreeSet::from(["harnesses"]);
+        let both = BTreeSet::from(["harnesses", "refusals"]);
+
+        assert_eq!(known.not_logged(&machine, first.clone()), ["harnesses"]);
+        assert_eq!(known.not_logged(&machine, both), ["refusals"]);
+        assert!(known.not_logged(&machine, first.clone()).is_empty());
+        let another = MachineId::new("willow");
+        assert_eq!(known.not_logged(&another, first), ["harnesses"]);
     }
 }

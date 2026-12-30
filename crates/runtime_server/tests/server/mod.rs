@@ -133,6 +133,16 @@ impl Folders {
         folders
     }
 
+    /// The `runtime_proxy` program that a server of these folders is given.
+    pub fn proxy(&self) -> &Path {
+        self.proxy.as_deref().unwrap()
+    }
+
+    /// Has a server that starts from now on use this program as `runtime_proxy`.
+    pub fn set_proxy(&mut self, program: PathBuf) {
+        self.proxy = Some(program);
+    }
+
     /// Has a server of these folders really enforce policies.
     pub fn with_sandbox(mut self) -> Self {
         let path = env::var_os("PATH").unwrap();

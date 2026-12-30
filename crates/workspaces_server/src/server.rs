@@ -5,7 +5,7 @@ use std::{
 };
 
 use futures_util::future::BoxFuture;
-use runtime_client::app::Runtime;
+use runtime_client::app::{Runtime, refuse_unread};
 use runtime_protocol::{
     app::{self, ChannelId, Event, OpenedBy, Terminal},
     command::{ChatSummary, Command, FollowFrom, FromServer, Reply},
@@ -318,9 +318,18 @@ impl Server {
             return;
         }
 
-        let request = message.read::<FromWindow>();
-        if let (Some(window), Ok(request)) = (state.windows.get(&channel), request) {
+        let Some(window) = state.windows.get(&channel) else {
+            return;
+        };
+        if let Ok(request) = message.read::<FromWindow>() {
             drop(window.requests.send(request));
+            return;
+        }
+
+        eprintln!("A window sent something that this version does not know");
+        if let Some((id, words)) = refuse_unread(message, "id", "Workspaces") {
+            let result = Err(words);
+            self.send(channel, &ToWindow::Answer { id, result });
         }
     }
 

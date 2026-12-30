@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
 use runtime_client::app::{
-    RequestError, Runtime,
+    RequestError, Runtime, refuse_unread,
     testing::{PretendRuntime, group, pretend},
 };
 use runtime_protocol::{
@@ -21,6 +21,37 @@ fn network() -> (PretendRuntime, AppId, MachineId, MachineId) {
     let atlas = runtime.add_machine("atlas", Role::ControlPlane);
     let willow = runtime.add_machine("willow", Role::Worker);
     (runtime, AppId::new("swarm"), atlas, willow)
+}
+
+#[test]
+fn a_request_that_cannot_be_read_is_refused_under_its_number() {
+    let refuse = |message: &str, number: &str| {
+        let message = RawJson::parse(message.to_owned()).unwrap();
+        refuse_unread(&message, number, "Swarm")
+    };
+    let words = "The Swarm server is a different version from the app that asked and does not \
+                 know this request. Update and restart Mycelium Runtime on the server's machine, \
+                 then open the app again.";
+    let refused = |number| Some((number, words.to_owned()));
+
+    assert_eq!(refuse(r#"{"id":5,"request":{"new":{}}}"#, "id"), refused(5));
+    assert_eq!(
+        refuse(r#"{"ask":{"id":6,"request":"new"}}"#, "id"),
+        refused(6)
+    );
+    assert_eq!(
+        refuse(r#"{"act":{"request":7,"action":{}}}"#, "request"),
+        refused(7)
+    );
+    for without in [
+        r#"{"id":-5}"#,
+        r#"{"id":"5"}"#,
+        r#"{"ask":{"id":5},"more":1}"#,
+        r#"{"new":{}}"#,
+        r#""open""#,
+    ] {
+        assert_eq!(refuse(without, "id"), None, "{without}");
+    }
 }
 
 fn next(messages: &mut Messages) -> Option<Event> {

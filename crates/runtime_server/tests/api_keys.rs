@@ -8,7 +8,11 @@ use std::{
     io::{Read, Write},
     net::{TcpListener, TcpStream},
     path::Path,
-    sync::mpsc::{Receiver, channel},
+    process,
+    sync::{
+        Arc, Mutex,
+        mpsc::{Receiver, Sender, channel},
+    },
     thread,
 };
 
@@ -35,6 +39,8 @@ use crate::server::{
 };
 
 const KEY: &str = "sk-0123456789-made-up";
+/// How the head of a request for the models of a provider begins, in lower case.
+const ASKS_FOR_MODELS: &str = "get /api/v1/models ";
 
 /// Shows the test what it was given, and would work for ever.
 const SHOWS_ITS_PROVIDER: &str = r#"answer '"messageId":"m1"'
@@ -70,25 +76,8 @@ fn provider() -> (String, Receiver<String>) {
         for stream in listener.incoming() {
             let mut stream = stream.unwrap();
             let request = read_request(&mut stream);
-            let asks_for_models = request.starts_with("get /api/v1/models ");
-            let (status, answer) = match (asks_for_models, request.contains(KEY)) {
-                (true, true) => (
-                    "200 OK",
-                    r#"{"data":[{"id":"large","pricing":{"prompt":"0.000001","completion":"0.00001"}}]}"#,
-                ),
-                (true, false) => ("401 Unauthorized", "{}"),
-                (false, _) => (
-                    "200 OK",
-                    r#"{"id":"made-up-reply","model":"large","usage":{"prompt_tokens":100,"completion_tokens":10}}"#,
-                ),
-            };
-            write!(
-                stream,
-                "HTTP/1.1 {status}\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{answer}",
-                answer.len()
-            )
-            .unwrap();
-            if asks_for_models {
+            stream.write_all(reply_to(&request).as_bytes()).unwrap();
+            if request.starts_with(ASKS_FOR_MODELS) {
                 continue;
             }
 
@@ -98,6 +87,58 @@ fn provider() -> (String, Receiver<String>) {
         }
     });
     (address, requests)
+}
+
+/// What a provider that shows its models to [`KEY`] alone answers to a request.
+fn reply_to(request: &str) -> String {
+    let asks_for_models = request.starts_with(ASKS_FOR_MODELS);
+    let (status, answer) = match (asks_for_models, request.contains(KEY)) {
+        (true, true) => (
+            "200 OK",
+            r#"{"data":[{"id":"large","pricing":{"prompt":"0.000001","completion":"0.00001"}}]}"#,
+        ),
+        (true, false) => ("401 Unauthorized", "{}"),
+        (false, _) => (
+            "200 OK",
+            r#"{"id":"made-up-reply","model":"large","usage":{"prompt_tokens":100,"completion_tokens":10}}"#,
+        ),
+    };
+    format!(
+        "HTTP/1.1 {status}\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{answer}",
+        answer.len()
+    )
+}
+
+/// A provider that sends only a part of its reply to the first request for a
+/// model, tells the test, and sends the rest when the test releases it.
+fn holding_provider() -> (String, Receiver<()>, Sender<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}/api/v1", listener.local_addr().unwrap());
+    let (holding, held) = channel();
+    let (release, released) = channel();
+    let first = Arc::new(Mutex::new(Some((holding, released))));
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let first = first.clone();
+            thread::spawn(move || {
+                let request = read_request(&mut stream);
+                let reply = reply_to(&request);
+                let asks_model = request.starts_with("post ");
+                let hold = asks_model.then(|| first.lock().unwrap().take());
+                let Some((holding, released)) = hold.flatten() else {
+                    stream.write_all(reply.as_bytes()).unwrap();
+                    return;
+                };
+                let (start, rest) = reply.split_at(reply.len() - 40);
+                stream.write_all(start.as_bytes()).unwrap();
+                holding.send(()).unwrap();
+                released.recv().unwrap();
+                stream.write_all(rest.as_bytes()).unwrap();
+            });
+        }
+    });
+    (address, held, release)
 }
 
 fn read_request(stream: &mut TcpStream) -> String {
@@ -160,6 +201,26 @@ fn set_key(account: AccountId, key: Option<&str>) -> Command {
         account,
         key: key.map(Secret::new),
     })
+}
+
+/// Returns once the server has the proxy that it wants and the provider at
+/// `address` took [`KEY`].
+fn check_through_proxy(client: &mut Client, address: &str) {
+    let kind = api_account(address).kind;
+    let key = Secret::new(KEY);
+    let checked = client.ask(Command::CheckAccount { kind, key });
+    assert_eq!(checked, Ok(Reply::Done));
+}
+
+/// Puts a copy in place of what is there. Another program writes it, because a file that
+/// a parallel test inherits open cannot be run.
+fn copy_program(program: &Path, to: &Path) {
+    let copied = process::Command::new("cp")
+        .arg("--remove-destination")
+        .args([program, to])
+        .status()
+        .unwrap();
+    assert!(copied.success());
 }
 
 /// What an agent was given, for the test to use in its place.
@@ -289,6 +350,7 @@ fn an_agent_keeps_its_provider_when_the_server_and_the_proxy_start_again() {
     assert_eq!(folders.proxies(), proxies, "the proxy outlives its server");
     let server = Server::start(&folders);
     wait_until(|| agent.ask("large"), is_answered);
+    check_through_proxy(&mut server.connect(), &address);
     assert_eq!(folders.proxies(), proxies);
 
     server.kill();
@@ -301,6 +363,93 @@ fn an_agent_keeps_its_provider_when_the_server_and_the_proxy_start_again() {
         |is_open| *is_open,
     );
     wait_until(|| agent.ask("large"), is_answered);
+}
+
+#[test]
+fn a_proxy_from_another_file_is_replaced_once_and_finishes_its_reply() {
+    let mut folders = folders();
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    create_network(&mut client, "atlas");
+    let (address, held, release) = holding_provider();
+    let account = account_at(&mut client, &address);
+    client.ask(set_key(account, Some(KEY))).unwrap();
+    let chat = client.start_chat_on_route();
+    let agent = Provided::to(&mut client, chat, &folders);
+    let old = folders.proxies();
+    assert_eq!(old.len(), 1);
+
+    thread::scope(|scope| {
+        let waiting = scope.spawn(|| agent.ask("large"));
+        held.recv_timeout(WITHIN).unwrap();
+        drop(client);
+        server.kill();
+        let other = folders.home().join("other");
+        fs::create_dir(&other).unwrap();
+        let other = other.join("runtime_proxy");
+        copy_program(folders.proxy(), &other);
+        folders.set_proxy(other);
+        let server = Server::start(&folders);
+        let mut client = server.connect();
+        client.wait_at_most(WITHIN);
+
+        check_through_proxy(&mut client, &address);
+
+        let both = wait_until(|| folders.proxies(), |proxies| proxies.len() == 2);
+        assert!(both.contains(&old[0]));
+        wait_until(|| agent.ask("large"), is_answered);
+
+        release.send(()).unwrap();
+        let reply = waiting.join().unwrap();
+        assert!(is_answered(&reply), "{reply:?}");
+        assert!(reply.1.contains(r#""completion_tokens":10}}"#), "{reply:?}");
+        let new = wait_until(|| folders.proxies(), |proxies| proxies.len() == 1);
+        assert_ne!(new, old);
+        check_through_proxy(&mut client, &address);
+        assert_eq!(folders.proxies(), new);
+    });
+}
+
+#[test]
+fn a_proxy_whose_program_was_replaced_in_its_place_is_replaced_too() {
+    let mut folders = Folders::with_proxy();
+    let built = folders.proxy().to_owned();
+    let program = folders.home().join("bin/runtime_proxy");
+    copy_program(&built, &program);
+    folders.set_proxy(program.clone());
+    let (address, _requests) = provider();
+    let server = Server::start(&folders);
+    check_through_proxy(&mut server.connect(), &address);
+    let old = folders.proxies();
+    assert_eq!(old.len(), 1);
+
+    server.kill();
+    copy_program(&built, &program);
+    let server = Server::start(&folders);
+    check_through_proxy(&mut server.connect(), &address);
+
+    let left = wait_until(|| folders.proxies(), |proxies| proxies.len() == 1);
+    assert_ne!(left, old);
+}
+
+#[test]
+fn a_server_keeps_the_proxy_that_it_started_through_a_script() {
+    let mut folders = Folders::with_proxy();
+    let script = format!("#!/bin/sh\n'{}' \"$@\"\nexit\n", folders.proxy().display());
+    folders.install("proxy_script", &script);
+    folders.set_proxy(folders.home().join("bin/proxy_script"));
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    let (address, _requests) = provider();
+    check_through_proxy(&mut client, &address);
+    let proxies = folders.proxies();
+    assert_eq!(proxies.len(), 1);
+
+    check_through_proxy(&mut client, &address);
+
+    assert_eq!(folders.proxies(), proxies);
 }
 
 #[test]

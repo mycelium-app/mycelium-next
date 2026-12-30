@@ -604,6 +604,36 @@ async fn a_message_of_a_window_on_the_channel_of_an_app_closes_it() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_app_can_repeat_a_request_that_the_server_cannot_read() {
+    let network = Network::new();
+    let mut window = Window::open(&network, &network.atlas).await;
+    let mut app = App::connect(&network, &network.atlas, TOKEN, true).await;
+    assert_eq!(app.next().await, Some(ToApp::Waiting));
+    let unknown = json!({ "ask": { "id": 900, "request": { "reboot": {} } } });
+    let is_unavailable = |message: &ToApp| {
+        matches!(
+            message,
+            ToApp::Answer {
+                id: 900,
+                answer: AppAnswer::Unavailable { .. }
+            }
+        )
+    };
+
+    app.channel.send(&unknown).await.unwrap();
+    let while_it_waits = app.next().await.unwrap();
+    window.answer(true).await;
+    app.until(ToApp::InReach(true)).await;
+    app.channel.send(&unknown).await.unwrap();
+    let once_allowed = app.next().await.unwrap();
+
+    assert!(is_unavailable(&while_it_waits), "{while_it_waits:?}");
+    assert!(is_unavailable(&once_allowed), "{once_allowed:?}");
+    let new = remember(Some(network.work), "The port is 4100.", Audience::Group);
+    saved(app.ask(AppRequest::Remember(new)).await);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_silent_channel_is_a_window_and_cannot_become_an_app() {
     let network = Network::new();
     let mut channel = Channel::open(&network, &network.atlas).await;

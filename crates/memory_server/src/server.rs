@@ -13,7 +13,7 @@ use memory_protocol::{
     person,
 };
 use runtime_client::app::{
-    BoxFuture, Caller, RequestError, Runtime, Tool, ToolError, ToolOutput, Tools,
+    BoxFuture, Caller, RequestError, Runtime, Tool, ToolError, ToolOutput, Tools, refuse_unread,
 };
 use runtime_protocol::{
     app::{self, Change, ChannelId, Event, OpenedBy},
@@ -568,6 +568,11 @@ impl Server {
                         if !self.send(channel, &answer).await {
                             return false;
                         }
+                    } else if message.read::<FromApp>().is_err()
+                        && let Some(answer) = answer_unread(&message)
+                        && !self.send(channel, &answer).await
+                    {
+                        return false;
                     }
                 }
                 _ = changed.changed() => {}
@@ -669,7 +674,10 @@ impl Server {
                             answers.push_back(answer);
                         }
                         _ if is_of_window(&message) => return self.close(channel).await,
-                        _ => eprintln!("A connected app sent something unreadable"),
+                        Ok(FromApp::Connect { .. }) => {
+                            eprintln!("A connected app asked to connect again");
+                        }
+                        Err(_) => answers.extend(answer_unread(&message)),
                     }
                 }
                 _ = changed.changed() => {}
@@ -733,7 +741,13 @@ impl Server {
                         Err(_) if message.read::<FromApp>().is_ok() => {
                             return self.close(channel).await;
                         }
-                        Err(error) => eprintln!("A window sent something unreadable: {error}"),
+                        Err(_) => {
+                            eprintln!("A window sent something that this version does not know");
+                            if let Some((id, message)) = refuse_unread(&message, "id", "Memories") {
+                                let reply = Reply::Refused(Refused { message });
+                                answers.push_back(ToWindow::Answer { id, reply });
+                            }
+                        }
                     }
                 }
                 _ = changed.changed() => {}
@@ -897,6 +911,15 @@ fn check_app(store: &Store, key: &AppKey) -> Result<(), Failed> {
 /// Whether it is a message that only a window sends.
 fn is_of_window(message: &RawJson) -> bool {
     message.read::<FromApp>().is_err() && message.read::<FromWindow>().is_ok()
+}
+
+/// What an app is told about a request that this version does not know. It keeps what it
+/// wanted to save, and tries again later.
+fn answer_unread(message: &RawJson) -> Option<ToApp> {
+    eprintln!("A connected app sent something that this version does not know");
+    let (id, message) = refuse_unread(message, "id", "Memories")?;
+    let answer = AppAnswer::Unavailable { message };
+    Some(ToApp::Answer { id, answer })
 }
 
 /// Why something was not saved.

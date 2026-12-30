@@ -353,6 +353,8 @@ fn apply(items: &mut Items, change: &Change, at: Timestamp) {
                 prompt: None,
                 tokens: None,
                 has_unknown_tokens: false,
+                has_unknown_short_window: false,
+                has_unknown_weekly_window: false,
                 turns: 0,
             };
             match goal(items, group, *chat) {

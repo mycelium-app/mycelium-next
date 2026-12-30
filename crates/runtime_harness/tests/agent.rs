@@ -295,6 +295,8 @@ async fn an_app_cannot_replace_what_runtime_or_a_login_decides() {
         (Harness::Mock, "PATH"),
         (Harness::Mock, "XDG_CONFIG_HOME"),
         (Harness::Mock, "RUNTIME_KEEPER_FOLDER"),
+        (Harness::Mock, "GIT_SSH_COMMAND"),
+        (Harness::Mock, "TMPDIR"),
         (Harness::Mock, "A=B"),
         (Harness::Mock, ""),
     ];

@@ -6,6 +6,7 @@ use std::{
     sync::Arc,
 };
 
+use runtime_client::app::refuse_unread;
 use runtime_protocol::{
     app::{self, Address, Change, ChannelId, Record, Scope},
     client::RequestError,
@@ -103,7 +104,14 @@ impl Window {
         match news {
             News::Said(message) => match message.read::<FromWindow>() {
                 Ok(message) => self.answer(message).await,
-                Err(_) => Err(Closed),
+                Err(_) => {
+                    eprintln!("A window sent something that this version does not know");
+                    let refused = refuse_unread(&message, "request", "Swarm");
+                    let Some((request, message)) = refused else {
+                        return Ok(());
+                    };
+                    self.send(&FromServer::Refused { request, message }).await
+                }
             },
             News::Changed(record) => self.show([record]).await,
             News::Gone(address) => self.hide(vec![address]).await,

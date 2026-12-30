@@ -374,9 +374,13 @@ struct Window {
 
 impl Window {
     async fn say(&self, message: &FromWindow) {
+        self.say_raw(RawJson::of(message).unwrap()).await;
+    }
+
+    async fn say_raw(&self, message: RawJson) {
         let send = app::Command::Send {
             channel: self.channel,
-            message: RawJson::of(message).unwrap(),
+            message,
         };
         self.runtime.request(Command::App(send)).await.unwrap();
     }
@@ -640,6 +644,31 @@ async fn a_round_that_an_owner_lost_is_followed_by_the_ones_that_replace_it() {
 fn run_now(agent: AgentId) -> Action {
     let id = WakeUpId::generate();
     Action::RunNow { agent, id }
+}
+
+#[tokio::test]
+async fn a_request_that_the_server_cannot_read_is_answered_with_an_error() {
+    let network = Network::new();
+    network.start_servers();
+    let mut window = network.window(&network.atlas).await;
+    let unknown = r#"{"act":{"request":900,"action":{"reboot":{}}}}"#.to_owned();
+
+    window.say_raw(RawJson::parse(unknown).unwrap()).await;
+
+    let message = loop {
+        let heard = window.hear().await.expect("the channel is open");
+        if let window::FromServer::Refused {
+            request: 900,
+            message,
+        } = heard
+        {
+            break message;
+        }
+    };
+    assert!(message.starts_with("The Swarm server is a different version"));
+    window
+        .start("Disk keeper", Some(network.work), duty())
+        .await;
 }
 
 #[tokio::test]

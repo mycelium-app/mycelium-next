@@ -14,8 +14,9 @@ use agent_client_protocol::v2::schema::{
 };
 use runtime_protocol::{
     harness::{Compaction, MainSettings, Updates},
-    id::ModelId,
+    id::{HarnessId, ModelId},
     settings::{ApiFormat, Percent},
+    variables::is_refused_for,
 };
 use serde_json::{Map, Value, json};
 use tempfile::NamedTempFile;
@@ -62,37 +63,6 @@ const OPENCODE_FREE_KEY: &str = "public";
 const CLAUDE_NAMED_MODEL: &str = "ANTHROPIC_CUSTOM_MODEL_OPTION";
 const PORT_VARIABLE: &str = "MYCELIUM_RUNTIME_PORT";
 const PORT_SCRIPT_VARIABLE: &str = "BUN_INSPECT_PRELOAD";
-/// They decide which programs an agent runs, whom it trusts and where its requests go.
-const NEVER_FROM_AN_APP: [&str; 20] = [
-    "HOME",
-    "PATH",
-    "ENV",
-    "BASH_ENV",
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "ALL_PROXY",
-    "NO_PROXY",
-    "SSL_CERT_FILE",
-    "SSL_CERT_DIR",
-    "CURL_CA_BUNDLE",
-    "REQUESTS_CA_BUNDLE",
-    "NODE_EXTRA_CA_CERTS",
-    "NODE_TLS_REJECT_UNAUTHORIZED",
-    "NODE_USE_ENV_PROXY",
-    "NODE_OPTIONS",
-    "NODE_PATH",
-    "PYTHONPATH",
-    "PYTHONHOME",
-    "PYTHONSTARTUP",
-];
-const PREFIXES_NEVER_FROM_AN_APP: [&str; 6] = [
-    "LD_",
-    "DYLD_",
-    "BUN_",
-    "XDG_",
-    "MYCELIUM_RUNTIME_",
-    "RUNTIME_KEEPER_",
-];
 
 /// A program, its arguments and its environment.
 type Launched = (OsString, Vec<OsString>, BTreeMap<OsString, OsString>);
@@ -246,7 +216,7 @@ pub(crate) fn give_environment(
     spec: &Spec,
     environment: &mut BTreeMap<OsString, OsString>,
 ) -> Result<(), VariableError> {
-    let set_by_runtime = spec.variables();
+    let harness = HarnessId::new(spec.harness.id());
     for (name, value) in &spec.environment {
         if name.is_empty() || name.contains(['=', '\0']) {
             return Err(VariableError::Name(name.clone()));
@@ -256,10 +226,8 @@ pub(crate) fn give_environment(
             return Err(VariableError::Value(name.clone()));
         }
 
-        let is_set = set_by_runtime
-            .iter()
-            .any(|set| set.eq_ignore_ascii_case(name));
-        if is_set || is_reserved(spec, name) {
+        let is_key = spec.only_free_models && name.to_ascii_uppercase().ends_with("_API_KEY");
+        if is_key || is_refused_for(&harness, name) {
             return Err(VariableError::Reserved(name.clone()));
         }
 
@@ -272,42 +240,6 @@ pub(crate) fn give_environment(
     }
 
     Ok(())
-}
-
-/// Whether a variable could move the login, send it elsewhere, run a program beside it or
-/// change a setting. Case does not count, because it does not for Vibe and for proxies.
-fn is_reserved(spec: &Spec, name: &str) -> bool {
-    let name = &*name.to_ascii_uppercase();
-    let of_harness: &[&str] = match spec.harness {
-        Harness::ClaudeCode => &[
-            "ANTHROPIC_",
-            "CLAUDE_",
-            "DISABLE_",
-            "BASH_",
-            "MAX_THINKING_TOKENS",
-            "IS_SANDBOX",
-        ],
-        Harness::Codex => &[
-            "CODEX_",
-            "OPENAI_",
-            "MODEL_PROVIDER",
-            "DEFAULT_AUTH_REQUEST",
-            "INITIAL_AGENT_MODE",
-            "APP_SERVER_LOGS",
-            "DISABLE_MCP_CONFIG_FILTERING",
-        ],
-        Harness::OpenCode => &["OPENCODE_", "ANTHROPIC_", "OPENAI_", "MISTRAL_"],
-        Harness::Vibe => &["VIBE_", "MISTRAL_"],
-        Harness::Mock => &[],
-    };
-    let mut prefixes = PREFIXES_NEVER_FROM_AN_APP.iter().chain(of_harness);
-    let mut places = spec.harness.login_variables(Path::new("")).into_iter();
-    NEVER_FROM_AN_APP.contains(&name)
-        || prefixes.any(|prefix| name.starts_with(prefix))
-        || (spec.harness == Harness::OpenCode && name.ends_with("_BASE_URL"))
-        || (spec.only_free_models && name.ends_with("_API_KEY"))
-        || places.any(|(place, _)| place == name)
-        || picks_a_login(spec.harness, OsStr::new(name))
 }
 
 /// What starts the agent's program: the first program with its arguments.
@@ -996,13 +928,22 @@ mod tests {
     #[test]
     fn an_app_gives_no_variable_that_runtime_sets() {
         for harness in Harness::ALL {
-            let mut spec = on_a_provider(harness, ApiFormat::AnthropicMessages);
-            spec.settings.main = all_off();
-            for name in spec.variables() {
-                let refused = VariableError::Reserved(name.clone());
-                spec.environment = [(name, "harbour".to_owned())].into();
-                let given = give_environment(&spec, &mut BTreeMap::new());
-                assert_eq!(given, Err(refused));
+            for settings in [all_off(), MainSettings::default()] {
+                for has_provider in [true, false] {
+                    let mut spec = on_a_provider(harness, ApiFormat::AnthropicMessages);
+                    spec.provider = spec.provider.filter(|_| has_provider);
+                    spec.settings.main = settings.clone();
+                    spec.login = Some("/accounts/willow".into());
+                    spec.port = Some(4200);
+                    let server = McpServerStdio::new("tools", "/bin/tools");
+                    spec.mcp_servers = vec![McpServer::Stdio(server)];
+                    for name in spec.variables() {
+                        let refused = VariableError::Reserved(name.clone());
+                        spec.environment = [(name, "harbour".to_owned())].into();
+                        let given = give_environment(&spec, &mut BTreeMap::new());
+                        assert_eq!(given, Err(refused));
+                    }
+                }
             }
         }
     }

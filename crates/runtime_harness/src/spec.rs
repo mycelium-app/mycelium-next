@@ -17,7 +17,7 @@ pub const GIVEN_PREFIX: &str = "MYCELIUM_RUNTIME_GIVEN_";
 /// An app's variable cannot be given to an agent. It never shows the value.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum VariableError {
-    #[error("the variable {0} is set by Runtime, so an app cannot give it")]
+    #[error("this agent does not accept the variable {0} from an app. Remove it there")]
     Reserved(String),
     #[error("{0:?} cannot be the name of a variable")]
     Name(String),

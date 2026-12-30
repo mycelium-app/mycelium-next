@@ -248,7 +248,6 @@ Where the build differs from the design, and problems that cost time. Kept by th
 - **Not tested in moving chats:** a machine that lags behind the ledger during a move, and the 256 MiB limit of a message between machines.
 - **Machines of one network on a crowded local network:** without a relay, they can take longer to find each other again after a restart, the more machines there are. They keep trying. Joining is not affected. Not measured.
 - **On a very slow disk,** a change to the network, such as letting a machine in, can fail with "Not enough control plane nodes can be reached", although only the disk is slow. Saving it is limited to 10 seconds. On the build machine, 5 of 75 network tests failed this way during other builds, and 0 of 75 with their data in memory.
-- **A running `runtime_proxy`** is replaced after an update only if Runtime's version number changed.
 - **If the old port of `runtime_proxy` is taken** when it starts again, it uses another one after ten seconds. Agents that are running then cannot reach their provider until they are restarted.
 - **API accounts:** an app cannot list the models of one yet. No real agent has been tried with a real provider.
 - **Removing an account** removes its key in a second change to the ledger. If the server stops or the control plane loses its majority between the two, the key stays in the ledger.
@@ -357,3 +356,10 @@ Where the build differs from the design, and problems that cost time. Kept by th
 - **A window of Memories that says nothing for 2 seconds** is served as one from before Mycelium Runtime `d265edd`, which waits for the server to speak first. This goes once `d265edd` is installed on every machine.
 - **An app that was disconnected from Memories on one machine** can still save on another until the record arrives there.
 - **Two machines that import the same memory from Mycelium at the same time** make two of it, so an app imports over one connection at a time.
+- **A `runtime_proxy` that is named by a script,** with `--proxy`, is replaced once by each server that starts, because the program that runs is another file than the script. It finishes its replies first.
+- **What a control plane node cannot read of a report** from a machine with a newer version is missing in what it tells the others too, so they do not know it either, even with that version.
+- **An old `runtime_proxy` is stopped before the new one is known to start.** If the new program cannot run, agents that are running are left without a provider until it can.
+- **An app cannot give an agent** `SHELL`, `USER`, `TMPDIR` or a variable that starts with `GIT_` or `MYCELIUM_`, beside those that Runtime or the agent itself uses. A chat of an app that does so does not start.
+- **A secret saved before Workspaces used the shared list of names** can have a name that an agent refuses. The chat does not start on that agent until a person removes the secret, and says which one it is. A chat on free models also refuses names that end in `_API_KEY`: there only the error in the chat says so.
+- **A goal's usage limit** is not checked while the account reports no window with a length, or before the chat's agent has started for the first time. The goal goes on and says so.
+- **A request of another version without a readable number** is ignored by the servers of Workspaces, Memories and Swarm, and the window is not told. An app that cannot read the answer of a newer server still waits.

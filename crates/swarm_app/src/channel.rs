@@ -216,8 +216,8 @@ impl<M: DeserializeOwned + 'static> Channel<M> {
         }
     }
 
-    /// Opens it again at once, but not if it had only just closed before. A server
-    /// closes it when it does not understand what it was sent.
+    /// Opens it again at once, but not if it had only just closed before. An older
+    /// server closes it when it does not understand what it was sent.
     fn closed(&mut self, cx: &mut Context<Self>) {
         let now = cx.background_executor().now();
         let before = self.last_closed.replace(now);

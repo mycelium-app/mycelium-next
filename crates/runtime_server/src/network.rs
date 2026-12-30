@@ -39,6 +39,7 @@ use runtime_protocol::{
 };
 use runtime_proxy::messages::{Provider, Question};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::Value;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::{
@@ -65,7 +66,7 @@ use crate::{
     providers::ModelRequest,
     refusal::refusal,
     rights::{OutOfReach, Right, Rights},
-    routing::{Report, Routing, Told as ToldReport},
+    routing::{Report, Routing},
 };
 
 mod apps;
@@ -2451,21 +2452,18 @@ impl Place {
 
                 return;
             }
-            REPORT => match (&self.ledger, serde_json::from_slice(&question)) {
-                (ledger, Ok(report)) => {
-                    self.routing.hear(from.clone(), report, Duration::ZERO);
-                    encode(&match ledger {
-                        Some(_) => {
-                            let rules = self.rules();
-                            let may_open = |group| rules.may_open(group, &from).is_ok();
-                            let own = self.routing.report(self.mesh.machine_links());
-                            self.routing.tell(&from, self.mesh.machine(), own, may_open)
-                        }
-                        None => Vec::new(),
-                    })
-                }
-                _ => None,
-            },
+            REPORT => {
+                let report = serde_json::from_slice(&question).unwrap_or_default();
+                self.routing.hear(from.clone(), report, Duration::ZERO);
+                encode(&if self.ledger.is_some() {
+                    let rules = self.rules();
+                    let may_open = |group| rules.may_open(group, &from).is_ok();
+                    let own = self.routing.report(self.mesh.machine_links());
+                    self.routing.tell(&from, self.mesh.machine(), own, may_open)
+                } else {
+                    Vec::new()
+                })
+            }
             LOOK_FOR_CHATS => {
                 if !self.control_plane().contains(&from) {
                     return;
@@ -2716,7 +2714,7 @@ impl Place {
     async fn report_to(&self, machine: &MachineId, report: &Report) {
         let asked = ask(&self.mesh, machine, REPORT, report);
         let answer = timeout(ANSWER_REPORT_WITHIN, asked).await;
-        let told: Vec<ToldReport> = answer.ok().flatten().unwrap_or_default();
+        let told: Vec<Value> = answer.ok().flatten().unwrap_or_default();
         if self.control_plane().contains(machine) {
             self.routing.hear_all(told, self.mesh.machine());
         }

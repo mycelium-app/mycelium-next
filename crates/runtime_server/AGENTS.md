@@ -78,7 +78,8 @@ Depends on: all libraries.
   For each request a control plane node checks who runs the chat and which models its
   group's routes name. The steps are in `runtime_proxy/AGENTS.md`.
 - `runtime_proxy` outlives the server, which finds it again on `proxy.sock` in the
-  sockets' folder, and starts a new one on the port in `proxy.port`.
+  sockets' folder, replaces it if it runs from another program file, and starts a new one
+  on the port in `proxy.port`.
 - A chat with a policy runs in `runtime_sandbox`. `sandbox.rs` writes its settings
   to `sandbox/<chat>` in the runtime folder, and a policy that differs from the one
   written there restarts the agent before the next turn. Without a network, chats

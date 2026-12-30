@@ -10,17 +10,22 @@ use runtime_client::app::{
     testing::{PretendRuntime, group, pretend},
 };
 use runtime_protocol::{
+    account::AccountStatus,
     app::{self, ChannelId, Event as AppEvent},
     command::{
         ChatSummary, Command, CommandError, ErrorReason, FromServer, Reply as Answer, StartChat,
     },
-    id::{AppId, ChatId, GroupId, MachineId, Mark, Position, PromptId, Tag, Term, Timestamp},
+    id::{
+        AccountId, AppId, ChatId, GroupId, HarnessId, MachineId, Mark, Position, PromptId, Tag,
+        Term, Timestamp,
+    },
     log::{
-        AcpMessage, AcpSide, ChatFolder, Entry, Event, LimitsChanged, PromptAccepted, Status,
-        TurnEnded, TurnOutcome,
+        AcpMessage, AcpSide, AgentStarting, ChatFolder, Entry, Event, LimitsChanged,
+        PromptAccepted, Status, TurnEnded, TurnOutcome,
     },
     raw::RawJson,
     settings::{LimitChoices, PlaceChoice, Role},
+    usage::UsageWindow,
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -44,6 +49,7 @@ struct Chats {
     started: Vec<Command>,
     prompts: Vec<(ChatId, PromptId, String)>,
     deleted: BTreeSet<ChatId>,
+    accounts: Vec<AccountStatus>,
 }
 
 /// A network with one group, the server on `atlas`, and a window there.
@@ -159,6 +165,36 @@ impl World {
     pub fn set_status(&self, chat: ChatId, status: Status) {
         let summary = self.chats.lock().unwrap().summaries[&chat].clone();
         self.add(ChatSummary { status, ..summary });
+    }
+
+    /// The agent of the chat starts with this account.
+    pub fn start_agent(&self, chat: ChatId, account: AccountId) {
+        let starting = AgentStarting {
+            machine: Some(self.atlas.clone()),
+            account: Some(account),
+            harness: HarnessId::new("claude"),
+            model: None,
+            folder: "/work".to_owned(),
+            moved: None,
+            sandboxed: false,
+        };
+        self.log(chat, starting);
+    }
+
+    /// What the account reports of its usage from now on.
+    pub fn set_usage(&self, account: AccountId, usage: Vec<UsageWindow>) {
+        let status = AccountStatus {
+            account,
+            logins: Vec::new(),
+            key_works: None,
+            usage,
+            usage_read_at: None,
+            spending: None,
+            credits_left: None,
+        };
+        let mut chats = self.chats.lock().unwrap();
+        chats.accounts.retain(|known| known.account != account);
+        chats.accounts.push(status);
     }
 
     /// The agent of the chat works on its message, answers it and stops.
@@ -413,6 +449,7 @@ fn answer(
             runtime.send(&AppId::new(APP), machine, gone);
             Ok(Answer::Done)
         }
+        Command::ListAccounts => Ok(Answer::Accounts(chats.accounts.clone())),
         other => Err(CommandError {
             reason: ErrorReason::Internal,
             message: format!("No test expects {other:?}"),
@@ -467,6 +504,14 @@ impl Window {
         let send = Command::App(app::Command::Send { channel, message });
         self.runtime.request(send).await.unwrap();
         id
+    }
+
+    /// Sends what a window of another version may send.
+    pub async fn say(&mut self, message: &str) {
+        let message = RawJson::parse(message.to_owned()).unwrap();
+        let channel = self.channel;
+        let send = Command::App(app::Command::Send { channel, message });
+        self.runtime.request(send).await.unwrap();
     }
 
     pub async fn answer_to(&mut self, id: u64) -> Result<Reply, String> {

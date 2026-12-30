@@ -10,10 +10,11 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use runtime_client::app::testing::group;
 use runtime_protocol::{
     command::ChatSummary,
-    id::{ChatId, PromptId, Tag, Timestamp},
+    id::{AccountId, ChatId, PromptId, Tag, Timestamp},
     log::{ChatFolder, Status, TurnOutcome},
     raw::RawJson,
-    settings::Role,
+    settings::{Percent, Role},
+    usage::UsageWindow,
 };
 use serde_json::json;
 use support::Folder;
@@ -578,7 +579,7 @@ async fn a_secret_reaches_the_agent_and_never_a_window() {
 async fn a_secret_cannot_replace_what_programs_depend_on() {
     let world = World::new();
     let mut window = world.window().await;
-    for name in ["PATH", "LD_PRELOAD", "GIT_SSH_COMMAND", "a-b", "1A", ""] {
+    for name in ["PATH", "GIT_SSH_COMMAND", "OPENAI_API_KEY", "a-b", "1A", ""] {
         let save = What::SaveSecret {
             assistant: AssistantId::generate(),
             name: name.to_owned(),
@@ -928,6 +929,107 @@ async fn a_goal_goes_on_without_the_tokens_of_a_turn_and_says_so() {
     };
     assert_eq!(goal.tokens, Some(1_200));
     assert!(goal.has_unknown_tokens);
+}
+
+const SHORT_MS: u64 = 5 * 60 * 60 * 1_000;
+const WEEK_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
+
+fn usage_window(length_ms: Option<u64>, used: u32) -> UsageWindow {
+    UsageWindow {
+        name: "five_hour".to_owned(),
+        label: None,
+        length_ms,
+        model: None,
+        used: Percent::whole(used),
+        resets_at: None,
+    }
+}
+
+fn window_limits() -> GoalLimits {
+    GoalLimits {
+        short_window: Some(80),
+        weekly_window: Some(50),
+        ..GoalLimits::default()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_goal_goes_on_without_the_usage_of_its_account_and_says_so() {
+    let without_length = vec![usage_window(None, 90)];
+    for usage in [None, Some(Vec::new()), Some(without_length)] {
+        let world = World::new();
+        let chat = world.add_chat(Folder::empty().path());
+        if let Some(usage) = usage {
+            let account = AccountId::generate();
+            world.set_usage(account, usage);
+            world.start_agent(chat, account);
+        }
+
+        let mut window = world.window().await;
+        set_goal(&mut window, chat, window_limits()).await;
+
+        let says_so = |item: &Item| matches!(item, Item::Goal(goal) if goal.has_unknown_short_window && goal.has_unknown_weekly_window);
+        window.item(&Key::Goal(chat), says_so).await;
+        world.prompts_after(1).await;
+        world.finish_turn(chat, "Not yet", Some(100));
+        world.prompts_after(2).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_goal_stops_at_one_usage_limit_while_the_other_cannot_be_checked() {
+    let world = World::new();
+    let chat = world.add_chat(Folder::empty().path());
+    let account = AccountId::generate();
+    world.set_usage(account, vec![usage_window(Some(SHORT_MS), 90)]);
+    world.start_agent(chat, account);
+    let mut window = world.window().await;
+
+    set_goal(&mut window, chat, window_limits()).await;
+
+    let reached = "The account reached the 5-hour limit of this goal".to_owned();
+    let stopped = has_state(GoalState::LimitReached(reached));
+    let Item::Goal(goal) = window.item(&Key::Goal(chat), stopped).await else {
+        panic!("not a goal");
+    };
+    assert!(!goal.has_unknown_short_window);
+    assert!(goal.has_unknown_weekly_window);
+    assert!(world.prompts().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_goal_no_longer_says_that_usage_cannot_be_checked_once_it_can() {
+    let world = World::new();
+    let chat = world.add_chat(Folder::empty().path());
+    let account = AccountId::generate();
+    world.set_usage(account, Vec::new());
+    world.start_agent(chat, account);
+    let mut window = world.window().await;
+    set_goal(&mut window, chat, window_limits()).await;
+    world.prompts_after(1).await;
+
+    let usage = vec![
+        usage_window(Some(SHORT_MS), 10),
+        usage_window(Some(WEEK_MS), 10),
+    ];
+    world.set_usage(account, usage);
+    world.finish_turn(chat, "Not yet", Some(100));
+
+    let is_checked = |item: &Item| matches!(item, Item::Goal(goal) if goal.turns == 2 && !goal.has_unknown_short_window && !goal.has_unknown_weekly_window);
+    window.item(&Key::Goal(chat), is_checked).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_that_the_server_cannot_read_is_answered_with_an_error() {
+    let world = World::new();
+    let mut window = world.window().await;
+    window.say(r#"{"hello":1}"#).await;
+    window.say(r#"{"id":900,"request":{"reboot":{}}}"#).await;
+
+    let refused = window.answer_to(900).await.unwrap_err();
+
+    assert!(refused.starts_with("The Workspaces server is a different version"));
+    window.ask(Request::Follow).await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]

@@ -107,9 +107,11 @@ impl Server {
         goal: &Goal,
     ) -> Result<(), Problem> {
         let key = Key::Goal(chat.chat);
-        if let Some(limit) = self.limit_reached(chat.chat, goal).await? {
+        let mut checked = goal.clone();
+        if let Some(limit) = self.limit_reached(chat.chat, &mut checked).await? {
             return self
                 .change_goal(group, &key, goal, |goal| {
+                    note_unknown_windows(goal, &checked);
                     goal.state = GoalState::LimitReached(limit.clone());
                 })
                 .await;
@@ -118,6 +120,7 @@ impl Server {
         let prompt = PromptId::generate();
         let now = self.now();
         self.change_goal(group, &key, goal, |goal| {
+            note_unknown_windows(goal, &checked);
             goal.working_since = Some(now);
             goal.prompt = Some(prompt);
             goal.turns += 1;
@@ -173,7 +176,13 @@ impl Server {
         .await
     }
 
-    async fn limit_reached(&self, chat: ChatId, goal: &Goal) -> Result<Option<String>, Problem> {
+    /// Also notes in `goal` which of its window limits cannot be checked, unless the
+    /// time or the tokens are used up.
+    async fn limit_reached(
+        &self,
+        chat: ChatId,
+        goal: &mut Goal,
+    ) -> Result<Option<String>, Problem> {
         let limits = &goal.limits;
         if limits.time_ms.is_some_and(|most| goal.worked_ms >= most) {
             return Ok(Some("The time for this goal is used up".to_owned()));
@@ -184,16 +193,17 @@ impl Server {
             return Ok(Some("The tokens for this goal are used up".to_owned()));
         }
 
-        if limits.short_window.is_none() && limits.weekly_window.is_none() {
-            return Ok(None);
-        }
-
-        let account = self.read_talk(chat, |talk| talk.account()).await?;
-        let Some(account) = account else {
-            return Ok(None);
+        let has_window_limit = limits.short_window.is_some() || limits.weekly_window.is_some();
+        let account = if has_window_limit {
+            self.read_talk(chat, |talk| talk.account()).await?
+        } else {
+            None
         };
-        let windows = self.usage(account).await?;
-        Ok(window_reached(limits, &windows))
+        let windows = match account {
+            Some(account) => self.usage(account).await?,
+            None => Vec::new(),
+        };
+        Ok(window_reached(goal, &windows))
     }
 
     async fn usage(&self, account: AccountId) -> Result<Vec<UsageWindow>, Problem> {
@@ -226,6 +236,8 @@ impl Server {
                 prompt: None,
                 tokens: None,
                 has_unknown_tokens: false,
+                has_unknown_short_window: false,
+                has_unknown_weekly_window: false,
                 turns: 0,
             });
             goal.text.clone_from(&text);
@@ -272,9 +284,14 @@ fn end_turn(goal: &mut Goal, since: Timestamp, turn: &EndedTurn) {
     };
 }
 
+fn note_unknown_windows(goal: &mut Goal, checked: &Goal) {
+    goal.has_unknown_short_window = checked.has_unknown_short_window;
+    goal.has_unknown_weekly_window = checked.has_unknown_weekly_window;
+}
+
 /// The longest window up to a day is the short one, and the longest above that the
 /// weekly one.
-fn window_reached(limits: &GoalLimits, windows: &[UsageWindow]) -> Option<String> {
+fn window_reached(goal: &mut Goal, windows: &[UsageWindow]) -> Option<String> {
     let mut windows: Vec<(&UsageWindow, u64)> = windows
         .iter()
         .filter_map(|window| Some((window, window.length_ms?)))
@@ -282,6 +299,9 @@ fn window_reached(limits: &GoalLimits, windows: &[UsageWindow]) -> Option<String
     windows.sort_by_key(|(window, length)| (window.model.is_some(), Reverse(*length)));
     let short = windows.iter().find(|(_, length)| *length <= DAY_MS);
     let weekly = windows.iter().find(|(_, length)| *length > DAY_MS);
+    let limits = &goal.limits;
+    goal.has_unknown_short_window = limits.short_window.is_some() && short.is_none();
+    goal.has_unknown_weekly_window = limits.weekly_window.is_some() && weekly.is_none();
     let is_over = |window: Option<&(&UsageWindow, u64)>, most: Option<u8>| {
         window
             .zip(most)
