@@ -1320,11 +1320,12 @@ fn a_program_that_does_not_want_to_stop_is_gone_after_its_server_was_stopped() {
     create_network(&mut client, "atlas");
     let started = folders.home().join("started");
     let script = format!(
-        "trap '' TERM HUP; echo $$ > '{}'; {TOOLS}\nwhile :; do /bin/sleep 1; done",
+        "trap '' TERM HUP; [ -n \"$KEY\" ] && echo $$ > '{}'; {TOOLS}\nwhile :; do /bin/sleep 1; done",
         started.display()
     );
     add_program(&mut client, "post", &script);
-    let program = fs::read_to_string(&started).unwrap();
+    let read = || fs::read_to_string(&started).unwrap_or_default();
+    let program = wait_until(read, |program| program.ends_with('\n'));
     let program = Path::new("/proc").join(program.trim());
     assert!(program.exists());
 

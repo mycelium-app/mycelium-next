@@ -1754,6 +1754,27 @@ fn the_token_of_a_login_is_printed_alone_and_never_through_a_link() {
     assert!(!String::from_utf8_lossy(&said).contains("made-up"));
 }
 
+#[test]
+fn a_request_with_a_login_that_has_ended_gets_the_renewed_token() {
+    let folders = tempfile::tempdir().unwrap();
+    let login = folders.path().join("login");
+    sign_in(&login);
+    let ended = CODEX_LOGIN.replace("2099", "2020");
+    fs::write(login.join("auth.json"), ended).unwrap();
+    let mut asked = Program::new(env!("CARGO_BIN_EXE_runtime_server"));
+    asked.args(["login-token", "codex"]).arg(&login);
+    asked.arg("https://chatgpt.com").env_clear();
+    let asked = asked.stdout(Stdio::piped()).spawn().unwrap();
+
+    let renewed = CODEX_LOGIN.replace("made-up-access", "made-up-renewed");
+    fs::write(login.join("auth.new"), renewed).unwrap();
+    fs::rename(login.join("auth.new"), login.join("auth.json")).unwrap();
+
+    let told = asked.wait_with_output().unwrap();
+    assert!(told.status.success());
+    assert_eq!(told.stdout, b"made-up-renewed");
+}
+
 /// `agent_with_logins`, which can also renew its login. It counts how often it did.
 fn agent_that_renews() -> String {
     let renewed = CODEX_LOGIN.replace("made-up-access", "made-up-renewed");
@@ -1776,37 +1797,76 @@ fi"#
 }
 
 #[test]
-fn a_request_waits_while_its_login_is_being_renewed_and_fails_if_nobody_renews_it() {
-    let folders = tempfile::tempdir().unwrap();
-    let login = folders.path().join("login");
+fn a_login_that_ends_while_its_chat_is_idle_is_renewed_within_seconds() {
+    if !codex_hides_its_login() {
+        return;
+    }
+
+    let folders = Folders::new().with_sandbox();
+    folders.install("codex-acp", &agent_that_renews());
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    create_network(&mut client, "atlas");
+    let account = route_through(&mut client, &["codex"])[0];
+    let login = folders.data().join("logins").join(sandboxed_login(account));
     sign_in(&login);
+    client.ask(Command::ListHarnesses).unwrap();
+    let chat = client.start_chat_on_route();
+    send(&mut client, chat, "work");
+    client.follow_until(chat, |it| ended_turns(it) == 1);
+    let kept = || fs::read_to_string(login.join("auth.json")).unwrap();
+    assert!(!kept().contains("made-up-renewed"));
+
     let ended = CODEX_LOGIN.replace("2099", "2020");
     fs::write(login.join("auth.json"), ended).unwrap();
-    let ask = || {
-        let mut asked = Program::new(env!("CARGO_BIN_EXE_runtime_server"));
-        asked.args(["login-token", "codex"]).arg(&login);
-        asked.arg("https://chatgpt.com").env_clear();
-        asked.stdout(Stdio::piped()).stderr(Stdio::piped());
-        asked.spawn().unwrap()
+
+    wait_until(
+        || kept().contains("made-up-renewed"),
+        |is_renewed| *is_renewed,
+    );
+}
+
+#[test]
+fn a_login_that_has_ended_is_tried_once_at_a_time_for_all_its_chats() {
+    if !codex_hides_its_login() {
+        return;
+    }
+
+    let folders = Folders::new().with_sandbox();
+    let renews = r#"echo renewed >> "$CODEX_HOME/renewals""#;
+    let fails = r#"/bin/date +%s >> "$CODEX_HOME/tries""#;
+    let fails_to_renew = agent_that_renews()
+        .replace(renews, fails)
+        .replace("made-up-renewed", "made-up-ended")
+        .replace("2099", "2020");
+    folders.install("codex-acp", &fails_to_renew);
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    create_network(&mut client, "atlas");
+    let account = route_through(&mut client, &["codex"])[0];
+    let login = folders.data().join("logins").join(sandboxed_login(account));
+    sign_in(&login);
+    client.ask(Command::ListHarnesses).unwrap();
+    for _ in 0..3 {
+        let chat = client.start_chat_on_route();
+        send(&mut client, chat, "work");
+        client.follow_until(chat, |it| ended_turns(it) == 1);
+    }
+
+    let ended = CODEX_LOGIN
+        .replace("made-up-access", "made-up-ended")
+        .replace("2099", "2020");
+    fs::write(login.join("auth.json"), ended).unwrap();
+
+    let read_tries = || -> Vec<u64> {
+        let tries = fs::read_to_string(login.join("tries")).unwrap_or_default();
+        let whole_lines = tries.split_inclusive('\n').filter(|it| it.ends_with('\n'));
+        whole_lines.map(|it| it.trim().parse().unwrap()).collect()
     };
-
-    let refused = ask().wait_with_output().unwrap();
-    assert!(!refused.status.success());
-    let said = [refused.stdout, refused.stderr].concat();
-    assert!(!String::from_utf8_lossy(&said).contains("made-up"));
-
-    let renewing = fs::File::create(folders.path().join("login.lock")).unwrap();
-    renewing
-        .set_permissions(Permissions::from_mode(0o400))
-        .unwrap();
-    renewing.lock().unwrap();
-    let waiting = ask();
-    let renewed = CODEX_LOGIN.replace("made-up-access", "made-up-renewed");
-    fs::write(login.join("auth.new"), renewed).unwrap();
-    fs::rename(login.join("auth.new"), login.join("auth.json")).unwrap();
-    drop(renewing);
-    let told = waiting.wait_with_output().unwrap();
-    assert_eq!(told.stdout, b"made-up-renewed");
+    let tried_at = wait_until(read_tries, |tries| tries.len() >= 2);
+    assert!(tried_at[1] - tried_at[0] >= 4, "{tried_at:?}");
 }
 
 #[test]
@@ -2169,6 +2229,73 @@ fn a_chat_that_failed_tries_again_at_once_when_its_route_changes() {
     let transcript = client.follow_until(chat, |it| ended_turns(it) == 2);
     let accepted = accepted_by_each_agent(&transcript);
     assert_eq!(accepted, [vec![], vec![message]]);
+    assert_eq!(starts(&transcript)[1].account, Some(second));
+}
+
+#[test]
+fn a_route_that_is_chosen_while_a_start_fails_is_tried_at_once() {
+    let folders = Folders::new();
+    let fails = r#"while [ ! -e "$HOME/go" ]; do /bin/sleep 0.05; done
+      exit 3"#;
+    folders.install("acp_mock", &agent(FINISHES));
+    folders.install("codex-acp", &agent(FINISHES));
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    create_network(&mut client, "atlas");
+    route_through(&mut client, &["mock"]);
+    let (route, second) = add_route(&mut client, "codex");
+    let earlier_chat = client.start_chat_on_route();
+    send(&mut client, earlier_chat, "work");
+    client.follow_until(earlier_chat, |it| ended_turns(it) == 1);
+
+    let cannot_open = agent(FINISHES).replace("session=$line", fails);
+    folders.install("acp_mock", &cannot_open);
+    let chat = client.start_chat_on_route();
+    let message = send(&mut client, chat, "work");
+    client.follow_until(chat, |it| starts(it).len() == 1);
+
+    client.ask(set_route(chat, route)).unwrap();
+    fs::write(folders.home().join("go"), "").unwrap();
+
+    let is_answered = |it: &Transcript| it.spoken() == "done";
+    let transcript = client.follow_until(chat, is_answered);
+    assert_eq!(exits(&transcript), [ExitCause::Crashed]);
+    let accepted = accepted_by_each_agent(&transcript);
+    assert_eq!(accepted, [vec![], vec![message]]);
+    assert_eq!(starts(&transcript)[1].account, Some(second));
+}
+
+#[test]
+fn a_new_route_is_tried_once_the_agent_of_a_failed_turn_has_ended() {
+    let folders = Folders::new();
+    let fails = r#"answer '"messageId":"m1"'
+      state '"running"'
+      while [ ! -e "$HOME/go" ]; do /bin/sleep 0.05; done
+      state '"idle","stopReason":"error","error":{"code":-32603,"message":"Broken"}'
+      while [ ! -e "$HOME/end" ]; do /bin/sleep 0.05; done
+      exit 3"#;
+    folders.install("acp_mock", &agent(fails));
+    folders.install("codex-acp", &agent(FINISHES));
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    create_network(&mut client, "atlas");
+    route_through(&mut client, &["mock"]);
+    let (route, second) = add_route(&mut client, "codex");
+    let chat = client.start_chat_on_route();
+    let first_message = send(&mut client, chat, "work");
+    client.follow_until(chat, |it| accepted_by_each_agent(it) == [[first_message]]);
+    client.ask(set_route(chat, route)).unwrap();
+    let second_message = send(&mut client, chat, "go on");
+    fs::write(folders.home().join("go"), "").unwrap();
+    client.wait_for_status(chat, Status::Failed);
+
+    fs::write(folders.home().join("end"), "").unwrap();
+
+    let transcript = client.follow_until(chat, |it| ended_turns(it) == 2);
+    let accepted = accepted_by_each_agent(&transcript);
+    assert_eq!(accepted, [[first_message], [second_message]]);
     assert_eq!(starts(&transcript)[1].account, Some(second));
 }
 

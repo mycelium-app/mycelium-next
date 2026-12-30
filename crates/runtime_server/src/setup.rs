@@ -18,6 +18,7 @@ use crate::{
     blocking::blocking,
     chat_tools::Attach,
     copies::{Copies, open_at_once},
+    logins::Renewals,
     proxy::Proxy,
     sandbox::Sandbox,
 };
@@ -61,6 +62,7 @@ pub struct Setup {
     pub agents: Agents,
     pub proxy: Proxy,
     pub sandbox: Sandbox,
+    pub renewals: Renewals,
     /// The `runtime_mcp` program.
     pub mcp: PathBuf,
     /// The `restic` program.
@@ -83,6 +85,7 @@ impl Setup {
             agents: Agents::new(keeper, agents_folder(&data_folder)),
             proxy,
             sandbox,
+            renewals: Renewals::default(),
             mcp,
             restic,
             data_folder,

@@ -65,7 +65,7 @@ Depends on: all libraries.
   uses it there. `runtime_sandbox` asks `runtime_server login-token` for
   the token that belongs in a request. `logins.rs` has the agent renew the login, in the
   sandbox of its login folder, shortly before it ends and as long as a chat uses it.
-  `login-token` only waits if the token has ended and a renewal is running. One program at a time
+  If the token has ended, `login-token` waits up to 45 seconds for a new one. One program at a time
   looks after a login folder, by a file lock beside it. Every other agent has its login in the
   sandbox, and nothing is moved.
 - The server tries, when it starts, whether the machine allows sandboxes a process

@@ -169,7 +169,8 @@ fn main() -> anyhow::Result<()> {
                 .filter_map(|variable| variable.split_once('='));
             let mut program = Command::new(&command[0]);
             given::keep_from(&mut program);
-            let program = program.args(&command[1..]).envs(variables);
+            let program = program.args(&command[1..]).env_remove("TMPDIR");
+            let program = program.envs(variables);
             let error = program.current_dir("/").exec();
 
             Err(error).with_context(|| format!("cannot start {}", command[0].display()))

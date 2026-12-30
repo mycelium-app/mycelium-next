@@ -1848,7 +1848,8 @@ impl Chat {
         let has_failed = may_have_failed
             && self.state.status() == Status::Failed
             && !self.may_try_another_model().await;
-        self.is_held |= is_turned_away || has_failed;
+        let is_route_untried = batch.ended.is_some() && self.is_route_new;
+        self.is_held = !is_route_untried && (self.is_held || is_turned_away || has_failed);
         if has_finished_step {
             self.forget_old_failed_moves();
             self.look_at_limits().await;

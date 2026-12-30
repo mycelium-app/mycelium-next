@@ -11,6 +11,10 @@ use crate::{
     settings::Settings,
 };
 
+/// `nono` goes on without its files for opening a browser if it cannot make them, and
+/// leaves about 40 MB behind if it can and is killed.
+const NO_TEMPORARY_FOLDER: &str = "/dev/null";
+
 /// How this chat starts `nono`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Nono {
@@ -57,6 +61,7 @@ impl Nono {
             .args(&self.limits)
             .arg("--")
             .env("HOME", &self.home)
+            .env("TMPDIR", NO_TEMPORARY_FOLDER)
             .env("NONO_NO_UPDATE_CHECK", "1");
 
         nono

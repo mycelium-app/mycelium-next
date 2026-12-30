@@ -72,3 +72,24 @@ fn a_program_that_prints_a_login_does_not_see_the_variables_of_an_app() {
     assert!(!seen.contains("made-up secret"), "{seen}");
     assert!(!asked.contains("made-up secret"), "{asked}");
 }
+
+#[test]
+fn a_program_that_prints_a_login_has_the_persons_temporary_folder() {
+    let mut chat = Chat::new(&isolated());
+    let seen = chat.path("outside/seen");
+    let script = format!("echo ${{TMPDIR-none}} > {}; echo {TOKEN}", seen.display());
+    let login = token_login(json!({ "command": ["/bin/sh", "-c", script] }));
+    chat.settings["harness"]["logins"] = json!([login["token"]]);
+    let temporary = chat.path("outside");
+    let request = "curl -s --noproxy '*' -H \"Authorization: Bearer $SERVICE_TOKEN\" \
+                   \"$LOGIN_0_BASE_URL/x\"";
+
+    let mut asking = chat.command("/bin/sh", &["-c", request]);
+    asking.output().unwrap();
+    let without = fs::read_to_string(&seen).unwrap();
+    asking.env("TMPDIR", &temporary).output().unwrap();
+    let with = fs::read_to_string(&seen).unwrap();
+
+    assert_eq!(without, "none\n");
+    assert_eq!(with, format!("{}\n", temporary.display()));
+}

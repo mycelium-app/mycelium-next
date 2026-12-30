@@ -811,7 +811,7 @@ impl<'a> Translator<'a> {
                 // those of coreutils go by the name of the link.
                 let this_program = self.this_program.display().to_string();
                 let mut arguments = vec![this_program, "read-login".to_owned()];
-                for name in FOLDER_VARIABLES.into_iter().chain(["HOME"]) {
+                for name in FOLDER_VARIABLES.into_iter().chain(["HOME", "TMPDIR"]) {
                     if let Ok(value) = env::var(name) {
                         arguments.push(format!("--set={name}={value}"));
                     }

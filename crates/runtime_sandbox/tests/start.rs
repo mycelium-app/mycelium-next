@@ -494,6 +494,30 @@ fn killing_the_sandbox_ends_the_agent() {
     assert_eq!(output.read_line(&mut line).unwrap(), 0, "its output closes");
 }
 
+#[test]
+fn a_killed_sandbox_leaves_nothing_in_the_temporary_folder() {
+    let chat = Chat::new(&isolated());
+    let temporary = chat.path("outside/tmp");
+    fs::create_dir(&temporary).unwrap();
+    let mut running = chat
+        .command("/bin/sh", &["-c", "echo ready; exec sleep 600"])
+        .env("TMPDIR", &temporary)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    let mut output = BufReader::new(running.stdout.take().unwrap());
+    output.read_line(&mut line).unwrap();
+    assert_eq!(line, "ready\n");
+
+    running.kill().unwrap();
+    running.wait().unwrap();
+
+    let left = fs::read_dir(&temporary).unwrap();
+    let left: Vec<_> = left.map(|entry| entry.unwrap().file_name()).collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
 /// What a shell script prints in a chat of a person with these Git settings.
 fn with_git_settings(chat: &mut Chat, settings: &str, script: &str) -> String {
     let home = chat.path("home");
