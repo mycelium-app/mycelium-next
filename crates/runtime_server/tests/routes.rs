@@ -18,7 +18,7 @@ use runtime_protocol::{
     id::{AccountId, ChatId, HarnessId, MachineId, ModelId, PromptId, RouteId, Tag, Timestamp},
     log::{
         AcpSide, AgentChoice, AgentStarting, ChatFolder, ChatPaused, Event, ExitCause, MoveReason,
-        Status, TurnOutcome, WithdrawnBy,
+        SessionOrigin, Status, TurnOutcome, WithdrawnBy,
     },
     mcp::Secret,
     raw::RawJson,
@@ -47,6 +47,12 @@ const USED_UP_HALFWAY: &str = r#"answer '"messageId":"m1"'
 
 const WORKS_FOR_EVER: &str = r#"answer '"messageId":"m1"'
       state '"running"'"#;
+
+/// Works until it is told to stop.
+const WORKS_UNTIL_STOPPED: &str = r#"answer '"messageId":"m1"'
+      state '"running"' ;;
+    *'"session/cancel"'*)
+      state '"idle","stopReason":"cancelled"'"#;
 
 /// Its account is nearly full after the first step, and it would work for ever.
 const NEARLY_FULL_AFTER_A_STEP: &str = r#"answer '"messageId":"m1"'
@@ -359,6 +365,14 @@ fn ended_turns(transcript: &Transcript) -> usize {
     ended.len()
 }
 
+/// What each turn says that it used.
+fn used_by_turns(transcript: &Transcript) -> Vec<Option<u64>> {
+    transcript.pick(|event| match event {
+        Event::TurnEnded(ended) => Some(ended.tokens),
+        _ => None,
+    })
+}
+
 /// The prompts that each agent accepted, one list for each start.
 fn accepted_by_each_agent(transcript: &Transcript) -> Vec<Vec<PromptId>> {
     let mut accepted = Vec::new();
@@ -593,24 +607,28 @@ fn an_agent_sums_the_chat_up_for_another_one() {
     );
 }
 
+/// `script`, which says what a turn used if it ends for `reason`.
+fn using(script: &str, reason: &str, tokens: u64) -> String {
+    let reason = format!(r#""stopReason":"{reason}""#);
+    let used = format!(r#"{reason},"usage":{{"totalTokens":{tokens}}}"#);
+    script.replace(&reason, &used)
+}
+
 #[test]
 fn a_turn_counts_what_every_agent_that_worked_on_it_used() {
-    let using = |script: &str, reason: &str, tokens: u64| {
-        let reason = format!(r#""stopReason":"{reason}""#);
-        let used = format!(r#"{reason},"usage":{{"totalTokens":{tokens}}}"#);
-        script.replace(&reason, &used)
-    };
     let sums_up_nothing = using(&nearly_full_agent("exit"), "cancelled", 70);
     let sums_up = nearly_full_agent(&using(FINISHES, "end_turn", 400));
     let sums_up = using(&sums_up, "cancelled", 70);
     let is_used_up = agent(&using(USED_UP_HALFWAY, "error", 50));
     let (says, says_nothing) = (agent(&using(FINISHES, "end_turn", 30)), agent(FINISHES));
-    for (first, next, tokens) in [
-        (&sums_up_nothing, &says, [Some(100), Some(30)]),
-        (&sums_up, &says, [Some(500), Some(30)]),
-        (&sums_up, &says_nothing, [Some(470), None]),
-        (&is_used_up, &says, [Some(80), Some(30)]),
-        (&agent(USED_UP_HALFWAY), &says_nothing, [None, None]),
+    let (now, later) = (SummaryBy::CurrentModel, SummaryBy::NextModel);
+    for (first, next, summary_by, tokens) in [
+        (&sums_up_nothing, &says, later, [Some(100), Some(30)]),
+        (&sums_up_nothing, &says, now, [Some(100), Some(30)]),
+        (&sums_up, &says, now, [Some(500), Some(30)]),
+        (&sums_up, &says_nothing, now, [Some(470), None]),
+        (&is_used_up, &says, now, [Some(80), Some(30)]),
+        (&agent(USED_UP_HALFWAY), &says_nothing, now, [None, None]),
     ] {
         let folders = Folders::new();
         folders.install("acp_mock", first);
@@ -620,6 +638,12 @@ fn a_turn_counts_what_every_agent_that_worked_on_it_used() {
         client.wait_at_most(WITHIN);
         create_network(&mut client, "atlas");
         route_through(&mut client, &["mock", "codex"]);
+        let handover = Handover {
+            summary_by,
+            ..Handover::default()
+        };
+        let id = SettingId::Named("handover".to_owned());
+        change(&mut client, id, &handover).unwrap();
         let chat = client.start_chat_on_route();
 
         for (sent, text) in ["work", "more"].into_iter().enumerate() {
@@ -628,11 +652,61 @@ fn a_turn_counts_what_every_agent_that_worked_on_it_used() {
         }
 
         let transcript = client.follow_until(chat, |it| ended_turns(it) == 2);
-        let used = transcript.pick(|event| match event {
-            Event::TurnEnded(ended) => Some(ended.tokens),
-            _ => None,
-        });
-        assert_eq!(used, tokens, "{:?}", transcript.events());
+        assert_eq!(
+            used_by_turns(&transcript),
+            tokens,
+            "{:?}",
+            transcript.events()
+        );
+    }
+}
+
+#[test]
+fn a_session_that_would_wait_for_the_person_is_not_resumed_if_the_next_agent_fails() {
+    for (harness, program, origin) in [
+        ("claude", "claude-agent-acp", SessionOrigin::Summarised),
+        ("mock", "acp_mock", SessionOrigin::Resumed),
+    ] {
+        let folders = Folders::new();
+        folders.install(program, &nearly_full_agent("exit"));
+        let cannot_open = agent(FINISHES).replace("session=$line", "exit 3");
+        folders.install("codex-acp", &cannot_open);
+        let server = Server::start(&folders);
+        let mut client = server.connect();
+        client.wait_at_most(WITHIN);
+        create_network(&mut client, "atlas");
+        let accounts = route_through(&mut client, &[harness, "codex"]);
+        let handover = Handover {
+            summary_by: SummaryBy::NextModel,
+            ..Handover::default()
+        };
+        let id = SettingId::Named("handover".to_owned());
+        change(&mut client, id, &handover).unwrap();
+        let chat = client.start_chat_on_route();
+        send(&mut client, chat, "work");
+        let has_failed = |it: &Transcript| exits(it) == [ExitCause::Stopped, ExitCause::Crashed];
+        client.follow_until(chat, has_failed);
+        client.wait_for_status(chat, Status::Failed);
+
+        server.stop();
+        let server = Server::start(&folders);
+        let mut client = server.connect();
+        client.wait_at_most(WITHIN);
+        client.follow_until(chat, |it| exits(it).len() == 3);
+        client.wait_for_status(chat, Status::Failed);
+        let choices = vec![choice(harness, accounts[0])];
+        use_route(&mut client, vec![RouteStep { choices }]);
+        let route = no_group(&mut client).default_route.unwrap();
+        client.ask(set_route(chat, route)).unwrap();
+
+        let origins = |it: &Transcript| {
+            it.pick(|event| match event {
+                Event::SessionReady(ready) => Some(ready.origin),
+                _ => None,
+            })
+        };
+        let transcript = client.follow_until(chat, |it| origins(it).len() == 2);
+        assert_eq!(origins(&transcript), [SessionOrigin::New, origin]);
     }
 }
 
@@ -998,8 +1072,9 @@ fn a_turn_counts_only_for_the_machine_that_runs_it() {
 #[test]
 fn a_turn_goes_on_when_a_person_moves_its_chat() {
     let (at_atlas, at_orion) = (Folders::new(), Folders::new());
-    at_atlas.install("acp_mock", &agent(WORKS_FOR_EVER));
-    at_orion.install("acp_mock", &agent(FINISHES));
+    let works = using(WORKS_UNTIL_STOPPED, "cancelled", 70);
+    at_atlas.install("acp_mock", &agent(&works));
+    at_orion.install("acp_mock", &agent(&using(FINISHES, "end_turn", 30)));
     let atlas = Server::start(&at_atlas);
     let orion = Server::start(&at_orion);
     let (mut on_atlas, mut on_orion) = (atlas.connect(), orion.connect());
@@ -1018,6 +1093,36 @@ fn a_turn_goes_on_when_a_person_moves_its_chat() {
         [vec![first], vec![first]]
     );
     assert_eq!(transcript.spoken(), "done");
+    assert_eq!(used_by_turns(&transcript), [Some(100)]);
+}
+
+#[test]
+fn a_turn_also_counts_what_was_used_before_its_chat_moved_to_another_machine() {
+    let (at_atlas, at_orion) = (Folders::new(), Folders::new());
+    let sums_up_nothing = using(&nearly_full_agent("exit"), "cancelled", 70);
+    at_atlas.install("acp_mock", &sums_up_nothing);
+    at_orion.install("codex-acp", &agent(&using(FINISHES, "end_turn", 30)));
+    let atlas = Server::start(&at_atlas);
+    let orion = Server::start(&at_orion);
+    let (mut on_atlas, mut on_orion) = (atlas.connect(), orion.connect());
+    on_atlas.wait_at_most(WITHIN);
+    create_network(&mut on_atlas, "atlas");
+    let orion_id = join(&mut on_atlas, &mut on_orion, "orion", Role::ControlPlane);
+    route_through(&mut on_atlas, &["mock", "codex"]);
+    wait_until_it_can_run(&mut on_atlas, "codex");
+    let chat = on_atlas.start_chat_on_route();
+
+    send(&mut on_atlas, chat, "work");
+    let transcript = on_atlas.follow_until(chat, |it| ended_turns(it) == 1);
+
+    let mut machines = starts(&transcript).into_iter().map(|start| start.machine);
+    assert_eq!(machines.next_back(), Some(Some(orion_id)));
+    assert_eq!(
+        used_by_turns(&transcript),
+        [Some(100)],
+        "{:?}",
+        transcript.events()
+    );
 }
 
 #[test]

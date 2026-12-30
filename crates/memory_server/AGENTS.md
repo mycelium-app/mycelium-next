@@ -22,7 +22,7 @@
 - A memory counts as used once a day in each chat, so a long chat does not save on every search. An answer to a search does not wait for that.
 - A window is sent the difference between what it has and what it may see, in parts, each after it applied the one before.
 - A connected app is one that a person allowed in the app, for every machine. It opens a channel as a window does, by way of `memory_server connect`, and keeps a copy of all that its machine may use. Only the hash of its token is saved.
-- The first message says who is at the other end of a channel. A channel that says nothing for 2 seconds is served as a window, for those of Mycelium Runtime v0.3.0.
+- The first message says who is at the other end of a channel. A channel that says nothing for 2 seconds is served as a window, for those from before Mycelium Runtime `d265edd`.
 - `connect` in the folder of the app is a script that names this program and the folder of this Runtime. It is written again at each start.
 - What an app saves follows the rules of the tools, and whether it may still save is part of what is decided. A disconnect on another machine counts here once its record has arrived.
 - Two machines that import the same memory at the same time make two of it, so an app imports over one connection at a time.

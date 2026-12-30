@@ -73,6 +73,7 @@ let
     security.pki.certificateFiles = [ "${certificates}/ca.pem" ];
     systemd.services.provider = {
       wantedBy = [ "multi-user.target" ];
+      after = [ "network-addresses-lo.service" ];
       serviceConfig.StateDirectory = "provider";
       script = ''
         exec ${pkgs.python3}/bin/python3 -I ${./provider.py} ${certificates} /var/lib/provider/asked ${address}

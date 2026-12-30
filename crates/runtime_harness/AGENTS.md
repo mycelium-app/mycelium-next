@@ -84,6 +84,10 @@ Depends on: `runtime_keeper` (client half) and `runtime_protocol`.
   context has to be added before the next try, or a long summary would repeat for ever.
 - What a summary is for goes into the journal, in `_meta` of our `session/cancel` and
   `session/prompt`. So a turn that was cut short goes on after a restart, too.
+- That a turn goes on elsewhere is in the journal too, as another mark of `session/cancel`.
+  Claude Code gets no such cancel if its session is resumed, because the session would tell
+  the model to wait for the person. After an update of an agent, compare what it tells the
+  model after a cancel and after SIGTERM.
 - No agent has a code for a context that is full. `NoSummary::ContextFull` goes by words in
   the error. An agent that says it in others counts as failed, and its chat stays full.
 - An agent that did not announce images gets a short text for each one. All four real

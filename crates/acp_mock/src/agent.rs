@@ -11,6 +11,7 @@ use agent_client_protocol::{
     v2::{ConnectionTo, Responder, schema},
 };
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
@@ -115,7 +116,7 @@ impl MockAgent {
                     new.save(&id, &saved)?;
                     new.open(&id, saved, &connection)?;
                     responder.respond(schema::NewSessionResponse::new(id.clone()))?;
-                    send(&connection, &id, idle(None))
+                    send(&connection, &id, idle(None, None))
                 },
                 on_receive_request!(),
             )
@@ -228,7 +229,11 @@ impl MockAgent {
         send(
             connection,
             id,
-            if is_running { running() } else { idle(None) },
+            if is_running {
+                running()
+            } else {
+                idle(None, None)
+            },
         )
     }
 
@@ -365,7 +370,7 @@ impl Turn {
         };
 
         self.agent.set_running(&self.session, false);
-        self.send(idle(Some(stop_reason)))
+        self.send(idle(Some(stop_reason), self.agent.script.tokens))
     }
 
     async fn follow(&self, steps: &[Step]) -> Result<schema::StopReason> {
@@ -510,9 +515,17 @@ fn waiting() -> schema::SessionUpdate {
     ))
 }
 
-fn idle(stop_reason: Option<schema::StopReason>) -> schema::SessionUpdate {
+fn idle(stop_reason: Option<schema::StopReason>, tokens: Option<u64>) -> schema::SessionUpdate {
+    let meta = tokens.map(|tokens| {
+        let of_model = json!({ "model": "mock", "token_count": { "totalTokens": tokens } });
+        let quota = json!({ "model_usage": [of_model] });
+        schema::Meta::from_iter([("quota".to_owned(), quota)])
+    });
+
     schema::SessionUpdate::StateUpdate(schema::StateUpdate::Idle(
-        schema::IdleStateUpdate::new().stop_reason(stop_reason),
+        schema::IdleStateUpdate::new()
+            .stop_reason(stop_reason)
+            .meta(meta),
     ))
 }
 

@@ -106,6 +106,7 @@ fn later() -> Vec<Event> {
         ChatLeaving {
             to: MachineId::new("orion"),
             reason: MoveReason::Requested,
+            uncounted_tokens: None,
         }
         .into(),
         moved("/srv/atlas"),

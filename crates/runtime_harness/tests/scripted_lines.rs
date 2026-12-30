@@ -159,6 +159,13 @@ fn tokens_after(lines: &mut Lines, mut end: Value) -> Vec<Option<u64>> {
     ends.collect()
 }
 
+/// The ways to have an agent leave a turn that goes on elsewhere.
+type Cancel = fn(&Conversation) -> serde_json::Result<Option<RawJson>>;
+
+const CANCELS: [Cancel; 2] = [Conversation::leave_turn, |conversation| {
+    conversation.cut_short(MoveReason::UsageLimit)
+}];
+
 fn has_withdrawn(events: &[Event]) -> bool {
     events
         .iter()
@@ -1159,6 +1166,134 @@ fn a_turn_cut_short_for_a_summary_does_not_end_and_the_journal_says_why() {
         assert_eq!(reason, Some(MoveReason::UsageLimit));
         assert!(lines.conversation.can_summarise());
     }
+}
+
+#[test]
+fn a_prompt_given_back_by_an_agent_that_leaves_its_turn_waits_for_the_next_one() {
+    for cancel in CANCELS {
+        for code in [-32800, -32603] {
+            let (mut lines, _) = Lines::opened(Harness::Mock, None, json!([]));
+            lines.prompts();
+            let message = cancel(&lines.conversation);
+            lines.sends(message.unwrap().unwrap());
+            assert!(!lines.conversation.is_at_rest());
+
+            let error = json!({ "code": code, "message": "aborted" });
+            let events = lines.says(json!({ "id": lines.prompt_request(), "error": error }));
+
+            assert!(outcomes(&events).is_empty());
+            assert!(!has_withdrawn(&events));
+            assert_eq!(lines.conversation.pending_prompt(), None);
+            assert!(lines.conversation.is_at_rest());
+        }
+    }
+}
+
+#[test]
+fn an_agent_that_calls_leaving_its_turn_an_error_has_not_ended_it() {
+    for cancel in CANCELS {
+        let mut lines = Lines::in_a_turn();
+        let message = cancel(&lines.conversation);
+        lines.sends(message.unwrap().unwrap());
+
+        let mut end = used(70);
+        end["stopReason"] = "error".into();
+        end["error"] = json!({ "code": -32603, "message": "aborted" });
+
+        assert_eq!(tokens_after(&mut lines, end), []);
+        assert_eq!(lines.conversation.unreported_tokens(), Some(70));
+    }
+}
+
+#[test]
+fn only_claude_code_waits_after_a_cancel_that_no_person_asked_for() {
+    let logged = |message: RawJson| match &Lines::in_a_turn().sends(message)[..] {
+        [Event::AcpMessage(sent)] => sent.message.clone(),
+        events => panic!("only the message: {events:?}"),
+    };
+    let conversation = Lines::in_a_turn().conversation;
+    for cancel in CANCELS {
+        let message = logged(cancel(&conversation).unwrap().unwrap());
+        assert!(Harness::ClaudeCode.waits_after(&message));
+        for other in [Harness::Codex, Harness::OpenCode, Harness::Vibe] {
+            assert!(!other.waits_after(&message));
+        }
+    }
+
+    let by_a_person = logged(conversation.stop().unwrap().unwrap());
+    assert!(!Harness::ClaudeCode.waits_after(&by_a_person));
+    let summary_request = Lines::in_a_turn().summarises();
+    assert!(!Harness::ClaudeCode.waits_after(&summary_request));
+}
+
+#[test]
+fn a_turn_cut_short_with_an_error_goes_on_without_a_summary() {
+    let mut lines = Lines::in_a_turn();
+    let cancel = lines.conversation.cut_short(MoveReason::UsageLimit);
+    lines.sends(cancel.unwrap().unwrap());
+    let error = json!({ "code": -32603, "message": "aborted" });
+    let failed = json!({ "state": "idle", "stopReason": "error", "error": error });
+    assert!(outcomes(&lines.becomes("s1", failed)).is_empty());
+    assert!(lines.conversation.can_summarise());
+
+    let request = lines.summarises();
+    let id = request.read::<Value>().unwrap()["id"].clone();
+    lines.sends(request);
+    let events = lines.says(json!({ "id": id, "error": error }));
+
+    assert!(outcomes(&events).is_empty());
+    let summary = lines.conversation.take_summary().unwrap();
+    assert_eq!(summary.text, Err(NoSummary::Failed("aborted".to_owned())));
+}
+
+#[test]
+fn what_ends_a_turn_for_another_reason_still_ends_it_while_the_agent_leaves() {
+    let error =
+        |code: i32| json!({ "stopReason": "error", "error": { "code": code, "message": "no" } });
+    for (mut end, is_refused, is_signed_out) in [
+        (error(-32000), false, true),
+        (error(-32603), true, false),
+        (json!({ "stopReason": "max_tokens" }), false, false),
+    ] {
+        if is_refused {
+            end["error"]["message"] = "You have hit your usage limit".into();
+        }
+
+        for cancel in CANCELS {
+            let mut lines = Lines::in_a_turn();
+            let message = cancel(&lines.conversation);
+            lines.sends(message.unwrap().unwrap());
+
+            assert_eq!(tokens_after(&mut lines, end.clone()), [None], "{end}");
+            assert_eq!(lines.conversation.take_refusal().is_some(), is_refused);
+            assert_eq!(lines.conversation.has_failed(), is_signed_out);
+        }
+    }
+}
+
+#[test]
+fn a_turn_that_finishes_before_the_agent_leaves_it_has_ended() {
+    let mut lines = Lines::in_a_turn();
+    let cancel = lines.conversation.leave_turn();
+    lines.sends(cancel.unwrap().unwrap());
+
+    assert_eq!(tokens_after(&mut lines, used(70)), [Some(70)]);
+    assert_eq!(lines.conversation.unreported_tokens(), None);
+    let again = lines.conversation.leave_turn();
+    assert!(again.unwrap().is_none());
+}
+
+#[test]
+fn an_agent_that_exits_when_told_to_leave_its_turn_has_not_crashed() {
+    let mut lines = Lines::in_a_turn();
+    let cancel = lines.conversation.leave_turn();
+    lines.sends(cancel.unwrap().unwrap());
+
+    let events = exits(&mut lines);
+
+    assert!(
+        matches!(&events[..], [Event::AgentExited(exited)] if exited.cause == ExitCause::Stopped)
+    );
 }
 
 #[test]

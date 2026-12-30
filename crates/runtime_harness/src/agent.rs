@@ -77,6 +77,7 @@ pub struct Agent {
     prompt_line: u64,
     wishes: VecDeque<Wish>,
     stop_by: Option<Instant>,
+    is_leaving_turn: bool,
     summary_by: Option<Instant>,
     is_leaving: bool,
     events: Vec<Event>,
@@ -331,6 +332,7 @@ impl Agent {
             summary: None,
             owes_summary: summary_reason,
             images_left_out: 0,
+            is_leaving_turn: false,
             is_leaving: false,
             events: Vec::new(),
         }
@@ -355,6 +357,10 @@ impl Agent {
             if !self.conversation.is_summarising() {
                 self.wishes.push_back(Wish::Summarise(reason));
             }
+        }
+
+        if self.conversation.goes_on_elsewhere() {
+            self.leave_turn();
         }
 
         Ok(())
@@ -541,6 +547,26 @@ impl Agent {
         }
     }
 
+    /// Like [`Agent::close`], but lets the agent say first what it used for a turn that
+    /// another one goes on with: in [`Batch::unreported_tokens`], within 10 seconds. It gets
+    /// no other prompt. No event says that the turn was stopped or a prompt withdrawn, also
+    /// after a reconnect, which goes on with this.
+    ///
+    /// `is_resumed` says that the next agent has the same session. One whose session would
+    /// then tell it to wait for the person is closed at once, and its count is lost.
+    pub fn close_mid_turn(&mut self, is_resumed: bool) {
+        if is_resumed && self.spec.harness.waits_after_a_cancel() {
+            self.close();
+        } else if !self.is_leaving_turn && !self.is_leaving {
+            self.leave_turn();
+        }
+    }
+
+    fn leave_turn(&mut self) {
+        self.is_leaving_turn = true;
+        self.stop_by = Some(Instant::now() + STOP_DEADLINE);
+    }
+
     fn has_open_prompt(&self) -> bool {
         let is_prompt = |wish: &Wish| matches!(wish, Wish::Prompt { .. } | Wish::Continue { .. });
         self.wishes.iter().any(is_prompt)
@@ -575,6 +601,16 @@ impl Agent {
             if let Some(message) = self.conversation.next_message(&self.spec)? {
                 self.send(message)?;
                 continue;
+            }
+
+            if self.is_leaving_turn {
+                if let Some(message) = self.conversation.leave_turn()? {
+                    self.send(message)?;
+                } else if self.conversation.is_at_rest() {
+                    self.close();
+                }
+
+                return Ok(());
             }
 
             let is_summarise = |wish: &Wish| matches!(wish, Wish::Summarise(_));
@@ -749,6 +785,10 @@ impl Agent {
 
         if self.owes_summary.is_none() || self.summary.is_some() {
             self.summary_by = None;
+        }
+
+        if self.is_leaving_turn {
+            return;
         }
 
         if !self.conversation.is_stopping() {

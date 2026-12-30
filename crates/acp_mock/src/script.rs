@@ -9,6 +9,8 @@ pub struct Script {
     pub turns: Vec<Vec<Step>>,
     /// Refuse to resume any session, as an agent does that lost its files.
     pub forgets_sessions: bool,
+    /// What the agent says at the end of each turn that it used.
+    pub tokens: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize)]

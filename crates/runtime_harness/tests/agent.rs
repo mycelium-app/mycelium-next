@@ -6,7 +6,9 @@ mod common;
 
 use std::{fs, path::Path, time::Duration};
 
-use common::{Log, close, is_accepted, is_ready, is_turn_end, keeper, program, text};
+use common::{
+    Log, close, is_accepted, is_cancel, is_ready, is_turn_end, is_withdrawn, keeper, program, text,
+};
 use runtime_harness::{
     agent::{Agent, Agents, Deadline, Moment, StartError},
     harness::Harness,
@@ -403,7 +405,6 @@ async fn a_stop_keeps_its_deadline_after_a_restart() {
     agent.prompt(PromptId::generate(), &text("wait"));
     log.until(&mut agent, is_accepted).await;
     agent.stop();
-    let is_cancel = |event: &Event| matches!(event, Event::AcpMessage(it) if it.message.as_str().contains("session/cancel"));
     log.until(&mut agent, is_cancel).await;
     drop(agent);
 
@@ -411,6 +412,99 @@ async fn a_stop_keeps_its_deadline_after_a_restart() {
     log.until_ended(&mut agent).await;
 
     assert_eq!(log.last_outcome(), &TurnOutcome::Stopped);
+}
+
+#[tokio::test]
+async fn an_agent_says_what_it_used_for_a_turn_that_goes_on_elsewhere() {
+    let place = Place::new(&json!({ "turns": [[{ "hang": {} }]], "tokens": 70 }));
+    let mut log = Log::default();
+    let mut agent = place.start(Start::New).await;
+    log.until(&mut agent, is_ready).await;
+    agent.prompt(PromptId::generate(), &text("wait"));
+    log.until(&mut agent, is_accepted).await;
+
+    agent.close_mid_turn(true);
+    agent.prompt(PromptId::generate(), &text("for the next agent"));
+    log.until_ended(&mut agent).await;
+
+    assert_eq!(log.unreported_tokens, Some(70));
+    assert_eq!(log.count(is_turn_end), 0);
+    assert_eq!(log.count(is_withdrawn), 0);
+    assert!(!place.has_told_agent("for the next agent"));
+}
+
+#[tokio::test]
+async fn a_turn_that_goes_on_elsewhere_is_not_stopped_by_a_restart() {
+    let place = Place::new(&json!({ "turns": [[{ "hang": {} }]], "tokens": 70 }));
+    let mut log = Log::default();
+    let mut agent = place.start(Start::New).await;
+    log.until(&mut agent, is_ready).await;
+    agent.prompt(PromptId::generate(), &text("wait"));
+    log.until(&mut agent, is_accepted).await;
+    agent.close_mid_turn(true);
+    log.until(&mut agent, is_cancel).await;
+    drop(agent);
+
+    let mut agent = place.reconnect(log.bookmark.as_ref()).await.unwrap();
+    log.until_ended(&mut agent).await;
+
+    assert_eq!(log.unreported_tokens, Some(70));
+    assert_eq!(log.count(is_turn_end), 0);
+    assert_eq!(log.count(is_withdrawn), 0);
+}
+
+#[tokio::test]
+async fn an_agent_that_does_not_leave_its_turn_is_ended_after_the_deadline() {
+    let place = Place::new(&json!({ "turns": [[{ "hang": { "ignore_cancel": true } }]] }));
+    let mut log = Log::default();
+    let mut agent = place.start(Start::New).await;
+    log.until(&mut agent, is_ready).await;
+    agent.prompt(PromptId::generate(), &text("wait"));
+    log.until(&mut agent, is_accepted).await;
+
+    agent.close_mid_turn(true);
+    log.until_ended(&mut agent).await;
+
+    assert_eq!(log.ended, Some(ExitCause::Stopped));
+    assert_eq!(log.unreported_tokens, None);
+    assert_eq!(log.count(is_turn_end), 0);
+    assert_eq!(log.count(is_withdrawn), 0);
+}
+
+#[tokio::test]
+async fn an_agent_without_a_turn_is_closed_without_a_cancel() {
+    let place = Place::new(&json!({}));
+    let mut log = Log::default();
+    let mut agent = place.start(Start::New).await;
+    log.until(&mut agent, is_ready).await;
+
+    agent.close_mid_turn(true);
+    log.until_ended(&mut agent).await;
+
+    assert_eq!(log.ended, Some(ExitCause::Stopped));
+    assert_eq!(log.count(is_cancel), 0);
+}
+
+#[tokio::test]
+async fn claude_code_is_only_told_to_stop_if_its_session_is_not_resumed() {
+    for is_resumed in [true, false] {
+        let place = Place::new(&json!({ "turns": [[{ "hang": {} }]], "tokens": 70 }));
+        let mut spec = place.spec(Start::New);
+        spec.harness = Harness::ClaudeCode;
+        let mut log = Log::default();
+        let started = place.agents.start(place.chat, spec, None).await;
+        let mut agent = started.unwrap();
+        log.until(&mut agent, is_ready).await;
+        agent.prompt(PromptId::generate(), &text("wait"));
+        log.until(&mut agent, is_accepted).await;
+
+        agent.close_mid_turn(is_resumed);
+        log.until_ended(&mut agent).await;
+
+        assert_eq!(log.count(is_cancel) == 0, is_resumed);
+        let tokens = (!is_resumed).then_some(70);
+        assert_eq!(log.unreported_tokens, tokens);
+    }
 }
 
 #[tokio::test]

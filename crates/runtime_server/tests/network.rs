@@ -1194,6 +1194,7 @@ fn give_up_as_if_moving(folders: &Folders, chat: ChatId, machine: &MachineId) {
     let leaving = ChatLeaving {
         to: MachineId::new("another"),
         reason: MoveReason::Requested,
+        uncounted_tokens: None,
     };
     log.append(
         chat,

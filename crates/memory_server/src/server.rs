@@ -43,7 +43,7 @@ const PATIENCE: Duration = Duration::from_secs(20);
 const EXPIRE_EVERY: Duration = Duration::from_hours(1);
 /// How often to work something out again when another machine was faster.
 const ATTEMPTS: usize = 5;
-/// A window of Mycelium Runtime v0.3.0 waits for the server to speak first.
+/// A window from before Mycelium Runtime `d265edd` waits for the server to speak first.
 const SILENT_WINDOW: Duration = Duration::from_secs(2);
 /// How many apps can wait for an answer at once.
 const MOST_WAITING: usize = 5;

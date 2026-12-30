@@ -33,6 +33,7 @@ pub struct Log {
     pub ended: Option<ExitCause>,
     pub summary: Option<Result<String, NoSummary>>,
     pub has_refusal: bool,
+    pub unreported_tokens: Option<u64>,
 }
 
 impl Log {
@@ -41,6 +42,7 @@ impl Log {
         self.bookmark = Some(batch.bookmark);
         self.ended = batch.ended;
         self.has_refusal |= batch.refusal.is_some();
+        self.unreported_tokens = batch.unreported_tokens;
         if batch.summary.is_some() {
             assert_eq!(self.summary, None);
             self.summary = batch.summary.map(|summary| summary.text);
@@ -224,6 +226,14 @@ pub fn is_accepted(event: &Event) -> bool {
 
 pub fn is_turn_end(event: &Event) -> bool {
     matches!(event, Event::TurnEnded(_))
+}
+
+pub fn is_withdrawn(event: &Event) -> bool {
+    matches!(event, Event::PromptWithdrawn(_))
+}
+
+pub fn is_cancel(event: &Event) -> bool {
+    matches!(event, Event::AcpMessage(it) if it.message.as_str().contains("session/cancel"))
 }
 
 pub async fn close(mut agent: Agent, log: &mut Log) {

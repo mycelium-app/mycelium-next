@@ -419,8 +419,10 @@ enum AgentIs {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Turn {
     Ends,
-    /// Another agent finishes it, here or on another machine.
-    GoesOn,
+    /// Another agent finishes it, here or on another machine, and may have the same session.
+    GoesOn {
+        may_resume: bool,
+    },
 }
 
 struct FailedMove {
@@ -834,10 +836,16 @@ impl Chat {
                 self.desktop = None;
                 self.copying.shutdown().await;
                 self.copied.send_replace(BTreeMap::new());
+                let before = self.entry(after.position).await.map_err(refused)?;
+                let before = before.and_then(|entry| entry.read().ok().flatten());
                 let id = self.id;
                 self.write(move |log| log.take_over(id, term, now(), after, &moved.into()))
                     .await
                     .map_err(refused)?;
+                self.uncounted_tokens = match before {
+                    Some(Event::ChatLeaving(leaving)) => leaving.uncounted_tokens,
+                    _ => None,
+                };
                 self.is_held = false;
                 self.started = None;
             }
@@ -1323,7 +1331,10 @@ impl Chat {
         let term = self.state.newest.term;
         self.folder_copying(term).check().await?;
         self.desktop = None;
-        self.end_agent_here(Turn::GoesOn).await?;
+        let started = self.last_start().await.map_err(refused)?;
+        let harness = started.and_then(|started| Harness::from_id(&started.harness));
+        let may_resume = harness.is_some_and(Harness::can_move_sessions);
+        self.end_agent_here(Turn::GoesOn { may_resume }).await?;
         let was_here = self.setup.agent_folder(self.id);
         let made = blocking(move || fs::create_dir_all(was_here)).await;
         made.map_err(|error| refusal(ErrorReason::Internal, error.to_string()))?;
@@ -1332,6 +1343,7 @@ impl Chat {
         let leaving = ChatLeaving {
             to: to.clone(),
             reason,
+            uncounted_tokens: self.uncounted_tokens,
         };
         self.append(vec![leaving.into()], None)
             .await
@@ -1684,10 +1696,25 @@ impl Chat {
     async fn end_agent(&mut self, turn: Turn) {
         let was_cut_short = self.state.turn.is_some() && self.is_summing_up();
         let term = self.state.newest.term;
-        while let Some(agent) = &mut self.agent {
-            agent.close();
-            let mut batch = agent.next().await;
-            if turn == Turn::GoesOn
+        let mut rights = self.network.follow_rights();
+        loop {
+            if turn != Turn::Ends {
+                self.follow_right();
+            }
+
+            let Some(agent) = &mut self.agent else {
+                break;
+            };
+            match turn {
+                Turn::Ends => agent.close(),
+                Turn::GoesOn { may_resume } => agent.close_mid_turn(may_resume),
+            }
+
+            let mut batch = tokio::select! {
+                batch = agent.next() => batch,
+                _ = rights.changed(), if turn != Turn::Ends => continue,
+            };
+            if turn != Turn::Ends
                 && let Ok(batch) = &mut batch
             {
                 leave_ends_out(batch, is_end_by_us);
@@ -2090,7 +2117,8 @@ impl Chat {
                 return;
             }
 
-            self.end_agent(Turn::GoesOn).await;
+            let may_resume = self.may_resume(Some(&machine), &choice).await;
+            self.end_agent(Turn::GoesOn { may_resume }).await;
             self.goes_on_at = None;
         }
 
@@ -2302,6 +2330,17 @@ impl Chat {
         self.may_start
     }
 
+    /// Whether the next agent can have the session of the newest one. Also `true` if it is not
+    /// known how that one was started.
+    async fn may_resume(&mut self, machine: Option<&MachineId>, next: &RouteChoice) -> bool {
+        let Ok(Some(started)) = self.last_start().await else {
+            return true;
+        };
+        let stays = started.machine.as_ref() == machine && started.account == Some(next.account);
+        let can_move = Harness::from_id(&next.harness).is_some_and(Harness::can_move_sessions);
+        started.harness == next.harness && (stays || can_move)
+    }
+
     /// Has the running agent sum the chat up if the next one cannot resume its session. A
     /// turn is cut short and goes on there. It ends once a batch says what came of the
     /// summary.
@@ -2311,13 +2350,8 @@ impl Chat {
         next: &RouteChoice,
         reason: MoveReason,
     ) -> bool {
-        let Ok(Some(started)) = self.last_start().await else {
-            return false;
-        };
-        let stays = started.machine.as_ref() == machine && started.account == Some(next.account);
-        let can_move = Harness::from_id(&next.harness).is_some_and(Harness::can_move_sessions);
-        let can_resume = started.harness == next.harness && (stays || can_move);
-        let Some(agent) = self.agent.as_mut().filter(|_| !can_resume) else {
+        let may_resume = self.may_resume(machine, next).await;
+        let Some(agent) = self.agent.as_mut().filter(|_| !may_resume) else {
             return false;
         };
         if self.network.summary_by() == SummaryBy::NextModel {
@@ -2947,6 +2981,7 @@ impl Chat {
             Some(current)
                 if current.harness == choice.harness
                     && !self.is_summary_due().await?
+                    && !waits_for_person(entries, harness)
                     && self
                         .bring_session(entries, &folder, login.as_deref(), agent)
                         .await? =>
@@ -3271,6 +3306,19 @@ fn not_enforced(missing: &[String], entries: &[Entry]) -> Option<Event> {
     });
     let is_new = !detail.is_empty() && newest.as_ref() != Some(&detail);
     is_new.then(|| NotEnforced { detail }.into())
+}
+
+/// Whether the newest session was told to leave a turn that goes on elsewhere, and would now
+/// have its agent wait for the person.
+fn waits_for_person(entries: &[Entry], harness: Harness) -> bool {
+    let events = entries.iter().rev().filter_map(|entry| entry.read().ok()?);
+    let mut of_newest_session = events.take_while(|event| !matches!(event, Event::SessionReady(_)));
+    of_newest_session.any(|event| match event {
+        Event::AcpMessage(sent) if sent.from == AcpSide::Client => {
+            harness.waits_after(&sent.message)
+        }
+        _ => false,
+    })
 }
 
 /// What an agent wrote about the chat, with what was said since. Without that it is

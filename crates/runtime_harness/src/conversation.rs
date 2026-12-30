@@ -117,6 +117,9 @@ pub struct Conversation {
     /// The turn was cut short, so that the agent can sum the chat up for this reason.
     #[serde(default)]
     summary_due_for: Option<MoveReason>,
+    /// The agent was told to leave its turn, because another one goes on with it.
+    #[serde(default)]
+    goes_on_elsewhere: bool,
     /// The latest prompts the agent accepted, oldest first.
     accepted: VecDeque<PromptId>,
     running: bool,
@@ -375,9 +378,7 @@ impl Conversation {
             &request,
             vec![text_block(&text)?],
             None,
-            Some(Mark {
-                summary_for: reason,
-            }),
+            Some(Mark::SummaryFor(reason)),
         )
     }
 
@@ -389,9 +390,28 @@ impl Conversation {
     /// The message that stops the turn so that the agent can sum the chat up. The end of
     /// the turn is not among the events then, because the turn goes on elsewhere.
     pub fn cut_short(&self, reason: MoveReason) -> serde_json::Result<Option<RawJson>> {
-        self.cancel(Some(Mark {
-            summary_for: reason,
-        }))
+        self.cancel(Some(Mark::SummaryFor(reason)))
+    }
+
+    /// The message that stops the turn because another agent goes on with it, or `None` if
+    /// it was sent or there is nothing to stop. Neither the end of the turn nor a prompt
+    /// that the agent gives back is among the events then.
+    pub fn leave_turn(&self) -> serde_json::Result<Option<RawJson>> {
+        if self.goes_on_elsewhere {
+            return Ok(None);
+        }
+
+        self.cancel(Some(Mark::GoesOnElsewhere {}))
+    }
+
+    /// Whether the agent was told that another one goes on with its turn.
+    pub fn goes_on_elsewhere(&self) -> bool {
+        self.goes_on_elsewhere
+    }
+
+    /// Whether no turn runs and every prompt has its answer.
+    pub fn is_at_rest(&self) -> bool {
+        !self.running && self.prompt.is_none()
     }
 
     fn cancel(&self, mark: Option<Mark>) -> serde_json::Result<Option<RawJson>> {
@@ -682,11 +702,13 @@ impl Conversation {
                     let left_out = blocks.iter().filter(|block| is_left_out_image(block));
                     self.images_left_out += left_out.count();
                     if id.starts_with(SUMMARY)
-                        && let Some(marked) = envelope.params::<Marked>()
+                        && let Some(Marked {
+                            mark: Mark::SummaryFor(reason),
+                        }) = envelope.params::<Marked>()
                     {
                         self.summary_due_for = None;
                         self.summary_turn = Some(SummaryTurn {
-                            reason: marked.mark.summary_for,
+                            reason,
                             said: Vec::new(),
                             outcome: None,
                         });
@@ -706,10 +728,12 @@ impl Conversation {
 
         if method == AGENT_METHOD_NAMES.session_cancel {
             self.stopping = self.is_busy();
-            if self.stopping
-                && let Some(marked) = envelope.params::<Marked>()
-            {
-                self.summary_due_for = Some(marked.mark.summary_for);
+            match envelope.params::<Marked>().map(|marked| marked.mark) {
+                Some(Mark::SummaryFor(reason)) if self.stopping => {
+                    self.summary_due_for = Some(reason);
+                }
+                Some(Mark::GoesOnElsewhere {}) => self.goes_on_elsewhere = true,
+                Some(Mark::SummaryFor(_)) | None => {}
             }
         }
 
@@ -887,6 +911,19 @@ impl Conversation {
         self.usage = Some(usage::windows(spec.harness, pools, &self.models));
     }
 
+    /// Whether the agent gave up its work because that goes on elsewhere. It may call that
+    /// an error. A refusal by the provider and a lost login stay what they are.
+    fn is_left_by_agent(&self, outcome: &TurnOutcome) -> bool {
+        let is_given_up = match outcome {
+            TurnOutcome::Stopped => true,
+            TurnOutcome::Failed { .. } => self.refusal.is_none() && !self.has_failed(),
+            _ => false,
+        };
+
+        let goes_on = self.goes_on_elsewhere || self.summary_due_for.is_some();
+        goes_on && is_given_up
+    }
+
     /// `None` if the turn was cut short to go on elsewhere.
     fn end_turn(&mut self, outcome: TurnOutcome) -> Option<Event> {
         self.running = false;
@@ -903,8 +940,7 @@ impl Conversation {
             self.context.is_full |= means_context_full(message);
         }
 
-        let goes_on = self.summary_due_for.is_some() && outcome == TurnOutcome::Stopped;
-        if goes_on {
+        if self.is_left_by_agent(&outcome) {
             return None;
         }
 
@@ -996,7 +1032,7 @@ impl Conversation {
             return events;
         }
 
-        if !may_run_elsewhere {
+        if !may_run_elsewhere && !self.is_left_by_agent(&outcome) {
             self.leaves_out_earlier_images = true;
             events.push(
                 PromptWithdrawn {
@@ -1186,10 +1222,12 @@ impl Conversation {
         let (reason, detail) = match (self.failure.take(), cause) {
             (_, ExitCause::Interrupted) => (cause, detail),
             (Some(failure), _) => (failure.reason, failure.detail),
+            (None, ExitCause::Crashed) if self.goes_on_elsewhere => (ExitCause::Stopped, detail),
             (None, _) => (cause, detail),
         };
         let mut events = Vec::new();
         if let Some(pending) = &self.prompt
+            && !self.goes_on_elsewhere
             && (self.stopping || pending.turn_ended)
         {
             events.push(
@@ -1237,15 +1275,26 @@ struct SessionParams<'a> {
 
 /// Tells a later reader of the journal what a message was sent for.
 #[derive(Clone, Copy, Serialize, Deserialize)]
-struct Mark {
+enum Mark {
     #[serde(rename = "mycelium/summaryFor")]
-    summary_for: MoveReason,
+    SummaryFor(MoveReason),
+    #[serde(rename = "mycelium/goesOnElsewhere")]
+    GoesOnElsewhere {},
 }
 
 #[derive(Deserialize)]
 struct Marked {
     #[serde(rename = "_meta")]
     mark: Mark,
+}
+
+/// Whether the message stops a turn that goes on elsewhere.
+pub(crate) fn is_marked_cancel(message: &RawJson) -> bool {
+    let envelope = message.read::<Envelope>().ok();
+    envelope.is_some_and(|envelope| {
+        envelope.method.as_deref() == Some(AGENT_METHOD_NAMES.session_cancel)
+            && envelope.params::<Marked>().is_some()
+    })
 }
 
 #[derive(Serialize)]

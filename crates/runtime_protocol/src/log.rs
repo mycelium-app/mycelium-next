@@ -259,6 +259,10 @@ pub struct ChatLeaving {
     /// this move did not happen.
     pub to: MachineId,
     pub reason: MoveReason,
+    /// What agents used for the turn that goes on, and that no `TurnEnded` counts yet. The
+    /// machine that takes the chat adds it to the next one. `None` if no agent said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uncounted_tokens: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

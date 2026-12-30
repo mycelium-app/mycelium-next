@@ -5,8 +5,10 @@ use std::{
     time::Duration,
 };
 
-use runtime_protocol::{id::HarnessId, settings::ApiFormat};
+use runtime_protocol::{id::HarnessId, raw::RawJson, settings::ApiFormat};
 use thiserror::Error;
+
+use crate::conversation::is_marked_cancel;
 
 /// An agent program Runtime can run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -198,6 +200,18 @@ impl Harness {
             Self::OpenCode => &["acp"],
             Self::ClaudeCode | Self::Codex | Self::Vibe | Self::Mock => &[],
         }
+    }
+
+    /// Whether a cancelled turn makes the agent wait for the person, also when its session
+    /// is resumed.
+    pub(crate) fn waits_after_a_cancel(self) -> bool {
+        matches!(self, Self::ClaudeCode)
+    }
+
+    /// Whether a session that was sent `message` tells its agent to wait for the person,
+    /// although the turn goes on elsewhere. `false` if a person stopped the turn.
+    pub fn waits_after(self, message: &RawJson) -> bool {
+        self.waits_after_a_cancel() && is_marked_cancel(message)
     }
 
     /// The agent only speaks ACP version 1.
