@@ -210,6 +210,9 @@ pub struct Replaced {
     pub new: ChatId,
 }
 
+/// The machines and the settings of the network were read again.
+pub struct NetworkRead;
+
 pub struct Chats {
     connection: Connection,
     /// Only chats that have it are listed, and every new one gets it.
@@ -246,6 +249,7 @@ impl EventEmitter<TakenBack> for Chats {}
 impl EventEmitter<Replaced> for Chats {}
 impl EventEmitter<Problem> for Chats {}
 impl EventEmitter<app::Event> for Chats {}
+impl EventEmitter<NetworkRead> for Chats {}
 
 impl Chats {
     pub fn new(
@@ -1145,6 +1149,7 @@ impl Chats {
                 });
                 this.load_model_names(cx);
                 cx.notify();
+                cx.emit(NetworkRead);
             });
         })
         .detach();

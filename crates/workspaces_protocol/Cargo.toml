@@ -8,7 +8,6 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-artefacts_client = { path = "../artefacts_client" }
 runtime_protocol.workspace = true
 serde.workspace = true
 serde_json.workspace = true

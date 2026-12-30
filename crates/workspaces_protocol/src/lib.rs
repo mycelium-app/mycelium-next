@@ -1,7 +1,6 @@
 //! What Workspaces keeps in Runtime's store, and what its window and its server
 //! say to each other.
 
-pub mod artefacts;
 pub mod files;
 pub mod git;
 pub mod keysyms;

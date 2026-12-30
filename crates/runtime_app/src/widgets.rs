@@ -687,10 +687,28 @@ pub fn confirm(
     cx: &mut App,
     act: impl Fn(&mut App) + 'static,
 ) {
+    let answer = move |is_confirmed: bool, _: &mut Window, cx: &mut App| {
+        if is_confirmed {
+            act(cx);
+        }
+    };
+    confirm_or(title, consequence, action, window, cx, answer);
+}
+
+/// As [`confirm`], for a question whose refusal matters too: `answer` hears `true` for
+/// the action, and `false` for Cancel and Escape.
+pub fn confirm_or(
+    title: String,
+    consequence: String,
+    action: impl Into<SharedString>,
+    window: &mut Window,
+    cx: &mut App,
+    answer: impl Fn(bool, &mut Window, &mut App) + 'static,
+) {
     let action = action.into();
-    let act = std::rc::Rc::new(act);
+    let answer = std::rc::Rc::new(answer);
     window.open_alert_dialog(cx, move |dialog, _, _| {
-        let act = act.clone();
+        let (confirmed, cancelled) = (answer.clone(), answer.clone());
         dialog
             .centered()
             .title(title.clone())
@@ -699,8 +717,12 @@ pub fn confirm(
             .ok_variant(ButtonVariant::Danger)
             .cancel_text("Cancel")
             .show_cancel(true)
-            .on_ok(move |_, _, cx| {
-                act(cx);
+            .on_ok(move |_, window, cx| {
+                confirmed(true, window, cx);
+                true
+            })
+            .on_cancel(move |_, window, cx| {
+                cancelled(false, window, cx);
                 true
             })
     });

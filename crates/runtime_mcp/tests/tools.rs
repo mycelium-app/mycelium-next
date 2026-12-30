@@ -62,6 +62,7 @@ async fn bad_definitions_and_unreachable_servers_do_not_remove_other_tools() {
         server: server_id("gone"),
         return_address: "http://127.0.0.1:4100/signed-in".to_owned(),
         more_permissions: Vec::new(),
+        sign_in_for: None,
     };
     let refused = runtime.request(sign_in).await.unwrap_err();
     for text in [format!("{status:?}"), refused] {

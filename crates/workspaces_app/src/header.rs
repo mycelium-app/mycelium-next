@@ -20,6 +20,7 @@ use runtime_protocol::{
 };
 use ui_appearance::{palette, text};
 use ui_chat::{chats::Action, menus::with_submenu, rows};
+use uuid::Uuid;
 use workspaces_protocol::message::What;
 
 use crate::{
@@ -28,6 +29,7 @@ use crate::{
     icons::{self, icon},
     listing::Entry,
     servers::{Servers, running_machines},
+    shelf::NotDone,
     sidebar::machine_colour,
     widgets::{
         DIALOG_WIDTH, cancel, dialog_footer, entry as item, main_button, one_line, open_dialog,
@@ -300,6 +302,26 @@ impl WorkspacesWindow {
     }
 }
 
+fn failure(
+    title: &'static str,
+    message: impl Into<SharedString>,
+    again: impl Fn(&mut Window, &mut App) + 'static,
+) -> Notification {
+    let again = Rc::new(again);
+    Notification::error(message)
+        .title(title)
+        .border_0()
+        .action(move |_, _, cx| {
+            let again = again.clone();
+            Button::new("try-again")
+                .label("Try again")
+                .on_click(cx.listener(move |notification, _, window, cx| {
+                    again(window, cx);
+                    notification.dismiss(window, cx);
+                }))
+        })
+}
+
 /// Offers to try again what did not work.
 pub fn show_failure(
     title: &'static str,
@@ -308,21 +330,21 @@ pub fn show_failure(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let again = Rc::new(again);
-    let notification =
-        Notification::error(message)
-            .title(title)
-            .border_0()
-            .action(move |_, _, cx| {
-                let again = again.clone();
-                Button::new("try-again")
-                    .label("Try again")
-                    .on_click(cx.listener(move |notification, _, window, cx| {
-                        again(window, cx);
-                        notification.dismiss(window, cx);
-                    }))
-            });
-    window.push_notification(notification, cx);
+    window.push_notification(failure(title, message, again), cx);
+}
+
+/// Like [`show_failure`], for what a person did in Artefacts. It goes with all
+/// notifications of [`NotDone`].
+pub fn show_artefacts_failure(
+    title: &'static str,
+    message: impl Into<SharedString>,
+    again: impl Fn(&mut Window, &mut App) + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let id = ElementId::Name(Uuid::new_v4().to_string().into());
+    let failure = failure(title, message, again).id1::<NotDone>(id);
+    window.push_notification(failure, cx);
 }
 
 pub fn show_error(

@@ -22,7 +22,7 @@ use runtime_protocol::{
         AccountId, CommandSetId, GroupId, HarnessId, MachineId, McpServerId, ModelId, PolicyId,
         RouteId,
     },
-    mcp::{McpSecrets, Secret, ServerStatus},
+    mcp::{self, McpSecrets, PersonAccess, RemainingSignIn, Secret, ServerStatus},
     raw::RawJson,
     settings::{
         Account, AccountKind, CommandRule, CommandSet, Group, Handover, Machine, McpServer,
@@ -33,7 +33,10 @@ use serde::{Serialize, de::DeserializeOwned};
 use tokio::sync::{mpsc, oneshot};
 use ui_appearance::short_model_name;
 
-use crate::tool_rules::set_server_rule;
+use crate::{
+    mcp_person::{signed_in, where_to_remove},
+    tool_rules::set_server_rule,
+};
 
 pub type Changes = Vec<(SettingId, Option<RawJson>)>;
 
@@ -78,6 +81,7 @@ pub enum Again {
     AddMcpServer(NewMcpServer),
     SetMcpSecrets(McpServerId, McpSecrets),
     ReplaceMcpAddress(McpServerId, Secret),
+    CloseSignInNotice(McpServerId),
     /// Something that a page asked for by itself.
     Ask(Rc<dyn Fn(&mut App)>),
 }
@@ -145,6 +149,8 @@ pub struct Network {
     mcp_servers: Vec<ServerStatus>,
     /// The servers whose new address Runtime took, until a page has used them.
     new_addresses: HashSet<McpServerId>,
+    /// Those whose sign-in is ended before they are removed.
+    removing: HashSet<McpServerId>,
     /// Something changed while it was being read.
     is_outdated: bool,
     /// How many answers about the network are due.
@@ -187,6 +193,7 @@ impl Network {
             offered: HashMap::new(),
             mcp_servers: Vec::new(),
             new_addresses: HashSet::new(),
+            removing: HashSet::new(),
             is_outdated: false,
             reading: 0,
         }
@@ -281,6 +288,17 @@ impl Network {
             .into_iter()
             .filter(|((), machine): &((), Machine)| machine.can_change_settings);
         Some(may.map(|((), machine)| machine.name).collect())
+    }
+
+    /// As [`Self::use_instead`], with those of them that are online.
+    pub fn reachable_instead(&self) -> Option<Vec<String>> {
+        self.use_instead()?;
+        let machines = self.machines.iter().flatten();
+        let online = machines.filter(|machine| {
+            let setting = self.machine(&machine.machine);
+            machine.is_online && setting.is_some_and(|setting| setting.can_change_settings)
+        });
+        Some(online.map(|machine| machine.name.clone()).collect())
     }
 
     /// By name.
@@ -384,6 +402,15 @@ impl Network {
     pub fn offers_instructions(&self, server: McpServerId) -> bool {
         let status = self.mcp_status(server);
         status.is_some_and(|status| status.offers_instructions || status.has_saved_instructions)
+    }
+
+    /// Set for a server that a person can use as themselves.
+    pub fn person(&self, server: McpServerId) -> Option<&PersonAccess> {
+        self.mcp_status(server)?.person.as_ref()
+    }
+
+    pub fn is_removing(&self, server: McpServerId) -> bool {
+        self.removing.contains(&server)
     }
 
     /// Whether the address was entered just now, and the server has not answered yet.
@@ -870,6 +897,57 @@ impl Network {
         .detach();
     }
 
+    /// Removes a server. A sign-in of a person is ended first, as far as the server can
+    /// be told.
+    pub fn remove_mcp_server(&mut self, server: McpServerId, cx: &mut Context<Self>) {
+        if self.removing.contains(&server) {
+            return;
+        }
+
+        let Some(person) = self.person(server).cloned() else {
+            self.save(move |network| Some(without_mcp_server(network, server)), cx);
+            return;
+        };
+        let was_signed_in = self.mcp_status(server).and_then(signed_in).is_some();
+        let setting = self.setting::<McpServer>(&SettingId::McpServer(server));
+        let name = setting.map(|setting| setting.name).unwrap_or_default();
+        self.removing.insert(server);
+        let command = Command::Mcp(mcp::Request::EndSignIn { server });
+        let answer = self.connection.request(command);
+        cx.spawn(async move |this, cx| {
+            let answer = answer.await;
+            let _ = this.update(cx, |this, cx| {
+                this.removing.remove(&server);
+                this.save(move |network| Some(without_mcp_server(network, server)), cx);
+                let remains = match answer {
+                    Ok(Reply::Mcp(mcp::Reply::SignInEnded { remains })) => remains,
+                    Ok(_) => None,
+                    Err(_) => was_signed_in.then_some(RemainingSignIn {
+                        origin: person.origin,
+                        removed_at: person.removed_at,
+                    }),
+                };
+                if let Some(remains) = remains {
+                    cx.emit(Refused {
+                        title: format!("{name} could not be reached"),
+                        message: where_to_remove(remains.removed_at.as_deref()),
+                        again: None,
+                    });
+                }
+
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn close_sign_in_notice(&mut self, server: McpServerId, cx: &mut Context<Self>) {
+        let command = Command::Mcp(mcp::Request::CloseSignInNotice { server });
+        let again = Again::CloseSignInNotice(server);
+        self.ask(command, "The notice was not closed", again, cx);
+    }
+
     /// The person confirmed that this server is on a private network.
     pub fn allow_private_address(&mut self, id: McpServerId, cx: &mut Context<Self>) {
         let allow = |server: &mut McpServer| {
@@ -1032,6 +1110,7 @@ impl Network {
                 self.replace_mcp_address(server, address, cx);
             }
             Again::SetMcpSecrets(server, secrets) => self.set_mcp_secrets(server, secrets, cx),
+            Again::CloseSignInNotice(server) => self.close_sign_in_notice(server, cx),
         }
     }
 

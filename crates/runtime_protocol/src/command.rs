@@ -71,8 +71,9 @@ pub enum FromServer {
         name: Option<String>,
         pictures: Vec<Picture>,
     },
-    /// Something that `list_machines`, `list_relays`, `read_settings`, `list_accounts` or
-    /// `list_routes` answers may be different now. Sent after `follow_network`.
+    /// Something that `list_machines`, `list_relays`, `read_settings`, `list_accounts`,
+    /// `list_routes` or `list_mcp_servers` answers may be different now, on any machine of
+    /// the network. Sent after `follow_network`.
     NetworkChanged,
     /// About the sign-in that this connection started.
     SignIn(SignInEvent),

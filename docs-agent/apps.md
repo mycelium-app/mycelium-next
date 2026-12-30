@@ -105,7 +105,7 @@ To change either, write the record. It counts from the next turn. These are the 
 
 A command under a policy asks as an agent does. If the policy asks about other sites, the question is Runtime's ordinary approval card in that chat, also while no turn runs and no agent has started. "Allow for this chat" then covers the chat's agent and its commands alike. If nobody answers in time, or the policy refuses the site, the filter answers `CONNECT` with 403. SSH does not go through this filter: under a policy that limits sites it reaches only what the policy's rule for the command `ssh` lists, and nobody is asked. Show what `ssh` prints.
 
-**Opening a chat.** `chats_app --chat <ChatId>` opens that chat in a window. Use it for a link to a chat. `runtime_app policies <PolicyId>` opens one policy in the settings, and `runtime_app policies` all of them.
+**Opening a chat.** `chats_app --chat <ChatId>` opens that chat in a window. Use it for a link to a chat. `runtime_app policies <PolicyId>` opens one policy in the settings, and `runtime_app policies` all of them. `runtime_app mcp <McpServerId>` and `runtime_app mcp` do the same for MCP servers.
 
 ## Store
 

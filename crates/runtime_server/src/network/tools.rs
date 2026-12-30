@@ -12,17 +12,17 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use futures_util::future::join_all;
-use runtime_ledger::{Facts, Ledger};
+use runtime_ledger::{Facts, Ledger, LedgerError, Refusal};
 use runtime_protocol::{
     app::{ChannelId, OpenedBy},
     command::{CommandError, ErrorReason},
     id::{AppId, ChatId, MachineId, McpServerId, Tag, Term, Timestamp},
     mcp::{
         self, Answer as ToolAnswer, AppServer, CallFilter, CallPages, CallPosition, ChatOpened,
-        CheckedTool, ConnectionId, FromMcp, HttpServer, InternalApp, MOST_CALLS_AT_ONCE,
-        McpSecrets, McpServer, MissingCalls, MissingReason, PersonAnswer, ProgramServer, Question,
-        RecordedCall, RegisteredClient, Secret, ServerKind, ServerState, ServerStatus, ToMcp,
-        ToolCall,
+        CheckedTool, ConnectionId, EarlierLogin, FromMcp, HttpServer, InternalApp,
+        MOST_CALLS_AT_ONCE, McpSecrets, McpServer, MissingCalls, MissingReason, PersonAnswer,
+        PersonState, ProgramServer, Question, RecordedCall, RegisteredClient, RemainingSignIn,
+        Secret, ServerKind, ServerState, ServerStatus, ToMcp, ToolCall,
     },
     raw::RawJson,
     settings::{self, McpServerKind, Rule, SettingId},
@@ -49,10 +49,18 @@ use super::{
 };
 use crate::refusal::refusal;
 
+mod person;
+
 pub(super) const TOOLS: &str = "tools";
 pub(super) const LOCK_LOGIN: &str = "lock_login";
 pub(super) const LIST_MCP_SERVERS: &str = "list_mcp_servers";
 pub(super) const MCP: &str = "mcp";
+pub(super) const PERSON_CHANNEL: &str = "person_channel";
+const MOST_PERSONS_OF_A_MACHINE: usize = 16;
+const MOST_PERSONS: usize = 64;
+const SERVERS_STOPPED: &str = "The MCP servers stopped on the control plane";
+/// How often a secret is read again after another change came first.
+const CHANGE_AGAIN: u32 = 5;
 const MESSAGES_WAITING: usize = 256;
 const LOCAL_BUFFER: usize = 64 * 1024;
 /// `runtime_mcp` takes up to ten seconds for programs that do not want to stop.
@@ -243,10 +251,24 @@ struct State {
     locking: HashMap<u64, AbortHandle>,
     /// The newest instructions of each server, until the ledger has them.
     keeping: HashMap<McpServerId, AbortHandle>,
-    /// What was entered for each server when a person disconnected Runtime there.
-    disconnected: HashMap<McpServerId, McpSecrets>,
+    /// What was entered and saved for each server when a person disconnected Runtime there.
+    disconnected: HashMap<McpServerId, (McpSecrets, Option<String>)>,
     /// The logins that the program may change now.
     locked: HashMap<McpServerId, LockedLogin>,
+    /// The channels on which windows use a server as a person.
+    persons: HashMap<ChannelId, Person>,
+}
+
+struct Person {
+    machine: MachineId,
+    /// `None` until messages can be passed to the window.
+    window: Option<Window>,
+}
+
+struct Window {
+    to: ToOther,
+    /// Dropped with the channel, which ends its task.
+    _open: oneshot::Sender<()>,
 }
 
 struct Connected {
@@ -266,9 +288,35 @@ struct LockedLogin {
 #[serde(rename_all = "snake_case")]
 enum SavedLogin {
     /// Only ever sent to the address it was given for.
-    SignedIn { address: Secret, login: Secret },
+    SignedIn {
+        address: Secret,
+        login: Secret,
+        /// A token that was entered by hand is not used beside this login.
+        #[serde(default)]
+        replaces_token: bool,
+        /// A new ID each time a kept login is used again, so that a sign-in from before
+        /// cannot take its place.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        put_back: Option<Uuid>,
+    },
     /// A new ID each time, so that a sign-in from before cannot take its place.
     SignedOut(Uuid),
+}
+
+/// The logins of a server that others replaced, and what a person has to know about them.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct Earlier {
+    /// Kept until `runtime_mcp` has tried to end them. The newest comes last.
+    logins: Vec<EarlierLogin>,
+    remains: Option<RemainingSignIn>,
+}
+
+impl Earlier {
+    fn keep(&mut self, login: EarlierLogin) {
+        self.logins.retain(|kept| *kept != login);
+        self.logins.push(login);
+    }
 }
 
 impl Tools {
@@ -284,6 +332,11 @@ impl Tools {
     }
 
     fn process(&self) -> Answer<mpsc::Sender<ToMcp>> {
+        let process = self.state().process.clone();
+        if let Some(process) = process {
+            return Ok(process);
+        }
+
         if self.program.is_none() {
             return Err(refusal(
                 ErrorReason::Unavailable,
@@ -291,7 +344,7 @@ impl Tools {
             ));
         }
 
-        self.state().process.clone().ok_or_else(starting)
+        Err(starting())
     }
 
     async fn lock(&self, server: McpServerId) -> OwnedMutexGuard<()> {
@@ -310,6 +363,11 @@ struct Stopping<'a>(&'a Tools);
 impl Drop for Stopping<'_> {
     fn drop(&mut self) {
         let mut state = self.0.state();
+        let channels: Vec<_> = state.persons.keys().copied().collect();
+        for channel in channels {
+            state.close_person(channel, SERVERS_STOPPED);
+        }
+
         let last_id = state.last_id;
         *state = State {
             last_id,
@@ -357,6 +415,13 @@ impl State {
         }
 
         is_sent
+    }
+
+    fn close_person(&mut self, channel: ChannelId, reason: &str) {
+        let person = self.persons.remove(&channel);
+        if let Some(window) = person.and_then(|person| person.window) {
+            window.to.close(Some(reason.to_owned()));
+        }
     }
 }
 
@@ -570,10 +635,20 @@ impl Place {
             }
             FromMcp::InstructionsDisconnected { server, address } => {
                 let facts = self.facts().ok();
-                let secrets = facts.and_then(|facts| entered(&facts, server).ok().flatten());
-                if let Some(secrets) = secrets.filter(|it| it.address.as_ref() == Some(&address)) {
-                    state.disconnected.insert(server, secrets);
+                let now = facts.and_then(|facts| entered_and_login(&facts, server));
+                if let Some(now) = now.filter(|(it, _)| it.address.as_ref() == Some(&address)) {
+                    state.disconnected.insert(server, now);
                 }
+            }
+            FromMcp::ToPerson { channel, message } => {
+                let person = state.persons.get(&channel);
+                let window = person.and_then(|person| person.window.as_ref());
+                if window.is_some_and(|window| !window.to.send(message)) {
+                    state.close_person(channel, "The window was too slow to take its messages");
+                }
+            }
+            FromMcp::ClosePerson { channel, reason } => {
+                state.close_person(channel, &reason);
             }
             FromMcp::OpenApp { channel, app } => {
                 let (to_app, messages) = mpsc::unbounded_channel();
@@ -665,12 +740,34 @@ impl Place {
             }
             Question::LockLogin { server, address } => match self.lock_login(server, address).await
             {
-                Ok((login, held)) => return (ToolAnswer::LoginLocked { login }, Some(held)),
+                Ok((login, held)) => {
+                    let facts = self.facts();
+                    let earlier_logins = facts.map(|facts| logins_to_end(&facts, server));
+                    let locked = ToolAnswer::LoginLocked {
+                        login,
+                        earlier_logins: earlier_logins.unwrap_or_default(),
+                    };
+                    return (locked, Some(held));
+                }
                 Err(error) => Err(error),
             },
-            Question::SaveLogin { server, login } => {
-                let saved = self.save_login(server, login).await;
+            Question::SaveLogin {
+                server,
+                login,
+                is_new_sign_in,
+            } => {
+                let saved = self.save_login(server, login, is_new_sign_in).await;
                 saved.map(|()| ToolAnswer::LoginSaved)
+            }
+            Question::ForgetLogin {
+                server,
+                address,
+                login,
+                remains,
+            } => {
+                let login = EarlierLogin { address, login };
+                let forgotten = self.forget_login(server, login, remains).await;
+                forgotten.map(|()| ToolAnswer::LoginSaved)
             }
             Question::AskPerson { .. } => Ok(ToolAnswer::Person(PersonAnswer::NobodyToAsk)),
         };
@@ -703,11 +800,8 @@ impl Place {
         address: Secret,
     ) -> Answer<(Option<Secret>, Box<dyn Any + Send>)> {
         let leader = self.ledger()?.leader().ok_or_else(out_of_contact)?;
-        let (saved, held): (Option<String>, Box<dyn Any + Send>) = if leader == *self.mesh.machine()
-        {
-            let held = self.tools.lock(server).await;
-            let saved = self.facts()?.secrets.get(&login_name(server)).cloned();
-            (saved, Box::new(held))
+        let held: Box<dyn Any + Send> = if leader == *self.mesh.machine() {
+            Box::new(self.tools.lock(server).await)
         } else {
             let asked = async {
                 let opened = self.mesh.open(&leader, LOCK_LOGIN, Priority::Normal);
@@ -718,9 +812,10 @@ impl Place {
                 anyhow::Ok((saved, stream))
             };
             let (saved, stream) = asked.await.map_err(|_| out_of_contact())?;
-            (saved?, Box::new(stream))
+            saved?;
+            Box::new(stream)
         };
-        let facts = self.facts()?;
+        let facts = self.facts_with_login(server).await?;
         let entered = entered(&facts, server)?.and_then(|secrets| secrets.address);
         if entered.as_ref() != Some(&address) {
             return Err(refusal(
@@ -729,6 +824,7 @@ impl Place {
             ));
         }
 
+        let saved = facts.secrets.get(&login_name(server)).cloned();
         let login = login_for(Some(&address), saved.as_deref());
         let locked = LockedLogin {
             address: Some(address),
@@ -736,6 +832,22 @@ impl Place {
         };
         self.tools.state().locked.insert(server, locked);
         Ok((login, held))
+    }
+
+    /// What the ledger says, with every change to this login up to now.
+    async fn facts_with_login(&self, server: McpServerId) -> Answer<Arc<Facts>> {
+        let facts = self.facts()?;
+        let name = login_name(server);
+        let Some(saved) = facts.secrets.get(&name) else {
+            return Ok(facts);
+        };
+        let unchanged = self.ledger()?.set_secret(&name, Some(saved), Some(saved));
+        let unchanged = unchanged.await;
+        if !came_second(&unchanged) {
+            unchanged.map_err(not_changed)?;
+        }
+
+        self.facts()
     }
 
     /// Lets another control plane node change a login, until it closes the stream.
@@ -766,19 +878,39 @@ impl Place {
     }
 
     /// Only for the login that was locked: one that a person replaced or removed
-    /// meanwhile stays as it is.
-    async fn save_login(&self, server: McpServerId, login: Secret) -> Answer<()> {
+    /// meanwhile stays as it is. A new sign-in keeps the login that it replaces, and takes
+    /// the place of a token that was entered by hand.
+    async fn save_login(
+        &self,
+        server: McpServerId,
+        login: Secret,
+        is_new_sign_in: bool,
+    ) -> Answer<()> {
         let locked = self.tools.state().locked.get(&server).cloned();
         let LockedLogin { address, saved } = locked.unwrap_or_default();
         let (Some(address), Some(saved)) = (address, saved) else {
             return Err(internal("The login was not locked"));
         };
+        let name = login_name(server);
+        let facts = self.facts_with_login(server).await?;
+        if facts.secrets.get(&name) != Some(&saved) {
+            return Err(not_changed(Refusal::SecretChanged.into()));
+        }
+
+        let used = in_use(Some(&saved)).filter(|(used, _)| used.address == address);
+        let replaces_token = is_new_sign_in || used.as_ref().is_some_and(|(_, it)| *it);
+        if is_new_sign_in && let Some((used, _)) = used {
+            self.change_earlier(server, |earlier| earlier.keep(used.clone()))
+                .await?;
+        }
+
         let next = SavedLogin::SignedIn {
             address: address.clone(),
             login,
+            replaces_token,
+            put_back: None,
         };
         let next = super::json(&next)?.as_str().to_owned();
-        let name = login_name(server);
         let set = self.ledger()?.set_secret(&name, Some(&saved), Some(&next));
         set.await.map_err(not_changed)?;
         let locked = LockedLogin {
@@ -786,7 +918,94 @@ impl Place {
             saved: Some(next),
         };
         self.tools.state().locked.insert(server, locked);
+        if is_new_sign_in {
+            let _ = self.remove_token(&facts, server).await;
+        }
+
         Ok(())
+    }
+
+    /// Forgets a login that `runtime_mcp` tried to end. If it is in use, the server is signed
+    /// out, but not if `remains` says that the login still works: then a person has put it back in
+    /// use meanwhile, and it stays.
+    async fn forget_login(
+        &self,
+        server: McpServerId,
+        login: EarlierLogin,
+        remains: Option<RemainingSignIn>,
+    ) -> Answer<()> {
+        let facts = self.facts_with_login(server).await?;
+        if !facts.settings.contains_key(&SettingId::McpServer(server)) {
+            return Ok(());
+        }
+
+        let name = login_name(server);
+        let saved = facts.secrets.get(&name).map(String::as_str);
+        if let Some((used, replaces_token)) = in_use(saved)
+            && used == login
+        {
+            if remains.is_some() {
+                return Ok(());
+            }
+
+            let next = super::json(&SavedLogin::SignedOut(Uuid::now_v7()))?;
+            let set = self
+                .ledger()?
+                .set_secret(&name, saved, Some(next.as_str()))
+                .await;
+            if !came_second(&set) {
+                set.map_err(not_changed)?;
+                if replaces_token {
+                    self.remove_token(&facts, server).await?;
+                }
+            }
+        }
+
+        self.change_earlier(server, |earlier| {
+            earlier.logins.retain(|kept| *kept != login);
+            if remains.is_some() {
+                earlier.remains.clone_from(&remains);
+            }
+        })
+        .await
+    }
+
+    /// Changes what is kept about a server's earlier logins, also if others change it at
+    /// the same time. Nothing is kept for a server that was removed.
+    async fn change_earlier(
+        &self,
+        server: McpServerId,
+        change: impl Fn(&mut Earlier),
+    ) -> Answer<()> {
+        let ledger = self.ledger()?;
+        let name = earlier_name(server);
+        let mut attempts = 0;
+        loop {
+            let facts = self.facts()?;
+            let before = facts.secrets.get(&name).map(String::as_str);
+            let now = earlier_of(&facts, server);
+            let mut next = now.clone();
+            change(&mut next);
+            if next == now {
+                return Ok(());
+            }
+
+            let next = super::json(&next)?;
+            let set = ledger.set_secret(&name, before, Some(next.as_str())).await;
+            if came_second(&set) && attempts < CHANGE_AGAIN {
+                attempts += 1;
+                continue;
+            }
+
+            set.map_err(not_changed)?;
+            let facts = self.facts()?;
+            if !facts.settings.contains_key(&SettingId::McpServer(server)) {
+                let forgotten = ledger.set_secret(&name, None, None);
+                forgotten.await.map_err(not_changed)?;
+            }
+
+            return Ok(());
+        }
     }
 
     pub(super) fn mcp_servers(&self) -> Answer<Vec<ServerStatus>> {
@@ -812,7 +1031,7 @@ impl Place {
         });
         Ok(servers
             .map(|id| {
-                let secrets = entered(&facts, id).ok().flatten();
+                let now = entered_and_login(&facts, id);
                 let mut status = match server(&facts, id) {
                     Ok(_) => {
                         let known = state.servers.get(&id).cloned();
@@ -820,7 +1039,7 @@ impl Place {
                     }
                     Err(error) => status(id, ServerState::Invalid(error.message)),
                 };
-                if secrets.is_some() && state.disconnected.get(&id) == secrets.as_ref() {
+                if now.is_some() && state.disconnected.get(&id) == now.as_ref() {
                     status.state = ServerState::NeedsLogin;
                 }
 
@@ -830,7 +1049,8 @@ impl Place {
                     let mut texts = saved.groups.values().chain([&saved.for_all]);
                     texts.any(|text| !text.trim().is_empty())
                 });
-                status.has_client_secret = secrets.is_some_and(|it| it.client_secret.is_some());
+                status.has_client_secret = now.is_some_and(|(it, _)| it.client_secret.is_some());
+                status.old_sign_in_remains = earlier_of(&facts, id).remains;
                 status
             })
             .chain(apps)
@@ -847,6 +1067,12 @@ impl Place {
             rules(&self.facts()?.settings)
                 .may_change_settings(caller)
                 .map_err(not_allowed)?;
+        }
+
+        if let mcp::Request::CloseSignInNotice { server } = request {
+            self.change_earlier(server, |earlier| earlier.remains = None)
+                .await?;
+            return Ok(mcp::Reply::Done);
         }
 
         if let mcp::Request::ListCalls(filter) = &request
@@ -972,8 +1198,7 @@ impl Place {
         result.map_err(|message| refusal(ErrorReason::InvalidRequest, message))
     }
 
-    /// Sets what a person entered for a server, and signs it out. It does so again
-    /// afterwards, for a sign-in that began in between with what was there before.
+    /// Sets what a person entered for a server. See [`Place::replace_secrets`].
     pub(super) async fn set_mcp_secrets(
         &self,
         server: McpServerId,
@@ -987,23 +1212,15 @@ impl Place {
             return Err(unknown_server());
         }
 
-        let secrets = secrets.map(|secrets| super::json(&secrets)).transpose()?;
-        let ledger = self.ledger()?;
-        let set = async |name: String, next: Option<&RawJson>| {
-            let set = ledger.set_secret(&name, None, next.map(RawJson::as_str));
-            set.await.map_err(not_changed)
-        };
-        let signed_out = || super::json(&SavedLogin::SignedOut(Uuid::now_v7()));
-        set(login_name(server), Some(&signed_out()?)).await?;
-        set(secrets_name(server), secrets.as_ref()).await?;
-        let signed_out = secrets.is_some().then(signed_out).transpose()?;
-        set(login_name(server), signed_out.as_ref()).await
+        self.replace_secrets(server, None, secrets).await
     }
 
-    /// Keeps everything else that was entered for the server, and its login.
+    /// Keeps everything else that was entered for the server. Its login stays too, unless
+    /// `replaces_login` is set: see [`Place::replace_secrets`].
     pub(super) async fn change_mcp_secrets(
         &self,
         server: McpServerId,
+        replaces_login: bool,
         change: impl FnOnce(&mut McpSecrets),
     ) -> Answer<()> {
         let facts = self.facts()?;
@@ -1013,12 +1230,145 @@ impl Place {
 
         let mut secrets = entered(&facts, server)?.unwrap_or_default();
         change(&mut secrets);
-        let (name, next) = (secrets_name(server), super::json(&secrets)?);
+        let name = secrets_name(server);
         let before = facts.secrets.get(&name).map(String::as_str);
+        if replaces_login {
+            return self.replace_secrets(server, before, Some(secrets)).await;
+        }
+
+        let next = super::json(&secrets)?;
         let set = self
             .ledger()?
             .set_secret(&name, before, Some(next.as_str()));
         set.await.map_err(not_changed)
+    }
+
+    /// Writes what was entered for the server, over `before` if that is set. The login in use
+    /// is kept to be ended, and no sign-in that began before can be saved. Without a token,
+    /// the newest kept login for the address is used again. If the write fails, the server
+    /// stays signed in.
+    async fn replace_secrets(
+        &self,
+        server: McpServerId,
+        before: Option<&str>,
+        secrets: Option<McpSecrets>,
+    ) -> Answer<()> {
+        let next = secrets.as_ref().map(super::json).transpose()?;
+        let ledger = self.ledger()?;
+        let (used, signed_out) = self.sign_out(server).await?;
+        let name = secrets_name(server);
+        let set = ledger.set_secret(&name, before, next.as_ref().map(RawJson::as_str));
+        if let Err(error) = set.await {
+            if let Some((used, replaces_token)) = used {
+                let _ = self
+                    .put_back(server, &signed_out, used, replaces_token)
+                    .await;
+            }
+
+            return Err(not_changed(error));
+        }
+
+        let name = login_name(server);
+        let Some(secrets) = secrets else {
+            let forgotten = ledger.set_secret(&name, None, None);
+            forgotten.await.map_err(not_changed)?;
+            return self
+                .change_earlier(server, |earlier| earlier.logins.clear())
+                .await;
+        };
+        let (_, signed_out) = self.sign_out(server).await?;
+
+        let facts = self.facts()?;
+        let address = secrets.address.filter(|_| secrets.token.is_none());
+        let kept = earlier_of(&facts, server).logins.into_iter();
+        let back = kept
+            .rev()
+            .find(|kept| Some(&kept.address) == address.as_ref());
+        match back {
+            Some(back) => self.put_back(server, &signed_out, back, false).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Uses a kept login again, unless something else took the place of `signed_out`.
+    async fn put_back(
+        &self,
+        server: McpServerId,
+        signed_out: &str,
+        login: EarlierLogin,
+        replaces_token: bool,
+    ) -> Answer<()> {
+        let next = super::json(&SavedLogin::SignedIn {
+            address: login.address.clone(),
+            login: login.login.clone(),
+            replaces_token,
+            put_back: Some(Uuid::now_v7()),
+        })?;
+        let name = login_name(server);
+        let set = self
+            .ledger()?
+            .set_secret(&name, Some(signed_out), Some(next.as_str()))
+            .await;
+        if came_second(&set) {
+            return Ok(());
+        }
+
+        set.map_err(not_changed)?;
+        self.change_earlier(server, |earlier| {
+            earlier.logins.retain(|kept| *kept != login);
+        })
+        .await
+    }
+
+    /// Signs the server out, after keeping the login that was in use. Returns that login,
+    /// whether it takes the place of an entered token, and what is saved now.
+    async fn sign_out(
+        &self,
+        server: McpServerId,
+    ) -> Answer<(Option<(EarlierLogin, bool)>, String)> {
+        let ledger = self.ledger()?;
+        let name = login_name(server);
+        let next = super::json(&SavedLogin::SignedOut(Uuid::now_v7()))?;
+        let mut attempts = 0;
+        loop {
+            let facts = self.facts()?;
+            let saved = facts.secrets.get(&name).map(String::as_str);
+            let used = in_use(saved);
+            if let Some((used, _)) = &used {
+                self.change_earlier(server, |earlier| earlier.keep(used.clone()))
+                    .await?;
+            }
+
+            let set = ledger.set_secret(&name, saved, Some(next.as_str())).await;
+            if came_second(&set) && attempts < CHANGE_AGAIN {
+                attempts += 1;
+                continue;
+            }
+
+            set.map_err(not_changed)?;
+            return Ok((used, next.as_str().to_owned()));
+        }
+    }
+
+    /// Removes the token that a person had entered in `facts`, and keeps everything else. What
+    /// was entered since then stays.
+    async fn remove_token(&self, facts: &Facts, server: McpServerId) -> Answer<()> {
+        let secrets = entered(facts, server)?.filter(|secrets| secrets.token.is_some());
+        let Some(mut secrets) = secrets else {
+            return Ok(());
+        };
+        secrets.token = None;
+        let (name, next) = (secrets_name(server), super::json(&secrets)?);
+        let before = facts.secrets.get(&name).map(String::as_str);
+        let set = self
+            .ledger()?
+            .set_secret(&name, before, Some(next.as_str()))
+            .await;
+        if came_second(&set) {
+            return Ok(());
+        }
+
+        set.map_err(not_changed)
     }
 
     /// Connects a chat of `machine` to its tools until either side hangs up.
@@ -1149,11 +1499,12 @@ async fn write_lines(mut input: ChildStdin, mut messages: mpsc::Receiver<ToMcp>)
     Ok(())
 }
 
-pub(super) fn secret_names(server: McpServerId) -> [String; 3] {
+pub(super) fn secret_names(server: McpServerId) -> [String; 4] {
     [
         secrets_name(server),
         login_name(server),
         proven_name(server),
+        earlier_name(server),
     ]
 }
 
@@ -1165,6 +1516,30 @@ fn login_name(server: McpServerId) -> String {
     format!("mcp/{server}/login")
 }
 
+fn earlier_name(server: McpServerId) -> String {
+    format!("mcp/{server}/earlier_logins")
+}
+
+/// A record that is missing or cannot be read counts as empty.
+fn earlier_of(facts: &Facts, server: McpServerId) -> Earlier {
+    let saved = facts.secrets.get(&earlier_name(server));
+    let saved = saved.and_then(|saved| serde_json::from_str(saved).ok());
+    saved.unwrap_or_default()
+}
+
+/// The logins that `runtime_mcp` has to end. The one in use is not among them.
+fn logins_to_end(facts: &Facts, server: McpServerId) -> Vec<EarlierLogin> {
+    let used = in_use(facts.secrets.get(&login_name(server)).map(String::as_str));
+    let mut logins = earlier_of(facts, server).logins;
+    logins.retain(|kept| used.as_ref().is_none_or(|(used, _)| used != kept));
+    logins
+}
+
+/// Whether another change to the secret came first.
+fn came_second(set: &Result<(), LedgerError>) -> bool {
+    matches!(set, Err(LedgerError::Refused(Refusal::SecretChanged)))
+}
+
 pub(super) fn entered(facts: &Facts, server: McpServerId) -> Answer<Option<McpSecrets>> {
     let entered = facts.secrets.get(&secrets_name(server));
     let entered = entered
@@ -1173,11 +1548,29 @@ pub(super) fn entered(facts: &Facts, server: McpServerId) -> Answer<Option<McpSe
     entered.map_err(|_| internal("What was entered for this server cannot be read. Enter it again"))
 }
 
-fn login_for(address: Option<&Secret>, saved: Option<&str>) -> Option<Secret> {
+/// The login in what is saved, and whether it takes the place of an entered token.
+fn in_use(saved: Option<&str>) -> Option<(EarlierLogin, bool)> {
     match serde_json::from_str(saved?).ok()? {
-        SavedLogin::SignedIn { address: of, login } if Some(&of) == address => Some(login),
-        _ => None,
+        SavedLogin::SignedIn {
+            address,
+            login,
+            replaces_token,
+            ..
+        } => Some((EarlierLogin { address, login }, replaces_token)),
+        SavedLogin::SignedOut(_) => None,
     }
+}
+
+fn login_for(address: Option<&Secret>, saved: Option<&str>) -> Option<Secret> {
+    let (used, _) = in_use(saved)?;
+    (Some(&used.address) == address).then_some(used.login)
+}
+
+/// What a person entered for the server, and the login saved for it.
+fn entered_and_login(facts: &Facts, server: McpServerId) -> Option<(McpSecrets, Option<String>)> {
+    let entered = entered(facts, server).ok().flatten()?;
+    let saved = facts.secrets.get(&login_name(server)).cloned();
+    Some((entered, saved))
 }
 
 pub(super) fn usable_servers(facts: &Facts) -> Vec<McpServer> {
@@ -1212,18 +1605,22 @@ fn server(facts: &Facts, id: McpServerId) -> Answer<McpServer> {
                     "This server has no address. Enter it in the server's settings",
                 )
             })?;
-            let saved = facts.secrets.get(&login_name(id));
+            let saved = facts.secrets.get(&login_name(id)).map(String::as_str);
+            let replaces_token =
+                in_use(saved).is_some_and(|(used, replaces)| replaces && used.address == address);
             ServerKind::Http(HttpServer {
-                login: login_for(Some(&address), saved.map(String::as_str)),
+                login: login_for(Some(&address), saved),
                 address,
                 allow_private_addresses,
                 headers,
-                token,
+                token: token.filter(|_| !replaces_token),
                 client: client_id.map(|client_id| RegisteredClient {
                     client_id,
                     client_secret,
                 }),
                 signing: None,
+                network: None,
+                earlier_logins: logins_to_end(facts, id),
             })
         }
         McpServerKind::Program { command, arguments } => ServerKind::Program(ProgramServer {
@@ -1247,6 +1644,9 @@ fn status(server: McpServerId, state: ServerState) -> ServerStatus {
         has_saved_instructions: false,
         is_client_refused: false,
         has_client_secret: false,
+        signed_in_for: None,
+        person: None,
+        old_sign_in_remains: None,
     }
 }
 
@@ -1295,9 +1695,8 @@ pub(super) mod tests {
         [atlas, orion]
     }
 
-    /// Two control plane nodes and an MCP server that has an address.
-    pub async fn two_nodes() -> ([(Network, TempDir); 2], McpServerId) {
-        let [atlas, orion] = atlas_and_orion(Role::ControlPlane).await;
+    /// An MCP server without an address.
+    pub async fn add_server(network: &Network) -> McpServerId {
         let server = McpServerId::generate();
         let setting = settings::McpServer {
             name: "notes".to_owned(),
@@ -1308,9 +1707,64 @@ pub(super) mod tests {
         };
         let setting = RawJson::of(&setting).unwrap();
         let changes = vec![(SettingId::McpServer(server), Some(setting))];
-        atlas.0.change_settings(changes, Vec::new()).await.unwrap();
+        network.change_settings(changes, Vec::new()).await.unwrap();
+        server
+    }
+
+    /// Two control plane nodes and an MCP server that has an address.
+    pub async fn two_nodes() -> ([(Network, TempDir); 2], McpServerId) {
+        let [atlas, orion] = atlas_and_orion(Role::ControlPlane).await;
+        let server = add_server(&atlas.0).await;
         enter(&atlas.0, server, "https://one.example.com/mcp").await;
         ([atlas, orion], server)
+    }
+
+    /// Takes the place of `runtime_mcp`, and hears what this node tells it.
+    pub fn stand_in(place: &Place) -> (mpsc::Sender<ToMcp>, mpsc::Receiver<ToMcp>) {
+        let (to_mcp, heard) = mpsc::channel(MESSAGES_WAITING);
+        place.tools.state().process = Some(to_mcp.clone());
+        (to_mcp, heard)
+    }
+
+    async fn sign_in(place: &Place, server: McpServerId, login: &str) {
+        let (_, _held) = lock(place, server).await;
+        let saved = place.save_login(server, Secret::new(login), true);
+        saved.await.unwrap();
+    }
+
+    async fn enter_token(network: &Network, server: McpServerId, token: Option<&str>) {
+        let token = token.map(Secret::new);
+        let change = SecretChange::McpToken { server, token };
+        network.set_secret(change).await.unwrap();
+    }
+
+    /// What `runtime_mcp` gets for the one server.
+    fn told(place: &Place) -> HttpServer {
+        let mut servers = usable_servers(&place.facts().unwrap());
+        match servers.pop().map(|server| server.kind) {
+            Some(ServerKind::Http(http)) => http,
+            other => panic!("{other:?} is not an HTTP server"),
+        }
+    }
+
+    fn earlier(address: &str, login: &str) -> EarlierLogin {
+        EarlierLogin {
+            address: Secret::new(address),
+            login: Secret::new(login),
+        }
+    }
+
+    fn still_works() -> RemainingSignIn {
+        RemainingSignIn {
+            origin: "https://one.example.com".to_owned(),
+            removed_at: None,
+        }
+    }
+
+    /// What a person reads about a login that could not be ended.
+    fn mark(place: &Place) -> Option<RemainingSignIn> {
+        let mut servers = place.mcp_servers().unwrap();
+        servers.pop().and_then(|server| server.old_sign_in_remains)
     }
 
     pub async fn enter(network: &Network, server: McpServerId, address: &str) {
@@ -1379,7 +1833,7 @@ pub(super) mod tests {
 
         let waiting = lock(&orion, server);
         tokio::pin!(waiting);
-        let saving = atlas.save_login(server, Secret::new("made-up-1"));
+        let saving = atlas.save_login(server, Secret::new("made-up-1"), false);
         tokio::select! {
             biased;
             _ = &mut waiting => panic!("both nodes had the lock"),
@@ -1389,7 +1843,7 @@ pub(super) mod tests {
         let (login, held) = waiting.await;
 
         assert_eq!(login, Some(Secret::new("made-up-1")));
-        let saved = orion.save_login(server, Secret::new("made-up-2"));
+        let saved = orion.save_login(server, Secret::new("made-up-2"), false);
         saved.await.unwrap();
         drop(held);
         let (login, _held) = lock(&atlas, server).await;
@@ -1402,7 +1856,9 @@ pub(super) mod tests {
         let place = atlas.0.place().unwrap();
         let (_, held) = lock(&place, server).await;
         enter(&atlas.0, server, "https://one.example.com/mcp").await;
-        let saved = place.save_login(server, Secret::new("made-up")).await;
+        let saved = place
+            .save_login(server, Secret::new("made-up"), false)
+            .await;
         saved.unwrap_err();
         drop(held);
 
@@ -1410,7 +1866,9 @@ pub(super) mod tests {
         assert_eq!(login, None);
         let removed = vec![(SettingId::McpServer(server), None)];
         atlas.0.change_settings(removed, Vec::new()).await.unwrap();
-        let saved = place.save_login(server, Secret::new("made-up")).await;
+        let saved = place
+            .save_login(server, Secret::new("made-up"), false)
+            .await;
         saved.unwrap_err();
         assert!(
             !place
@@ -1428,7 +1886,9 @@ pub(super) mod tests {
         let (_, held) = lock(&place, server).await;
 
         enter(&atlas.0, server, "https://two.example.com/mcp").await;
-        let saved = place.save_login(server, Secret::new("made-up")).await;
+        let saved = place
+            .save_login(server, Secret::new("made-up"), false)
+            .await;
         saved.unwrap_err();
         drop(held);
 
@@ -1450,6 +1910,289 @@ pub(super) mod tests {
         let refused = place.lock_login(server, before).await.map(drop);
 
         assert_eq!(refused.unwrap_err().reason, ErrorReason::Conflict);
+    }
+
+    #[tokio::test]
+    async fn a_new_sign_in_keeps_the_old_login_until_it_is_forgotten() {
+        let ([atlas, orion], server) = two_nodes().await;
+        let [atlas_place, orion_place] = [&atlas.0, &orion.0].map(|node| node.place().unwrap());
+        let _stand_ins = [&atlas_place, &orion_place].map(|place| stand_in(place));
+        sign_in(&atlas_place, server, "made-up-1").await;
+        sign_in(&atlas_place, server, "made-up-2").await;
+        let old = earlier("https://one.example.com/mcp", "made-up-1");
+        assert_eq!(
+            told(&atlas_place).earlier_logins,
+            std::slice::from_ref(&old)
+        );
+
+        let question = Question::LockLogin {
+            server,
+            address: old.address.clone(),
+        };
+        let (locked, held) = atlas_place.answer_tools(question).await;
+        let newest = ToolAnswer::LoginLocked {
+            login: Some(Secret::new("made-up-2")),
+            earlier_logins: vec![old.clone()],
+        };
+        assert_eq!(locked, newest);
+        drop(held);
+
+        let remains = still_works();
+        let question = Question::ForgetLogin {
+            server,
+            address: old.address,
+            login: old.login,
+            remains: Some(remains.clone()),
+        };
+        let (answer, _) = atlas_place.answer_tools(question).await;
+
+        assert_eq!(answer, ToolAnswer::LoginSaved);
+        assert!(told(&atlas_place).earlier_logins.is_empty());
+        assert_eq!(told(&atlas_place).login, Some(Secret::new("made-up-2")));
+        let both_have = async |wanted: Option<RemainingSignIn>| {
+            let arrived = async {
+                while mark(&atlas_place) != wanted || mark(&orion_place) != wanted {
+                    tokio::task::yield_now().await;
+                }
+            };
+            timeout(LONG_ENOUGH, arrived).await.unwrap();
+        };
+        both_have(Some(remains)).await;
+
+        let close = mcp::Request::CloseSignInNotice { server };
+        let closed = atlas_place.mcp(atlas_place.mesh.machine(), close).await;
+
+        assert_eq!(closed, Ok(mcp::Reply::Done));
+        both_have(None).await;
+    }
+
+    #[tokio::test]
+    async fn a_changed_address_keeps_the_login_and_going_back_brings_it_back() {
+        let ([atlas, _orion], server) = two_nodes().await;
+        let place = atlas.0.place().unwrap();
+        sign_in(&place, server, "made-up").await;
+        let old = earlier("https://one.example.com/mcp", "made-up");
+
+        enter(&atlas.0, server, "https://two.example.com/mcp").await;
+        assert_eq!(told(&place).login, None);
+        assert_eq!(told(&place).earlier_logins, [old]);
+
+        enter(&atlas.0, server, "https://one.example.com/mcp").await;
+        assert_eq!(told(&place).login, Some(Secret::new("made-up")));
+        assert!(told(&place).earlier_logins.is_empty());
+    }
+
+    #[tokio::test]
+    async fn saving_the_same_address_again_without_a_token_keeps_the_login() {
+        let ([atlas, _orion], server) = two_nodes().await;
+        let place = atlas.0.place().unwrap();
+        sign_in(&place, server, "made-up").await;
+
+        enter(&atlas.0, server, "https://one.example.com/mcp").await;
+
+        assert_eq!(told(&place).login, Some(Secret::new("made-up")));
+        assert!(told(&place).earlier_logins.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_login_that_an_entered_token_replaced_comes_back_without_the_token() {
+        let ([atlas, _orion], server) = two_nodes().await;
+        let place = atlas.0.place().unwrap();
+        sign_in(&place, server, "made-up").await;
+        let old = earlier("https://one.example.com/mcp", "made-up");
+
+        enter_token(&atlas.0, server, Some("made-up-token")).await;
+        assert_eq!(told(&place).login, None);
+        assert_eq!(told(&place).token, Some(Secret::new("made-up-token")));
+        assert_eq!(told(&place).earlier_logins, [old]);
+
+        enter_token(&atlas.0, server, None).await;
+        assert_eq!(told(&place).login, Some(Secret::new("made-up")));
+        assert!(told(&place).earlier_logins.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_login_that_is_kept_while_in_use_is_not_ended_and_is_forgotten_in_both_places() {
+        let ([atlas, _orion], server) = two_nodes().await;
+        let place = atlas.0.place().unwrap();
+        sign_in(&place, server, "made-up").await;
+        let used = earlier("https://one.example.com/mcp", "made-up");
+        let kept = place.change_earlier(server, |earlier| earlier.keep(used.clone()));
+        kept.await.unwrap();
+        assert!(told(&place).earlier_logins.is_empty());
+
+        place.forget_login(server, used, None).await.unwrap();
+
+        assert_eq!(told(&place).login, None);
+        assert!(told(&place).earlier_logins.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_login_that_came_back_into_use_while_it_could_not_be_ended_stays() {
+        let ([atlas, _orion], server) = two_nodes().await;
+        let place = atlas.0.place().unwrap();
+        let _stand_in = stand_in(&place);
+        sign_in(&place, server, "made-up").await;
+        enter(&atlas.0, server, "https://two.example.com/mcp").await;
+        let being_ended = told(&place).earlier_logins.remove(0);
+        enter(&atlas.0, server, "https://one.example.com/mcp").await;
+
+        let forgotten = place.forget_login(server, being_ended, Some(still_works()));
+        forgotten.await.unwrap();
+
+        assert_eq!(told(&place).login, Some(Secret::new("made-up")));
+        assert_eq!(mark(&place), None);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_sign_in_that_could_not_be_ended_is_only_marked() {
+        let ([atlas, _orion], server) = two_nodes().await;
+        let place = atlas.0.place().unwrap();
+        let _stand_in = stand_in(&place);
+        sign_in(&place, server, "made-up-1").await;
+        sign_in(&place, server, "made-up-2").await;
+        let cancelled = earlier("https://one.example.com/mcp", "made-up-3");
+
+        let forgotten = place.forget_login(server, cancelled, Some(still_works()));
+        forgotten.await.unwrap();
+
+        let kept = earlier("https://one.example.com/mcp", "made-up-1");
+        assert_eq!(told(&place).login, Some(Secret::new("made-up-2")));
+        assert_eq!(told(&place).earlier_logins, [kept]);
+        assert_eq!(mark(&place), Some(still_works()));
+    }
+
+    #[tokio::test]
+    async fn a_token_that_cannot_be_saved_leaves_the_server_signed_in() {
+        let ([atlas, _orion], server) = two_nodes().await;
+        let place = atlas.0.place().unwrap();
+        sign_in(&place, server, "made-up").await;
+        let secrets = McpSecrets {
+            address: Some(Secret::new("https://one.example.com/mcp")),
+            token: Some(Secret::new("made-up-token")),
+            ..McpSecrets::default()
+        };
+
+        let refused = place.replace_secrets(server, Some("changed since"), Some(secrets));
+        refused.await.unwrap_err();
+
+        assert_eq!(told(&place).login, Some(Secret::new("made-up")));
+        assert_eq!(told(&place).token, None);
+        assert!(told(&place).earlier_logins.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_that_ends_after_its_server_was_removed_keeps_no_login() {
+        let ([atlas, _orion], server) = two_nodes().await;
+        let place = atlas.0.place().unwrap();
+        sign_in(&place, server, "made-up-1").await;
+        let (_, _held) = lock(&place, server).await;
+        let removed = vec![(SettingId::McpServer(server), None)];
+        atlas.0.change_settings(removed, Vec::new()).await.unwrap();
+
+        let saved = place.save_login(server, Secret::new("made-up-2"), true);
+        saved.await.unwrap_err();
+        let late = earlier("https://one.example.com/mcp", "made-up-1");
+        let kept = place.change_earlier(server, |earlier| earlier.keep(late.clone()));
+        kept.await.unwrap();
+
+        let facts = place.facts().unwrap();
+        let mut names = secret_names(server).into_iter();
+        assert!(names.all(|name| !facts.secrets.contains_key(&name)));
+    }
+
+    #[tokio::test]
+    async fn an_entered_token_is_not_sent_after_a_new_sign_in() {
+        let ([atlas, _orion], server) = two_nodes().await;
+        let place = atlas.0.place().unwrap();
+        enter_token(&atlas.0, server, Some("made-up-token")).await;
+
+        sign_in(&place, server, "made-up").await;
+
+        assert_eq!(told(&place).token, None);
+        assert_eq!(told(&place).login, Some(Secret::new("made-up")));
+        let facts = place.facts().unwrap();
+        assert_eq!(entered(&facts, server).unwrap().unwrap().token, None);
+    }
+
+    #[tokio::test]
+    async fn no_login_is_lost_if_a_token_is_entered_while_a_sign_in_is_saved() {
+        let cases = [(false, false), (false, true), (true, false), (true, true)];
+        for (is_entered_elsewhere, had_token) in cases {
+            let ([atlas, orion], server) = two_nodes().await;
+            let [here, there] = [&atlas.0, &orion.0].map(|node| node.place().unwrap());
+            sign_in(&here, server, "made-up-1").await;
+            sign_in(&here, server, "made-up-2").await;
+            if had_token {
+                enter_token(&atlas.0, server, Some("made-up-old-token")).await;
+            }
+
+            let login_at = |place: &Place| {
+                let facts = place.facts().unwrap();
+                facts.secrets.get(&login_name(server)).cloned()
+            };
+            let arrived = async {
+                while login_at(&there) != login_at(&here) {
+                    tokio::task::yield_now().await;
+                }
+            };
+            timeout(LONG_ENOUGH, arrived).await.unwrap();
+            let (network, place) = if is_entered_elsewhere {
+                (&orion.0, &there)
+            } else {
+                (&atlas.0, &here)
+            };
+            let (_, _held) = lock(&here, server).await;
+
+            let token = Some(Secret::new("made-up-token"));
+            let change = SecretChange::McpToken {
+                server,
+                token: token.clone(),
+            };
+            let (saved, entered) = tokio::join!(
+                here.save_login(server, Secret::new("made-up-3"), true),
+                network.set_secret(change),
+            );
+
+            let now = told(place);
+            if entered.is_ok() {
+                assert_eq!((now.token, &now.login), (token, &None));
+            } else {
+                let login = Some(Secret::new("made-up-3"));
+                assert_eq!((now.token, &now.login), (None, &login));
+            }
+
+            let kept = now.earlier_logins.iter().map(|kept| &kept.login);
+            let known: BTreeSet<_> = kept.chain(&now.login).map(Secret::expose).collect();
+            let mut wanted = BTreeSet::from(["made-up-1", "made-up-2"]);
+            if saved.is_ok() {
+                wanted.insert("made-up-3");
+            }
+
+            assert_eq!(known, wanted);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_http_server_gets_the_networks_id_and_public_key_but_not_the_private_one() {
+        let ([atlas, _orion], _server) = two_nodes().await;
+        let place = atlas.0.place().unwrap();
+        let facts = place.facts().unwrap();
+        let mut servers = usable_servers(&facts);
+
+        place.sign_calls(&facts, &mut servers);
+
+        let signing = place.signing().unwrap();
+        let private: serde_json::Value = serde_json::from_str(signing.key.expose()).unwrap();
+        let ServerKind::Http(http) = &servers[0].kind else {
+            panic!("not an HTTP server");
+        };
+        let network = http.network.as_ref().unwrap();
+        assert_eq!(network.network, signing.network);
+        assert!(!network.public_key.is_empty());
+        assert_eq!(http.signing, None);
+        let sent = serde_json::to_string(&servers).unwrap();
+        assert!(!sent.contains(private["d"].as_str().unwrap()));
     }
 
     #[test]

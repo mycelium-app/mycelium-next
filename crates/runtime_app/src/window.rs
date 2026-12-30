@@ -15,7 +15,10 @@ use gpui_kit::{
     *,
 };
 use runtime_client::{Lost, Remedy};
-use runtime_protocol::{account::Login, id::PolicyId};
+use runtime_protocol::{
+    account::Login,
+    id::{McpServerId, PolicyId},
+};
 use ui_appearance::{AppearanceForm, palette};
 
 use crate::{
@@ -103,13 +106,15 @@ pub enum Start {
     Page(Page),
     /// One policy, on the page of all of them.
     Policy(PolicyId),
+    /// One MCP server, on the page of all of them.
+    McpServer(McpServerId),
     /// The sign-in to one login, over the accounts.
     SignIn(Login),
 }
 
 impl Start {
-    /// The arguments are the name of a page, `policies` and the ID of one, or `sign-in`
-    /// and a login as JSON.
+    /// The arguments are the name of a page, `policies` or `mcp` and the ID of one, or
+    /// `sign-in` and a login as JSON.
     pub fn from_arguments(arguments: &[String]) -> anyhow::Result<Self> {
         match arguments {
             [] => Ok(Self::Page(Page::default())),
@@ -120,12 +125,18 @@ impl Start {
                 })?;
                 Ok(Self::Policy(policy))
             }
+            [page, server] if page == "mcp" => {
+                let server = server.parse::<McpServerId>().with_context(|| {
+                    format!("{server} is not the ID of an MCP server. Give an ID after mcp, or nothing to see all of them")
+                })?;
+                Ok(Self::McpServer(server))
+            }
             [action, login] if action == "sign-in" => {
                 let login = serde_json::from_str(login).context("This is not a login")?;
                 Ok(Self::SignIn(login))
             }
             _ => anyhow::bail!(
-                "Give the name of a page, policies and the ID of one, or sign-in and a login"
+                "Give the name of a page, policies or mcp and the ID of one, or sign-in and a login"
             ),
         }
     }
@@ -225,19 +236,25 @@ impl SettingsWindow {
         }
     }
 
-    /// Goes to a page, or to a policy or a sign-in as soon as Runtime has said what it
-    /// knows. These two take the place of a dialog that is open.
+    /// Goes to a page, or to a policy, an MCP server or a sign-in as soon as Runtime has
+    /// said what it knows. These three take the place of a dialog that is open.
     pub fn show(&mut self, start: Start, window: &mut Window, cx: &mut Context<Self>) {
         match start {
             Start::Page(page) => {
                 self.page = page;
                 self.policies
                     .update(cx, |policies, cx| policies.show(None, cx));
+                self.mcp.update(cx, |mcp, cx| mcp.go_to(None, cx));
             }
             Start::Policy(policy) => {
                 self.page = Page::Policies;
                 self.policies
                     .update(cx, |policies, cx| policies.show(Some(policy), cx));
+                window.defer(cx, |window, cx| window.close_all_dialogs(cx));
+            }
+            Start::McpServer(server) => {
+                self.page = Page::Mcp;
+                self.mcp.update(cx, |mcp, cx| mcp.go_to(Some(server), cx));
                 window.defer(cx, |window, cx| window.close_all_dialogs(cx));
             }
             Start::SignIn(login) => {

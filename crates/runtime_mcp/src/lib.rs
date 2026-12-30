@@ -12,9 +12,12 @@ mod extensions;
 mod instructions;
 mod link;
 mod login;
+mod person;
 mod serve;
 mod server;
+mod socket;
 mod tool;
 
 pub use attach::attach;
 pub use serve::serve;
+pub use server::Waits;

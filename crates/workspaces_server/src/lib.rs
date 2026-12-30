@@ -1,7 +1,6 @@
 //! The server of Workspaces, which Runtime runs on every machine that has agents.
 
 mod answers;
-mod artefacts;
 mod assistants;
 mod change;
 mod desktop;

@@ -19,18 +19,22 @@ use tokio::{
 use crate::{
     audit::Audit,
     chat::{Chat, Shared},
-    link::Link,
-    server::Server,
+    link::{Link, Outgoing},
+    person::Windows,
+    server::{Server, Waits},
     tool::with_names_for_agents,
 };
 
 const STOPPING_LASTS: Duration = Duration::from_secs(10);
+/// How long the reply to a sign-in waits for the status that the sign-in leads to.
+const SHOWING_SIGN_IN_LASTS: Duration = Duration::from_secs(10);
 
 /// Works until `input` ends, then stops every local program it started.
 pub async fn serve(
     input: impl AsyncRead + Unpin,
     output: impl AsyncWrite + Unpin + Send + 'static,
     audit: &Path,
+    waits: Waits,
 ) -> anyhow::Result<()> {
     let audit = Audit::open(audit).context("the record of calls cannot be opened")?;
     let (out, messages) = mpsc::unbounded_channel();
@@ -47,9 +51,11 @@ pub async fn serve(
         configurations,
         Arc::clone(&shared),
         tools_changed,
+        waits,
     ));
 
     let mut chats: HashMap<ConnectionId, Arc<Chat>> = HashMap::new();
+    let mut windows = Windows::default();
     let mut lines = BufReader::new(input).lines();
     let ended = loop {
         let line = tokio::select! {
@@ -103,6 +109,9 @@ pub async fn serve(
             }
             ToMcp::FromApp { channel, message } => shared.link.receive_from_app(channel, message),
             ToMcp::AppClosed { channel, reason } => shared.link.channel_closed(channel, reason),
+            ToMcp::PersonOpened { channel, server } => windows.open(channel, server, &shared),
+            ToMcp::FromPerson { channel, message } => windows.receive(channel, message),
+            ToMcp::PersonClosed { channel } => windows.close(channel),
             ToMcp::RulesChanged => chats.values().for_each(|chat| chat.tools_changed()),
             ToMcp::Answer { id, answer } => shared.link.answer(id, answer),
             ToMcp::Request { id, request } => {
@@ -116,6 +125,7 @@ pub async fn serve(
     };
 
     chats.values().for_each(|chat| chat.close());
+    drop(windows);
     shared.link.close();
     drop(configure);
     let _ = tokio::time::timeout(STOPPING_LASTS, stopping).await;
@@ -134,10 +144,10 @@ fn leave(chat: &Chat, others: &HashMap<ConnectionId, Arc<Chat>>, shared: &Shared
 }
 
 async fn write_messages(
-    mut messages: mpsc::UnboundedReceiver<FromMcp>,
+    mut messages: mpsc::UnboundedReceiver<Outgoing>,
     mut output: impl AsyncWrite + Unpin,
 ) {
-    while let Some(message) = messages.recv().await {
+    while let Some(Outgoing { message, room }) = messages.recv().await {
         let mut line = match serde_json::to_vec(&message) {
             Ok(line) => line,
             Err(error) => {
@@ -148,6 +158,7 @@ async fn write_messages(
         line.push(b'\n');
         let written = output.write_all(&line).await;
         let flushed = output.flush().await;
+        drop(room);
         if written.and(flushed).is_err() {
             return;
         }
@@ -165,6 +176,7 @@ async fn apply_configurations(
     mut configurations: mpsc::UnboundedReceiver<Configuration>,
     shared: Arc<Shared>,
     tools_changed: watch::Sender<u64>,
+    waits: Waits,
 ) {
     let mut tasks = JoinSet::new();
     let mut groups = None;
@@ -174,7 +186,7 @@ async fn apply_configurations(
             Configuration::Groups(next) => {
                 groups = next;
                 for server in shared.servers() {
-                    server.follow_instructions(groups.as_deref());
+                    server.follow_instructions(groups.as_deref()).await;
                 }
 
                 continue;
@@ -196,12 +208,13 @@ async fn apply_configurations(
                     }
 
                     let link = Arc::clone(&shared.link);
-                    let (server, task) = Server::start(config, name, link, tools_changed.clone());
+                    let (server, task) =
+                        Server::start(config, name, link, tools_changed.clone(), waits);
                     tasks.spawn(task);
                     server
                 }
             };
-            kept.follow_instructions(groups.as_deref());
+            kept.follow_instructions(groups.as_deref()).await;
             next.insert(id, kept);
         }
 
@@ -230,41 +243,82 @@ async fn apply_configurations(
     while tasks.join_next().await.is_some() {}
 }
 
+/// Sends the status that a sign-in leads to, so that it comes before the reply. A list
+/// of servers can replace the one that signed in meanwhile.
+async fn show_sign_in(id: &McpServerId, shared: &Shared) {
+    let current = || shared.server(id);
+    let taking_up = async {
+        loop {
+            shared.configured().await;
+            let Some(server) = current() else {
+                return;
+            };
+            if server.is_stopped() || server.took_up_login().await {
+                return;
+            }
+        }
+    };
+    let _ = tokio::time::timeout(SHOWING_SIGN_IN_LASTS, taking_up).await;
+    if let Some(server) = current() {
+        let status = server.status_of(&server.now());
+        shared.link.send(FromMcp::ServerChanged(status));
+    }
+}
+
 async fn handle(request: Request, shared: &Shared) -> Result<Reply, String> {
     shared.configured().await;
     let find = |id: &McpServerId| {
-        let servers = shared
-            .servers
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
-        servers
-            .get(id)
-            .cloned()
-            .ok_or_else(|| "This MCP server is not set up any more".to_owned())
+        let server = shared.server(id);
+        server.ok_or_else(|| "This MCP server is not set up any more".to_owned())
     };
     match request {
         Request::StartSignIn {
             server,
             return_address,
             more_permissions,
+            sign_in_for,
         } => {
             let server = find(&server)?;
-            let started = server.start_sign_in(return_address, more_permissions).await;
+            let started = server
+                .start_sign_in(return_address, more_permissions, sign_in_for)
+                .await;
             started.map_err(|error| server.hide_secrets(&error.to_string()))
         }
         Request::FinishSignIn {
             server,
             returned_to,
         } => {
+            let found = find(&server)?;
+            let finished = found.finish_sign_in(&returned_to).await;
+            if matches!(finished, Ok(Reply::SignedIn { .. })) {
+                show_sign_in(&server, shared).await;
+            }
+
+            finished.map_err(|error| found.hide_secrets(&error.to_string()))
+        }
+        Request::ReplaceSignIn {
+            server,
+            attempt,
+            replace,
+        } => {
+            let found = find(&server)?;
+            let replaced = found.replace_sign_in(&attempt, replace).await;
+            if matches!(replaced, Ok(Reply::SignedIn { .. })) {
+                show_sign_in(&server, shared).await;
+            }
+
+            replaced.map_err(|error| found.hide_secrets(&error.to_string()))
+        }
+        Request::CancelSignIn { server } => {
             let server = find(&server)?;
-            let finished = server.finish_sign_in(&returned_to).await;
-            finished
+            let cancelled = server.cancel_sign_in().await;
+            cancelled
                 .map(|()| Reply::Done)
                 .map_err(|error| server.hide_secrets(&error.to_string()))
         }
-        Request::CancelSignIn { server } => {
-            find(&server)?.cancel_sign_in().await;
-            Ok(Reply::Done)
+        Request::EndSignIn { server } => find(&server)?.end_sign_in().await,
+        Request::CloseSignInNotice { .. } => {
+            Err("Only the server of Mycelium Runtime closes this notice".to_owned())
         }
         Request::ListCalls(filter) => {
             let is_paged = filter.pages.is_some();

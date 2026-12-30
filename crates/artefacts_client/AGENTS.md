@@ -1,5 +1,5 @@
 # artefacts_client
 
-- **Owns:** talking to a Mycelium Artefacts service as the person: the address, signing in through the browser, reading artefacts, pages and comments, and hearing that something changed.
-- **Refuses:** knowing how any of it looks, and keeping the token.
-- **May use:** `runtime_protocol` for secrets, and `runtime_client::browser` to hear from the browser.
+- **Owns:** using a Mycelium Artefacts service as the person through a person channel of Mycelium Runtime: its requests, reading artefacts, pages and comments, hearing that something changed, and the addresses that the browser opens.
+- **Refuses:** knowing how any of it looks, signing in, and holding a token.
+- **May use:** `runtime_protocol`, and `runtime_client::Connection` to send on the channel.

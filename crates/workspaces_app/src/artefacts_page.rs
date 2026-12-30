@@ -1,12 +1,14 @@
-//! The page with everything in Mycelium Artefacts, and the one that connects it.
+//! The page with everything in Mycelium Artefacts, and the one that says why it
+//! cannot be used.
 
 use std::{collections::HashSet, io::Write, path::Path};
 
-use artefacts_client::{Address, Collection, Content, Kind, Place, Target};
+use artefacts_client::{Collection, Content, Kind, Place, Target};
 use gpui_kit::{
     base::ObservedElement,
     component::{
-        Icon, StyledExt, TitleBar,
+        Icon, StyledExt, TitleBar, WindowExt,
+        dialog::DialogId,
         input::{InputEvent, InputState},
         menu::{DropdownMenu, PopupMenu, PopupMenuItem},
     },
@@ -19,21 +21,21 @@ use ui_artefacts::{
     library::{BranchOf, Entry, Filter},
 };
 use uuid::Uuid;
-use workspaces_protocol::artefacts::Request;
 
 use crate::{
     artefact_forms::{Named, Placed, open_name, open_place},
+    artefacts::Request,
     files::downloads,
     git_panel::waiting,
-    header::show_failure,
+    header::show_artefacts_failure,
     icons::{self, icon},
     reach::Reach,
     reader::{Below, Reader, artefact_line, edited},
     sharing::open_sharing,
-    shelf::{Made, Shelf, Status},
+    shelf::{AnotherPerson, Forgotten, Made, Notice, Shelf, Status},
     widgets::{
-        PAGE_WIDTH, confirm, entry as item, heading, link, main_button, one_line, page,
-        picture_button, problem, quiet, text_box, text_field, title, with_items,
+        PAGE_WIDTH, confirm, entry as item, heading, link, main_button, note, one_line, page,
+        picture_button, problem, quiet, text_box, title, with_items,
     },
     window::WorkspacesWindow,
 };
@@ -67,10 +69,10 @@ pub struct ArtefactsPage {
     /// The collections and pages whose pages are listed.
     open: HashSet<Uuid>,
     search: Entity<InputState>,
-    address: Entity<InputState>,
-    address_problem: Option<SharedString>,
     /// Shows the list where there is no room for both.
     is_at_list: bool,
+    /// Asks whether something is to be deleted.
+    deleting: Option<DialogId>,
 }
 
 impl ArtefactsPage {
@@ -96,31 +98,20 @@ impl ArtefactsPage {
             _ => {}
         })
         .detach();
-        let address = cx.new(|cx| InputState::new(window, cx).placeholder("artefacts.example.com"));
-        cx.subscribe(&address, |this, _, event: &InputEvent, cx| match event {
-            InputEvent::PressEnter { .. } => this.connect(cx),
-            InputEvent::Change => {
-                this.address_problem = None;
-                cx.notify();
-            }
-            _ => {}
-        })
-        .detach();
-        cx.observe_in(&shelf, window, |this, shelf, window, cx| {
-            if let Status::SignedOut(known) = shelf.read(cx).status() {
-                let known = known.to_string();
-                this.address.update(cx, |address, cx| {
-                    if address.value().is_empty() {
-                        address.set_value(known, window, cx);
-                    }
-                });
-            }
-
-            cx.notify();
-        })
-        .detach();
+        cx.observe(&shelf, |_, _, cx| cx.notify()).detach();
         cx.subscribe_in(&shelf, window, |this, _, made: &Made, window, cx| {
             this.open(made.0, window, cx);
+        })
+        .detach();
+        cx.subscribe_in(&shelf, window, |this, _, _: &Forgotten, window, cx| {
+            if let Some(deleting) = this.deleting.take() {
+                window.close_dialog_by_id(deleting, cx);
+            }
+        })
+        .detach();
+        cx.subscribe_in(&shelf, window, |this, _, _: &AnotherPerson, window, cx| {
+            this.search
+                .update(cx, |search, cx| search.set_value("", window, cx));
         })
         .detach();
         Self {
@@ -129,24 +120,9 @@ impl ArtefactsPage {
             showing: Showing::List(Filter::All),
             open: HashSet::new(),
             search,
-            address,
-            address_problem: None,
             is_at_list: true,
+            deleting: None,
         }
-    }
-
-    fn connect(&mut self, cx: &mut Context<Self>) {
-        let typed = self.address.read(cx).value();
-        match typed.parse::<Address>() {
-            Ok(address) => {
-                self.address_problem = None;
-                self.shelf
-                    .update(cx, |shelf, cx| shelf.connect(address, cx));
-            }
-            Err(problem) => self.address_problem = Some(problem.to_string().into()),
-        }
-
-        cx.notify();
     }
 
     fn open(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
@@ -166,22 +142,18 @@ impl ArtefactsPage {
         cx.notify();
     }
 
-    fn form(&self, cx: &mut Context<Self>) -> AnyElement {
-        let shelf = self.shelf.read(cx);
-        let is_signing_in = shelf.is_signing_in();
-        let failed = shelf.problem().cloned();
-        let is_signed_out = matches!(shelf.status(), Status::SignedOut(_));
-        let muted = palette(cx).muted;
-        let note = |note: &'static str| {
-            div()
-                .id("connect-note")
-                .test_support()
-                .role(Role::Status)
-                .aria_label(note)
-                .text_size(text(px(13.), cx))
-                .text_color(muted)
-                .child(note)
-        };
+    fn away(&self, notice: Notice, cx: &mut Context<Self>) -> AnyElement {
+        let soft = palette(cx).soft;
+        let sentence = notice
+            .sentence
+            .map(|sentence| note("artefacts-sentence", sentence).text_color(soft));
+        let button = notice.button.map(|button| {
+            main_button("artefacts-notice", button.label())
+                .h(row(px(32.), cx))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.shelf.update(cx, |shelf, cx| shelf.press(&button, cx));
+                }))
+        });
         div()
             .v_flex()
             .size_full()
@@ -197,28 +169,11 @@ impl ArtefactsPage {
                         div()
                             .v_flex()
                             .w_full()
-                            .max_w(px(380.))
+                            .max_w(px(440.))
                             .gap(px(16.))
-                            .child(title("Connect Artefacts", px(20.), cx))
-                            .when(is_signed_out, |this| {
-                                this.child(note("Artefacts was disconnected. Connect it again"))
-                            })
-                            .child(text_field(
-                                "Address",
-                                &self.address,
-                                self.address_problem.as_ref(),
-                                cx,
-                            ))
-                            .children(failed.map(|failed| problem("connect", failed, cx)))
-                            .when(is_signing_in, |this| {
-                                this.child(note("Allow it in the browser to go on"))
-                            })
-                            .child(
-                                div().flex().child(
-                                    main_button("connect-artefacts", "Connect")
-                                        .on_click(cx.listener(|this, _, _, cx| this.connect(cx))),
-                                ),
-                            ),
+                            .child(title(notice.title, px(20.), cx))
+                            .children(sentence)
+                            .children(button.map(|button| div().flex().child(button))),
                     ),
             )
             .into_any_element()
@@ -616,7 +571,7 @@ impl ArtefactsPage {
             .dropdown_menu_with_anchor(Anchor::TopRight, menu)
     }
 
-    fn delete(&self, target: Target, title: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn delete(&mut self, target: Target, title: &str, window: &mut Window, cx: &mut Context<Self>) {
         let library = self.shelf.read(cx).library();
         let has_pages = matches!(target, Target::Page(page) if !library.inside(page).is_empty());
         let consequence = if has_pages {
@@ -627,7 +582,7 @@ impl ArtefactsPage {
         };
         let this = cx.entity();
         let title = format!("Delete {title}?");
-        confirm(title, consequence, "Delete", window, cx, move |_, cx| {
+        let asked = confirm(title, consequence, "Delete", window, cx, move |_, cx| {
             this.update(cx, |this, cx| {
                 this.showing = Showing::List(Filter::All);
                 let delete = Request::Delete(target);
@@ -635,6 +590,7 @@ impl ArtefactsPage {
                 cx.notify();
             });
         });
+        self.deleting = Some(asked);
     }
 
     /// Asks where the text of a page goes, and saves it there.
@@ -642,7 +598,8 @@ impl ArtefactsPage {
         let name = format!("{}.md", title.replace(['/', '\\', ':'], "-"));
         let place = cx.prompt_for_new_path(&downloads(), Some(&name));
         let content = Content::Page(page);
-        let text = self.shelf.update(cx, |shelf, cx| shelf.show(&content, cx));
+        let text = self.shelf.read(cx).show(&content);
+        let person = self.shelf.read(cx).person();
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(place))) = place.await else {
                 return;
@@ -658,16 +615,25 @@ impl ArtefactsPage {
                 Ok(_) => Err("This page is too large. Download it in Artefacts".to_owned()),
                 Err(message) => Err(message),
             };
-            let _ = this.update_in(cx, |_, window, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 let Err(message) = saved else {
                     return;
                 };
+
+                if this.shelf.read(cx).person() != person {
+                    return;
+                }
+
                 let this = cx.weak_entity();
                 let again = move |window: &mut Window, cx: &mut App| {
                     let title = title.clone();
-                    let _ = this.update(cx, |this, cx| this.download(page, title, window, cx));
+                    let _ = this.update(cx, |this, cx| {
+                        if this.shelf.read(cx).person() == person {
+                            this.download(page, title, window, cx);
+                        }
+                    });
                 };
-                show_failure("The page was not downloaded", message, again, window, cx);
+                show_artefacts_failure("The page was not downloaded", message, again, window, cx);
             });
         })
         .detach();
@@ -755,15 +721,15 @@ impl ArtefactsPage {
 
 impl Render for ArtefactsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let failed = match self.shelf.read(cx).status() {
+        let failed = match self.shelf.read(cx).status(cx) {
             Status::Connected => None,
-            Status::NotConnected | Status::SignedOut(_) => return self.form(cx),
+            Status::Away(notice) => return self.away(notice, cx),
             Status::Unknown => {
                 let bar = WorkspacesWindow::title_bar(div(), cx);
                 let page = div().v_flex().size_full().child(bar).child(waiting());
                 return page.into_any_element();
             }
-            Status::Unreadable(message) => Some(message.clone()),
+            Status::Unreadable(message) => Some(message),
         };
         if let Some(message) = failed {
             let again =

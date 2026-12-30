@@ -73,6 +73,31 @@ Chats run in a sandbox with a login of their own, so sign in there even if you a
 
 Chats are kept in `~/.local/share/mycelium-runtime`. Runtime keeps running after the app closes, so agents finish their work.
 
+### Start it at login
+
+The apps start Mycelium Runtime when it is not running. To have it run from login on, also without an app, import the module and switch it on. With NixOS:
+
+```nix
+{
+  imports = [ inputs.mycelium.nixosModules.default ];
+  services.mycelium-runtime.enable = true;
+}
+```
+
+With Home Manager, import `inputs.mycelium.homeManagerModules.default` instead. Use only one of the two.
+
+A Runtime that an app started has to end first, or the service gives up after five tries. Close the apps, run `pkill -u "$USER" -x '[.]runtime_server'`, then `systemctl --user restart mycelium-runtime`. Replies in progress go on.
+
+Check it with `systemctl --user status mycelium-runtime`.
+
+It starts before your desktop, so it does not know an SSH agent that the desktop starts. If chats need yours, name its socket. This is the one of `programs.ssh.startAgent` in NixOS:
+
+```nix
+systemd.user.services.mycelium-runtime.environment.SSH_AUTH_SOCK = "%t/ssh-agent";
+```
+
+With Home Manager, the line is `systemd.user.services.mycelium-runtime.Service.Environment = [ "SSH_AUTH_SOCK=%t/ssh-agent" ];`.
+
 ### On Ubuntu 24.04
 
 Ubuntu refuses user namespaces to most programs, so there a chat can see which other programs run. The chat says so. To allow them for `bubblewrap`, run this once as an administrator:

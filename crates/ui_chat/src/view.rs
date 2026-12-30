@@ -28,7 +28,7 @@ use runtime_client::{Lost, Remedy};
 use runtime_protocol::{
     account::Login,
     command::{ChatSummary, HarnessState},
-    id::{ChatId, GroupId, Mark, PolicyId, PromptId, RouteId},
+    id::{ChatId, GroupId, Mark, McpServerId, PolicyId, PromptId, RouteId},
     log::{AgentChoice, AgentStarting, ChatFolder, RouteChanged, Status},
     raw::RawJson,
     settings::{Group, GroupPolicy, LimitChoices, PlaceChoice},
@@ -684,6 +684,19 @@ impl ChatView {
     pub fn open_policy(&mut self, chat: ChatId, window: &mut Window, cx: &mut Context<Self>) {
         let policy = self.policy_of(chat, cx).map(|policy| policy.to_string());
         let arguments = ["policies"].into_iter().chain(policy.as_deref());
+        let arguments: Vec<&str> = arguments.collect();
+        self.start_settings(&arguments, window, cx);
+    }
+
+    /// Shows an MCP server there, or all of them.
+    pub fn open_mcp_server(
+        &mut self,
+        server: Option<McpServerId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let server = server.map(|server| server.to_string());
+        let arguments = ["mcp"].into_iter().chain(server.as_deref());
         let arguments: Vec<&str> = arguments.collect();
         self.start_settings(&arguments, window, cx);
     }

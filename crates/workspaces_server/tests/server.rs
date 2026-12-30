@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
 mod support;
+#[allow(dead_code)]
 #[path = "support/world.rs"]
 mod world;
 

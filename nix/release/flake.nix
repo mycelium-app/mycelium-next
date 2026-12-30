@@ -5,7 +5,11 @@
   inputs.nixpkgs-stable.url = "github:NixOS/nixpkgs/nixos-26.11";
 
   outputs =
-    { nixpkgs, nixpkgs-stable, ... }:
+    {
+      self,
+      nixpkgs,
+      nixpkgs-stable,
+    }:
     let
       version = "@VERSION@";
       pkgs = import nixpkgs {
@@ -13,7 +17,8 @@
         config.allowUnfreePredicate = package: nixpkgs.lib.getName package == "claude-code";
       };
     in
-    {
+    import ./service.nix { package = self.packages.x86_64-linux.default; }
+    // {
       packages.x86_64-linux.default = pkgs.callPackage ./package.nix {
         inherit version;
         built = "@BUILT@";

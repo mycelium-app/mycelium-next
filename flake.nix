@@ -19,7 +19,8 @@
       };
       programs = pkgs.callPackage ./nix/programs.nix { craneLib = crane.mkLib pkgs; };
     in
-    {
+    import ./nix/service.nix { package = self.packages.x86_64-linux.default; }
+    // {
       packages.x86_64-linux.default = pkgs.callPackage ./nix/package.nix {
         inherit programs;
         inherit (programs) manifests version;

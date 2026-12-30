@@ -27,7 +27,7 @@ mkdir -p "$flake/apps"
 sed -e "s|@VERSION@|$version|" -e "s|@ARCHIVE@|$archive|" -e "s|@SHA256@|$sha256|" \
   -e "s|@BUILT@|$(cat "$package/share/mycelium-runtime/built")|" \
   "$root/nix/release/flake.nix" > "$flake/flake.nix"
-cp "$root/nix/package.nix" "$flake/"
+cp "$root/nix/package.nix" "$root/nix/service.nix" "$flake/"
 install -m 644 -t "$flake/apps" "$package"/share/mycelium-runtime/apps/*.json
 jq 'del(.nodes.crane, .nodes.root.inputs.crane)' "$root/flake.lock" > "$flake/flake.lock"
 tar -C "$work" --sort=name --owner=0 --group=0 --numeric-owner --mtime=@1 \

@@ -1,5 +1,7 @@
 //! One artefact or page, with its comments.
 
+use std::mem;
+
 use artefacts_client::{Author, Comment, Content, Target, Version};
 use gpui_kit::{
     component::{
@@ -18,14 +20,14 @@ use ui_artefacts::{
     draw::{self, Shown, kind_icon, kind_name},
     library::Entry,
 };
-use workspaces_protocol::artefacts::{Reply, Request};
 
 use crate::{
+    artefacts::{Reply, Request},
     git_panel::empty,
     icons,
     reach::Reach,
     servers::{ODD_ANSWER, SLOW},
-    shelf::Shelf,
+    shelf::{AnotherPerson, Shelf},
     widgets::{link, main_button, one_line, picture_button, problem, text_box, title},
 };
 
@@ -50,6 +52,8 @@ pub struct Reader {
     versions_problem: Option<SharedString>,
     /// The version that shows, unless it is the newest.
     version: Option<u32>,
+    /// How often the shelf had read everything when this was last looked at.
+    readings: u64,
     below: Option<Below>,
     input: Entity<InputState>,
     /// Comments that are being sent, and whether that is slow.
@@ -73,6 +77,14 @@ impl Reader {
         })
         .detach();
         cx.observe(&shelf, |this, _, cx| this.follow(cx)).detach();
+        cx.subscribe_in(&shelf, window, |this, _, _: &AnotherPerson, window, cx| {
+            this.sending.clear();
+            this.comment_problem = None;
+            this.input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            cx.notify();
+        })
+        .detach();
         let mut this = Self {
             reach,
             shelf,
@@ -84,6 +96,7 @@ impl Reader {
             versions: Vec::new(),
             versions_problem: None,
             version: None,
+            readings: 0,
             below: None,
             input,
             sending: Vec::new(),
@@ -109,6 +122,12 @@ impl Reader {
             if self.below == Some(Below::History) && self.is_newer(&entry) {
                 self.read_versions(cx);
             }
+        }
+
+        let readings = self.shelf.read(cx).readings();
+        let was_read_again = mem::replace(&mut self.readings, readings) != readings;
+        if was_read_again && matches!(self.shown, Some(Err(_))) {
+            self.asked = None;
         }
 
         self.show(cx);
@@ -145,11 +164,16 @@ impl Reader {
             }
         }
 
+        if edited_at.is_none() {
+            self.comments.clear();
+            self.versions.clear();
+        }
+
         cx.notify();
     }
 
     fn read(&self, content: Content, cx: &mut Context<Self>) {
-        let answer = self.shelf.update(cx, |shelf, cx| shelf.show(&content, cx));
+        let answer = self.shelf.read(cx).show(&content);
         let asked = self.asked.clone();
         cx.spawn(async move |this, cx| {
             let shown = answer.await.map_err(SharedString::from);
@@ -165,9 +189,7 @@ impl Reader {
 
     fn read_comments(&self, cx: &mut Context<Self>) {
         let target = self.target;
-        let answer = self
-            .shelf
-            .update(cx, |shelf, cx| shelf.comments(target, cx));
+        let answer = self.shelf.read(cx).comments(target);
         cx.spawn(async move |this, cx| {
             let Ok(comments) = answer.await else {
                 return;
@@ -183,7 +205,7 @@ impl Reader {
     fn read_versions(&mut self, cx: &mut Context<Self>) {
         self.versions_problem = None;
         let request = Request::Versions(self.target);
-        let answer = self.shelf.update(cx, |shelf, cx| shelf.ask(request, cx));
+        let answer = self.shelf.read(cx).ask(request);
         cx.spawn(async move |this, cx| {
             let versions = match answer.await {
                 Ok(Reply::Versions(versions)) => Ok(versions),
@@ -247,17 +269,21 @@ impl Reader {
         .detach();
 
         let (shelf, target) = (self.shelf.clone(), self.target);
-        let sent = shelf.update(cx, |shelf, cx| shelf.comment(target, body.clone(), cx));
+        let sent = shelf.read(cx).comment(target, body.clone());
         cx.spawn_in(window, async move |this, cx| {
             let sent = sent.await;
-            let comments =
-                cx.update(|_, cx| shelf.update(cx, |shelf, cx| shelf.comments(target, cx)));
+            let comments = cx.update(|_, cx| shelf.read(cx).comments(target));
             let comments = match (&sent, comments) {
                 (Ok(_), Ok(comments)) => comments.await.ok(),
                 _ => None,
             };
             let _ = this.update_in(cx, |this, window, cx| {
+                let sending = this.sending.len();
                 this.sending.retain(|(known, ..)| *known != id);
+                if this.sending.len() == sending {
+                    return;
+                }
+
                 if let Some(comments) = comments {
                     this.comments = comments;
                 }

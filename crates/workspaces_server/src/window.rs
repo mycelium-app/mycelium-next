@@ -2,8 +2,6 @@
 
 use std::path::PathBuf;
 
-use artefacts_client::LARGEST_UPLOAD;
-use base64::{Engine, engine::general_purpose::STANDARD};
 use runtime_protocol::{
     app::{ChannelId, OpenedBy},
     command::ChatSummary,
@@ -14,15 +12,13 @@ use tokio::{
     sync::mpsc,
     task::{JoinHandle, JoinSet, spawn_blocking},
 };
-use uuid::Uuid;
 use workspaces_protocol::{
-    artefacts, files,
+    files,
     message::{FromWindow, Reply, Request, ToWindow},
 };
 
 use crate::{
-    artefacts::machine_of, files as folder_files, folders, problem::Problem, server::Server,
-    terminals::Terminals,
+    files as folder_files, folders, problem::Problem, server::Server, terminals::Terminals,
 };
 
 pub struct Window {
@@ -31,10 +27,6 @@ pub struct Window {
     by: OpenedBy,
     terminals: Terminals,
     watching: Option<JoinHandle<()>>,
-    /// Tells of changes in Artefacts.
-    following: Option<JoinHandle<()>>,
-    /// What was sent so far of a file for Artefacts.
-    upload: Option<(Uuid, Vec<u8>)>,
 }
 
 impl Window {
@@ -45,8 +37,6 @@ impl Window {
             by,
             terminals: Terminals::default(),
             watching: None,
-            following: None,
-            upload: None,
         }
     }
 
@@ -72,38 +62,9 @@ impl Window {
                 }
                 Some(Ok(asked)) = opening.join_next() => asked,
             };
-            match &request {
-                Request::Artefacts(artefacts::Request::Read) => self.follow_artefacts(),
-                Request::Artefacts(artefacts::Request::Connect { .. }) => {
-                    if let Some(following) = self.following.take() {
-                        following.abort();
-                    }
-                }
-                _ => {}
-            }
-
             let result = match request {
-                Request::Artefacts(artefacts::Request::UploadPart { upload, bytes }) => {
-                    self.keep_part(upload, &bytes)
-                }
-                Request::Artefacts(artefacts::Request::Upload {
-                    upload,
-                    name,
-                    collection,
-                }) => {
-                    let kept = self.upload.take_if(|(known, _)| *known == upload);
-                    let (_, bytes) = kept.unwrap_or_default();
-                    let (server, by, channel) =
-                        (self.server.clone(), self.by.clone(), self.channel);
-                    tokio::spawn(async move {
-                        let result = server.upload(&by, &name, collection, bytes).await;
-                        reply(&server, channel, id, result.map(Reply::Artefacts));
-                    });
-                    continue;
-                }
                 Request::Git { .. }
                 | Request::Files { .. }
-                | Request::Artefacts(_)
                 | Request::Branches { .. }
                 | Request::Folders { .. }
                 | Request::StartAssistant { .. }
@@ -123,36 +84,8 @@ impl Window {
             reply(&self.server, self.channel, id, result);
         }
 
-        for task in [self.watching, self.following].into_iter().flatten() {
-            task.abort();
-        }
-    }
-
-    fn keep_part(&mut self, upload: Uuid, bytes: &str) -> Result<Reply, Problem> {
-        machine_of(&self.by)?;
-        let part = STANDARD.decode(bytes);
-        let part = part.map_err(|error| Problem::other(error.to_string()))?;
-        let kept = self.upload.take_if(|(known, _)| *known == upload);
-        let (_, mut kept) = kept.unwrap_or_default();
-        if kept.len() + part.len() > LARGEST_UPLOAD {
-            return Err(Problem::other("This file is larger than 40 MB"));
-        }
-
-        kept.extend_from_slice(&part);
-        self.upload = Some((upload, kept));
-        Ok(Reply::Artefacts(artefacts::Reply::Done))
-    }
-
-    fn follow_artefacts(&mut self) {
-        let is_following = self.following.as_ref();
-        if is_following.is_some_and(|following| !following.is_finished()) {
-            return;
-        }
-
-        if let Ok(machine) = machine_of(&self.by) {
-            let server = self.server.clone();
-            let follow = server.follow_artefacts(self.channel, machine.clone());
-            self.following = Some(tokio::spawn(follow));
+        if let Some(watching) = self.watching {
+            watching.abort();
         }
     }
 
@@ -235,7 +168,6 @@ async fn answer_apart(server: &Server, by: &OpenedBy, request: Request) -> Resul
             let (_, folder) = chat_here(server, by, chat).await?;
             Ok(Reply::Files(read_files(folder, request).await?))
         }
-        Request::Artefacts(request) => Ok(Reply::Artefacts(server.artefacts(by, request).await?)),
         Request::Branches { chats } => {
             let branches = chats.into_iter().map(async |chat| {
                 server.learn_folder(chat).await;

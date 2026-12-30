@@ -4,12 +4,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use runtime_protocol::{
     account::AccountModels,
-    id::{AccountId, GroupId, MachineId, ModelId, PolicyId, RouteId},
+    id::{AccountId, GroupId, MachineId, McpServerId, ModelId, PolicyId, RouteId},
     log::{AgentChoice, ChatFolder},
     raw::RawJson,
     settings::{
-        Group, GroupPolicy, Limit, LimitChoices, Limits, Machine, PlaceChoice, Policy, Role, Route,
-        RouteChoice, SettingId,
+        Group, GroupPolicy, Limit, LimitChoices, Limits, Machine, McpServer, PlaceChoice, Policy,
+        Role, Route, RouteChoice, SettingId,
     },
 };
 
@@ -33,6 +33,7 @@ pub struct Network {
     routes: BTreeMap<RouteId, Route>,
     policies: BTreeMap<PolicyId, Policy>,
     machines: BTreeMap<MachineId, Machine>,
+    mcp_servers: BTreeMap<McpServerId, McpServer>,
 }
 
 impl Network {
@@ -60,6 +61,11 @@ impl Network {
                         .machines
                         .extend(value.read().ok().map(|machine| (id, machine)));
                 }
+                SettingId::McpServer(id) => {
+                    network
+                        .mcp_servers
+                        .extend(value.read().ok().map(|server| (id, server)));
+                }
                 _ => {}
             }
         }
@@ -84,6 +90,17 @@ impl Network {
     /// `None` if Runtime does not know the machine.
     pub fn role(&self, machine: &MachineId) -> Option<Role> {
         self.machines.get(machine).map(|machine| machine.role)
+    }
+
+    pub fn may_change_settings(&self, machine: &MachineId) -> bool {
+        let known = self.machines.get(machine);
+        known.is_some_and(|known| known.can_change_settings)
+    }
+
+    /// `None` for a server that is not among the settings.
+    pub fn mcp_server_name(&self, server: McpServerId) -> Option<&str> {
+        let known = self.mcp_servers.get(&server);
+        known.map(|known| known.name.as_str())
     }
 
     pub fn has_routes(&self) -> bool {

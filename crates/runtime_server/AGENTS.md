@@ -106,6 +106,9 @@ Depends on: all libraries.
   given for and used for no other. The ledger's leader decides which node may change
   a login. Calls are recorded in `network/tool-calls-<machine>.db` of the node that
   made them.
+- A login that another replaces is kept with its address in `mcp/<id>/earlier_logins` until
+  `runtime_mcp` has tried to end it. `network/tools/person.rs` opens the channels on which a
+  window uses a server as the person who signed in, and counts them.
 - The instructions that people keep in Artefacts are one setting for each server that
   sent some, written only by the ledger's leader, whose `runtime_mcp` alone listens for
   them. A chat gets them from its machine's own copy when an agent starts. They stay when

@@ -52,7 +52,7 @@ pub struct Artefact {
     pub updated_at: Timestamp,
 }
 
-/// A page of a collection. Its text comes with [`crate::Client::page`].
+/// A page of a collection. Its text comes with [`crate::Client::content`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Page {
@@ -165,8 +165,8 @@ pub struct Group {
 /// An app that agents reach the service from.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Connection {
-    /// The ID of the app's network.
-    pub network: Option<String>,
+    /// `None` if the service does not say it.
+    pub id: Option<Uuid>,
     pub groups: Vec<Match>,
 }
 
@@ -304,6 +304,6 @@ impl Target {
     /// Where the service keeps it.
     pub(crate) fn path(self) -> String {
         let (kind, id) = self.parts();
-        format!("/api/{kind}s/{id}")
+        format!("/{kind}s/{id}")
     }
 }

@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    id::{AppId, ChatId, GroupId, MachineId},
+    id::{AppId, ChatId, GroupId, MachineId, McpServerId},
     mcp::Secret,
     raw::RawJson,
     settings::Rule,
@@ -78,6 +78,12 @@ pub enum Command {
         app: AppId,
         /// `None` is this machine.
         machine: Option<MachineId>,
+    },
+    /// Opens a channel on which a window uses an MCP server as the person who signed in
+    /// to it: [`crate::person`]. Answered by [`Reply::ChannelOpened`]. Refused for an
+    /// app's server, and for a machine that cannot change settings.
+    OpenPersonChannel {
+        server: McpServerId,
     },
     Send {
         channel: ChannelId,

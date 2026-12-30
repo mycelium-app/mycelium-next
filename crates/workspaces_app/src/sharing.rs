@@ -12,12 +12,12 @@ use gpui_kit::{
 };
 use ui_appearance::{group_symbol, palette, row, text};
 use uuid::Uuid;
-use workspaces_protocol::artefacts::{Reply, Request};
 
 use crate::{
+    artefacts::{Reply, Request},
     icons::{self, icon},
     servers::ODD_ANSWER,
-    shelf::Shelf,
+    shelf::{Forgotten, Shelf},
     widgets::{
         DIALOG_WIDTH, choice, dialog_footer, main_button, one_line, open_dialog, pick,
         picture_button, problem, quiet, text_box,
@@ -49,6 +49,10 @@ pub fn open_sharing(shelf: Entity<Shelf>, target: Target, window: &mut Window, c
         return;
     };
     let view = cx.new(|cx| {
+        cx.subscribe_in(&shelf, window, |_, _, _: &Forgotten, window, cx| {
+            window.close_dialog(cx);
+        })
+        .detach();
         let mut form = ShareForm {
             shelf,
             target,
@@ -86,9 +90,7 @@ impl ShareForm {
         self.expect(&request);
         self.waiting += 1;
         cx.notify();
-        let answer = self
-            .shelf
-            .update(cx, |shelf, cx| shelf.ask(request.clone(), cx));
+        let answer = self.shelf.read(cx).ask(request.clone());
         cx.spawn_in(window, async move |this, cx| {
             let sharing = match answer.await {
                 Ok(Reply::Sharing(sharing)) => Ok(sharing),

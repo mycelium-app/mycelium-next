@@ -464,6 +464,14 @@ pub struct Store {
 }
 
 impl Store {
+    /// The same, for the records that belong to no group.
+    pub fn in_no_group(self) -> Self {
+        Self {
+            group: None,
+            ..self
+        }
+    }
+
     pub async fn read(&self, key: &Key) -> Value {
         let record = self.runtime.read(key.address(self.group)).await.unwrap();
         record.unwrap().value.read().unwrap()

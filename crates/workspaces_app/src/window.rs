@@ -11,7 +11,7 @@ use std::{
 use artefacts_client::Target;
 use gpui_kit::{
     component::{
-        ActiveTheme, StyledExt, TitleBar,
+        ActiveTheme, StyledExt, TitleBar, WindowExt,
         input::{InputEvent, InputState},
     },
     prelude::FluentBuilder,
@@ -42,13 +42,13 @@ use crate::{
     desk::Desk,
     desktop::Desktop,
     git::Open,
-    header::show_failure,
+    header::{show_artefacts_failure, show_failure},
     listing::{self, Entry, Stage},
     place::Place,
     reach::Reach,
     screen,
     servers::{NotChanged, Servers},
-    shelf::{NotDone, Shelf},
+    shelf::{AnotherPerson, NotDone, OpenSettings, Shelf},
     side::{Ask, Side},
     terminal,
     walkthrough::WalkthroughPage,
@@ -224,13 +224,28 @@ impl WorkspacesWindow {
         })
         .detach();
         cx.subscribe_in(&shelf, window, |_, shelf, refused: &NotDone, window, cx| {
-            let (shelf, deed) = (shelf.clone(), refused.deed.clone());
+            let (shelf, deed, person) = (shelf.clone(), refused.deed.clone(), refused.person);
             let again = move |_: &mut Window, cx: &mut App| {
                 let deed = deed.clone();
-                shelf.update(cx, |shelf, cx| shelf.try_again(deed, cx));
+                shelf.update(cx, |shelf, cx| shelf.try_again(deed, person, cx));
             };
-            show_failure(refused.title, refused.message.clone(), again, window, cx);
+            let message = refused.message.clone();
+            show_artefacts_failure(refused.title, message, again, window, cx);
         })
+        .detach();
+        cx.subscribe_in(&shelf, window, |_, _, _: &AnotherPerson, window, cx| {
+            window.remove_notification::<NotDone>(cx);
+        })
+        .detach();
+        cx.subscribe_in(
+            &shelf,
+            window,
+            |this, _, open: &OpenSettings, window, cx| {
+                let server = open.0;
+                this.view
+                    .update(cx, |view, cx| view.open_mcp_server(server, window, cx));
+            },
+        )
         .detach();
         cx.subscribe_in(
             &servers,
@@ -257,7 +272,6 @@ impl WorkspacesWindow {
             }
             Ask::Open(chat, open) => this.open_changes(*chat, open.clone(), window, cx),
             Ask::OpenChat(chat) => this.open(*chat, window, cx),
-            Ask::ConnectArtefacts => this.show_page(Page::Artefacts, cx),
             Ask::ExpandDesktop(desktop) => this.expand_desktop(desktop, window, cx),
         })
         .detach();
@@ -748,7 +762,9 @@ impl WorkspacesWindow {
 /// `None` for what a person did not ask for, and need not know about.
 fn refusal(what: &What) -> Option<&'static str> {
     Some(match what {
-        What::Seen { .. } | What::Forget { .. } => return None,
+        What::Seen { .. } | What::Forget { .. } | What::ForgetArtefactsSignIn { .. } => {
+            return None;
+        }
         What::Rename { .. } => "The workspace was not renamed",
         What::SetGoal { .. } => "The goal was not saved",
         What::PauseGoal { .. } => "The goal was not paused",

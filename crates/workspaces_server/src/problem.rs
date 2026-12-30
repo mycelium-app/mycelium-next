@@ -12,8 +12,6 @@ pub enum Problem {
     Runtime(#[from] RequestError),
     #[error("{0}")]
     Git(#[from] GitError),
-    #[error("{0}")]
-    Artefacts(#[from] artefacts_client::Problem),
     #[error("This file cannot be read: {0}")]
     File(#[source] io::Error),
     #[error("The terminal could not start: {0}")]

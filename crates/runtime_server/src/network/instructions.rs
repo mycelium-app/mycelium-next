@@ -5,7 +5,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use runtime_protocol::{
     app::NetworkIdentity,
     id::McpServerId,
-    mcp::{Instructions, McpServer, NamedGroup, Secret, ServerKind, Signing},
+    mcp::{Instructions, McpServer, NamedGroup, NetworkKey, Secret, ServerKind, Signing},
     signed_call::PrivateKey,
 };
 use serde_json::json;
@@ -76,13 +76,24 @@ impl Place {
     }
 
     /// Has calls signed for the servers that sent instructions from the address they
-    /// have now. No other server learns which chat and group a call comes from.
+    /// have now. No other server learns which chat and group a call comes from. Every server
+    /// gets the network's ID and public key, for a sign-in.
     pub(super) fn sign_calls(&self, facts: &Facts, servers: &mut [McpServer]) {
+        let signing = self.signing();
+        let network = signing.as_ref().and_then(|signing| {
+            let key = PrivateKey::from_jwk(&signing.key).ok()?;
+            let key: Value = key.public_jwk().read().ok()?;
+            Some(NetworkKey {
+                network: signing.network.clone(),
+                public_key: key["x"].as_str()?.to_owned(),
+            })
+        });
         for server in servers {
             if let ServerKind::Http(http) = &mut server.kind {
                 let proven = facts.secrets.get(&proven_name(server.id));
                 let is_proven = proven.is_some_and(|proven| proven == http.address.expose());
-                http.signing = is_proven.then(|| self.signing()).flatten();
+                http.signing = signing.clone().filter(|_| is_proven);
+                http.network.clone_from(&network);
             }
         }
     }

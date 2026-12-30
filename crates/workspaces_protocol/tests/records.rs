@@ -68,6 +68,26 @@ fn a_window_gets_no_secret_values() {
 }
 
 #[test]
+fn a_window_hears_of_an_old_sign_in_only_by_its_mark() {
+    let key = Key::Artefacts(MachineId::new("atlas"));
+    let mark = RawJson::parse("true".to_owned()).unwrap();
+    assert_eq!(
+        Item::read(&key, &mark).unwrap(),
+        Some(Item::HadArtefactsSignIn)
+    );
+
+    for other in [
+        "false",
+        r#""old-token""#,
+        r#"{"token":"old-token"}"#,
+        "null",
+    ] {
+        let value = RawJson::parse(other.to_owned()).unwrap();
+        assert_eq!(Item::read(&key, &value).unwrap(), None, "{other}");
+    }
+}
+
+#[test]
 fn an_assistant_changes_its_form_only_once_it_has_a_new_chat() {
     let id = AssistantId::generate();
     let before = r#"{"name":"Release captain","icon":"rocket","colour":"violet","route":null,"machine":"orion","created_at":5}"#;

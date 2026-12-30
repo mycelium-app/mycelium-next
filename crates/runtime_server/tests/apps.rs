@@ -20,7 +20,7 @@ use runtime_protocol::{
     command::{
         Command, CommandError, ErrorReason, FromClient, FromServer, Reply, StartChat, VERSION,
     },
-    id::{AppId, ChatId, Mark, PromptId},
+    id::{AppId, ChatId, Mark, McpServerId, PromptId},
     log::{AcpSide, ChatFolder, Event as LogEvent, Status, TurnOutcome},
     raw::RawJson,
     settings::{GroupPolicy, Internet, LimitChoices, PlaceChoice, Policy, Role},
@@ -391,6 +391,9 @@ fn a_server_cannot_do_what_only_a_person_may() {
             name: "atlas".to_owned(),
         },
         Command::Invite,
+        Command::App(app::Command::OpenPersonChannel {
+            server: McpServerId::generate(),
+        }),
     ];
     let wanted = commands.len();
     let app = folders.install_app("notes", &asks(commands));

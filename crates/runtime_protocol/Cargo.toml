@@ -11,10 +11,10 @@ workspace = true
 # A connection to the server's local socket.
 client = ["dep:thiserror", "dep:tokio"]
 # The signature on each call of a tool.
-signed_call = ["dep:base64", "dep:ed25519-dalek", "dep:sha2", "dep:thiserror"]
+signed_call = ["dep:ed25519-dalek", "dep:sha2", "dep:thiserror"]
 
 [dependencies]
-base64 = { version = "0.23.1", optional = true }
+base64 = "0.23.1"
 ed25519-dalek = { version = "3.0.0", optional = true }
 serde.workspace = true
 serde_json.workspace = true
@@ -24,7 +24,6 @@ tokio = { workspace = true, optional = true }
 uuid.workspace = true
 
 [dev-dependencies]
-base64 = "0.23.1"
 runtime_protocol = { path = ".", features = ["client", "signed_call"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

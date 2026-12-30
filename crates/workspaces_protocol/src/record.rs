@@ -69,7 +69,8 @@ pub enum Key {
     /// One run of a schedule, by the time it was due.
     Run(ScheduleId, Timestamp),
     Workflow(WorkflowId),
-    /// The sign-in to Artefacts of the person at this machine, in No Group.
+    /// In No Group. `true` says that this machine had a sign-in to Artefacts of its
+    /// own. Any other value is such a sign-in from an older version.
     Artefacts(MachineId),
 }
 
@@ -159,7 +160,7 @@ impl fmt::Display for Key {
     }
 }
 
-/// A record that a window may see. The value of a secret and the sign-in to
+/// A record that a window may see. The value of a secret and an old sign-in to
 /// Artefacts are not among them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -178,6 +179,7 @@ pub enum Item {
     Secret(Secret),
     Schedule(Schedule),
     Workflow(Workflow),
+    HadArtefactsSignIn,
 }
 
 impl Item {
@@ -195,7 +197,11 @@ impl Item {
             Key::Secret(..) => Self::Secret(value.read()?),
             Key::Schedule(..) => Self::Schedule(value.read()?),
             Key::Workflow(_) => Self::Workflow(value.read()?),
-            Key::Environment(_) | Key::Run(..) | Key::Artefacts(_) => return Ok(None),
+            Key::Artefacts(_) => {
+                let is_mark = value.read::<bool>().is_ok_and(|mark| mark);
+                return Ok(is_mark.then_some(Self::HadArtefactsSignIn));
+            }
+            Key::Environment(_) | Key::Run(..) => return Ok(None),
         }))
     }
 }

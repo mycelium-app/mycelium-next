@@ -1,6 +1,7 @@
 //! The window of Mycelium Workspaces.
 
 pub mod artefact_forms;
+pub mod artefacts;
 pub mod artefacts_page;
 pub mod assistant_form;
 pub mod assistant_panel;

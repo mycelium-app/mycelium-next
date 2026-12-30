@@ -12,16 +12,23 @@ use runtime_protocol::{
     mcp::{Answer, FromMcp, Question},
     raw::RawJson,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot};
 
 /// The way to the server: sends messages, and matches answers to questions.
 pub struct Link {
-    out: mpsc::UnboundedSender<FromMcp>,
+    out: mpsc::UnboundedSender<Outgoing>,
     /// `None` once no more answers can come.
     waiting: Mutex<Option<HashMap<u64, oneshot::Sender<Answer>>>>,
     next_id: AtomicU64,
     channels: Mutex<HashMap<ChannelId, OpenChannel>>,
     next_channel: AtomicU64,
+}
+
+/// A message on its way to the server.
+pub struct Outgoing {
+    pub message: FromMcp,
+    /// Given back once the message is written.
+    pub room: Option<OwnedSemaphorePermit>,
 }
 
 struct OpenChannel {
@@ -30,7 +37,7 @@ struct OpenChannel {
 }
 
 impl Link {
-    pub fn new(out: mpsc::UnboundedSender<FromMcp>) -> Self {
+    pub fn new(out: mpsc::UnboundedSender<Outgoing>) -> Self {
         Self {
             out,
             waiting: Mutex::new(Some(HashMap::new())),
@@ -43,7 +50,18 @@ impl Link {
     /// Messages are dropped once the server has gone, because the process is
     /// about to stop.
     pub fn send(&self, message: FromMcp) {
-        let _ = self.out.send(message);
+        let _ = self.out.send(Outgoing {
+            message,
+            room: None,
+        });
+    }
+
+    /// [`Link::send`] for a message that takes up room until it is written.
+    pub fn send_counted(&self, message: FromMcp, room: OwnedSemaphorePermit) {
+        let _ = self.out.send(Outgoing {
+            message,
+            room: Some(room),
+        });
     }
 
     /// Dropping the future withdraws the question.

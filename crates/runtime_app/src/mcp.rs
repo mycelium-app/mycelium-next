@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use gpui_kit::{
     component::{
-        StyledExt, WindowExt,
+        Sizable, StyledExt, WindowExt,
         button::{Button, ButtonVariants},
         input::InputState,
         menu::{DropdownMenu, PopupMenuItem},
@@ -15,7 +15,9 @@ use gpui_kit::{
 use runtime_protocol::{
     command::{Command, Reply},
     id::{GroupId, McpServerId, Timestamp},
-    mcp::{self, CallFilter, CallPages, McpSecrets, Secret, ServerState, ServerStatus},
+    mcp::{
+        self, CallFilter, CallPages, McpSecrets, PersonState, Secret, ServerState, ServerStatus,
+    },
     settings::{McpServer, McpServerKind, Role as MachineRole, Rule, SettingId},
 };
 
@@ -26,6 +28,7 @@ use crate::{
     groups,
     icons::{self, icon},
     mcp_calls::CallsPage,
+    mcp_person::{can_open, matches_lost, signed_in, where_to_remove},
     mcp_sign_in::{McpSignIn, Wanted, client_of},
     network::{Network, NewMcpServer, without_mcp_server},
     tool_rules::{access_row, rule_select, title_of},
@@ -48,6 +51,8 @@ pub struct McpPage {
     network: Entity<Network>,
     calls: Entity<CallsPage>,
     shown: Shown,
+    /// Shown as soon as it is known, unless something else is chosen first.
+    wanted: Option<McpServerId>,
     /// Where its address was typed, filled in as it was.
     typed_in: Option<(McpServerId, TypedIn)>,
     /// The private address that the person was last asked about.
@@ -65,6 +70,7 @@ impl McpPage {
             calls: cx.new(|cx| CallsPage::new(network.clone(), cx)),
             network,
             shown: Shown::First,
+            wanted: None,
             typed_in: None,
             private: None,
             offered: None,
@@ -74,6 +80,7 @@ impl McpPage {
 
     pub fn show(&mut self, shown: Shown, cx: &mut Context<Self>) {
         self.shown = shown;
+        self.wanted = None;
         self.typed_in = None;
         self.network
             .update(cx, |network, _| network.forget_new_addresses());
@@ -88,12 +95,27 @@ impl McpPage {
         cx.notify();
     }
 
-    /// The server that was chosen, or else the first in the list.
-    fn selected(&self, cx: &App) -> Option<McpServerId> {
+    /// Goes to one server, or stays at what is shown.
+    pub fn go_to(&mut self, server: Option<McpServerId>, cx: &mut Context<Self>) {
+        if server.is_some() {
+            self.show(Shown::First, cx);
+        }
+
+        self.wanted = server;
+        cx.notify();
+    }
+
+    /// As they are listed.
+    fn known(&self, cx: &App) -> Vec<McpServerId> {
         let network = self.network.read(cx);
         let internal = network.internal_servers().into_iter().map(|(id, _)| id);
         let others = network.mcp_servers().into_iter().map(|(id, _)| id);
-        let known: Vec<McpServerId> = internal.chain(others).collect();
+        internal.chain(others).collect()
+    }
+
+    /// The server that was chosen, or else the first in the list.
+    fn selected(&self, cx: &App) -> Option<McpServerId> {
+        let known = self.known(cx);
         let mut servers = known.iter();
         let chosen = servers.find(|id| self.shown == Shown::Server(**id));
         chosen.or(known.first()).copied()
@@ -311,7 +333,12 @@ impl McpPage {
         let network = self.network.read(cx);
         let status = network.mcp_status(id).cloned();
         let name = &server.name;
-        let state = status.as_ref().map(|status| state_of(status, cx));
+        let is_removing = network.is_removing(id);
+        let state = if is_removing {
+            Some((icons::REFRESH, colours.muted, "Signing out"))
+        } else {
+            status.as_ref().map(|status| state_of(status, cx))
+        };
         let state = state.map(|(picture, colour, text)| {
             div()
                 .id("server-state")
@@ -333,6 +360,38 @@ impl McpPage {
             _ => None,
         });
         let private_host = private_host.filter(|_| can_change);
+        let has_person = status
+            .as_ref()
+            .is_some_and(|status| status.person.is_some());
+        let elsewhere = network.reachable_instead();
+        let elsewhere = elsewhere.filter(|_| needs_login && has_person);
+        let elsewhere = elsewhere.map(sign_in_elsewhere);
+        let remains = status.as_ref();
+        let remains = remains.and_then(|status| status.old_sign_in_remains.as_ref());
+        let old_sign_in = remains.map(|remains| {
+            let origin = remains.origin.as_str();
+            let host = origin.strip_prefix("https://");
+            let host = host.or_else(|| origin.strip_prefix("http://"));
+            let text = format!(
+                "{} could not be reached. {}",
+                host.unwrap_or(origin),
+                where_to_remove(remains.removed_at.as_deref())
+            );
+            banner("old-sign-in", text, cx).when(can_change, |this| {
+                this.child(
+                    Button::new("close-notice")
+                        .link()
+                        .label("Close")
+                        .accessibility_label("Close the notice")
+                        .text_color(colours.on_banner)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.network.update(cx, |network, cx| {
+                                network.close_sign_in_notice(id, cx);
+                            });
+                        })),
+                )
+            })
+        });
         let warning = status.as_ref().and_then(|status| warning(name, status));
         let warning = warning.map(|text| {
             banner("server-warning", text, cx)
@@ -347,6 +406,10 @@ impl McpPage {
                             })),
                     )
                 })
+                .children(elsewhere.map(|sentence| {
+                    let shown = div().flex_1().min_w_0().child(sentence.clone());
+                    spoken(shown, "sign-in-elsewhere", Role::Note, sentence)
+                }))
                 .children(private_host.map(|host| {
                     Button::new("connect")
                         .link()
@@ -357,7 +420,7 @@ impl McpPage {
                         }))
                 }))
         });
-        let menu = can_change.then(|| self.menu(id, server, cx));
+        let menu = (can_change && !is_removing).then(|| self.menu(id, server, cx));
         let access = self.access(id, name, can_change, cx);
         div()
             .v_flex()
@@ -365,12 +428,18 @@ impl McpPage {
             .min_w_0()
             .h_full()
             .children(warning)
+            .children(old_sign_in)
             .child(header(name.clone(), cx).children(state).children(menu))
             .child(self.facts(id, server, cx))
             .child(access)
     }
 
-    fn facts(&self, id: McpServerId, server: &McpServer, cx: &App) -> impl IntoElement + use<> {
+    fn facts(
+        &self,
+        id: McpServerId,
+        server: &McpServer,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let network = self.network.read(cx);
         let status = network.mcp_status(id);
         let place = match &server.kind {
@@ -391,7 +460,53 @@ impl McpPage {
         let through = network.machines_with(MachineRole::ControlPlane).join(", ");
         let last = self.last_calls.get(&id).copied().flatten();
         let last = last.map(|at| ("Last call", exact(at.0, &now()) + " UTC"));
-        let facts = [place, Some(("Reached through", through)), last];
+        let person = status.and_then(|status| status.person.as_ref());
+        let chats = status.filter(|_| person.is_some());
+        let chats = chats.and_then(|status| match status.state {
+            ServerState::Ready | ServerState::NeedsPermissions { .. } => Some("Signed in"),
+            ServerState::NeedsLogin if status.tools.is_empty() => Some("Not signed in"),
+            ServerState::NeedsLogin => Some("Login expired"),
+            _ => status.signed_in_for.map(|_| "Signed in"),
+        });
+        let you = person.map(|person| match person.state {
+            PersonState::NotSignedIn => "Not signed in",
+            PersonState::SignedIn => "Signed in",
+            PersonState::Expired => "Login expired",
+        });
+        let present = status.filter(|_| !network.is_removing(id));
+        let is_connected = present.is_some_and(|status| {
+            matches!(
+                status.state,
+                ServerState::Ready | ServerState::NeedsPermissions { .. }
+            )
+        });
+        let is_offered =
+            is_connected && person.is_some_and(|person| person.state != PersonState::SignedIn);
+        let mut offer = is_offered.then(|| match network.reachable_instead() {
+            None => Button::new("sign-in-you")
+                .secondary()
+                .small()
+                .label("Sign in")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.sign_in(id, Wanted::Login, window, cx);
+                }))
+                .into_any_element(),
+            Some(names) => {
+                let sentence = sign_in_elsewhere(names);
+                let shown = div().min_w_0().child(sentence.clone());
+                spoken(shown, "sign-in-elsewhere", Role::Note, sentence)
+                    .w_full()
+                    .into_any_element()
+            }
+        });
+        let has_person = person.is_some();
+        let facts = [
+            place,
+            chats.map(|chats| ("Chats", chats.to_owned())),
+            you.map(|you| ("You", you.to_owned())),
+            Some(("Reached through", through)),
+            last,
+        ];
         div()
             .flex()
             .flex_none()
@@ -401,13 +516,30 @@ impl McpPage {
             .pb(px(6.))
             .children(facts.into_iter().flatten().map(|(label, value)| {
                 let name = SharedString::from(format!("{label}: {value}"));
-                field(label, div().truncate().child(value), cx)
+                let share = match label {
+                    "Address" if has_person => 1.35,
+                    "Address" => 1.9,
+                    "Chats" => 0.75,
+                    "You" => 1.65,
+                    _ => 1.,
+                };
+                let shown = div().truncate().child(value);
+                let control = match offer.take_if(|_| label == "You") {
+                    Some(offer) => div()
+                        .h_flex()
+                        .flex_wrap()
+                        .gap_x_2()
+                        .child(shown)
+                        .child(offer),
+                    None => shown,
+                };
+                field(label, control, cx)
                     .id(label)
                     .test_support()
                     .role(Role::Group)
                     .aria_label(name)
                     .flex_basis(px(0.))
-                    .flex_grow(if label == "Address" { 1.9 } else { 1. })
+                    .flex_grow(share)
                     .min_w_0()
             }))
     }
@@ -469,6 +601,11 @@ impl McpPage {
             let is_invalid =
                 status.is_some_and(|status| matches!(status.state, ServerState::Invalid(_)));
             let has_client = client_of(&server).is_some();
+            let match_groups = status.and_then(|status| status.person.as_ref());
+            let match_groups = match_groups.and_then(|person| person.match_groups.clone());
+            let match_groups = match_groups.filter(|page| can_open(page));
+            let match_label = format!("Match groups in {}", server.name);
+            let signed_out = status.and_then(signed_in).map(matches_lost);
             let page = page.clone();
             let change = page.clone();
             let rename = network.clone();
@@ -479,6 +616,12 @@ impl McpPage {
                     PopupMenuItem::new("Sign in again").on_click(move |_, window, cx| {
                         page.update(cx, |page, cx| page.sign_in(id, Wanted::Login, window, cx));
                     }),
+                )
+            })
+            .when_some(match_groups, |menu, address| {
+                menu.item(
+                    PopupMenuItem::new(match_label)
+                        .on_click(move |_, _, cx| cx.open_url(&address)),
                 )
             })
             .when(has_client && !is_invalid, |menu| {
@@ -512,15 +655,14 @@ impl McpPage {
                     .danger()
                     .on_click(move |_, window, cx| {
                         let (network, name) = delete.clone();
-                        let consequence =
-                            "Its login and the rules for its tools are deleted too. This cannot be undone.";
-                        confirm_delete(&name, consequence.to_owned(), window, cx, move |cx| {
-                            network.update(cx, |network, cx| {
-                                network.save(
-                                    move |network| Some(without_mcp_server(network, id)),
-                                    cx,
-                                );
-                            });
+                        let consequence = match signed_out {
+                            Some(lost) => format!(
+                                "Its login and the rules for its tools are deleted too. This also signs Mycelium Runtime out of {name}.{lost} This cannot be undone."
+                            ),
+                            None => "Its login and the rules for its tools are deleted too. This cannot be undone.".to_owned(),
+                        };
+                        confirm_delete(&name, consequence, window, cx, move |cx| {
+                            network.update(cx, |network, cx| network.remove_mcp_server(id, cx));
                         });
                     }),
             )
@@ -531,9 +673,17 @@ impl McpPage {
 impl Render for McpPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colours = *palette(cx);
+        let known = self.known(cx);
+        if let Some(wanted) = self.wanted.take_if(|wanted| known.contains(wanted)) {
+            self.shown = Shown::Server(wanted);
+            self.last_calls.remove(&wanted);
+        }
+
         let network = self.network.read(cx);
         let can_change = network.use_instead().is_none();
         let is_read = network.is_read();
+        let deleted = self.wanted.filter(|_| is_read);
+        let deleted = deleted.map(|_| banner("deleted", "The server you opened was deleted", cx));
         let shown = self.selected(cx);
         let mut internal = network.internal_servers().into_iter();
         let internal = internal.find(|(id, _)| shown == Some(*id));
@@ -571,7 +721,14 @@ impl Render for McpPage {
                     .into_any_element()
             }),
         };
-        div().flex().size_full().child(list).children(details)
+        div().v_flex().size_full().children(deleted).child(
+            div()
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .child(list)
+                .children(details),
+        )
     }
 }
 
@@ -607,6 +764,19 @@ fn warning(name: &str, status: &ServerStatus) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// Said in place of a sign-in on a machine that may not change settings.
+fn sign_in_elsewhere(names: Vec<String>) -> String {
+    if names.is_empty() {
+        return "Only machines that can change settings can sign in, and none can be reached now."
+            .to_owned();
+    }
+
+    format!(
+        "Sign in on {}, which can change settings.",
+        names.join(" or ")
+    )
 }
 
 /// The dialog in which an address was typed.
@@ -805,11 +975,20 @@ impl AddressForm {
 
 impl Render for AddressForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut consequence = format!(
-            "This signs {} out, and removes its token and headers. What each group may use stays the same.",
-            self.name
-        );
-        let groups = self.page.read(cx).network.read(cx).groups();
+        let network = self.page.read(cx).network.read(cx);
+        let person = network.mcp_status(self.server).and_then(signed_in);
+        let mut consequence = match person {
+            Some(person) => format!(
+                "This signs Mycelium Runtime out of {}, and removes its token and headers.{} What each group may use stays the same.",
+                self.name,
+                matches_lost(person)
+            ),
+            None => format!(
+                "This signs {} out, and removes its token and headers. What each group may use stays the same.",
+                self.name
+            ),
+        };
+        let groups = network.groups();
         let mut groups = groups.iter();
         if groups.any(|(_, group)| group.server_rule(self.server) != Rule::Deny) {
             consequence.push_str(" This also applies to every tool at the new address.");

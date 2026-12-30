@@ -1,11 +1,15 @@
 use std::{
     collections::HashMap,
     process::Stdio,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use http::{HeaderName, HeaderValue};
+use futures::future::join_all;
+use http::{HeaderName, HeaderValue, StatusCode, header};
 use rmcp::{
     ClientHandler, ClientLifecycleMode, ClientServiceExt, Peer, RoleClient, ServiceError,
     model::{
@@ -25,34 +29,38 @@ use rmcp::{
 use runtime_protocol::{
     id::GroupId,
     mcp::{
-        AppServer, ChatOpened, FromMcp, HttpServer, InternalApp, McpServer, NamedGroup,
-        ProgramServer, Reply, Secret, ServerKind, ServerState, ServerStatus, Signing,
+        Answer, AppServer, ChatOpened, EarlierLogin, FromMcp, HttpServer, InternalApp, McpServer,
+        NamedGroup, PersonAccess, PersonState, ProgramServer, Question, RemainingSignIn, Reply,
+        Secret, ServerKind, ServerState, ServerStatus, SignInFor, Signing,
     },
     raw::RawJson,
     signed_call::{self, Call, Origin, PrivateKey},
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::{
     io::AsyncReadExt,
     process::{ChildStderr, Command},
     sync::{Notify, mpsc, watch},
     task::JoinHandle,
-    time::timeout,
+    time::{sleep, timeout},
 };
 use tokio_util::{
     sync::CancellationToken,
     task::{AbortOnDropHandle, TaskTracker},
 };
 use url::Url;
+use uuid::Uuid;
 
 use crate::{
     address::{self, AddressError, Audience},
     app_channel::AppChannel,
     error_text::{describe, hide, hide_address},
-    extensions::{self, AddressRefused, InstructionsAddresses},
+    extensions::{
+        self, AddressRefused, Declared, InstructionsAddresses, Offers, PersonDeclaration,
+    },
     instructions::{self, End},
     link::Link,
-    login::{Adopted, LoginStore, SignIn, SignInError},
+    login::{self, Adopted, Login, LoginLock, LoginStore, SignIn, SignInAs, SignInError, Summary},
     tool::{KnownTool, NameError, ReadTools},
 };
 
@@ -60,6 +68,8 @@ const NO_MCP_SERVER: &str = "There is no MCP server at this address. Enter the w
      as the server's instructions give it, such as https://mcp.example.com/mcp";
 const CONNECTING_LASTS: Duration = Duration::from_secs(60);
 const LOOKING_FOR_OFFERS_LASTS: Duration = Duration::from_secs(10);
+/// How long a server has to show whether it still accepts a token.
+const PROBING_LASTS: Duration = Duration::from_secs(5);
 const LISTING_LASTS: Duration = Duration::from_secs(30);
 const CALL_WAITS_FOR_CONNECTION: Duration = Duration::from_secs(10);
 const FIRST_RETRY: Duration = Duration::from_secs(1);
@@ -76,12 +86,15 @@ const BASIC_VARIABLES: [&str; 8] = [
 ///
 /// All chats share the connection, as they share the login.
 pub struct Server {
+    waits: Waits,
     config: McpServer,
     /// Set for a server that is told which chat each call comes from.
     signing: Mutex<Option<Signing>>,
-    following: Mutex<Option<Following>>,
+    following: Mutex<Following>,
+    /// Lets one task at a time change what is followed.
+    following_turn: tokio::sync::Mutex<()>,
     /// A person disconnected Runtime there, so its token never works again.
-    disconnected: CancellationToken,
+    disconnected: AtomicBool,
     /// Starts the name of each of its tools.
     name_for_agents: Result<String, NameError>,
     link: Arc<Link>,
@@ -90,13 +103,44 @@ pub struct Server {
     found: Mutex<Option<Url>>,
     now: watch::Sender<Now>,
     sign_in: tokio::sync::Mutex<Option<SignIn>>,
+    /// A sign-in that waits for a person to say whether it may replace the one in use,
+    /// with the ID of that question.
+    asked: Mutex<Option<AskedSignIn>>,
+    /// The sign-ins that the newest list of servers gives to be ended.
+    earlier: Mutex<Vec<EarlierLogin>>,
+    /// The server became ready, or that list changed.
+    earlier_due: Notify,
     /// Something may have changed: read the tools again, or connect again.
     recheck: Arc<Notify>,
     /// The login changed, so the connection in use has to go.
     reconnect: Notify,
     groups: Mutex<HashMap<Option<GroupId>, Arc<GroupSlot>>>,
-    group_tasks: TaskTracker,
+    /// What stopping waits for.
+    tasks: TaskTracker,
+    /// The token for all groups, or the entered one, that the server last refused.
+    refused_token: Mutex<Option<Secret>>,
     stop: CancellationToken,
+}
+
+/// How long to wait where nothing else says when to go on.
+#[derive(Clone, Copy)]
+pub struct Waits {
+    /// How long a person has to say whether a sign-in may replace another.
+    pub answer: Duration,
+    /// When to try again for earlier sign-ins that could not be handled.
+    pub earlier: Duration,
+}
+
+/// What a channel of a window uses, as long as it stays open.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PersonUse {
+    /// The server's own address.
+    pub server: Url,
+    /// Where requests go, without a `/` at its end.
+    pub api: String,
+    pub live: Option<Url>,
+    pub token: Secret,
+    pub allow_private_addresses: bool,
 }
 
 /// What is known about the server at this moment.
@@ -111,14 +155,35 @@ pub struct Now {
     offers_instructions: bool,
     /// As the server last declared them. `None` until then.
     instructions: Option<Result<InstructionsAddresses, AddressRefused>>,
+    /// As the server last declared it for a person. `None` without that extension.
+    person_declaration: Option<Result<PersonDeclaration, AddressRefused>>,
+    /// What is true of the last connection. `None` while the saved values still count.
+    person: Option<Option<Declared>>,
+    /// From the description that was read when a login was needed.
+    described: Option<Declared>,
+    new_login: NewLogin,
 }
 
 impl Now {
+    fn tried_new_login(&mut self) {
+        if self.new_login == NewLogin::Trying {
+            self.new_login = NewLogin::Tried;
+        }
+    }
+
     fn skipped(&self) -> Vec<String> {
         let mut skipped = self.skipped.clone();
         if let Some(Err(refused)) = &self.instructions {
             skipped.push(format!("instructions: {refused}"));
         }
+
+        let person_refused = match &self.person_declaration {
+            Some(Ok(declaration)) => declaration.left_out.as_slice(),
+            Some(Err(refused)) => std::slice::from_ref(refused),
+            None => &[],
+        };
+        let person_refused = person_refused.iter();
+        skipped.extend(person_refused.map(|refused| format!("person: {refused}")));
 
         skipped
     }
@@ -166,8 +231,45 @@ pub enum CallEnd {
 type ProgressRoutes =
     Arc<Mutex<HashMap<ProgressToken, mpsc::UnboundedSender<ProgressNotificationParam>>>>;
 
-/// The groups that a server's instructions are followed for.
-type Following = (watch::Sender<Vec<NamedGroup>>, AbortOnDropHandle<()>);
+#[derive(Default)]
+struct Following {
+    /// The groups of the network, if this node follows instructions.
+    groups: Option<Vec<NamedGroup>>,
+    follower: Option<Follower>,
+}
+
+struct Follower {
+    token: Secret,
+    groups: watch::Sender<Vec<NamedGroup>>,
+    _task: AbortOnDropHandle<()>,
+}
+
+/// How far the newest login has come.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NewLogin {
+    Untried,
+    /// A connection with it is being made or read.
+    Trying,
+    /// It is in use and what the server declares was read, or it gave no connection.
+    Tried,
+}
+
+/// A sign-in that waits for a person to say whether it may replace the one in use.
+struct AskedSignIn {
+    /// The ID of that question.
+    attempt: String,
+    login: Login,
+    asked_at: Instant,
+}
+
+/// What to do with a new sign-in for all groups.
+enum Replacing {
+    Ask,
+    Save {
+        is_new_sign_in: bool,
+        kept_matches: bool,
+    },
+}
 
 /// A group's own connection, so that a server cannot mix what it keeps for
 /// different groups. It closes when nothing uses it any more.
@@ -201,15 +303,20 @@ impl Server {
         name_for_agents: Result<String, NameError>,
         link: Arc<Link>,
         tools_changed: watch::Sender<u64>,
+        waits: Waits,
     ) -> (Arc<Self>, JoinHandle<()>) {
         let login = match &config.kind {
-            ServerKind::Http(http) if http.token.is_none() => Some(LoginStore::new(
+            ServerKind::Http(http) => Some(LoginStore::new(
                 config.id,
                 http.address.clone(),
                 Arc::clone(&link),
                 http.login.clone(),
             )),
             _ => None,
+        };
+        let earlier = match &config.kind {
+            ServerKind::Http(http) => http.earlier_logins.clone(),
+            _ => Vec::new(),
         };
         let signing = match &config.kind {
             ServerKind::Http(http) => http.signing.clone(),
@@ -220,9 +327,12 @@ impl Server {
             ServerKind::Program(_) => None,
         };
         let server = Arc::new(Self {
+            waits,
+            refused_token: Mutex::default(),
             signing: Mutex::new(signing),
             following: Mutex::default(),
-            disconnected: CancellationToken::new(),
+            following_turn: tokio::sync::Mutex::default(),
+            disconnected: AtomicBool::new(false),
             config,
             name_for_agents,
             link,
@@ -236,50 +346,78 @@ impl Server {
                 challenge: None,
                 offers_instructions: false,
                 instructions: None,
+                person_declaration: None,
+                person: None,
+                described: None,
+                new_login: NewLogin::Untried,
             }),
             sign_in: tokio::sync::Mutex::default(),
+            asked: Mutex::default(),
+            earlier: Mutex::new(earlier),
+            earlier_due: Notify::new(),
             recheck: Arc::default(),
             reconnect: Notify::new(),
             groups: Mutex::default(),
-            group_tasks: TaskTracker::new(),
+            tasks: TaskTracker::new(),
             stop: CancellationToken::new(),
         });
+        server.tasks.spawn(Arc::clone(&server).end_earlier_logins());
         let task = tokio::spawn(Arc::clone(&server).run(tools_changed));
         (server, task)
     }
 
-    /// Follows the instructions of a server that a person gave a token for, once it
-    /// declares them, or stops with `None`.
-    pub fn follow_instructions(self: &Arc<Self>, groups: Option<&[NamedGroup]>) {
-        let mut following = self.following();
+    /// Follows the instructions of a server that a person gave a token for, or signed in
+    /// to for all groups, once it declares them, or stops with `None`.
+    pub async fn follow_instructions(self: &Arc<Self>, groups: Option<&[NamedGroup]>) {
+        self.following().groups = groups.map(<[NamedGroup]>::to_vec);
+        self.update_following().await;
+    }
+
+    /// Starts, changes or stops following to match the groups and the token.
+    async fn update_following(self: &Arc<Self>) {
         let ServerKind::Http(http) = &self.config.kind else {
             return;
         };
-        let Some(groups) = groups else {
-            *following = None;
+        let _turn = self.following_turn.lock().await;
+        let token = match (&http.token, &self.login) {
+            (Some(token), _) => Some(token.clone()),
+            (None, Some(store)) => {
+                let login = store.current().await;
+                login.and_then(|login| login.network_token())
+            }
+            (None, None) => None,
+        };
+        let mut following = self.following();
+        let is_over = self.stop.is_cancelled() || self.disconnected.load(Ordering::SeqCst);
+        let token = token.filter(|_| !is_over);
+        let (Some(groups), Some(token)) = (following.groups.clone(), token) else {
+            following.follower = None;
             return;
         };
-        if http.token.is_none() || self.disconnected.is_cancelled() {
-            return;
-        }
-
-        if let Some((current, _)) = following.as_ref() {
-            current.send_if_modified(|current| {
-                let is_changed = current != groups;
-                *current = groups.to_vec();
+        if let Some(follower) = &following.follower
+            && follower.token == token
+        {
+            follower.groups.send_if_modified(|current| {
+                let is_changed = *current != groups;
+                *current = groups;
                 is_changed
             });
             return;
         }
 
-        let (current, changes) = watch::channel(groups.to_vec());
+        let (current, changes) = watch::channel(groups);
         let is_known = self.signing().is_some();
-        let task = tokio::spawn(Arc::clone(self).pass_on_instructions(is_known, changes));
-        *following = Some((current, AbortOnDropHandle::new(task)));
+        let passing_on = Arc::clone(self).pass_on_instructions(token.clone(), is_known, changes);
+        following.follower = Some(Follower {
+            token,
+            groups: current,
+            _task: AbortOnDropHandle::new(tokio::spawn(passing_on)),
+        });
     }
 
     async fn pass_on_instructions(
         self: Arc<Self>,
+        token: Secret,
         mut is_known: bool,
         groups: watch::Receiver<Vec<NamedGroup>>,
     ) {
@@ -312,18 +450,32 @@ impl Server {
             };
             let follow = instructions::follow(
                 http.clone(),
+                token.clone(),
                 addresses.clone(),
                 &mut is_known,
                 groups.clone(),
                 &pass_on,
             );
             tokio::select! {
-                end = follow => break end,
+                end = follow => {
+                    if end == End::Disconnected {
+                        *self.refused_token() = Some(token.clone());
+                    }
+
+                    break end;
+                }
                 _ = now.wait_for(|now| now.instructions_addresses() != Some(&addresses)) => {}
             }
         };
         if end == End::Disconnected {
-            self.disconnected.cancel();
+            let following = self.following();
+            let follower = following.follower.as_ref();
+            if follower.is_none_or(|follower| follower.token != token) {
+                return;
+            }
+
+            self.disconnected.store(true, Ordering::SeqCst);
+            drop(following);
             self.connect_again();
             self.link.send(FromMcp::InstructionsDisconnected {
                 server,
@@ -332,7 +484,13 @@ impl Server {
         }
     }
 
-    fn following(&self) -> MutexGuard<'_, Option<Following>> {
+    fn refused_token(&self) -> MutexGuard<'_, Option<Secret>> {
+        self.refused_token
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn following(&self) -> MutexGuard<'_, Following> {
         self.following
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -345,7 +503,7 @@ impl Server {
 
     pub fn stop(&self) {
         self.stop.cancel();
-        *self.following() = None;
+        self.following().follower = None;
         self.close_groups();
     }
 
@@ -383,12 +541,43 @@ impl Server {
         if let (Some(store), ServerKind::Http(http)) = (&self.login, &config.kind) {
             let adopted = store.adopt(http.login.clone()).await;
             let was_missing = self.now.borrow().state == ServerState::NeedsLogin;
-            if adopted == Adopted::OtherLogin || (adopted == Adopted::Refreshed && was_missing) {
+            if adopted == Adopted::OtherLogin {
+                self.start_over();
+            } else if adopted == Adopted::Refreshed && was_missing {
                 self.connect_again();
+            }
+
+            if adopted != Adopted::Nothing {
+                self.earlier_due.notify_one();
+            }
+        }
+
+        if let ServerKind::Http(http) = &config.kind {
+            let mut earlier = self.earlier();
+            if *earlier != http.earlier_logins {
+                earlier.clone_from(&http.earlier_logins);
+                self.earlier_due.notify_one();
             }
         }
 
         true
+    }
+
+    fn earlier(&self) -> MutexGuard<'_, Vec<EarlierLogin>> {
+        self.earlier.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn changes(&self) -> watch::Receiver<Now> {
+        self.now.subscribe()
+    }
+
+    pub fn login_changes(&self) -> Option<watch::Receiver<Summary>> {
+        self.login.as_ref().map(LoginStore::changes)
+    }
+
+    /// Waits until the server is removed or replaced.
+    pub async fn stopped(&self) {
+        self.stop.cancelled().await;
     }
 
     /// Waits until the first attempt to connect has ended, either way.
@@ -398,6 +587,30 @@ impl Server {
             _ = now.wait_for(|now| now.state != ServerState::Connecting) => {}
             () = self.stop.cancelled() => {}
         }
+    }
+
+    /// Waits until the newest login is in use, with what the server declares read, or
+    /// has given no connection. `false` if the server is stopped first. A server with an
+    /// entered token never gets there: a list without the token replaces it.
+    pub async fn took_up_login(&self) -> bool {
+        let has_token = self.has_entered_token();
+        let mut now = self.now.subscribe();
+        let taken_up = now.wait_for(|now| {
+            !has_token && now.new_login == NewLogin::Tried && now.state != ServerState::Connecting
+        });
+        tokio::select! {
+            biased;
+            () = self.stop.cancelled() => false,
+            _ = taken_up => true,
+        }
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.stop.is_cancelled()
+    }
+
+    fn has_entered_token(&self) -> bool {
+        matches!(&self.config.kind, ServerKind::Http(http) if http.token.is_some())
     }
 
     /// Lets go of a group's connection. Calls that still run keep it open.
@@ -550,7 +763,7 @@ impl Server {
             progress: Arc::clone(&connected.service().progress),
             close: close.clone(),
         };
-        self.group_tasks.spawn(async move {
+        self.tasks.spawn(async move {
             let connection = connected.cancellation_token();
             let ended = connected.waiting();
             tokio::pin!(ended);
@@ -651,10 +864,12 @@ impl Server {
         &self,
         return_address: String,
         more_permissions: Vec<String>,
+        sign_in_for: Option<SignInFor>,
     ) -> Result<Reply, SignInError> {
         let (ServerKind::Http(settings), Some(store)) = (&self.config.kind, &self.login) else {
             return Err(SignInError::NotUsed);
         };
+        self.end_asked(|_| true).await?;
         self.settled().await;
         let state = self.now().state;
         let is_found = matches!(
@@ -670,8 +885,19 @@ impl Server {
             address::check(settings.address.expose(), settings.allow_private_addresses).await?;
         let address = self.found().clone().unwrap_or(entered);
         let challenge = self.now.borrow().challenge.clone();
+        let sign_in_for = match sign_in_for {
+            None if !more_permissions.is_empty() => store.sign_in_for().await,
+            sign_in_for => sign_in_for,
+        };
+        let sign_in_as = if sign_in_for == Some(SignInFor::Network) {
+            let offers = self.offers().await;
+            SignInAs::Network(offers.and_then(|offers| offers.person))
+        } else {
+            SignInAs::Other(sign_in_for)
+        };
         let mut current = self.sign_in.lock().await;
         *current = None;
+        self.end_asked(|_| true).await?;
         let started = SignIn::start(
             address,
             settings,
@@ -679,6 +905,7 @@ impl Server {
             challenge.as_deref(),
             return_address.clone(),
             more_permissions,
+            sign_in_as,
         )
         .await;
         let sign_in = match started {
@@ -691,24 +918,436 @@ impl Server {
         Ok(Reply::SignInStarted { address })
     }
 
-    pub async fn finish_sign_in(&self, returned_to: &Secret) -> Result<(), SignInError> {
+    pub async fn finish_sign_in(
+        self: &Arc<Self>,
+        returned_to: &Secret,
+    ) -> Result<Reply, SignInError> {
         self.settled().await;
         if self.now().state == no_mcp_server() {
             return Err(SignInError::NotConnected(NO_MCP_SERVER.to_owned()));
         }
 
         let mut current = self.sign_in.lock().await;
-        let (Some(sign_in), Some(store)) = (current.as_ref(), &self.login) else {
+        let (Some(sign_in), Some(store), ServerKind::Http(http)) =
+            (current.as_ref(), &self.login, &self.config.kind)
+        else {
             return Err(SignInError::Expired);
         };
-        sign_in.finish(returned_to, store).await?;
+        let refused = self.refused_token().clone();
+        let (lock, exchanged) = sign_in.exchange(returned_to, store).await?;
+        let login = match exchanged {
+            Ok(login) => login,
+            Err(incomplete) => {
+                return Err(self.refuse(&incomplete, SignInError::NoTokens).await);
+            }
+        };
+        let saved = store.in_ledger().await;
+        let old = saved.as_ref().and_then(login::read_login);
+        let network_token = old.as_ref().and_then(login::Login::network_token);
+        let in_use = http.token.clone().or(network_token);
+        let had_ended = in_use.is_some() && in_use == refused;
+        let (is_new_sign_in, reply) = if login.sign_in_for() == Some(SignInFor::Network) {
+            match self.how_to_replace(http, old, had_ended).await {
+                Replacing::Ask => {
+                    *current = None;
+                    let attempt = self.ask_to_replace(login);
+                    return Ok(Reply::AsksToReplace { attempt });
+                }
+                Replacing::Save {
+                    is_new_sign_in,
+                    kept_matches,
+                } => (is_new_sign_in, Reply::SignedIn { kept_matches }),
+            }
+        } else {
+            let replaces_network =
+                old.is_some_and(|old| old.sign_in_for() == Some(SignInFor::Network));
+            (replaces_network && !had_ended, Reply::Done)
+        };
         *current = None;
-        self.connect_again();
+        let is_new_sign_in = is_new_sign_in || http.token.is_some();
+        self.take_into_use(store, lock, login, is_new_sign_in)
+            .await?;
+        self.update_following().await;
+        Ok(reply)
+    }
+
+    /// Saves a new sign-in and connects with it. One that the ledger did not take is
+    /// ended at the server. One that it may have taken is left as it is.
+    async fn take_into_use(
+        &self,
+        store: &LoginStore,
+        lock: LoginLock,
+        mut login: Login,
+        is_new_sign_in: bool,
+    ) -> Result<(), SignInError> {
+        let declared = self.now.borrow().person.clone().flatten();
+        if declared.is_some() {
+            login.person = declared;
+        }
+
+        let mut lock = lock;
+        let saved = store.replace(&login, is_new_sign_in).await;
+        if let Err(error) = saved {
+            drop(lock);
+            let locked_again = store.lock().await;
+            lock = locked_again.map_err(|_| SignInError::MaybeSaved)?;
+            let saved = store.in_ledger().await;
+            let in_ledger = saved.as_ref().and_then(login::read_login);
+            let is_saved = in_ledger.and_then(|saved| saved.access_token()) == login.access_token();
+            if !is_saved {
+                return Err(self.refuse(&login, error.into()).await);
+            }
+        }
+
+        self.start_over();
+        drop(lock);
         Ok(())
     }
 
-    pub async fn cancel_sign_in(&self) {
+    /// Ends a sign-in that `error` keeps from being used.
+    async fn refuse(&self, login: &Login, error: SignInError) -> SignInError {
+        match self.end_unused(login).await {
+            Some(remains) => error.and_not_ended(&remains),
+            None => error,
+        }
+    }
+
+    /// Ends a sign-in that was never in use, and has the ledger record what is left of
+    /// it. `Some` if something is left that the ledger did not take.
+    async fn end_unused(&self, login: &Login) -> Option<RemainingSignIn> {
+        let ServerKind::Http(http) = &self.config.kind else {
+            return None;
+        };
+        let remains = login::end(login, http).await?;
+        let secret = login.to_secret();
+        let recording = self.forget_login(&http.address, &secret, Some(remains.clone()));
+        let is_recorded = recording.await;
+        (!is_recorded).then_some(remains)
+    }
+
+    /// Tries the login in use once, to tell whether the new one is the same person's.
+    async fn how_to_replace(
+        &self,
+        http: &HttpServer,
+        old: Option<Login>,
+        had_ended: bool,
+    ) -> Replacing {
+        let replaced = Replacing::Save {
+            is_new_sign_in: true,
+            kept_matches: false,
+        };
+        if had_ended || (old.is_none() && http.token.is_none()) {
+            return Replacing::Save {
+                is_new_sign_in: false,
+                kept_matches: false,
+            };
+        }
+
+        let network_token = old.and_then(|old| old.network_token());
+        let Some(in_use) = http.token.clone().or(network_token) else {
+            return replaced;
+        };
+        let mut status = self.status_with(http, &in_use).await;
+        if status.is_none() {
+            status = self.status_with(http, &in_use).await;
+        }
+
+        if status == Some(StatusCode::UNAUTHORIZED) {
+            Replacing::Save {
+                is_new_sign_in: false,
+                kept_matches: true,
+            }
+        } else {
+            Replacing::Ask
+        }
+    }
+
+    /// What the MCP address answers to a first request with `token`.
+    async fn status_with(&self, http: &HttpServer, token: &Secret) -> Option<StatusCode> {
+        let found = self.found().clone();
+        let address = found.or_else(|| Url::parse(http.address.expose()).ok())?;
+        let allow_private = http.allow_private_addresses;
+        let client = address::http_client(&address, allow_private, Audience::default()).ok()?;
+        let initialize = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": ProtocolVersion::LATEST_WITH_INITIALIZE,
+                "capabilities": {},
+                "clientInfo": { "name": "mycelium-runtime", "version": env!("CARGO_PKG_VERSION") },
+            },
+        });
+        let mut request = client
+            .post(address)
+            .bearer_auth(token.expose())
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "application/json, text/event-stream")
+            .body(initialize.to_string())
+            .timeout(PROBING_LASTS);
+        for (name, value) in read_headers(http).ok()? {
+            request = request.header(name, value);
+        }
+
+        let answer = request.send().await;
+        answer.ok().map(|answer| answer.status())
+    }
+
+    /// Holds a sign-in until the person answers, and returns the ID of the question.
+    fn ask_to_replace(self: &Arc<Self>, login: Login) -> String {
+        let attempt = Uuid::new_v4().to_string();
+        *self.asked() = Some(AskedSignIn {
+            attempt: attempt.clone(),
+            login,
+            asked_at: Instant::now(),
+        });
+        let server = Arc::clone(self);
+        let unanswered = attempt.clone();
+        self.tasks.spawn(async move {
+            tokio::select! {
+                () = sleep(server.waits.answer) => {}
+                () = server.stop.cancelled() => {}
+            }
+
+            let ended = server.end_asked(|held| held.attempt == unanswered).await;
+            if let Err(error) = ended {
+                eprintln!("runtime_mcp: a sign-in that nobody answered for: {error}");
+            }
+        });
+        attempt
+    }
+
+    pub async fn replace_sign_in(
+        self: &Arc<Self>,
+        attempt: &str,
+        replace: bool,
+    ) -> Result<Reply, SignInError> {
+        let is_answered = |held: &AskedSignIn| {
+            held.attempt == attempt && held.asked_at.elapsed() < self.waits.answer
+        };
+        if !replace {
+            let is_ended = self.end_asked(is_answered).await?;
+            return is_ended
+                .then_some(Reply::Done)
+                .ok_or(SignInError::NoAttempt);
+        }
+
+        let store = self.login.as_ref().ok_or(SignInError::NoAttempt)?;
+        let lock = store.lock().await?;
+        let login = self.take_asked(is_answered);
+        let login = login.ok_or(SignInError::NoAttempt)?;
+        self.take_into_use(store, lock, login, true).await?;
+        self.update_following().await;
+        Ok(Reply::SignedIn {
+            kept_matches: false,
+        })
+    }
+
+    pub async fn cancel_sign_in(&self) -> Result<(), SignInError> {
         *self.sign_in.lock().await = None;
+        self.end_asked(|_| true).await?;
+        Ok(())
+    }
+
+    fn asked(&self) -> MutexGuard<'_, Option<AskedSignIn>> {
+        self.asked.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The held sign-in, if `is_wanted` says so.
+    fn take_asked(&self, is_wanted: impl Fn(&AskedSignIn) -> bool) -> Option<Login> {
+        let mut asked = self.asked();
+        let taken = asked.take_if(|held| is_wanted(held));
+        taken.map(|held| held.login)
+    }
+
+    /// Ends a held sign-in at the server. `false` if there was none to end.
+    async fn end_asked(
+        &self,
+        is_wanted: impl Fn(&AskedSignIn) -> bool,
+    ) -> Result<bool, SignInError> {
+        let Some(login) = self.take_asked(is_wanted) else {
+            return Ok(false);
+        };
+        match self.end_unused(&login).await {
+            Some(remains) => Err(SignInError::not_ended(&remains)),
+            None => Ok(true),
+        }
+    }
+
+    /// The server ended this person's token. Saves that, also if the channel that saw
+    /// it is gone by then.
+    pub fn end_person_token(self: &Arc<Self>, token: Secret) {
+        let Some(store) = self.login.clone() else {
+            return;
+        };
+        let server = Arc::clone(self);
+        self.tasks.spawn(async move {
+            let ended = store.end_person_token(token).await;
+            if let Err(error) = ended {
+                eprintln!(
+                    "runtime_mcp: the end of a sign-in was not saved: {}",
+                    server.explain(&error)
+                );
+            }
+        });
+    }
+
+    /// Ends every sign-in of this server, also while it cannot be reached.
+    pub async fn end_sign_in(self: &Arc<Self>) -> Result<Reply, String> {
+        let (ServerKind::Http(http), Some(store)) = (&self.config.kind, &self.login) else {
+            return Ok(Reply::SignInEnded { remains: None });
+        };
+        let mut waiting = self.sign_in.lock().await;
+        *waiting = None;
+        let locked = store.lock().await;
+        let lock = locked.map_err(|error| self.explain(&error))?;
+        let asked = self.take_asked(|_| true);
+        let saved = store.in_ledger().await;
+        let in_use = saved.map(|login| EarlierLogin {
+            address: http.address.clone(),
+            login,
+        });
+        let others: Vec<EarlierLogin> = lock
+            .earlier_logins
+            .iter()
+            .filter(|entry| in_use.as_ref().is_none_or(|used| used.login != entry.login))
+            .cloned()
+            .collect();
+        let ending_in_use = async {
+            match &in_use {
+                Some(entry) => login::end_earlier(entry, http).await,
+                None => None,
+            }
+        };
+        let ending_asked = async {
+            match &asked {
+                Some(login) => login::end(login, http).await,
+                None => None,
+            }
+        };
+        let (in_use_remains, asked_remains, earlier) = tokio::join!(
+            ending_in_use,
+            ending_asked,
+            join_all(others.iter().map(|entry| login::end_earlier(entry, http))),
+        );
+
+        let mut is_forgotten = true;
+        if let Some(entry) = &in_use {
+            let forgotten = self.forget_login(&entry.address, &entry.login, None);
+            is_forgotten &= forgotten.await;
+        }
+
+        for (entry, remains) in others.iter().zip(&earlier) {
+            let forgotten = self.forget_login(&entry.address, &entry.login, remains.clone());
+            is_forgotten &= forgotten.await;
+        }
+
+        if !is_forgotten {
+            return Err("The sign-in could not be removed from Runtime. Try again".to_owned());
+        }
+
+        store.forget().await;
+        self.start_over();
+        drop(lock);
+        self.update_following().await;
+        let remains = in_use_remains
+            .or_else(|| earlier.into_iter().flatten().next())
+            .or(asked_remains);
+        Ok(Reply::SignInEnded { remains })
+    }
+
+    /// Whether the ledger has forgotten it.
+    async fn forget_login(
+        &self,
+        address: &Secret,
+        login: &Secret,
+        remains: Option<RemainingSignIn>,
+    ) -> bool {
+        let question = Question::ForgetLogin {
+            server: self.config.id,
+            address: address.clone(),
+            login: login.clone(),
+            remains,
+        };
+        let answer = self.link.ask(question).await;
+        answer == Answer::LoginSaved
+    }
+
+    /// Ends the sign-ins that others have replaced, once the server works.
+    async fn end_earlier_logins(self: Arc<Self>) {
+        let (Some(store), ServerKind::Http(http)) = (&self.login, &self.config.kind) else {
+            return;
+        };
+        let mut is_left = false;
+        loop {
+            tokio::select! {
+                () = self.earlier_due.notified() => {}
+                () = sleep(self.waits.earlier), if is_left => {}
+                () = self.stop.cancelled() => return,
+            }
+
+            is_left = false;
+            let listed = self.earlier().clone();
+            for entry in listed {
+                if !self.is_ready_with_newest_login() || self.stop.is_cancelled() {
+                    break;
+                }
+
+                let Ok(lock) = store.lock().await else {
+                    is_left = true;
+                    break;
+                };
+                if store.take_other_login().await {
+                    self.start_over();
+                    self.update_following().await;
+                    break;
+                }
+
+                if !self.is_ready_with_newest_login() || !lock.earlier_logins.contains(&entry) {
+                    continue;
+                }
+
+                let saved = store.in_ledger().await;
+                let is_about_to_return =
+                    saved.is_none() && http.token.is_none() && entry.address == http.address;
+                let used = saved.as_ref().filter(|_| http.token.is_none());
+                let used = used.and_then(login::read_login);
+                let in_use = used.and_then(|login| login.access_token());
+                let token = login::read_login(&entry.login).and_then(|old| old.access_token());
+                let has_token_in_use = in_use.is_some() && in_use == token;
+                if is_about_to_return || has_token_in_use {
+                    continue;
+                }
+
+                let remains = login::end_earlier(&entry, http).await;
+                let forgotten = self.forget_login(&entry.address, &entry.login, remains);
+                is_left |= !forgotten.await;
+            }
+        }
+    }
+
+    fn is_ready_with_newest_login(&self) -> bool {
+        let now = self.now.borrow();
+        now.is_connected && now.state == ServerState::Ready && now.new_login != NewLogin::Untried
+    }
+
+    /// Leaves behind what belonged to the login before, and connects with the new one.
+    fn start_over(&self) {
+        if self.stop.is_cancelled() {
+            return;
+        }
+
+        let mut following = self.following();
+        following.follower = None;
+        self.disconnected.store(false, Ordering::SeqCst);
+        drop(following);
+        self.update(|now| {
+            now.state = ServerState::Connecting;
+            now.is_connected = false;
+            now.challenge = None;
+            now.new_login = NewLogin::Untried;
+        });
+        self.connect_again();
     }
 
     fn connect_again(&self) {
@@ -717,17 +1356,30 @@ impl Server {
 
     /// The server that the login is for can come back.
     async fn has_login_for_another_place(&self) -> bool {
-        let Some(store) = &self.login else {
+        let Some(store) = self.connecting_login() else {
             return false;
         };
         let signed_in_at = store.signed_in_at().await;
         signed_in_at.is_some() && signed_in_at != *self.found()
     }
 
+    /// The login for the MCP connection. An entered token is used instead, as long as
+    /// there is one.
+    fn connecting_login(&self) -> Option<&LoginStore> {
+        self.login.as_ref().filter(|_| !self.has_entered_token())
+    }
+
     async fn run(self: Arc<Self>, tools_changed: watch::Sender<u64>) {
         let publishing = tokio::spawn(Arc::clone(&self).publish(tools_changed));
         let mut retry = FIRST_RETRY;
         while !self.stop.is_cancelled() {
+            self.now.send_if_modified(|now| {
+                if now.new_login == NewLogin::Untried {
+                    now.new_login = NewLogin::Trying;
+                }
+
+                false
+            });
             let connected = tokio::select! {
                 connected = self.connect() => connected,
                 () = self.stop.cancelled() => break,
@@ -735,7 +1387,16 @@ impl Server {
             let lost = match connected {
                 Ok((connected, tools)) => {
                     retry = FIRST_RETRY;
-                    self.read_extensions(connected.peer());
+                    let is_read = self.read_extensions(connected.peer());
+                    if !is_read {
+                        self.update(Now::tried_new_login);
+                    }
+
+                    let server = Arc::clone(&self);
+                    let _keeping = is_read.then(|| {
+                        let keeping = async move { server.keep_person().await };
+                        AbortOnDropHandle::new(tokio::spawn(keeping))
+                    });
                     let lost = self.follow(connected, tools).await;
                     self.close_groups();
                     lost
@@ -764,6 +1425,7 @@ impl Server {
             self.update(|now| {
                 now.state = lost;
                 now.is_connected = false;
+                now.tried_new_login();
             });
             tokio::select! {
                 () = self.stop.cancelled() => {}
@@ -777,38 +1439,29 @@ impl Server {
 
         publishing.abort();
         self.close_groups();
-        self.group_tasks.close();
-        self.group_tasks.wait().await;
+        self.tasks.close();
+        self.tasks.wait().await;
     }
 
     /// Tells the server and the chats what changed.
     async fn publish(self: Arc<Self>, tools_changed: watch::Sender<u64>) {
         let mut now = self.now.subscribe();
+        let mut logins = self.login_changes();
         let mut told: Option<ServerStatus> = None;
         let mut told_tools: Arc<Vec<KnownTool>> = Arc::default();
         loop {
             let (status, tools) = {
+                if let Some(logins) = &mut logins {
+                    logins.mark_unchanged();
+                }
+
                 let now = now.borrow_and_update();
-                let status = ServerStatus {
-                    server: self.config.id,
-                    shown_address: self.shown_address(),
-                    app: match &self.config.kind {
-                        ServerKind::App(app) => Some(InternalApp {
-                            app: app.app.clone(),
-                            name: self.config.name.clone(),
-                        }),
-                        _ => None,
-                    },
-                    is_client_refused: false,
-                    has_client_secret: matches!(&self.config.kind, ServerKind::Http(http) if http.client.as_ref().is_some_and(|client| client.client_secret.is_some())),
-                    state: now.state.clone(),
-                    tools: now.tools.iter().map(KnownTool::summary).collect(),
-                    skipped: now.skipped(),
-                    offers_instructions: now.offers_instructions,
-                    has_saved_instructions: false,
-                };
-                (status, Arc::clone(&now.tools))
+                (self.status_of(&now), Arc::clone(&now.tools))
             };
+            if self.stop.is_cancelled() {
+                return;
+            }
+
             if told.as_ref() != Some(&status) {
                 self.link.send(FromMcp::ServerChanged(status.clone()));
                 told = Some(status);
@@ -819,10 +1472,125 @@ impl Server {
                 told_tools = tools;
             }
 
-            if now.changed().await.is_err() {
+            let login_changed = async {
+                match &mut logins {
+                    Some(logins) => logins.changed().await,
+                    None => std::future::pending().await,
+                }
+            };
+            let changed = tokio::select! {
+                changed = now.changed() => changed,
+                changed = login_changed => changed,
+            };
+            if changed.is_err() {
                 return;
             }
         }
+    }
+
+    /// The status to show. It describes the login that the MCP connection uses: none
+    /// while a token is entered.
+    pub fn status_of(&self, now: &Now) -> ServerStatus {
+        let login = self.login.as_ref().map(LoginStore::summary);
+        let mut login = login.unwrap_or_default();
+        if self.has_entered_token() {
+            login.sign_in_for = None;
+            login.person_token = None;
+        }
+
+        ServerStatus {
+            signed_in_for: login.sign_in_for,
+            person: self.person_access(now, login),
+            old_sign_in_remains: None,
+            server: self.config.id,
+            shown_address: self.shown_address(),
+            app: match &self.config.kind {
+                ServerKind::App(app) => Some(InternalApp {
+                    app: app.app.clone(),
+                    name: self.config.name.clone(),
+                }),
+                _ => None,
+            },
+            is_client_refused: false,
+            has_client_secret: matches!(&self.config.kind, ServerKind::Http(http) if http.client.as_ref().is_some_and(|client| client.client_secret.is_some())),
+            state: now.state.clone(),
+            tools: now.tools.iter().map(KnownTool::summary).collect(),
+            skipped: now.skipped(),
+            offers_instructions: now.offers_instructions,
+            has_saved_instructions: false,
+        }
+    }
+
+    fn person_access(&self, now: &Now, login: Summary) -> Option<PersonAccess> {
+        let ServerKind::Http(http) = &self.config.kind else {
+            return None;
+        };
+        let declared = declared_for_a_person(now, login.person)?;
+        let state = match login.sign_in_for {
+            Some(SignInFor::Network) if login.person_token.is_some() => PersonState::SignedIn,
+            Some(SignInFor::Network) => PersonState::Expired,
+            _ => PersonState::NotSignedIn,
+        };
+        let entered = Url::parse(http.address.expose()).ok()?;
+
+        Some(PersonAccess {
+            api: declared.api,
+            origin: entered.origin().ascii_serialization(),
+            state,
+            match_groups: declared
+                .addresses
+                .and_then(|addresses| addresses.match_groups),
+            deletes_matches: declared.deletes_matches,
+            removed_at: declared.removed_at,
+        })
+    }
+
+    /// Whether a window can use this server as the person who signed in, and with what.
+    /// The error says to a person why not.
+    pub fn person_use(&self) -> Result<PersonUse, &'static str> {
+        let not_offered = "This server does not offer this to a person";
+        let ServerKind::Http(http) = &self.config.kind else {
+            return Err(not_offered);
+        };
+        let login = self.login.as_ref().map(LoginStore::summary);
+        let login = login.unwrap_or_default();
+        let declared = declared_for_a_person(&self.now.borrow(), login.person);
+        let declared = declared.ok_or(not_offered)?;
+        if http.token.is_some() {
+            return Err(
+                "A token was entered for this server. Sign in for all groups to use it yourself",
+            );
+        }
+
+        if login.sign_in_for != Some(SignInFor::Network) {
+            return Err("Nobody is signed in for all groups. Sign in in Runtime's settings");
+        }
+
+        let token = login.person_token;
+        let token = token.ok_or("The sign-in ended. Sign in again in Runtime's settings")?;
+        let unknown = "Runtime does not know this server's addresses yet. Try again";
+        let addresses = declared.addresses.ok_or(unknown)?;
+        let entered = Url::parse(http.address.expose()).map_err(|_| unknown)?;
+        let api = Url::parse(&addresses.api).map_err(|_| unknown)?;
+        let live = addresses.live.map(|live| Url::parse(&live));
+        let live = live.transpose().map_err(|_| unknown)?;
+        let signed_in_at = login.signed_in_at.map(|place| Url::parse(&place));
+        let signed_in_at = signed_in_at.transpose().map_err(|_| unknown)?;
+        let is_elsewhere = [Some(&api), live.as_ref(), signed_in_at.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|place| place.origin() != entered.origin());
+        if is_elsewhere {
+            return Err("The address of this server changed. Sign in again in Runtime's settings");
+        }
+
+        Ok(PersonUse {
+            server: entered,
+            api: addresses.api,
+            live,
+            token,
+            allow_private_addresses: http.allow_private_addresses,
+        })
     }
 
     /// Where the server is, without anything that can be a key. `None` for a program.
@@ -842,13 +1610,14 @@ impl Server {
             return Err(ServerState::Invalid(reason.to_string()));
         }
 
-        if self.disconnected.is_cancelled() {
+        if self.disconnected.load(Ordering::SeqCst) {
             return Err(ServerState::NeedsLogin);
         }
 
         let attempt = async {
             let connected = self.open().await?;
-            let tools = self.read_tools(connected.peer()).await?;
+            let sent = connected.service().sent.as_ref();
+            let tools = self.read_tools(connected.peer(), sent).await?;
             Ok((connected, tools))
         };
         let connected = timeout(CONNECTING_LASTS, attempt)
@@ -864,36 +1633,91 @@ impl Server {
     /// Reads what the server says without a login, so that a person can be asked for
     /// the right one.
     async fn look_for_offers(&self) {
-        let ServerKind::Http(http) = &self.config.kind else {
+        let Some(offers) = self.offers().await else {
             return;
+        };
+        self.update(|now| {
+            now.offers_instructions |= offers.instructions;
+            now.described = offers.person.map(|person| person.declared);
+            if now.described.is_some() && now.person == Some(None) {
+                now.person = None;
+            }
+        });
+    }
+
+    async fn offers(&self) -> Option<Offers> {
+        let ServerKind::Http(http) = &self.config.kind else {
+            return None;
         };
         let looking = async {
             let allow_private = http.allow_private_addresses;
             let address = address::check(http.address.expose(), allow_private).await;
             let address = address.ok()?;
             let client = address::http_client(&address, allow_private, Audience::default());
-            Some(extensions::offers_instructions(&client.ok()?, &address).await)
+            extensions::offers(&client.ok()?, &address).await
         };
         let offers = timeout(LOOKING_FOR_OFFERS_LASTS, looking).await;
-        if matches!(offers, Ok(Some(true))) {
-            self.update(|now| now.offers_instructions = true);
-        }
+        offers.ok().flatten()
     }
 
-    fn read_extensions(&self, peer: &Peer<RoleClient>) {
+    /// Whether the capabilities could be read.
+    fn read_extensions(&self, peer: &Peer<RoleClient>) -> bool {
         let ServerKind::Http(http) = &self.config.kind else {
-            return;
+            return false;
         };
         let Ok(address) = Url::parse(http.address.expose()) else {
-            return;
+            return false;
         };
-        let info = peer.peer_info();
-        let instructions =
-            info.and_then(|info| extensions::instructions(&info.capabilities, &address));
+        let Some(info) = peer.peer_info() else {
+            return false;
+        };
+        let instructions = extensions::instructions(&info.capabilities, &address);
+        let person = extensions::person(&info.capabilities, &address);
         self.update(|now| {
             now.offers_instructions = instructions.is_some();
             now.instructions = instructions;
+            now.person_declaration = person;
         });
+        true
+    }
+
+    /// Takes in what the server declares for a person now, and saves it with the login.
+    async fn keep_person(&self) {
+        let declaration = self.now.borrow().person_declaration.clone();
+        let declared = match declaration {
+            Some(Ok(declaration)) => {
+                let offers = self.offers().await;
+                let offer = offers.and_then(|offers| offers.person);
+                offer.map(|offer| {
+                    Some(Declared {
+                        addresses: Some(declaration.addresses),
+                        ..offer.declared
+                    })
+                })
+            }
+            _ => Some(None),
+        };
+        self.update(|now| {
+            if let Some(declared) = &declared {
+                now.person = Some(declared.clone());
+            }
+
+            now.tried_new_login();
+        });
+        let (Some(declared), Some(store)) = (declared, &self.login) else {
+            return;
+        };
+        let saved = store.save_ended().await;
+        let kept = match saved {
+            Ok(()) => store.keep_declared(declared).await,
+            failed => failed,
+        };
+        if let Err(error) = kept {
+            eprintln!(
+                "runtime_mcp: what a server declares was not saved: {}",
+                self.explain(&error)
+            );
+        }
     }
 
     async fn open(&self) -> Result<Connected, ServerState> {
@@ -915,7 +1739,7 @@ impl Server {
         let audience = Audience::default();
         let client = address::http_client(&entered, http.allow_private_addresses, audience.clone())
             .map_err(|error| invalid(describe(&error)))?;
-        let signed_in_at = match &self.login {
+        let signed_in_at = match self.connecting_login() {
             Some(store) => store.signed_in_at().await,
             None => None,
         };
@@ -968,27 +1792,39 @@ impl Server {
             StreamableHttpClientTransportConfig::with_uri(address.as_str()).custom_headers(headers);
         settings.auth_header = http.token.as_ref().map(|token| token.expose().to_owned());
 
-        let Some(store) = &self.login else {
+        let Some(store) = self.connecting_login() else {
             let transport = StreamableHttpClientTransport::with_client(client, settings);
-            return self.serve(transport, audience.clone()).await;
+            return self
+                .serve(transport, audience.clone(), http.token.clone())
+                .await;
         };
-        let manager = store
-            .manager(address, http)
-            .await
-            .map_err(|error| match error {
-                AuthError::AuthorizationRequired => ServerState::NeedsLogin,
-                error => ServerState::Unreachable(self.explain(&error)),
-            })?;
+        let (manager, network_token) =
+            store
+                .manager(address, http)
+                .await
+                .map_err(|error| match error {
+                    AuthError::AuthorizationRequired
+                    | AuthError::AuthorizationServerMismatch { .. } => {
+                        ServerState::NeedsLogin.into()
+                    }
+                    AuthError::AuthorizationServerMissingIssuer { .. } => NotConnected {
+                        state: ServerState::Unreachable(
+                            "It does not say where a person signs in".to_owned(),
+                        ),
+                        is_maybe_elsewhere: true,
+                    },
+                    error => NotConnected::from(ServerState::Unreachable(self.explain(&error))),
+                })?;
         let client = AuthClient::new(client, manager);
         let transport = StreamableHttpClientTransport::with_client(client, settings);
-        self.serve(transport, audience.clone()).await
+        self.serve(transport, audience.clone(), network_token).await
     }
 
     async fn connect_app(&self, app: &AppServer) -> Result<Connected, ServerState> {
         let channel = AppChannel::open(&self.link, &app.app);
         let closed_because = channel.closed_because();
         let audience = Audience::of_app(signed_call::audience_of(&app.app));
-        let served = self.serve(channel, audience).await;
+        let served = self.serve(channel, audience, None).await;
         served.map_err(|failed| match closed_because.get() {
             Some(reason) => ServerState::Unreachable(reason.clone()),
             None => failed.state,
@@ -1016,7 +1852,7 @@ impl Server {
         })?;
         let last_words = error_output.map(|output| tokio::spawn(read_last_words(output)));
         let served = self
-            .serve(process, Audience::default())
+            .serve(process, Audience::default(), None)
             .await
             .map_err(|failed| failed.state);
         match (served, last_words) {
@@ -1034,10 +1870,12 @@ impl Server {
         }
     }
 
+    /// `sent` is the token for all groups, or an entered one, that goes with each request.
     async fn serve<T, E, A>(
         &self,
         transport: T,
         audience: Audience,
+        sent: Option<Secret>,
     ) -> Result<Connected, NotConnected>
     where
         T: rmcp::transport::IntoTransport<RoleClient, E, A>,
@@ -1047,6 +1885,7 @@ impl Server {
             audience,
             tools_changed: Arc::clone(&self.recheck),
             progress: ProgressRoutes::default(),
+            sent: sent.clone(),
         };
         let lifecycle = ClientLifecycleMode::Auto {
             preferred_versions: vec![ProtocolVersion::LATEST],
@@ -1066,6 +1905,7 @@ impl Server {
                     &error,
                     error.is_authorization_required(),
                     error.auth_challenge(),
+                    sent.as_ref(),
                 )
             };
             NotConnected {
@@ -1073,6 +1913,8 @@ impl Server {
                 is_maybe_elsewhere: refusal != Refusal::Other,
             }
         })?;
+        self.refused_token()
+            .take_if(|refused| sent.as_ref() == Some(&*refused));
         tokio::spawn(pass_on_announcements(
             connected.peer().clone(),
             Arc::clone(&self.recheck),
@@ -1086,6 +1928,7 @@ impl Server {
         error: &dyn std::error::Error,
         needs_login: bool,
         challenge: Option<&str>,
+        sent: Option<&Secret>,
     ) -> ServerState {
         if let Some(challenge) = challenge {
             self.update(|now| now.challenge = Some(challenge.to_owned()));
@@ -1099,23 +1942,32 @@ impl Server {
         }
 
         if is_login_missing(needs_login, error) {
+            if let Some(sent) = sent {
+                *self.refused_token() = Some(sent.clone());
+            }
+
             ServerState::NeedsLogin
         } else {
             ServerState::Unreachable(self.explain(error))
         }
     }
 
-    async fn read_tools(&self, peer: &Peer<RoleClient>) -> Result<ReadTools, ServerState> {
+    /// `sent` as for [`Self::serve`].
+    async fn read_tools(
+        &self,
+        peer: &Peer<RoleClient>,
+        sent: Option<&Secret>,
+    ) -> Result<ReadTools, ServerState> {
         let mut definitions = Vec::new();
         let mut cursor = None;
         for _ in 0..MOST_TOOL_PAGES {
             let params = PaginatedRequestParams::default().with_cursor(cursor.take());
             let request = ListToolsRequest::with_param(params);
             let options = PeerRequestOptions::with_timeout(LISTING_LASTS);
-            let sent = peer
+            let asked = peer
                 .send_request_with_option(ClientRequest::ListToolsRequest(request), options)
                 .await;
-            let answered = match sent {
+            let answered = match asked {
                 Ok(handle) => handle.await_response().await,
                 Err(error) => Err(error),
             };
@@ -1124,6 +1976,7 @@ impl Server {
                     &error,
                     error.is_authorization_required(),
                     error.auth_challenge(),
+                    sent,
                 )
             })?;
             let mut page = serde_json::to_value(page).unwrap_or_default();
@@ -1149,6 +2002,7 @@ impl Server {
     /// Keeps the list of tools current until the connection is gone.
     async fn follow(&self, connected: Connected, tools: ReadTools) -> ServerState {
         let peer = connected.peer().clone();
+        let sent = connected.service().sent.clone();
         let connection = connected.cancellation_token();
         let ended = connected.waiting();
         tokio::pin!(ended);
@@ -1160,7 +2014,7 @@ impl Server {
                 _ = &mut ended => {
                     return ServerState::Unreachable("The connection ended".to_owned());
                 }
-                () = self.recheck.notified() => self.read_tools(&peer),
+                () = self.recheck.notified() => self.read_tools(&peer, sent.as_ref()),
             };
             let tools = tokio::select! {
                 tools = check => tools,
@@ -1177,6 +2031,7 @@ impl Server {
     }
 
     fn show_tools(&self, read: ReadTools) {
+        let mut has_connected = false;
         self.update(|now| {
             if !matches!(now.state, ServerState::NeedsPermissions { .. }) || !now.is_connected {
                 now.state = ServerState::Ready;
@@ -1184,8 +2039,12 @@ impl Server {
 
             now.tools = Arc::new(read.tools);
             now.skipped = read.skipped;
+            has_connected = !now.is_connected;
             now.is_connected = true;
         });
+        if has_connected {
+            self.earlier_due.notify_one();
+        }
     }
 
     fn explain(&self, error: &dyn std::error::Error) -> String {
@@ -1199,7 +2058,12 @@ impl Server {
             ServerKind::Program(program) => hide(text, program.environment.values()),
             ServerKind::App(app) => hide(text, [&app.key]),
             ServerKind::Http(http) => {
-                let text = hide(text, http.headers.values().chain(&http.token));
+                let of_logins = self.login.as_ref().map(LoginStore::secrets);
+                let of_logins = of_logins.unwrap_or_default();
+                let client = http.client.as_ref();
+                let client_secret = client.and_then(|client| client.client_secret.as_ref());
+                let secrets = http.headers.values().chain(&http.token);
+                let text = hide(text, secrets.chain(client_secret).chain(&of_logins));
                 match Url::parse(http.address.expose()) {
                     Ok(address) => hide_address(&text, &address),
                     Err(_) => text,
@@ -1209,11 +2073,21 @@ impl Server {
     }
 }
 
+/// What the server declares for a person: what is true of the last connection, or else
+/// what was saved with the login or read before a sign-in.
+fn declared_for_a_person(now: &Now, saved: Option<Declared>) -> Option<Declared> {
+    match &now.person {
+        Some(known) => known.clone(),
+        None => saved.or_else(|| now.described.clone()),
+    }
+}
+
 fn without_login(config: &McpServer) -> McpServer {
     let mut config = config.clone();
     if let ServerKind::Http(http) = &mut config.kind {
         http.login = None;
         http.signing = None;
+        http.earlier_logins.clear();
     }
 
     config
@@ -1368,6 +2242,7 @@ struct Handler {
     audience: Audience,
     tools_changed: Arc<Notify>,
     progress: ProgressRoutes,
+    sent: Option<Secret>,
 }
 
 impl ClientHandler for Handler {
@@ -1376,8 +2251,9 @@ impl ClientHandler for Handler {
             ClientCapabilities::default(),
             Implementation::new("mycelium-runtime", env!("CARGO_PKG_VERSION")),
         );
-        let supported = (extensions::INSTRUCTIONS.to_owned(), JsonObject::new());
-        config.capabilities.extensions = Some([supported].into());
+        let supported = [extensions::INSTRUCTIONS, extensions::PERSON]
+            .map(|name| (name.to_owned(), JsonObject::new()));
+        config.capabilities.extensions = Some(supported.into());
         config
     }
 

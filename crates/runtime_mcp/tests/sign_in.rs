@@ -8,10 +8,11 @@ use common::{
     web::{WebServer, tool},
 };
 use runtime_protocol::{
-    mcp::{McpServer, RegisteredClient, Reply, Request, Secret, ServerState, ToMcp},
+    mcp::{McpServer, RegisteredClient, Reply, Request, Secret, ServerState, ServerStatus, ToMcp},
     settings::Rule,
 };
 use serde_json::Value;
+use tokio::sync::mpsc;
 use url::Url;
 
 const RETURN_ADDRESS: &str = "http://127.0.0.1:4100/signed-in";
@@ -66,6 +67,7 @@ impl Setup {
                 .iter()
                 .map(|&permission| permission.to_owned())
                 .collect(),
+            sign_in_for: None,
         };
         self.runtime.request(request).await
     }
@@ -214,6 +216,51 @@ async fn a_sign_in_can_finish_while_the_server_is_unreachable() {
 
     setup.web.state().proxy_answers = None;
     setup.runtime.ready("docs").await;
+}
+
+#[tokio::test]
+async fn a_login_is_kept_while_every_address_of_the_host_answers_with_an_error() {
+    for status in [StatusCode::BAD_GATEWAY, StatusCode::NOT_FOUND] {
+        let mut setup = Setup::new().await;
+        setup.sign_in().await;
+        setup.runtime.call_until_it_works("docs__read").await;
+        let saved = setup.runtime.ledger.login.clone();
+        let from = setup.runtime.written.len();
+        let (told, mut paths) = mpsc::unbounded_channel();
+        setup.web.state().outage = Some((status, told));
+        assert!(setup.runtime.call("docs__read").await.1);
+        for _ in 0..3 {
+            while paths.recv().await.unwrap() != "/.well-known/oauth-protected-resource/mcp" {}
+        }
+
+        setup.web.state().outage = None;
+        setup.runtime.call_until_it_works("docs__read").await;
+
+        let told = setup.runtime.told_since(from, "docs");
+        let has_login = |status: &ServerStatus| status.state != ServerState::NeedsLogin;
+        assert!(told.iter().all(has_login), "{status}: {told:#?}");
+        assert_eq!(setup.runtime.ledger.login, saved);
+    }
+}
+
+#[tokio::test]
+async fn a_login_is_not_used_once_the_server_names_another_sign_in_service() {
+    let mut setup = Setup::new().await;
+    setup.sign_in().await;
+    let saved = setup.runtime.ledger.login.clone().unwrap();
+    setup.runtime.stop().await;
+    let mut login: Value = serde_json::from_str(saved.expose()).unwrap();
+    login["credentials"]["issuer"] = "https://auth.example.com".into();
+    http_settings(&mut setup.server).login = Some(Secret::new(login.to_string()));
+    let from = setup.web.state().sent_to_mcp.len();
+
+    let mut runtime = start(&setup.folder, &setup.server).await;
+    runtime
+        .status("docs", |state| *state == ServerState::NeedsLogin)
+        .await;
+
+    let sent = setup.web.state().sent_to_mcp[from..].to_vec();
+    assert!(sent.iter().all(String::is_empty), "{sent:?}");
 }
 
 #[tokio::test]

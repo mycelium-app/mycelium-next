@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 pub mod app;
+pub mod sign_in;
 pub mod web;
 
 use std::{
@@ -14,9 +15,9 @@ use app::PretendApp;
 use runtime_protocol::{
     id::{ChatId, GroupId, MachineId, McpServerId},
     mcp::{
-        Answer, CallFilter, ChatOpened, ConnectionId, FromMcp, HttpServer, McpServer, PersonAnswer,
-        ProgramServer, Question, RecordedCall, Reply, Request, Secret, ServerKind, ServerState,
-        ServerStatus, ToMcp, ToolCall,
+        Answer, CallFilter, ChatOpened, ConnectionId, EarlierLogin, FromMcp, HttpServer, McpServer,
+        PersonAnswer, ProgramServer, Question, RecordedCall, RemainingSignIn, Reply, Request,
+        Secret, ServerKind, ServerState, ServerStatus, ToMcp, ToolCall,
     },
     raw::RawJson,
     settings::Rule,
@@ -39,7 +40,7 @@ pub struct Runtime {
     process: Child,
     input: ChildStdin,
     output: Lines<BufReader<ChildStdout>>,
-    unread: VecDeque<FromMcp>,
+    pub unread: VecDeque<FromMcp>,
     next_request: u64,
     pub rules: BTreeMap<String, Rule>,
     pub ledger: Ledger,
@@ -47,6 +48,8 @@ pub struct Runtime {
     pub chat: ChatOpened,
     /// Each tool that a rule was asked for.
     pub checked: Vec<String>,
+    /// Every line the program wrote.
+    pub written: Vec<String>,
 }
 
 /// The part of the ledger that holds one server's login.
@@ -56,9 +59,25 @@ pub struct Ledger {
     pub new_address: Option<Secret>,
     pub login: Option<Secret>,
     pub refuses_saving: bool,
+    pub refuses_forgetting: bool,
+    /// Set to save each change and still answer that it failed.
+    pub loses_save_answers: bool,
+    /// Set so that nobody gets the lock any more once a save was refused.
+    pub stops_locking: bool,
     /// The question that got the lock.
     pub locked_by: Option<u64>,
     pub times_locked: u32,
+    pub earlier_logins: Vec<EarlierLogin>,
+    /// Set to send the list of servers again after each change, as `runtime_server`
+    /// does. Holds the only server.
+    pub publishes: Option<McpServer>,
+    /// Set to send that list before the answer to a change, not after it.
+    pub publishes_first: bool,
+    /// `is_new_sign_in` of each login that was saved.
+    pub saves: Vec<bool>,
+    /// Questions for the lock that wait for it, when the list is published: a server
+    /// that was replaced can still hold it.
+    waiting_for_lock: VecDeque<u64>,
 }
 
 impl Runtime {
@@ -71,10 +90,20 @@ impl Runtime {
         servers: Vec<McpServer>,
         variables: &[(&str, &Path)],
     ) -> Self {
+        Self::start_program(audit, servers, variables, &[]).await
+    }
+
+    pub async fn start_program(
+        audit: &Path,
+        servers: Vec<McpServer>,
+        variables: &[(&str, &Path)],
+        arguments: &[&str],
+    ) -> Self {
         let mut process = Command::new(env!("CARGO_BIN_EXE_runtime_mcp"))
             .arg("serve")
             .arg("--audit")
             .arg(audit)
+            .args(arguments)
             .env("RUNTIME_OWN_VARIABLE", "private")
             .envs(variables.iter().copied())
             .stdin(Stdio::piped())
@@ -101,6 +130,7 @@ impl Runtime {
                 tags: None,
             },
             checked: Vec::new(),
+            written: Vec::new(),
         };
         runtime.send(ToMcp::Servers(servers)).await;
         runtime
@@ -137,6 +167,7 @@ impl Runtime {
                     .unwrap()
                     .expect("it still runs");
                 let message = serde_json::from_str(&line).unwrap();
+                self.written.push(line);
                 self.take_in(message).await;
             }
         };
@@ -176,25 +207,60 @@ impl Runtime {
                 id,
                 question: Question::LockLogin { .. },
             } => {
+                if self.ledger.locked_by.is_some() && self.ledger.publishes.is_some() {
+                    self.ledger.waiting_for_lock.push_back(id);
+                    return;
+                }
+
                 assert_eq!(self.ledger.locked_by, None, "it asks once at a time");
-                self.ledger.locked_by = Some(id);
-                self.ledger.times_locked += 1;
-                let login = self.ledger.login.clone();
-                (id, Answer::LoginLocked { login })
+                self.give_lock(id).await;
+                return;
             }
             FromMcp::Ask {
                 id,
-                question: Question::SaveLogin { login, .. },
+                question: ref question @ (Question::SaveLogin { .. } | Question::ForgetLogin { .. }),
             } => {
-                if self.ledger.refuses_saving {
-                    (id, Answer::Failed("no quorum".to_owned()))
+                let is_save = matches!(question, Question::SaveLogin { .. });
+                let is_refused = if is_save {
+                    self.ledger.refuses_saving
                 } else {
-                    self.ledger.login = Some(login);
-                    (id, Answer::LoginSaved)
+                    self.ledger.refuses_forgetting
+                };
+                if is_refused {
+                    if self.ledger.stops_locking {
+                        let elsewhere = Secret::new("https://two.example.com/mcp");
+                        self.ledger.new_address = Some(elsewhere);
+                    }
+
+                    (id, Answer::Failed("no quorum".to_owned()))
+                } else if self.ledger.loses_save_answers {
+                    self.change_ledger(question);
+                    self.publish().await;
+                    (id, Answer::Failed("no answer".to_owned()))
+                } else {
+                    self.change_ledger(question);
+                    if self.ledger.publishes_first {
+                        self.publish().await;
+                    }
+
+                    let answer = Answer::LoginSaved;
+                    self.send(ToMcp::Answer { id, answer }).await;
+                    if !self.ledger.publishes_first {
+                        self.publish().await;
+                    }
+
+                    self.unread.push_back(message);
+                    return;
                 }
             }
             FromMcp::Withdraw { id } if self.ledger.locked_by == Some(id) => {
-                self.ledger.locked_by = None;
+                self.give_up_lock().await;
+                return;
+            }
+            FromMcp::Withdraw { id } if self.ledger.waiting_for_lock.contains(&id) => {
+                self.ledger
+                    .waiting_for_lock
+                    .retain(|waiting| *waiting != id);
                 return;
             }
             other => {
@@ -205,14 +271,143 @@ impl Runtime {
         self.send(ToMcp::Answer { id, answer }).await;
     }
 
+    /// Keeps the lock from the program until [`Runtime::give_up_lock`].
+    pub async fn hold_lock(&mut self) {
+        let giving_up = async {
+            while self.ledger.locked_by.is_some() {
+                self.all_calls().await;
+            }
+        };
+        timeout(PATIENCE, giving_up).await.unwrap();
+        self.ledger.locked_by = Some(u64::MAX);
+    }
+
+    /// Waits until the program has asked for the lock that is held.
+    pub async fn lock_is_asked_for(&mut self) {
+        let asking = async {
+            while self.ledger.waiting_for_lock.is_empty() {
+                self.all_calls().await;
+            }
+        };
+        timeout(PATIENCE, asking).await.unwrap();
+    }
+
+    pub async fn give_up_lock(&mut self) {
+        self.ledger.locked_by = None;
+        if let Some(next) = self.ledger.waiting_for_lock.pop_front() {
+            self.give_lock(next).await;
+        }
+    }
+
+    async fn give_lock(&mut self, id: u64) {
+        self.ledger.locked_by = Some(id);
+        self.ledger.times_locked += 1;
+        let answer = Answer::LoginLocked {
+            login: self.ledger.login.clone(),
+            earlier_logins: self.ledger.earlier_logins.clone(),
+        };
+        self.send(ToMcp::Answer { id, answer }).await;
+    }
+
+    fn change_ledger(&mut self, question: &Question) {
+        let ledger = &mut self.ledger;
+        match question {
+            Question::SaveLogin {
+                login,
+                is_new_sign_in,
+                ..
+            } => {
+                ledger.saves.push(*is_new_sign_in);
+                let address = ledger.publishes.as_mut().map(|server| {
+                    let settings = http_settings(server);
+                    if *is_new_sign_in {
+                        settings.token = None;
+                    }
+
+                    settings.address.clone()
+                });
+                let replaced = ledger.login.replace(login.clone());
+                if let (true, Some(address), Some(login)) = (*is_new_sign_in, address, replaced) {
+                    ledger.earlier_logins.push(EarlierLogin { address, login });
+                }
+            }
+            Question::ForgetLogin { login, remains, .. } => {
+                ledger
+                    .earlier_logins
+                    .retain(|earlier| earlier.login != *login);
+                if remains.is_none() {
+                    ledger.login.take_if(|current| current == login);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub async fn publish(&mut self) {
+        let Some(mut server) = self.ledger.publishes.clone() else {
+            return;
+        };
+        let settings = http_settings(&mut server);
+        settings.login = self.ledger.login.clone();
+        settings.earlier_logins = self.ledger.earlier_logins.clone();
+        self.send(ToMcp::Servers(vec![server])).await;
+    }
+
+    /// The statuses of `server` among the lines from `from` on.
+    pub fn told_since(&self, from: usize, server: &str) -> Vec<ServerStatus> {
+        let messages = self.written[from..].iter();
+        let messages = messages.map(|line| serde_json::from_str(line).unwrap());
+        messages
+            .filter_map(|message| match message {
+                FromMcp::ServerChanged(status) if status.server == server_id(server) => {
+                    Some(status)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The next sign-in that the program asks to forget, and what remains of it.
+    pub async fn forgets(&mut self) -> (Secret, Option<RemainingSignIn>) {
+        self.wait_for(|message| match message {
+            FromMcp::Ask {
+                question: Question::ForgetLogin { login, remains, .. },
+                ..
+            } => Some((login.clone(), remains.clone())),
+            _ => None,
+        })
+        .await
+    }
+
+    /// Waits until a login that holds `text` was saved.
+    pub async fn saved_with(&mut self, text: &str) {
+        self.wait_for(|message| match message {
+            FromMcp::Ask {
+                question: Question::SaveLogin { login, .. },
+                ..
+            } => login.expose().contains(text).then_some(()),
+            _ => None,
+        })
+        .await
+    }
+
     pub async fn status(
         &mut self,
         server: &str,
         pick: impl Fn(&ServerState) -> bool,
     ) -> ServerStatus {
+        self.status_where(server, |status| pick(&status.state))
+            .await
+    }
+
+    pub async fn status_where(
+        &mut self,
+        server: &str,
+        pick: impl Fn(&ServerStatus) -> bool,
+    ) -> ServerStatus {
         self.wait_for(|message| match message {
             FromMcp::ServerChanged(status)
-                if status.server == server_id(server) && pick(&status.state) =>
+                if status.server == server_id(server) && pick(status) =>
             {
                 Some(status.clone())
             }
@@ -315,8 +510,18 @@ impl Runtime {
     }
 
     pub async fn request(&mut self, request: Request) -> Result<Reply, String> {
+        let id = self.begin_request(request).await;
+        self.reply(id).await
+    }
+
+    /// Sends a request without waiting for its reply, and returns its ID.
+    pub async fn begin_request(&mut self, request: Request) -> u64 {
         let id = self.next_id();
         self.send(ToMcp::Request { id, request }).await;
+        id
+    }
+
+    pub async fn reply(&mut self, id: u64) -> Result<Reply, String> {
         self.wait_for(|message| match message {
             FromMcp::Reply { id: of, result } if *of == id => Some(result.clone()),
             _ => None,
@@ -395,6 +600,8 @@ pub fn http_server(name: &str, address: &str) -> McpServer {
             token: None,
             client: None,
             login: None,
+            network: None,
+            earlier_logins: Vec::new(),
         }),
     }
 }

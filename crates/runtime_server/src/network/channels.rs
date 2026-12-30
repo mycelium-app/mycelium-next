@@ -76,7 +76,7 @@ struct Servers {
 }
 
 impl ChannelEnd {
-    fn pair() -> [Self; 2] {
+    pub(super) fn pair() -> [Self; 2] {
         let (to_one, from_other) = ToOther::new();
         let (to_other, from_one) = ToOther::new();
         [(to_other, from_other), (to_one, from_one)].map(|(to_other, waiting)| Self {
@@ -85,7 +85,7 @@ impl ChannelEnd {
         })
     }
 
-    fn over(stream: Stream) -> Self {
+    pub(super) fn over(stream: Stream) -> Self {
         let (to_other, waiting) = ToOther::new();
         tokio::spawn(pass_on(stream.send, waiting));
         Self {
@@ -186,6 +186,12 @@ impl AppServers {
         self.0.installed.subscribe()
     }
 
+    /// Never the same twice.
+    pub(super) fn next_channel(&self) -> ChannelId {
+        let last = self.0.last_channel.fetch_add(1, Ordering::Relaxed);
+        ChannelId(last + 1)
+    }
+
     /// Takes the place of the app's earlier server.
     fn register(&self, app: AppId) -> mpsc::Receiver<ChannelArriving> {
         let (arriving, channels) = mpsc::channel(CHANNELS_ARRIVING);
@@ -226,13 +232,7 @@ impl Network {
 
     /// Never the same twice.
     pub fn next_channel(&self) -> ChannelId {
-        let last = self
-            .0
-            .servers
-            .0
-            .last_channel
-            .fetch_add(1, Ordering::Relaxed);
-        ChannelId(last + 1)
+        self.0.servers.next_channel()
     }
 
     /// Opens a channel to the server of `app` on `machine`, or on this one. `server` is set

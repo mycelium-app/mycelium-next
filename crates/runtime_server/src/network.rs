@@ -88,7 +88,7 @@ pub use channels::{ChannelArriving, ChannelEnd, FromOther, ToOther};
 use stores::{Followed, STORE, STORE_NEWS};
 pub use stores::{FollowingStore, Query};
 pub use tools::{FromChat, FromTools, OpenTools, ToChat, ToTools, ToolsStream};
-use tools::{LIST_MCP_SERVERS, LOCK_LOGIN, MCP, TOOLS, Tools};
+use tools::{LIST_MCP_SERVERS, LOCK_LOGIN, MCP, PERSON_CHANNEL, TOOLS, Tools};
 
 const WELCOME: &str = "welcome";
 const SETTINGS: &str = "settings";
@@ -2097,11 +2097,11 @@ impl Place {
             }
             SecretChange::McpClient { server, secret } => {
                 let change = |entered: &mut McpSecrets| entered.client_secret = secret;
-                return self.change_mcp_secrets(server, change).await;
+                return self.change_mcp_secrets(server, false, change).await;
             }
             SecretChange::McpToken { server, token } => {
                 let change = |entered: &mut McpSecrets| entered.token = token;
-                return self.change_mcp_secrets(server, change).await;
+                return self.change_mcp_secrets(server, true, change).await;
             }
         };
         let provider = match key {
@@ -2393,6 +2393,13 @@ impl Place {
             CHANNEL => {
                 if let Ok(question) = serde_json::from_slice(&question) {
                     let _ = self.accept_channel(from, question, stream).await;
+                }
+
+                return;
+            }
+            PERSON_CHANNEL => {
+                if let Ok(server) = serde_json::from_slice(&question) {
+                    let _ = self.accept_person_channel(from, server, stream).await;
                 }
 
                 return;

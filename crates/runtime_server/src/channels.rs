@@ -8,7 +8,7 @@ use std::{
 use runtime_protocol::{
     app::{self, ChannelId, Event},
     command::{CommandError, ErrorReason, FromServer, Reply},
-    id::{AppId, MachineId},
+    id::{AppId, MachineId, McpServerId},
     raw::RawJson,
 };
 use tokio::sync::mpsc;
@@ -60,7 +60,19 @@ impl Channels {
     /// Opens a channel for request `id`, and answers it.
     pub async fn open(self, id: u64, app: AppId, machine: Option<MachineId>) {
         let opened = self.network.open_channel(self.app.as_ref(), &app, machine);
-        match opened.await {
+        let opened = opened.await;
+        self.answer_opened(id, opened).await;
+    }
+
+    /// Opens a channel on which the client uses an MCP server as a person, and answers
+    /// request `id`.
+    pub async fn open_person(self, id: u64, server: McpServerId) {
+        let opened = self.network.open_person_channel(server).await;
+        self.answer_opened(id, opened).await;
+    }
+
+    async fn answer_opened(&self, id: u64, opened: Result<ChannelEnd, CommandError>) {
+        match opened {
             Ok(end) => self.begin(end, |channel| FromServer::Answer {
                 id,
                 result: Ok(Reply::App(app::Reply::ChannelOpened { channel })),

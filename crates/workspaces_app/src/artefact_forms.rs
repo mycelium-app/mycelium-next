@@ -7,11 +7,11 @@ use gpui_kit::{
     *,
 };
 use uuid::Uuid;
-use workspaces_protocol::artefacts::Request;
 
 use crate::{
+    artefacts::Request,
     icons::{self, icon},
-    shelf::Shelf,
+    shelf::{AnotherPerson, Forgotten, Shelf},
     widgets::{
         DIALOG_WIDTH, cancel, dialog_footer, field, main_button, open_dialog, pick, select,
         text_field,
@@ -43,11 +43,17 @@ pub fn open_name(shelf: Entity<Shelf>, named: Named, window: &mut Window, cx: &m
     };
     let name = cx.new(|cx| InputState::new(window, cx).default_value(known));
     name.update(cx, |input, cx| input.focus(window, cx));
-    let view = cx.new(|_| NameForm {
-        shelf,
-        named,
-        name,
-        name_problem: None,
+    let view = cx.new(|cx| {
+        cx.subscribe_in(&shelf, window, |_, _, _: &AnotherPerson, window, cx| {
+            window.close_dialog(cx);
+        })
+        .detach();
+        NameForm {
+            shelf,
+            named,
+            name,
+            name_problem: None,
+        }
     });
     let submit = view.clone();
     open_dialog(
@@ -149,6 +155,10 @@ pub fn open_place(shelf: Entity<Shelf>, placed: Placed, window: &mut Window, cx:
     };
     let view = cx.new(|cx: &mut Context<PlaceForm>| {
         cx.observe(&shelf, |_, _, cx| cx.notify()).detach();
+        cx.subscribe_in(&shelf, window, |_, _, _: &Forgotten, window, cx| {
+            window.close_dialog(cx);
+        })
+        .detach();
         PlaceForm {
             shelf,
             placed,

@@ -7,7 +7,7 @@ use std::{
 use futures_util::future::BoxFuture;
 use runtime_client::app::{Runtime, refuse_unread};
 use runtime_protocol::{
-    app::{self, ChannelId, Event, OpenedBy, Terminal},
+    app::{self, ChannelId, Event, Expects, OpenedBy, Terminal},
     command::{ChatSummary, Command, FollowFrom, FromServer, Reply},
     id::{AppId, ChatId, GroupId, MachineId, PromptId, Tag, Timestamp},
     raw::RawJson,
@@ -15,12 +15,12 @@ use runtime_protocol::{
 use serde_json::json;
 use tokio::{
     sync::{Notify, mpsc, oneshot, watch},
-    time::timeout,
+    time::{sleep, timeout},
 };
 use workspaces_protocol::{
     APP, TAG,
     message::{self, FromWindow, ToWindow},
-    record::Item,
+    record::{Item, Key},
 };
 
 use crate::{
@@ -74,7 +74,6 @@ pub struct Wake {
 pub struct State {
     /// `None` in no network.
     pub machine: Option<MachineId>,
-    pub network: Option<String>,
     pub in_reach: bool,
     /// Every record was read since the server started or joined.
     pub is_read: bool,
@@ -175,12 +174,8 @@ impl Server {
         match event {
             Event::Started(started) => {
                 let has_store = started.network.is_some();
-                let (network, machine) = started
-                    .network
-                    .map(|network| (network.id, network.machine))
-                    .unzip();
+                let machine = started.network.map(|network| network.machine);
                 let mut state = self.state();
-                state.network = network;
                 state.machine = machine;
                 state.is_read = false;
                 state.talks.clear();
@@ -199,6 +194,34 @@ impl Server {
                     return;
                 };
                 let (group, key) = place.clone();
+                let is_mark = matches!(record.value.read::<bool>(), Ok(true));
+                if matches!(key, Key::Artefacts(_)) && !is_mark {
+                    let (server, version) = (self.clone(), record.version);
+                    tokio::spawn(async move {
+                        let mark = RawJson::of(&true).expect("a mark is always valid JSON");
+                        let change = app::Change {
+                            address: key.address(group),
+                            value: Some(mark),
+                            expects: Expects::Version(version),
+                        };
+                        while let Err(problem) = server.write(vec![change.clone()]).await {
+                            if problem.is_change() {
+                                return;
+                            }
+
+                            eprintln!(
+                                "An old sign-in to Artefacts could not be replaced: {problem}"
+                            );
+                            if problem.is_final() {
+                                return;
+                            }
+
+                            sleep(LONGEST_WAIT).await;
+                        }
+                    });
+                    return;
+                }
+
                 self.check_group(group).await;
                 let item = Item::read(&key, &record.value);
                 let mut state = self.state();

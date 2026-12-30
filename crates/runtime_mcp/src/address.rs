@@ -138,7 +138,9 @@ fn is_only_private(is_encrypted: bool, found: impl Iterator<Item = IpAddr>) -> b
     !is_usable && kinds.contains(&AddressKind::Private)
 }
 
-fn check_as_written(address: &str, allow_private: bool) -> Result<Url, AddressError> {
+/// The part of [`check`] that asks nobody. A client of [`client_builder`] still refuses
+/// a name that leads to a private address.
+pub fn check_as_written(address: &str, allow_private: bool) -> Result<Url, AddressError> {
     let url = Url::parse(address).map_err(|_| AddressError::Invalid)?;
     let host = url.host().ok_or(AddressError::Invalid)?.to_owned();
     if !matches!(url.scheme(), "http" | "https") || !url.username().is_empty() {

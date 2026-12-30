@@ -5,7 +5,7 @@ use std::{
     mem,
 };
 
-use runtime_protocol::id::{ChatId, GroupId, Timestamp};
+use runtime_protocol::id::{ChatId, GroupId, MachineId, Timestamp};
 use workspaces_protocol::{
     message::{Change, What},
     record::{
@@ -193,6 +193,11 @@ impl Records {
             Some(Item::Instructions(text)) => text,
             _ => "",
         }
+    }
+
+    /// Whether the machine had a sign-in to Artefacts of its own.
+    pub fn had_artefacts_sign_in(&self, machine: &MachineId) -> bool {
+        self.get(None, Key::Artefacts(machine.clone())).is_some()
     }
 
     pub fn assistants(&self) -> impl Iterator<Item = (Option<GroupId>, AssistantId, &Assistant)> {
@@ -456,6 +461,9 @@ fn apply(items: &mut Items, change: &Change, at: Timestamp) {
                     took_ms: 0,
                 };
             }
+        }
+        What::ForgetArtefactsSignIn { machine } => {
+            items.remove(&(group, Key::Artefacts(machine.clone())));
         }
     }
 }

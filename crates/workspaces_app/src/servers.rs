@@ -75,7 +75,6 @@ pub enum Said {
         on: On,
         terminal: TerminalId,
     },
-    ArtefactsChanged,
     /// Everything that was open there is gone.
     Lost(On),
 }
@@ -432,7 +431,6 @@ impl Servers {
                 cx.notify();
             }
             ToWindow::FolderChanged { chat } => cx.emit(Said::FolderChanged(chat)),
-            ToWindow::ArtefactsChanged => cx.emit(Said::ArtefactsChanged),
             ToWindow::Output { terminal, bytes } => cx.emit(Said::Output {
                 on,
                 terminal,

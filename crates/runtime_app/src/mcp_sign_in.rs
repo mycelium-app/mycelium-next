@@ -15,8 +15,8 @@ use runtime_client::browser::RETURN_ADDRESS;
 use runtime_protocol::{
     app::NetworkIdentity,
     command::{Command, Reply, SecretChange},
-    id::{GroupId, McpServerId},
-    mcp::{self, Secret, ServerState},
+    id::McpServerId,
+    mcp::{self, Secret, ServerState, SignInFor},
     settings::{McpServer, McpServerKind},
 };
 
@@ -24,6 +24,7 @@ use ui_appearance::{palette, spoken};
 
 use crate::{
     icons::{self, icon},
+    mcp_person::{MatchGroups, ask_to_replace, match_groups_after, matches_lost, signed_in},
     network::Network,
     theme,
     widgets::{
@@ -50,14 +51,9 @@ pub enum Wanted {
     },
 }
 
-/// Whose chats a connection is for, to a server that offers instructions.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Access {
-    AllGroups,
-    Group(GroupId),
-}
-
 enum Step {
+    /// Says what a sign-in of a person allows, before anything is asked of Runtime.
+    Choose,
     /// The person adds the whole network to the server, which gives a token.
     AddNetwork,
     /// Says what the server asks for, before anything opens.
@@ -88,8 +84,13 @@ pub struct McpSignIn {
     is_new_address: bool,
     permissions: Vec<String>,
     step: Step,
-    /// `None` for a server that knows nothing of groups.
-    access: Option<Access>,
+    /// Whose chats the sign-in is for. `None` for a server that knows nothing of groups.
+    access: Option<SignInFor>,
+    offers_choice: bool,
+    /// The server can be used by a person as themselves.
+    has_person: bool,
+    /// Runtime was asked to start a sign-in that may still be open.
+    is_started: bool,
     /// The server disconnected Runtime, and its instructions are still used.
     was_disconnected: bool,
     /// What the server knows the network by, once Runtime has told it.
@@ -133,10 +134,21 @@ impl McpSignIn {
         let is_cut_off = known.mcp_status(id).is_some_and(|status| {
             status.state == ServerState::NeedsLogin && status.has_saved_instructions
         });
-        let adds_network = matches!(wanted, Wanted::Login) && known.offers_instructions(id);
-        let was_disconnected = adds_network && is_cut_off && !is_new_address;
+        let has_person = known.person(id).is_some();
+        let offers_instructions = known.offers_instructions(id);
+        let is_login = matches!(wanted, Wanted::Login);
+        let asks_first = is_login && has_person;
+        let adds_network = is_login && offers_instructions && !has_person;
+        let was_disconnected = is_login && offers_instructions && is_cut_off && !is_new_address;
+        let offers_choice = asks_first || adds_network;
+        let signed_in_for = known.mcp_status(id).and_then(|status| status.signed_in_for);
+        let access = match wanted {
+            _ if offers_choice => Some(SignInFor::Network),
+            Wanted::More { .. } if has_person || offers_instructions => signed_in_for,
+            _ => None,
+        };
         let title = match wanted {
-            _ if was_disconnected => format!("Reconnect {name}").into(),
+            _ if was_disconnected && adds_network => format!("Reconnect {name}").into(),
             _ if adds_network => format!("Connect {name}").into(),
             Wanted::Login => DialogTitle::About("Sign in to", icons::MCP, name.into()),
             Wanted::More { .. } => {
@@ -154,6 +166,7 @@ impl McpSignIn {
             String::new()
         };
         let (step, permissions) = match wanted {
+            _ if asks_first => (Step::Choose, Vec::new()),
             _ if adds_network => (Step::AddNetwork, Vec::new()),
             Wanted::Login => (Step::Starting, Vec::new()),
             Wanted::OtherClient => (Step::ChangeClient, Vec::new()),
@@ -166,7 +179,10 @@ impl McpSignIn {
             is_new_address,
             permissions,
             step,
-            access: adds_network.then_some(Access::AllGroups),
+            access,
+            offers_choice,
+            has_person,
+            is_started: false,
             was_disconnected,
             identity: None,
             network_id: cx.new(|cx| TextareaState::new(window, cx)),
@@ -216,11 +232,7 @@ impl McpSignIn {
     fn cancel(&mut self, cx: &mut Context<Self>) {
         self.working = None;
         self.waiting_for_browser = None;
-        let has_started = !matches!(
-            self.step,
-            Step::AddNetwork | Step::Explain { .. } | Step::ChangeClient
-        );
-        if !self.is_over && has_started {
+        if !self.is_over && self.is_started {
             let server = self.id;
             let command = Command::Mcp(mcp::Request::CancelSignIn { server });
             drop(self.network.read(cx).request(command));
@@ -230,7 +242,7 @@ impl McpSignIn {
     }
 
     /// A single group is connected like any other server.
-    fn choose_access(&mut self, access: Access, window: &mut Window, cx: &mut Context<Self>) {
+    fn choose_access(&mut self, access: SignInFor, window: &mut Window, cx: &mut Context<Self>) {
         let before = self.access.replace(access);
         if before == Some(access) || self.is_busy {
             self.access = before;
@@ -238,13 +250,24 @@ impl McpSignIn {
         }
 
         match access {
-            Access::AllGroups => {
+            _ if self.has_person => {
+                if self.is_started {
+                    self.stop_sign_in(cx);
+                }
+
+                self.working = None;
+                self.error = None;
+                self.step = Step::Choose;
+            }
+            SignInFor::Network => {
                 self.stop_sign_in(cx);
                 self.step = Step::AddNetwork;
                 self.read_identity(window, cx);
             }
-            Access::Group(_) if before == Some(Access::AllGroups) => self.start(false, window, cx),
-            Access::Group(_) => {}
+            SignInFor::Group(_) if before == Some(SignInFor::Network) => {
+                self.start(false, window, cx);
+            }
+            SignInFor::Group(_) => {}
         }
 
         cx.notify();
@@ -281,6 +304,7 @@ impl McpSignIn {
 
     fn start(&mut self, opens_page: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.step = Step::Starting;
+        self.is_started = true;
         self.error = None;
         self.is_busy = false;
         self.waiting_for_browser = None;
@@ -288,6 +312,7 @@ impl McpSignIn {
             server: self.id,
             return_address: RETURN_ADDRESS.to_owned(),
             more_permissions: self.permissions.clone(),
+            sign_in_for: self.access,
         });
         let answer = self.network.read(cx).request(command);
         self.working = Some(cx.spawn_in(window, async move |this, cx| {
@@ -343,7 +368,34 @@ impl McpSignIn {
             window,
             cx,
             |this, answer, window, cx| match answer {
-                Ok(()) => this.close(window, cx),
+                Ok(Some(Reply::Mcp(mcp::Reply::SignedIn {
+                    kept_matches: false,
+                }))) => {
+                    this.is_over = true;
+                    this.is_busy = true;
+                    let page = match_groups_after(this.network.read(cx), this.id);
+                    this.working = Some(cx.spawn_in(window, async move |this, cx| {
+                        let page = page.await;
+                        let _ = this.update_in(cx, |this, window, cx| {
+                            this.close(window, cx);
+                            if let Some(page) = page {
+                                let name = this.server.name.clone();
+                                window.defer(cx, move |window, cx| {
+                                    MatchGroups::open(name, page, window, cx);
+                                });
+                            }
+                        });
+                    }));
+                }
+                Ok(Some(Reply::Mcp(mcp::Reply::AsksToReplace { attempt }))) => {
+                    let network = this.network.clone();
+                    let (server, name) = (this.id, this.server.name.clone());
+                    this.close(window, cx);
+                    window.defer(cx, move |window, cx| {
+                        ask_to_replace(network, server, name, attempt, window, cx);
+                    });
+                }
+                Ok(_) => this.close(window, cx),
                 Err(error) => {
                     this.error = Some((Field::Returned, error));
                     this.wait_for_browser(window, cx);
@@ -352,25 +404,32 @@ impl McpSignIn {
         );
     }
 
-    /// Asks one after the other, until one is refused.
+    /// Asks one after the other, until one is refused, and hands on the last answer.
     fn ask(
         &mut self,
         commands: Vec<Command>,
         window: &mut Window,
         cx: &mut Context<Self>,
-        then: impl FnOnce(&mut Self, Result<(), SharedString>, &mut Window, &mut Context<Self>)
-        + 'static,
+        then: impl FnOnce(
+            &mut Self,
+            Result<Option<Reply>, SharedString>,
+            &mut Window,
+            &mut Context<Self>,
+        ) + 'static,
     ) {
         self.error = None;
         self.is_busy = true;
         let network = self.network.clone();
         self.working = Some(cx.spawn_in(window, async move |this, cx| {
-            let mut result = Ok(());
+            let mut result = Ok(None);
             for command in commands {
                 let answer = network.update(cx, |network, _| network.request(command));
-                if let Err(error) = answer.await {
-                    result = Err(error.to_string().into());
-                    break;
+                match answer.await {
+                    Ok(reply) => result = Ok(Some(reply)),
+                    Err(error) => {
+                        result = Err(error.to_string().into());
+                        break;
+                    }
                 }
             }
 
@@ -403,7 +462,7 @@ impl McpSignIn {
         }
 
         match &self.step {
-            Step::Explain { .. } => self.start(true, window, cx),
+            Step::Choose | Step::Explain { .. } => self.start(true, window, cx),
             Step::Browser { .. } => {
                 let returned = Self::typed(&self.returned, cx);
                 if returned.is_empty() {
@@ -452,7 +511,7 @@ impl McpSignIn {
             window,
             cx,
             |this, answer, window, cx| match answer {
-                Ok(()) => this.save_client_id(client_id, window, cx),
+                Ok(_) => this.save_client_id(client_id, window, cx),
                 Err(error) => this.error = Some((Field::Form, error)),
             },
         );
@@ -504,7 +563,7 @@ impl McpSignIn {
             window,
             cx,
             |this, answer, window, cx| match answer {
-                Ok(()) => this.close(window, cx),
+                Ok(_) => this.close(window, cx),
                 Err(error) => this.error = Some((Field::Form, error)),
             },
         );
@@ -518,11 +577,24 @@ impl McpSignIn {
         self.waiting_for_browser = None;
         self.error = None;
         self.is_busy = false;
+        self.is_started = false;
     }
 
     fn use_token(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.stop_sign_in(cx);
-        self.step = Step::Token;
+        if self.is_started {
+            self.stop_sign_in(cx);
+        }
+
+        let adds_network = self.has_person
+            && self.access == Some(SignInFor::Network)
+            && self.network.read(cx).offers_instructions(self.id);
+        if adds_network {
+            self.step = Step::AddNetwork;
+            self.read_identity(window, cx);
+        } else {
+            self.step = Step::Token;
+        }
+
         self.token.update(cx, |token, cx| token.focus(window, cx));
         cx.notify();
     }
@@ -532,22 +604,35 @@ impl McpSignIn {
         error.filter(|(of, _)| *of == field).map(|(_, error)| error)
     }
 
-    fn access(&self, chosen: Access, cx: &mut Context<Self>) -> Div {
+    fn access(&self, chosen: SignInFor, cx: &mut Context<Self>) -> Div {
+        let label = if self.has_person { "For" } else { "Access" };
         let groups = self.network.read(cx).groups().into_iter();
-        let groups = groups.filter_map(|(id, group)| Some((group.name.into(), Access::Group(id?))));
-        let all = ("All groups".into(), Access::AllGroups);
-        let options: Vec<(SharedString, Access)> = std::iter::once(all).chain(groups).collect();
+        let groups =
+            groups.filter_map(|(id, group)| Some((group.name.into(), SignInFor::Group(Some(id?)))));
+        let all = ("All groups".into(), SignInFor::Network);
+        let options: Vec<(SharedString, SignInFor)> = std::iter::once(all).chain(groups).collect();
         let mut named = options.iter();
         let name = named.find(|(_, access)| *access == chosen);
         let name = name.map(|(name, _)| name.clone()).unwrap_or_default();
-        let button = select("access", "Access", name, cx);
-        let choose = cx.listener(|this, access: &Access, window, cx| {
+        let button = select("access", label, name, cx);
+        let choose = cx.listener(|this, access: &SignInFor, window, cx| {
             this.choose_access(*access, window, cx);
         });
         let menu = pick(button, options, Some(chosen), move |access, window, cx| {
             choose(&access, window, cx);
         });
-        field("Access", menu, cx)
+        field(label, menu, cx)
+    }
+
+    /// Says before a token is saved that it ends the sign-in of a person.
+    fn signs_out(&self, cx: &App) -> Option<impl IntoElement + use<>> {
+        let status = self.network.read(cx).mcp_status(self.id);
+        let person = status.and_then(signed_in)?;
+        let name = &self.server.name;
+        let lost = matches_lost(person);
+        let text = format!("This signs Mycelium Runtime out of {name}.{lost}");
+        let shown = div().child(text.clone());
+        Some(spoken(shown, "signs-out", Role::Note, text))
     }
 
     fn network_to_add(&self, cx: &App) -> AnyElement {
@@ -566,6 +651,7 @@ impl McpSignIn {
             .gap_4()
             .child(text)
             .children(copied)
+            .children(self.signs_out(cx))
             .child(text_field("Connection token", &self.token, error, cx))
             .into_any_element()
     }
@@ -728,16 +814,67 @@ impl McpSignIn {
 impl Render for McpSignIn {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colours = *palette(cx);
-        let access = self.access.map(|chosen| self.access(chosen, cx));
+        let chosen = self.access.filter(|_| self.offers_choice);
+        let access = chosen.map(|chosen| self.access(chosen, cx));
         let disconnected = self.was_disconnected.then(|| {
             let name = &self.server.name;
+            let again = if self.has_person {
+                "Sign in again"
+            } else {
+                "Reconnect"
+            };
             let text = format!(
-                "{name} disconnected this network. Chats still use the last saved instructions. Reconnect to receive updates."
+                "{name} disconnected this network. Chats still use the last saved instructions. {again} to receive updates."
             );
             let shown = div().child(text.clone());
             spoken(shown, "disconnected", Role::Alert, text)
         });
         let content = match &self.step {
+            Step::Choose => {
+                let network = self.network.read(cx);
+                let name = &self.server.name;
+                let is_for_all = self.access == Some(SignInFor::Network);
+                let status = network.mcp_status(self.id).filter(|_| is_for_all);
+                let replaced = status.and_then(|status| match status.signed_in_for {
+                    Some(SignInFor::Group(group)) => Some(group),
+                    _ => None,
+                });
+                let replaced = replaced.and_then(|replaced| {
+                    let mut groups = network.groups().into_iter();
+                    groups.find(|(id, _)| *id == replaced)
+                });
+                let chats = match replaced {
+                    Some((_, group)) => format!(
+                        "This replaces the sign-in for {}. Chats in your other groups can then use {name} too, as set under Access.",
+                        group.name
+                    ),
+                    None => "Chats use its tools, each group within its own access.".to_owned(),
+                };
+                let person = is_for_all.then(|| {
+                    "You use it as yourself in Mycelium's windows. Agents in a sandbox can't use your sign-in."
+                        .to_owned()
+                });
+                let lines = [
+                    Some(("for-chats", icons::SPEECH, chats)),
+                    person.map(|person| ("for-you", icons::ACCOUNTS, person)),
+                ];
+                let lines = lines.into_iter().flatten().map(|(id, picture, text)| {
+                    let line = div()
+                        .h_flex()
+                        .items_start()
+                        .gap_2()
+                        .child(
+                            icon(picture)
+                                .size_4()
+                                .flex_none()
+                                .mt(px(1.))
+                                .text_color(colours.muted),
+                        )
+                        .child(div().min_w_0().child(text.clone()));
+                    spoken(line, id, Role::Note, text)
+                });
+                div().v_flex().gap_2().children(lines).into_any_element()
+            }
             Step::AddNetwork => self.network_to_add(cx),
             Step::Explain { tool } => self.explanation(tool.as_ref(), cx),
             Step::Starting => div()
@@ -774,7 +911,12 @@ impl Render for McpSignIn {
             }
             Step::Token => {
                 let error = self.error_of(Field::Token);
-                text_field("Token", &self.token, error, cx).into_any_element()
+                div()
+                    .v_flex()
+                    .gap_4()
+                    .children(self.signs_out(cx))
+                    .child(text_field("Token", &self.token, error, cx))
+                    .into_any_element()
             }
             Step::Failed(reason) => problem("sign-in", reason.clone(), cx).into_any_element(),
         };
@@ -793,7 +935,7 @@ impl Render for McpSignIn {
                 };
                 Some(Button::new("go-on").primary().label(label))
             }
-            Step::Explain { .. } => Some(
+            Step::Choose | Step::Explain { .. } => Some(
                 Button::new("go-on")
                     .primary()
                     .icon(icon(icons::OPEN))

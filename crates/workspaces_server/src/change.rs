@@ -74,6 +74,9 @@ impl Server {
             What::StartWorkflow { workflow } => self.start_workflow(group, workflow).await,
             What::DeclineWorkflow { workflow } => self.decline_workflow(group, workflow).await,
             What::ApproveStep { workflow, step } => self.approve_step(group, workflow, &step).await,
+            What::ForgetArtefactsSignIn { machine } => {
+                self.remove(group, &[Key::Artefacts(machine)]).await
+            }
         }
     }
 }

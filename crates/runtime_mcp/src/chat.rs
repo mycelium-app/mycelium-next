@@ -79,6 +79,11 @@ impl Shared {
         let _ = timeout(WAIT_FOR_SERVERS, settled).await;
     }
 
+    pub fn server(&self, id: &McpServerId) -> Option<Arc<Server>> {
+        let servers = self.servers.read().unwrap_or_else(PoisonError::into_inner);
+        servers.get(id).cloned()
+    }
+
     pub fn servers(&self) -> Vec<Arc<Server>> {
         let servers = self.servers.read().unwrap_or_else(PoisonError::into_inner);
         servers.values().cloned().collect()

@@ -7,6 +7,7 @@ use gpui_kit::{
     component::{
         Icon, Sizable, StyledExt, TitleBar, WindowExt,
         button::{Button, ButtonCustomVariant, ButtonVariant, ButtonVariants},
+        dialog::DialogId,
         input::{Input, InputState},
         menu::{DropdownMenu, PopupMenu, PopupMenuItem},
     },
@@ -137,6 +138,17 @@ pub fn problem(
         .text_color(palette(cx).bad)
         .child(icon(icons::FAILED).size_4().flex_none().mt(px(1.)))
         .child(div().min_w_0().child(problem))
+}
+
+/// A line that says how things are, which is announced when it changes.
+pub fn note(id: &'static str, said: impl Into<SharedString>) -> ObservedElement<Stateful<Div>> {
+    let said = said.into();
+    div()
+        .id(id)
+        .test_support()
+        .role(Role::Status)
+        .aria_label(said.clone())
+        .child(said)
 }
 
 /// A button of this colour.
@@ -464,7 +476,7 @@ pub fn confirm(
     window: &mut Window,
     cx: &mut App,
     act: impl Fn(&mut Window, &mut App) + 'static,
-) {
+) -> DialogId {
     let act = Rc::new(act);
     window.open_alert_dialog(cx, move |dialog, _, _| {
         let act = act.clone();
@@ -479,7 +491,7 @@ pub fn confirm(
                 act(window, cx);
                 true
             })
-    });
+    })
 }
 
 /// The name of the last folder of a path.

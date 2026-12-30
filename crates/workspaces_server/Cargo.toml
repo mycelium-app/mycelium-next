@@ -9,7 +9,6 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
-artefacts_client = { path = "../artefacts_client" }
 base64 = "0.23.1"
 futures-util.workspace = true
 image = { version = "0.25.10", default-features = false, features = ["png"] }
@@ -22,11 +21,9 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-uuid.workspace = true
 workspaces_protocol = { path = "../workspaces_protocol" }
 
 [dev-dependencies]
 runtime_client = { path = "../runtime_client", features = ["testing"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
-tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }

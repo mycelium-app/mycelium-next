@@ -6,7 +6,10 @@ use std::{
     rc::Rc,
 };
 
-use artefacts_client::{Artefact, Comment, Page, Sharing, Target, Version};
+use artefacts_client::{
+    API, AccessRequest, Artefact, Collection, Comment, Connection as Matching, Page, Sharing,
+    Version,
+};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext, Decorations, ElementId, Pixels, TestAppContext, Tiling,
     Window,
@@ -19,18 +22,22 @@ use runtime_client::{Answer, Connection, Request as ToRuntime, Update, desktop::
 use runtime_protocol::{
     app::{self, ChannelId},
     command::{ChatSummary, Command, FromServer, MachineSummary, Reply as RuntimeReply},
-    id::{ChatId, GroupId, MachineId, Tag, Timestamp},
+    id::{ChatId, GroupId, MachineId, McpServerId, Tag, Timestamp},
     log::{ChatFolder, Status},
+    mcp::{PersonAccess, PersonState, ServerState, ServerStatus},
+    person::{self, Part, RequestId},
     raw::RawJson,
-    settings::{Machine, PlaceChoice, Role, SettingId},
+    settings::{Machine, McpServer, McpServerKind, PlaceChoice, Role, SettingId},
 };
+use serde::Serialize;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::sync::{mpsc, oneshot};
 use ui_chat::{chats::Chats, outbox::Outbox, view::SIZES};
 use uuid::Uuid;
 use workspaces_app::window::{self, WorkspacesWindow};
 use workspaces_protocol::{
-    TAG, artefacts, files, git,
+    TAG, files, git,
     message::{Change, FromWindow, Reply, Request, TerminalId, ToWindow},
     record::{Item, Key},
 };
@@ -108,12 +115,15 @@ impl Repository {
     }
 }
 
-/// What the person has in Artefacts. Whatever changes it is taken in as well. What is
-/// made is the first of the artefacts or pages.
+/// Mycelium Artefacts as Runtime and the person have it. A change is taken and changes
+/// nothing here. What is made is the first of the artefacts or pages.
 #[derive(Default)]
 pub struct Artefacts {
-    /// `None` answers that it is not connected.
-    pub connected: Option<artefacts::Connected>,
+    /// The servers of Runtime.
+    pub servers: Vec<ServerStatus>,
+    pub collections: Vec<Collection>,
+    pub access_requests: Vec<AccessRequest>,
+    pub connections: Vec<Matching>,
     pub artefacts: Vec<Artefact>,
     pub pages: Vec<Page>,
     pub text: String,
@@ -122,49 +132,70 @@ pub struct Artefacts {
     pub sharing: Option<Sharing>,
     /// Every change is refused with this.
     pub refuses: Option<String>,
-    pub asked: Vec<artefacts::Request>,
+    /// Nothing can be read.
+    pub is_out_of_order: bool,
+    /// The channel closes right after the answer to a change.
+    pub closes_after_change: bool,
+    /// The method and path of each request, with its body.
+    pub asked: Vec<(String, Vec<u8>)>,
+    /// The sizes of the parts of the bodies.
+    pub parts: Vec<usize>,
+    /// The person channels that were opened, oldest first.
+    pub opened: Vec<(ChannelId, McpServerId)>,
+    /// Those that the window closed.
+    pub closed: Vec<ChannelId>,
+    follows: Vec<(ChannelId, RequestId)>,
+    receiving: HashMap<(ChannelId, RequestId), Receiving>,
+}
+
+struct Receiving {
+    method: String,
+    path: String,
+    length: u64,
+    body: Vec<u8>,
 }
 
 impl Artefacts {
-    fn answer(&mut self, request: artefacts::Request) -> Result<artefacts::Reply, String> {
-        use artefacts::{Reply, Request, State};
-        self.asked.push(request.clone());
-        Ok(match request {
-            Request::Read => Reply::State(match &self.connected {
-                Some(connected) => State::Connected(connected.clone()),
-                None => State::NotConnected,
-            }),
-            Request::Artefacts { from } => {
-                Reply::Artefacts(self.artefacts.iter().skip(from).cloned().collect())
-            }
-            Request::Pages { from } => {
-                Reply::Pages(self.pages.iter().skip(from).cloned().collect())
-            }
-            Request::Show(_) => Reply::Text {
-                text: self.text.clone(),
-                is_cut: false,
-            },
-            Request::Comments(_) => Reply::Comments(self.comments.clone()),
-            Request::Versions(_) => Reply::Versions(self.versions.clone()),
-            Request::Sharing(_) => Reply::Sharing(self.sharing.clone().unwrap()),
-            changes => {
-                if let Some(reason) = &self.refuses {
-                    return Err(reason.clone());
-                }
+    fn answer(&self, method: &str, path: &str) -> (u16, Vec<u8>) {
+        if method != "GET"
+            && let Some(reason) = &self.refuses
+        {
+            let refusal = json!({ "code": "refused", "message": reason });
+            return (403, serde_json::to_vec(&refusal).unwrap());
+        }
 
-                match changes {
-                    Request::NewPage(_) => Reply::Made(Target::Page(self.pages[0].id)),
-                    Request::NewArtefact { .. } | Request::Upload { .. } => {
-                        Reply::Made(Target::Artefact(self.artefacts[0].id))
-                    }
-                    Request::NewCollection { .. } => Reply::MadeCollection(Uuid::new_v4()),
-                    Request::Share { .. } | Request::Publish { .. } | Request::NameLink { .. } => {
-                        Reply::Sharing(self.sharing.clone().unwrap())
-                    }
-                    _ => Reply::Done,
-                }
+        if method == "GET" && self.is_out_of_order {
+            let refusal = json!({ "code": "broken", "message": "Artefacts is out of order" });
+            return (500, serde_json::to_vec(&refusal).unwrap());
+        }
+
+        let path = path.split('?').next().unwrap_or_default();
+        let parts: Vec<&str> = path.split('/').skip(1).collect();
+        let answer = match (method, parts.as_slice()) {
+            ("GET", ["collections"]) => json!(self.collections),
+            ("GET", ["access-requests"]) => json!(self.access_requests),
+            ("GET", ["connections"]) => json!(self.connections),
+            ("GET", ["artefacts"]) => json!(self.artefacts),
+            ("GET", ["pages"]) => json!(self.pages),
+            ("GET", ["pages", _] | ["pages", _, "versions", _]) => json!({ "body": self.text }),
+            ("GET", ["artefacts", _, "versions", _, _]) => {
+                return (200, self.text.clone().into_bytes());
             }
-        })
+            ("GET", [_, _, "versions"]) => json!(self.versions),
+            ("GET", ["comments", _, _]) => json!(self.comments),
+            ("GET", ["access", _, _]) => {
+                json!({ "readers": self.sharing.as_ref().unwrap().access })
+            }
+            ("GET", ["addresses", _, _]) => json!(self.sharing.as_ref().unwrap().link),
+            ("GET", ["groups"]) => json!(self.sharing.as_ref().unwrap().groups),
+            ("POST", ["pages"]) => json!({ "id": self.pages[0].id }),
+            ("POST", ["artefacts"] | ["artefacts", "upload"]) => {
+                json!({ "id": self.artefacts[0].id })
+            }
+            ("POST", ["collections"]) => json!({ "id": Uuid::new_v4() }),
+            _ => json!({}),
+        };
+        (200, serde_json::to_vec(&answer).unwrap())
     }
 }
 
@@ -293,8 +324,26 @@ impl World {
             }
             Command::App(app::Command::Send { channel, message }) => {
                 let _ = answer.send(Ok(RuntimeReply::Done));
-                self.serve(channel, message.read().unwrap());
+                if self.is_person_channel(channel) {
+                    self.serve_person(channel, message.read().unwrap());
+                } else {
+                    self.serve(channel, message.read().unwrap());
+                }
+
                 return;
+            }
+            Command::ListMcpServers => RuntimeReply::McpServers(self.artefacts.servers.clone()),
+            Command::App(app::Command::OpenPersonChannel { server }) => {
+                self.channels.push(None);
+                let channel = ChannelId(self.channels.len().try_into().unwrap());
+                self.artefacts.opened.push((channel, server));
+                RuntimeReply::App(app::Reply::ChannelOpened { channel })
+            }
+            Command::App(app::Command::CloseChannel { channel })
+                if self.is_person_channel(channel) =>
+            {
+                self.artefacts.closed.push(channel);
+                RuntimeReply::Done
             }
             other => {
                 self.commands.push(other);
@@ -303,6 +352,93 @@ impl World {
             }
         };
         let _ = answer.send(Ok(reply));
+    }
+
+    fn is_person_channel(&self, channel: ChannelId) -> bool {
+        let mut opened = self.artefacts.opened.iter();
+        opened.any(|(known, _)| *known == channel)
+    }
+
+    fn serve_person(&mut self, channel: ChannelId, message: person::FromWindow) {
+        if self.is_silent {
+            return;
+        }
+
+        match message {
+            person::FromWindow::Follow { id } => {
+                self.artefacts.follows.push((channel, id));
+                self.say(channel, &person::ToWindow::Following { id });
+            }
+            person::FromWindow::Request {
+                id,
+                method,
+                path,
+                length,
+                ..
+            } => {
+                let body = Vec::new();
+                let receiving = Receiving {
+                    method,
+                    path,
+                    length,
+                    body,
+                };
+                self.artefacts.receiving.insert((channel, id), receiving);
+                self.answer_person(channel, id);
+            }
+            person::FromWindow::Body { id, bytes } => {
+                self.artefacts.parts.push(bytes.0.len());
+                if let Some(receiving) = self.artefacts.receiving.get_mut(&(channel, id)) {
+                    receiving.body.extend(bytes.0);
+                }
+
+                self.say(channel, &person::ToWindow::Received { id });
+                self.answer_person(channel, id);
+            }
+            person::FromWindow::Cancel { id } => {
+                self.artefacts
+                    .follows
+                    .retain(|follow| *follow != (channel, id));
+                self.artefacts.receiving.remove(&(channel, id));
+            }
+            person::FromWindow::Received { .. } => {}
+        }
+    }
+
+    /// Answers a request once its whole body is there.
+    fn answer_person(&mut self, channel: ChannelId, id: RequestId) {
+        let receiving = self.artefacts.receiving.get(&(channel, id));
+        let is_whole = receiving.is_some_and(|it| it.body.len() as u64 >= it.length);
+        if !is_whole {
+            return;
+        }
+
+        let Receiving {
+            method, path, body, ..
+        } = self.artefacts.receiving.remove(&(channel, id)).unwrap();
+        let (status, answer) = self.artefacts.answer(&method, &path);
+        let closes = self.artefacts.closes_after_change && method != "GET";
+        self.artefacts
+            .asked
+            .push((format!("{method} {path}"), body));
+        let (content_type, length) = (None, None);
+        let begin = person::ToWindow::Answer {
+            id,
+            status,
+            content_type,
+            length,
+        };
+        self.say(channel, &begin);
+        let bytes = Part(answer);
+        self.say(channel, &person::ToWindow::Body { id, bytes });
+        self.say(channel, &person::ToWindow::Finished { id });
+        if closes {
+            let reason = None;
+            self.receive(FromServer::App(app::Event::ChannelClosed {
+                channel,
+                reason,
+            }));
+        }
     }
 
     fn serve(&mut self, channel: ChannelId, FromWindow { id, request }: FromWindow) {
@@ -364,7 +500,6 @@ impl World {
                     return;
                 }
             },
-            Request::Artefacts(request) => self.artefacts.answer(request).map(Reply::Artefacts),
             Request::Files { request, .. } => self.read_files(request).map(Reply::Files),
             _ => Err("The test does not answer this".to_owned()),
         };
@@ -398,7 +533,7 @@ impl World {
         self.settle(cx);
     }
 
-    pub fn say(&self, channel: ChannelId, message: &ToWindow) {
+    pub fn say(&self, channel: ChannelId, message: &impl Serialize) {
         self.receive(FromServer::App(app::Event::Message {
             channel,
             message: RawJson::of(message).unwrap(),
@@ -490,6 +625,49 @@ impl World {
         self.act(cx, |window, cx| window.press(key, cx));
     }
 
+    /// Puts a machine into the network.
+    pub fn add_machine(&mut self, (summary, setting): (MachineSummary, Setting)) {
+        self.machines.push(summary);
+        self.settings.push(setting);
+    }
+
+    /// This machine is atlas, and Runtime has a server of Artefacts that the person
+    /// signed in to.
+    pub fn sign_in(&mut self) {
+        self.add_machine(machine("atlas", true, Role::ControlPlane));
+        self.artefacts.servers = vec![server(PersonState::SignedIn)];
+    }
+
+    /// Gives a server of Runtime its name.
+    pub fn name_server(&mut self, server: McpServerId, name: &str) {
+        let kind = McpServerKind::Http {
+            allow_private_addresses: false,
+            client_id: None,
+        };
+        let name = name.to_owned();
+        let setting = RawJson::of(&McpServer { name, kind }).unwrap();
+        self.settings.push((SettingId::McpServer(server), setting));
+    }
+
+    /// The bodies of the requests to Artefacts with this method and path, as JSON.
+    pub fn sent(&self, line: &str) -> Vec<Value> {
+        let asked = self.artefacts.asked.iter();
+        let bodies = asked.filter(|(asked, _)| asked == line);
+        bodies
+            .map(|(_, body)| serde_json::from_slice(body).unwrap_or(Value::Null))
+            .collect()
+    }
+
+    /// Artefacts says that something changed.
+    pub fn change_artefacts(&mut self, cx: &mut TestAppContext) {
+        for (channel, id) in self.artefacts.follows.clone() {
+            let text = json!({ "type": "page" }).to_string();
+            self.say(channel, &person::ToWindow::Changed { id, text });
+        }
+
+        self.settle(cx);
+    }
+
     /// The changes that the window asked for, oldest first.
     pub fn changes(&self) -> Vec<Change> {
         let changes = self.asked.iter().filter_map(|(_, request)| match request {
@@ -544,3 +722,30 @@ pub fn machine(name: &str, is_this_machine: bool, role: Role) -> (MachineSummary
 }
 
 pub type Setting = (SettingId, RawJson);
+
+/// A server of Runtime with the web API of Artefacts.
+pub fn server(state: PersonState) -> ServerStatus {
+    let person = PersonAccess {
+        api: API.to_owned(),
+        origin: "https://artefacts.example.com".to_owned(),
+        state,
+        match_groups: None,
+        deletes_matches: false,
+        removed_at: None,
+    };
+    ServerStatus {
+        server: McpServerId::generate(),
+        app: None,
+        shown_address: None,
+        state: ServerState::Ready,
+        tools: Vec::new(),
+        skipped: Vec::new(),
+        offers_instructions: false,
+        has_saved_instructions: false,
+        is_client_refused: false,
+        has_client_secret: false,
+        signed_in_for: None,
+        person: Some(person),
+        old_sign_in_remains: None,
+    }
+}

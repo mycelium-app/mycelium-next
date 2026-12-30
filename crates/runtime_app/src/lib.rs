@@ -21,6 +21,7 @@ pub mod main_settings;
 pub mod map;
 pub mod mcp;
 pub mod mcp_calls;
+pub mod mcp_person;
 pub mod mcp_sign_in;
 pub mod network;
 mod origin;

@@ -51,7 +51,7 @@ impl Terminals {
             } => this.write(on, *terminal, bytes, cx),
             Said::TerminalEnded { on, terminal } => this.ended(on, *terminal, cx),
             Said::Lost(on) => this.lost(on, cx),
-            Said::FolderChanged(_) | Said::ArtefactsChanged => {}
+            Said::FolderChanged(_) => {}
         })
         .detach();
         Self {

@@ -2,6 +2,7 @@
 # nix build -f nix/trials login --argstr parts "codex vibe opencode probes renewal"
 # nix build -f nix/trials namespaces
 # nix build -f nix/trials sandbox
+# nix build -f nix/trials service
 {
   parts ? "",
 }:
@@ -135,6 +136,41 @@ let
   '';
 in
 {
+  service =
+    trial "service"
+      {
+        imports = [ flake.nixosModules.default ];
+        services.mycelium-runtime.enable = true;
+        systemd.user.services.mycelium-runtime.environment.SSH_AUTH_SOCK = "%t/ssh-agent";
+        virtualisation.diskSize = 8192;
+        environment.systemPackages = [ flake.packages.${system}.default ];
+      }
+      ''
+        def as_sam(command):
+            return f"su - sam -c 'XDG_RUNTIME_DIR=/run/user/1000 {command}'"
+
+        server = "/run/user/1000/mycelium-runtime/server.sock"
+        machine.wait_for_unit("user@1000.service")
+        machine.wait_for_unit("mycelium-runtime.service", "sam")
+        machine.wait_until_succeeds(f"test -S {server}")
+        first = machine.succeed(as_sam("systemctl --user show mycelium-runtime -p MainPID --value")).strip()
+        variables = machine.succeed(f"tr '\\0' '\\n' < /proc/{first}/environ").splitlines()
+        path = next(line for line in variables if line.startswith("PATH="))
+        for place in ("/run/wrappers/bin", "/home/sam/.nix-profile/bin", "/etc/profiles/per-user/sam/bin", "/run/current-system/sw/bin"):
+            assert place in path.removeprefix("PATH=").split(":"), path
+        assert "SSH_AUTH_SOCK=/run/user/1000/ssh-agent" in variables, variables
+
+        status, output = machine.execute(as_sam("runtime_server") + " 2>&1")
+        assert status == 1 and "already running" in output, (status, output)
+        machine.succeed(f"kill -KILL {first}")
+        machine.wait_until_succeeds(as_sam("systemctl --user is-active mycelium-runtime") + f" && test $(pgrep -u sam -o -x '[.]runtime_server') != {first}")
+        machine.succeed("pkill -u sam -x '[.]runtime_server'")
+        machine.wait_until_fails(as_sam("systemctl --user is-active mycelium-runtime"))
+        machine.sleep(5)
+        machine.fail(as_sam("systemctl --user is-active mycelium-runtime"))
+        machine.fail(as_sam("systemctl --user is-failed mycelium-runtime"))
+      '';
+
   login =
     trial "login"
       {

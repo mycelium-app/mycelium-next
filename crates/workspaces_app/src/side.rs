@@ -26,10 +26,10 @@ use crate::{
     reach::Reach,
     reader::{Below, Reader, artefact_line},
     servers::{On, Said, TRY_AGAIN},
-    shelf::{Shelf, Status},
+    shelf::{Notice, Shelf, Status},
     sidebar::RAIL_WIDTH,
     terminals::Terminals,
-    widgets::{filled, heading, link, pick, picture_button, quiet, select, title_bar},
+    widgets::{filled, heading, link, note, pick, picture_button, quiet, select, title_bar},
     window::WorkspacesWindow,
 };
 
@@ -56,7 +56,6 @@ pub enum Ask {
     Close,
     Open(ChatId, Open),
     OpenChat(ChatId),
-    ConnectArtefacts,
     ExpandDesktop(Entity<Desktop>),
 }
 
@@ -100,7 +99,7 @@ impl Side {
         cx.subscribe(&reach.servers, |this, _, said: &Said, cx| match said {
             Said::FolderChanged(chat) => this.read(*chat, cx),
             Said::Lost(on) => this.lost(on, cx),
-            Said::Output { .. } | Said::TerminalEnded { .. } | Said::ArtefactsChanged => {}
+            Said::Output { .. } | Said::TerminalEnded { .. } => {}
         })
         .detach();
         cx.observe(&reach.chats, |this, chats, cx| {
@@ -493,26 +492,31 @@ impl Side {
 
     /// What the agent of the chat made, and what else its group can open.
     fn artefacts(&self, cx: &mut Context<Self>) -> AnyElement {
-        let shelf = self.shelf.read(cx);
-        let message = match shelf.status() {
+        let away = match self.shelf.read(cx).status(cx) {
             Status::Connected => None,
             Status::Unknown => return waiting().size_full().into_any_element(),
-            Status::Unreadable(message) => Some((message.clone(), "Try again")),
-            Status::NotConnected | Status::SignedOut(_) => {
-                Some(("Artefacts is not connected".into(), "Connect Artefacts"))
+            Status::Unreadable(message) => {
+                let again = quiet("artefacts-action", "Try again", cx)
+                    .on_click(cx.listener(|this, _, _, cx| this.shelf.update(cx, Shelf::read)));
+                Some((message, None, Some(again)))
+            }
+            Status::Away(Notice {
+                title,
+                sentence,
+                button,
+            }) => {
+                let sentence = sentence.filter(|_| button.is_none());
+                let button = button.map(|button| {
+                    quiet("artefacts-action", button.label(), cx).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.shelf.update(cx, |shelf, cx| shelf.press(&button, cx));
+                        },
+                    ))
+                });
+                Some((title, sentence, button))
             }
         };
-        if let Some((message, action)) = message {
-            let is_unreadable = matches!(shelf.status(), Status::Unreadable(_));
-            let button = quiet("artefacts-action", action, cx).on_click(cx.listener(
-                move |this, _, _, cx| {
-                    if is_unreadable {
-                        this.shelf.update(cx, Shelf::read);
-                    } else {
-                        cx.emit(Ask::ConnectArtefacts);
-                    }
-                },
-            ));
+        if let Some((title, sentence, button)) = away {
             return div()
                 .v_flex()
                 .size_full()
@@ -522,11 +526,13 @@ impl Side {
                 .p(px(20.))
                 .text_size(text(px(13.), cx))
                 .text_color(palette(cx).muted)
-                .child(message)
-                .child(button)
+                .child(note("artefacts-title", title))
+                .children(sentence.map(|sentence| note("artefacts-sentence", sentence)))
+                .children(button)
                 .into_any_element();
         }
 
+        let shelf = self.shelf.read(cx);
         let Some(chat) = self.shown else {
             return div().into_any_element();
         };

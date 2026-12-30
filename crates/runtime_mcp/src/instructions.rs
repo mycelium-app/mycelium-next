@@ -2,19 +2,20 @@ use std::{future::Future, time::Duration};
 
 use futures::StreamExt;
 use http::{HeaderValue, StatusCode, header};
-use runtime_protocol::mcp::{HttpServer, Instructions, NamedGroup};
+use runtime_protocol::mcp::{HttpServer, Instructions, NamedGroup, Secret};
 use serde::Deserialize;
 use serde_json::json;
 use tokio::{
     sync::watch,
     time::{Instant, sleep, sleep_until, timeout, timeout_at},
 };
-use tokio_websockets::{ClientBuilder, WebSocketStream};
+use tokio_websockets::{Limits, WebSocketStream};
 use url::Url;
 
 use crate::{
     address::{self, Audience},
     extensions::InstructionsAddresses,
+    socket::{self, NotOpened},
 };
 
 const ANSWERING_LASTS: Duration = Duration::from_secs(15);
@@ -22,10 +23,6 @@ const FIRST_RETRY: Duration = Duration::from_secs(1);
 const LONGEST_RETRY: Duration = Duration::from_secs(60);
 /// A server sends a ping far more often than this.
 const LONGEST_SILENCE: Duration = Duration::from_secs(3 * 60);
-const DISCONNECTED_BY_PERSON: u16 = 4401;
-/// The key of the example in RFC 6455, and what a WebSocket server answers to it.
-const SOCKET_KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
-const ACCEPTED_KEY: &str = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
 
 #[derive(Deserialize)]
 struct Page {
@@ -91,12 +88,13 @@ struct Source {
 /// `is_known` says that this server sent instructions before.
 pub async fn follow(
     http: HttpServer,
+    token: Secret,
     addresses: InstructionsAddresses,
     is_known: &mut bool,
     mut groups: watch::Receiver<Vec<NamedGroup>>,
     pass_on: impl Fn(Instructions),
 ) -> End {
-    let Some(source) = Source::of(&http, addresses) else {
+    let Some(source) = Source::of(&http, &token, addresses) else {
         return End::NotOffered;
     };
     let mut retry = Retry(FIRST_RETRY);
@@ -128,8 +126,7 @@ impl Retry {
 
 impl Source {
     /// `None` without a token that can be sent.
-    fn of(http: &HttpServer, addresses: InstructionsAddresses) -> Option<Self> {
-        let token = http.token.as_ref()?;
+    fn of(http: &HttpServer, token: &Secret, addresses: InstructionsAddresses) -> Option<Self> {
         let mut bearer = HeaderValue::from_str(&format!("Bearer {}", token.expose())).ok()?;
         bearer.set_sensitive(true);
         let entered = Url::parse(http.address.expose()).ok()?;
@@ -190,7 +187,7 @@ impl Source {
                     };
                     heard = Instant::now();
                     if let Some((code, _)) = message.as_close() {
-                        return if u16::from(code) == DISCONNECTED_BY_PERSON {
+                        return if u16::from(code) == socket::TOKEN_ENDED {
                             Lost::ForGood(End::Disconnected)
                         } else {
                             Lost::ForNow
@@ -214,30 +211,18 @@ impl Source {
         &self,
         is_known: bool,
     ) -> Result<WebSocketStream<reqwest::Upgraded>, Lost> {
-        let address = self.addresses.live.as_str();
-        let checked = address::check(address, self.allow_private_addresses).await;
-        checked.map_err(|_| Lost::ForNow)?;
-        let request = self
-            .client
-            .get(self.addresses.live.clone())
-            .header(header::AUTHORIZATION, self.bearer.clone())
-            .header(header::CONNECTION, "Upgrade")
-            .header(header::UPGRADE, "websocket")
-            .header(header::SEC_WEBSOCKET_VERSION, "13")
-            .header(header::SEC_WEBSOCKET_KEY, SOCKET_KEY);
-        let answer = request.send().await.map_err(|_| Lost::ForNow)?;
-        if answer.status() == StatusCode::UNAUTHORIZED {
-            return Err(refused(is_known));
-        }
-
-        let accepted = answer.headers().get(header::SEC_WEBSOCKET_ACCEPT);
-        let is_accepted = accepted.is_some_and(|key| key == ACCEPTED_KEY);
-        if answer.status() != StatusCode::SWITCHING_PROTOCOLS || !is_accepted {
-            return Err(Lost::ForNow);
-        }
-
-        let stream = answer.upgrade().await.map_err(|_| Lost::ForNow)?;
-        Ok(ClientBuilder::new().take_over(stream))
+        let opened = socket::open(
+            &self.client,
+            &self.addresses.live,
+            self.bearer.clone(),
+            self.allow_private_addresses,
+            Limits::default(),
+        )
+        .await;
+        opened.map_err(|not_opened| match not_opened {
+            NotOpened::Answered(StatusCode::UNAUTHORIZED) => refused(is_known),
+            _ => Lost::ForNow,
+        })
     }
 
     fn replace_groups(
@@ -268,7 +253,7 @@ fn refused(is_known: bool) -> Lost {
 mod tests {
     use std::collections::BTreeMap;
 
-    use runtime_protocol::{id::GroupId, mcp::Secret};
+    use runtime_protocol::id::GroupId;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
@@ -320,10 +305,13 @@ mod tests {
                 address: Secret::new(address),
                 allow_private_addresses: true,
                 headers: BTreeMap::new(),
-                token: Some(Secret::new("synthetic")),
+                token: None,
                 client: None,
                 login: None,
+                network: None,
+                earlier_logins: Vec::new(),
             };
+            let token = Secret::new("synthetic");
             let (_groups, current) = watch::channel(Vec::new());
             let refuse = async {
                 let (mut stream, _) = listener.accept().await.unwrap();
@@ -337,7 +325,7 @@ mod tests {
                 stream
             };
 
-            let following = follow(http, addresses, &mut is_known, current, |_| ());
+            let following = follow(http, token, addresses, &mut is_known, current, |_| ());
             let (end, _stream) = tokio::join!(following, refuse);
 
             assert_eq!(end, expected);

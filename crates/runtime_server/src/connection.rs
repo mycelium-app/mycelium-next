@@ -530,8 +530,8 @@ impl<R: AsyncBufRead + Unpin> Connection<R> {
         command: app::Command,
     ) -> Option<Result<Reply, CommandError>> {
         use app::Command::{
-            AttachDesktop, CloseChannel, Follow, List, OpenChannel, OpenDesktop, PrepareTerminal,
-            Read, Send, Unfollow, Write,
+            AttachDesktop, CloseChannel, Follow, List, OpenChannel, OpenDesktop, OpenPersonChannel,
+            PrepareTerminal, Read, Send, Unfollow, Write,
         };
 
         match (command, self.app.clone()) {
@@ -540,6 +540,15 @@ impl<R: AsyncBufRead + Unpin> Connection<R> {
                     .spawn(self.channels.clone().open(id, app, machine));
                 None
             }
+            (OpenPersonChannel { server }, None) => {
+                self.answers
+                    .spawn(self.channels.clone().open_person(id, server));
+                None
+            }
+            (OpenPersonChannel { .. }, Some(_)) => Some(Err(refusal(
+                ErrorReason::NotAllowed,
+                "The server of an app cannot use an MCP server as a person",
+            ))),
             (Send { channel, message }, _) => Some(self.channels.send(channel, message).await),
             (CloseChannel { channel }, _) => Some(self.channels.close(channel).await),
             (OpenDesktop { chat }, Some(_)) if self.opens_desktops => {

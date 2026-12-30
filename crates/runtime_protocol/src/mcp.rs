@@ -82,6 +82,20 @@ pub enum ToMcp {
         channel: ChannelId,
         reason: Option<String>,
     },
+    /// A window may use this server as the person who signed in. The server checked its
+    /// machine, and chose the ID.
+    PersonOpened {
+        channel: ChannelId,
+        server: McpServerId,
+    },
+    /// One [`FromWindow`](crate::person::FromWindow).
+    FromPerson {
+        channel: ChannelId,
+        message: RawJson,
+    },
+    PersonClosed {
+        channel: ChannelId,
+    },
     /// What a group may use has changed.
     RulesChanged,
     /// Answers the question with the same `id`.
@@ -98,6 +112,7 @@ pub enum ToMcp {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[expect(clippy::large_enum_variant, reason = "few messages exist at a time")]
 pub enum FromMcp {
     Instructions {
         server: McpServerId,
@@ -125,6 +140,16 @@ pub enum FromMcp {
     },
     CloseApp {
         channel: ChannelId,
+    },
+    /// One [`ToWindow`](crate::person::ToWindow).
+    ToPerson {
+        channel: ChannelId,
+        message: RawJson,
+    },
+    ClosePerson {
+        channel: ChannelId,
+        /// For a person to read.
+        reason: String,
     },
     /// An app's tool gave the person a line to read in the chat.
     Noted {
@@ -220,12 +245,32 @@ pub struct HttpServer {
     pub client: Option<RegisteredClient>,
     /// What [`Question::SaveLogin`] last saved.
     pub login: Option<Secret>,
+    /// For a sign-in for all groups. Unlike `signing`, it signs no calls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<NetworkKey>,
+    /// Sign-ins that others have replaced, kept only to be ended.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub earlier_logins: Vec<EarlierLogin>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Signing {
     pub network: String,
     pub key: Secret,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkKey {
+    pub network: String,
+    /// The `x` of the public Ed25519 key that signs calls.
+    pub public_key: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EarlierLogin {
+    /// The only place the login may be sent to.
+    pub address: Secret,
+    pub login: Secret,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -267,7 +312,24 @@ pub enum Question {
         address: Secret,
     },
     /// Answered by [`Answer::LoginSaved`] once the ledger holds it.
-    SaveLogin { server: McpServerId, login: Secret },
+    SaveLogin {
+        server: McpServerId,
+        login: Secret,
+        /// The login that it replaces becomes one of [`HttpServer::earlier_logins`].
+        #[serde(default)]
+        is_new_sign_in: bool,
+    },
+    /// Runtime tried to end this sign-in: the login in use, one of
+    /// [`HttpServer::earlier_logins`] or one that was never saved. If `remains` is set and the
+    /// login is in use, it stays. Answered by [`Answer::LoginSaved`] once the ledger has
+    /// forgotten the others.
+    ForgetLogin {
+        server: McpServerId,
+        address: Secret,
+        login: Secret,
+        /// Set if it could not be ended.
+        remains: Option<RemainingSignIn>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -277,6 +339,9 @@ pub enum Answer {
     Person(PersonAnswer),
     LoginLocked {
         login: Option<Secret>,
+        /// [`HttpServer::earlier_logins`] as the ledger has them now.
+        #[serde(default)]
+        earlier_logins: Vec<EarlierLogin>,
     },
     LoginSaved,
     /// The server could not answer. The text is for a person to read.
@@ -330,13 +395,31 @@ pub enum Request {
         /// Asks for these permissions on top of those already given. Empty
         /// asks for what the server says it needs.
         more_permissions: Vec<String>,
+        /// `None` from an older window.
+        #[serde(default)]
+        sign_in_for: Option<SignInFor>,
     },
     /// The whole address the browser ended on, from the app or pasted by the person.
     FinishSignIn {
         server: McpServerId,
         returned_to: Secret,
     },
+    /// The person answered [`Reply::AsksToReplace`].
+    ReplaceSignIn {
+        server: McpServerId,
+        attempt: String,
+        replace: bool,
+    },
     CancelSignIn {
+        server: McpServerId,
+    },
+    /// Ends the sign-in at the server and forgets it, before a person removes the server.
+    /// Answered by [`Reply::SignInEnded`].
+    EndSignIn {
+        server: McpServerId,
+    },
+    /// The person has read [`ServerStatus::old_sign_in_remains`].
+    CloseSignInNotice {
         server: McpServerId,
     },
     ListCalls(CallFilter),
@@ -349,6 +432,20 @@ pub enum Reply {
     /// Open this address in any browser.
     SignInStarted {
         address: String,
+    },
+    /// A person signed in for all groups.
+    SignedIn {
+        /// The server kept the matched groups of the sign-in before it.
+        kept_matches: bool,
+    },
+    /// The server still accepts the sign-in that the new one would replace, so it is likely
+    /// another person's. Nothing changes until [`Request::ReplaceSignIn`].
+    AsksToReplace {
+        attempt: String,
+    },
+    /// `remains` is set if the server could not be told.
+    SignInEnded {
+        remains: Option<RemainingSignIn>,
     },
     /// The server lets nobody register by itself. Register Runtime there with
     /// this return address, and enter the client ID in the server's setting.
@@ -494,6 +591,55 @@ pub struct ServerStatus {
     /// secret changes, or a sign-in succeeds.
     pub is_client_refused: bool,
     pub has_client_secret: bool,
+    /// `None` without a sign-in, or with one from an older version.
+    #[serde(default)]
+    pub signed_in_for: Option<SignInFor>,
+    /// Set for a server that a person can use as themselves.
+    #[serde(default)]
+    pub person: Option<PersonAccess>,
+    /// Runtime could not end an earlier sign-in. Stays until [`Request::CloseSignInNotice`].
+    #[serde(default)]
+    pub old_sign_in_remains: Option<RemainingSignIn>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignInFor {
+    /// Chats of all groups, and the person.
+    Network,
+    /// Chats of one group. `None` is No Group.
+    Group(Option<GroupId>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersonAccess {
+    /// The name of its web API, which tells an app whether it knows it.
+    pub api: String,
+    /// To open the server in a browser.
+    pub origin: String,
+    pub state: PersonState,
+    /// The page where a person matches the groups of the network with the server's.
+    pub match_groups: Option<String>,
+    /// The matched groups are lost when the sign-in ends.
+    pub deletes_matches: bool,
+    /// Where a person ends the sign-in at the server, in its own words.
+    pub removed_at: Option<String>,
+}
+
+/// About the person who signed in last.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PersonState {
+    NotSignedIn,
+    SignedIn,
+    Expired,
+}
+
+/// A sign-in that a person has to end at the server.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemainingSignIn {
+    pub origin: String,
+    pub removed_at: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

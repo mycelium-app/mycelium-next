@@ -12,7 +12,7 @@ use runtime_protocol::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    artefacts, files, git,
+    files, git,
     record::{AssistantId, GoalLimits, Item, Key, Schedule, ScheduleId, WorkflowId},
 };
 
@@ -51,8 +51,6 @@ pub enum ToWindow {
     FolderChanged {
         chat: ChatId,
     },
-    /// Something in Artefacts changed. Sent after `artefacts::Request::Read`.
-    ArtefactsChanged,
     /// What a terminal wrote, in base64.
     Output {
         terminal: TerminalId,
@@ -108,7 +106,6 @@ pub enum Request {
         chat: ChatId,
         request: files::Request,
     },
-    Artefacts(artefacts::Request),
     /// Reports changes in the folder as [`ToWindow::FolderChanged`]. It replaces
     /// the chat watched before.
     Watch {
@@ -253,6 +250,10 @@ pub enum What {
         workflow: WorkflowId,
         step: String,
     },
+    /// Removes the mark that this machine had a sign-in to Artefacts of its own.
+    ForgetArtefactsSignIn {
+        machine: MachineId,
+    },
 }
 
 /// What a person sets when they make or edit an assistant.
@@ -285,6 +286,5 @@ pub enum Reply {
     Branches(Vec<(ChatId, String)>),
     Git(git::Reply),
     Files(files::Reply),
-    Artefacts(artefacts::Reply),
     Terminal(TerminalId),
 }

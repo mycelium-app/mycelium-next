@@ -28,7 +28,7 @@ impl Branches {
             Said::Lost(on) => {
                 this.asked.remove(on);
             }
-            Said::Output { .. } | Said::TerminalEnded { .. } | Said::ArtefactsChanged => {}
+            Said::Output { .. } | Said::TerminalEnded { .. } => {}
         })
         .detach();
         Self {
