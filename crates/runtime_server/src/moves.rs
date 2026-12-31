@@ -293,11 +293,16 @@ impl Chats {
         let found = blocking(move || {
             let whole = reading.newest_whole().map_err(folder_failed)?;
             let borrows = reading.borrows().map_err(folder_failed)?;
-            Ok::<_, CommandError>((newest_folder(&reading)?, whole, borrows))
+            Ok::<_, CommandError>((newest_folder(&reading), whole, borrows))
         });
-        let (mut newest, held, borrows) = found.await?;
-        let here = newest.as_ref().map(|(at, _)| *at);
+        let (newest, held, borrows) = found.await?;
         let source = sources.into_iter().next_back();
+        let mut newest = match newest {
+            Err(error) if source.is_none() => return Err(error),
+            newest => newest.unwrap_or_default(),
+        };
+        let here = newest.as_ref().map(|(at, _)| *at);
+        let source = source.filter(|(at, _)| here <= Some(*at));
         let mut fetched = source.clone().filter(|(at, _)| here < Some(*at));
         if borrows && fetched.is_none() {
             let made_whole = async {
@@ -306,7 +311,7 @@ impl Chats {
                 made_whole.map_err(|error| format!("{error:#}"))
             };
             if let Err(problem) = made_whole.await {
-                fetched = source.filter(|(at, _)| here == Some(*at));
+                fetched = source.clone();
                 if fetched.is_none() {
                     return Err(refusal(
                         ErrorReason::Unavailable,
@@ -316,19 +321,32 @@ impl Chats {
             }
         }
 
-        if let Some((_, node)) = fetched {
+        let fetch = async |node: &MachineId, held: Option<String>, to: &Copies| {
             let question = Fetch { chat, term, held };
             let network = self.network();
             meter.begin();
-            let fetching = network.fetch_folder(&node, &question, copies.clone(), meter);
-            let measuring = network.folder_size(&node, &question);
-            measured(fetching, measuring, meter).await?;
+            let fetching = network.fetch_folder(node, &question, to.clone(), meter);
+            let measuring = network.folder_size(node, &question);
+            measured(fetching, measuring, meter).await
+        };
+        if let Some((_, node)) = &fetched {
+            let had_copy = held.is_some();
+            if let Err(error) = fetch(node, held, &copies).await {
+                let reading = copies.clone();
+                let left = blocking(move || reading.newest_whole()).await;
+                if !had_copy || left.map_err(folder_failed)?.is_some() {
+                    return Err(error);
+                }
+
+                fetch(node, None, &copies).await?;
+            }
+
             let reading = copies.clone();
             newest = blocking(move || newest_folder(&reading)).await?;
         }
 
         let is_throwaway = state.folder == ChatFolder::Throwaway;
-        if newest.is_none() {
+        let Some((at, _)) = newest else {
             return if is_throwaway && state.agent.is_none() {
                 Ok((path_text(&throwaway)?, Vec::new()))
             } else {
@@ -337,7 +355,7 @@ impl Chats {
                     "No machine that can be reached has a copy of the chat's folder",
                 ))
             };
-        }
+        };
 
         let moved = self.setup().moved_folders(chat);
         let target = if is_throwaway {
@@ -345,16 +363,47 @@ impl Chats {
         } else {
             moved.join(term.0.to_string())
         };
-        let restored = blocking(move || {
-            if is_throwaway {
-                put_aside(&target, &moved.join(format!("before-{}", term.0)))?;
-            } else {
-                remove_if_there(&target)?;
-            }
+        let restore = || {
+            let (copies, moved, target) = (copies.clone(), moved.clone(), target.clone());
+            blocking(move || {
+                if is_throwaway {
+                    put_aside(&target, &moved.join(format!("before-{}", term.0)))?;
+                } else {
+                    remove_if_there(&target)?;
+                }
 
-            copies.restore(&target)
-        });
-        let restored = restored.await.map_err(folder_failed)?;
+                copies.restore(&target)
+            })
+        };
+        let mut restored = restore().await;
+        if restored.is_err() {
+            let damaged = copies.clone();
+            let is_damaged = blocking(move || damaged.is_damaged()).await;
+            let previous = last_machine(entries).filter(|it| *it != machine);
+            let node = match (is_damaged.map_err(folder_failed)?, source, previous) {
+                (false, ..) => None,
+                (true, Some((_, node)), _) => Some(node),
+                (true, None, Some(node)) => {
+                    let holding = self.network().holding(&node, chat).await;
+                    let has_it = holding.is_ok_and(|it| it.folder >= Some(at));
+                    has_it.then_some(node)
+                }
+                (true, None, None) => None,
+            };
+            if let Some(node) = node {
+                let fresh = self.setup().fetched_copies(chat);
+                let left_over = fresh.clone();
+                let deleted = blocking(move || left_over.delete()).await;
+                deleted.map_err(folder_failed)?;
+                fetch(&node, None, &fresh).await?;
+                let damaged = copies.clone();
+                let replaced = blocking(move || damaged.replace_with(&fresh)).await;
+                replaced.map_err(folder_failed)?;
+                restored = restore().await;
+            }
+        }
+
+        let restored = restored.map_err(folder_failed)?;
         let Description {
             ignored,
             too_large,

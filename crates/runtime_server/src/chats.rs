@@ -1638,7 +1638,7 @@ async fn receive_copies(chats: Weak<Shared>, mut arriving: mpsc::Receiver<CopyAr
                     reply.answer(holding).await;
                 }
                 Arriving::FetchLog(Fetch { chat, term, held }, reply) => {
-                    let missing = match chats.network().may_fetch(chat, &from, term) {
+                    let missing = match chats.network().may_fetch(chat, &from, term).await {
                         Ok(()) => {
                             let log = chats.log();
                             let missing = blocking(move || log.missing(chat, term, &held));
@@ -1649,7 +1649,7 @@ async fn receive_copies(chats: Weak<Shared>, mut arriving: mpsc::Receiver<CopyAr
                     reply.answer(missing).await;
                 }
                 Arriving::FetchSession(Fetch { chat, term, held }, reply) => {
-                    let missing = match chats.network().may_fetch(chat, &from, term) {
+                    let missing = match chats.network().may_fetch(chat, &from, term).await {
                         Ok(()) => {
                             let log = chats.log();
                             let missing = blocking(move || log.missing_session(chat, term, &held));
@@ -1660,7 +1660,7 @@ async fn receive_copies(chats: Weak<Shared>, mut arriving: mpsc::Receiver<CopyAr
                     reply.answer(missing).await;
                 }
                 Arriving::FetchFolder(Fetch { chat, term, held }, stream) => {
-                    if let Err(error) = chats.network().may_fetch(chat, &from, term) {
+                    if let Err(error) = chats.network().may_fetch(chat, &from, term).await {
                         return stream.answer(Err(error)).await;
                     }
 
@@ -1670,7 +1670,7 @@ async fn receive_copies(chats: Weak<Shared>, mut arriving: mpsc::Receiver<CopyAr
                 }
                 Arriving::FolderSize(Fetch { chat, term, held }, reply) => {
                     let size = async {
-                        chats.network().may_fetch(chat, &from, term)?;
+                        chats.network().may_fetch(chat, &from, term).await?;
                         let measured = chats.folder_size(chat, held).await;
                         measured.map_err(|problem| refusal(ErrorReason::Unavailable, problem))
                     };

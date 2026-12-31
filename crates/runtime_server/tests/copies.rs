@@ -204,17 +204,20 @@ fn a_file_ignored_later_is_no_longer_copied() {
     assert!(!restored.folder.join("secret").exists());
 }
 
+/// A megabyte that cannot be compressed.
+fn noise() -> Vec<u8> {
+    let mut noise = 1_u32;
+    let bytes = std::iter::repeat_with(|| {
+        noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (noise >> 24) as u8
+    });
+    bytes.take(1 << 20).collect()
+}
+
 #[test]
 fn a_later_copy_sends_only_what_changed() {
     let machines = Machines::with_repository();
-    let mut noise = 1_u32;
-    let large: Vec<u8> = std::iter::repeat_with(|| {
-        noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        (noise >> 24) as u8
-    })
-    .take(1 << 20)
-    .collect();
-    machines.write("large", large);
+    machines.write("large", noise());
     machines.commit();
     machines.atlas.take(&machines.folder, "entry 1").unwrap();
     assert!(machines.send() > 1 << 20);
@@ -228,6 +231,23 @@ fn a_later_copy_sends_only_what_changed() {
     let restored = machines.restore("moved");
     assert_eq!(files(&restored.folder), files(&machines.folder));
     assert_eq!(restored.description.note, "entry 2");
+}
+
+#[test]
+fn a_later_copy_leaves_out_what_was_never_committed_and_is_already_there() {
+    for machines in [Machines::new(), Machines::with_repository()] {
+        machines.write("folder/large", noise());
+        machines.atlas.take(&machines.folder, "entry 1").unwrap();
+        assert!(machines.send() > 1 << 20);
+
+        machines.write("changed", "again");
+        machines.atlas.take(&machines.folder, "entry 2").unwrap();
+        assert!(machines.send() < 10_000);
+
+        let restored = machines.restore("moved");
+        assert_eq!(files(&restored.folder), files(&machines.folder));
+        assert_eq!(restored.description.note, "entry 2");
+    }
 }
 
 #[test]
@@ -247,6 +267,9 @@ fn a_copy_cut_off_on_the_way_leaves_the_one_before() {
 
     assert_eq!(machines.orion.newest().unwrap(), complete);
     assert_eq!(machines.restore("moved").description.note, "entry 1");
+    machines.send();
+    let restored = machines.restore("moved later");
+    assert_eq!(files(&restored.folder), files(&machines.folder));
 }
 
 #[test]

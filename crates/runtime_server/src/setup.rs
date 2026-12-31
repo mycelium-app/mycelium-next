@@ -291,6 +291,11 @@ impl Setup {
         Copies::new(store, &self.data_folder)
     }
 
+    /// Where a copy arrives that takes the place of a damaged one.
+    pub fn fetched_copies(&self, chat: ChatId) -> Copies {
+        Copies::new(self.moved_folders(chat).join("copy"), &self.data_folder)
+    }
+
     /// Folders the chat got when it moved here, and those it left behind.
     pub fn moved_folders(&self, chat: ChatId) -> PathBuf {
         self.data_folder.join("moved").join(chat.to_string())

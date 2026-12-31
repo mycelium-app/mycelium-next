@@ -471,6 +471,8 @@ impl FolderCopying {
             && held.values().all(|held| held == copy)
     }
 
+    /// Leaves out what the machine says it has. If that turns out not to be so, it gets
+    /// everything.
     async fn send_to(
         &self,
         machine: &MachineId,
@@ -486,19 +488,31 @@ impl FolderCopying {
         let sender = CopySender::new(&self.network, &self.setup, self.chat, state).await;
         let sender = sender.map_err(|problem| refusal(ErrorReason::Unavailable, problem))?;
         let network = &self.network;
-        let held = network
-            .send_folder(machine, &question, &sender, None, meter)
-            .await?;
-        if held.as_deref() == Some(copy) {
-            return Ok(());
-        }
+        let mut failed = None;
+        loop {
+            question.copy = None;
+            let held = network
+                .send_folder(machine, &question, &sender, None, meter)
+                .await?;
+            if held.as_deref() == Some(copy) {
+                return Ok(());
+            }
 
-        question.copy = Some(copy.to_owned());
-        meter.begin();
-        let sending = network.send_folder(machine, &question, &sender, held.clone(), meter);
-        let measuring = sender.size(copy.to_owned(), held);
-        measured(sending, async { measuring.await.ok() }, meter).await?;
-        Ok(())
+            if let Some(error) = failed.take_if(|_| held.is_some()) {
+                return Err(error);
+            }
+
+            let leaves_out = held.is_some();
+            question.copy = Some(copy.to_owned());
+            meter.begin();
+            let sending = network.send_folder(machine, &question, &sender, held.clone(), meter);
+            let measuring = sender.size(copy.to_owned(), held);
+            let sent = measured(sending, async { measuring.await.ok() }, meter).await;
+            match sent {
+                Err(error) if leaves_out => failed = Some(error),
+                sent => return sent.map(drop),
+            }
+        }
     }
 }
 

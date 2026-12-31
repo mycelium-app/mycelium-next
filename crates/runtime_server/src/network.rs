@@ -1604,10 +1604,16 @@ impl Network {
     }
 
     /// Whether `asker` owns the chat in the term it claims, so that it may have
-    /// everything there is of it.
-    pub fn may_fetch(&self, chat: ChatId, asker: &MachineId, claimed: Term) -> Answer<()> {
-        let known = self.known_chat(chat)?;
-        if known.owner == *asker && known.term == claimed {
+    /// everything there is of it. A worker has no ledger, so it asks the control plane, which
+    /// only says who the owner is.
+    pub async fn may_fetch(&self, chat: ChatId, asker: &MachineId, claimed: Term) -> Answer<()> {
+        let owns = if self.is_control_plane() {
+            let known = self.known_chat(chat)?;
+            known.owner == *asker && known.term == claimed
+        } else {
+            self.find_owner(chat).await? == *asker
+        };
+        if owns {
             return Ok(());
         }
 
@@ -1619,8 +1625,8 @@ impl Network {
 
     /// Whether `asker` may know which entries of a chat are here.
     pub fn may_ask_for_holding(&self, chat: ChatId, asker: &MachineId) -> Answer<()> {
-        let known = self.known_chat(chat)?;
-        if known.owner == *asker || self.place()?.control_plane().contains(asker) {
+        let is_control_plane = self.place()?.control_plane().contains(asker);
+        if is_control_plane || self.known_chat(chat)?.owner == *asker {
             return Ok(());
         }
 

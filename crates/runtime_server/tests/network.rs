@@ -1031,6 +1031,85 @@ fn a_person_moves_a_chat_to_another_machine_and_back_with_its_files() {
     assert_eq!(fs::read_to_string(notes).unwrap(), "from atlas");
 }
 
+/// Deletes or garbles what a machine has of the files in a chat's folder. It still knows which
+/// copy it had.
+fn damage_copy(folders: &Folders, chat: ChatId, is_garbled: bool) {
+    let copies = folders.data().join("copies").join(chat.to_string());
+    let mut within = vec![copies.join("objects")];
+    let mut damaged = 0;
+    while let Some(folder) = within.pop() {
+        for entry in fs::read_dir(folder).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                within.push(path);
+            } else if !is_garbled {
+                fs::remove_file(path).unwrap();
+                damaged += 1;
+            } else if entry.metadata().unwrap().len() > 100_000 {
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+                let mut bytes = fs::read(&path).unwrap();
+                let middle = bytes.len() / 2;
+                bytes[middle..middle + 100].fill(0);
+                fs::write(path, bytes).unwrap();
+                damaged += 1;
+            }
+        }
+    }
+
+    assert!(damaged > 0);
+}
+
+#[test]
+fn a_folder_arrives_whole_although_the_copy_that_was_there_is_damaged() {
+    let roles = [Role::ControlPlane, Role::Worker];
+    for (role, is_garbled) in roles.into_iter().flat_map(|it| [(it, false), (it, true)]) {
+        let (at_atlas, at_orion) = (Folders::new(), Folders::new());
+        let [atlas, orion] = [&at_atlas, &at_orion].map(Server::start);
+        let (mut on_atlas, mut on_orion) = (atlas.connect(), orion.connect());
+        on_atlas.wait_at_most(WITHIN);
+        on_orion.wait_at_most(WITHIN);
+        create_network(&mut on_atlas, "atlas");
+        let atlas_id = on_atlas.machines().remove(0).machine;
+        let orion_id = join(&mut on_atlas, &mut on_orion, "orion", role);
+        let chat = on_atlas.start_chat();
+        prompt(&mut on_atlas, chat, "work");
+        finished_turns(&mut on_atlas, chat, 1);
+        let folder = |folders: &Folders| folders.data().join("folders").join(chat.to_string());
+        let mut noise = 1_u32;
+        let large = std::iter::repeat_with(|| {
+            noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (noise >> 24) as u8
+        });
+        let large: Vec<u8> = large.take(1 << 20).collect();
+        fs::write(folder(&at_atlas).join("large"), &large).unwrap();
+        let mut move_to = |count: usize| {
+            let (from, there, to) = match count % 2 {
+                1 => (&mut on_atlas, &mut on_orion, &orion_id),
+                _ => (&mut on_orion, &mut on_atlas, &atlas_id),
+            };
+            let to = Some(to.clone());
+            from.ask(Command::MoveChat { chat, to }).unwrap();
+            there.follow_until(chat, |it| {
+                let moves = it.pick(|event| matches!(event, Event::ChatMoved(_)).then_some(()));
+                moves.len() == count
+            });
+        };
+        move_to(1);
+
+        for (count, from, there) in [(2, &at_orion, &at_atlas), (3, &at_atlas, &at_orion)] {
+            damage_copy(there, chat, is_garbled);
+            let written = format!("before move {count}");
+            fs::write(folder(from).join("notes"), &written).unwrap();
+            move_to(count);
+
+            assert_eq!(fs::read(folder(there).join("large")).unwrap(), large);
+            let notes = fs::read_to_string(folder(there).join("notes")).unwrap();
+            assert_eq!(notes, written);
+        }
+    }
+}
+
 #[test]
 fn a_chat_moves_by_itself_when_its_machine_disappears_and_the_old_one_stops_first() {
     let (at_atlas, at_orion) = (

@@ -280,6 +280,23 @@ impl Copies {
         Ok(())
     }
 
+    /// Puts the copies in `fresh` in the place of these, once nothing else changes them.
+    pub fn replace_with(&self, fresh: &Self) -> Result<()> {
+        self.delete()?;
+        fs::rename(&fresh.store, &self.store)?;
+        Ok(())
+    }
+
+    /// Whether the newest copy lacks something or something in it cannot be read. It reads
+    /// all of it.
+    pub fn is_damaged(&self) -> Result<bool> {
+        let Some(newest) = self.newest()? else {
+            return Ok(true);
+        };
+        let arguments = ["fsck", "--full", "--no-dangling", "--no-progress", &newest];
+        Ok(run(self.git().args(arguments), &[]).is_err())
+    }
+
     /// The newest complete copy.
     pub fn newest(&self) -> Result<Option<String>> {
         if !self.store.join(ATTRIBUTES_OF_STORE).exists() {
@@ -342,7 +359,7 @@ impl Copies {
             .try_for_each(check_id)?;
         let mut wanted = format!("{copy}\n");
         if let Some(held) = held.filter(|held| self.has(held, copy)) {
-            wanted.push_str(&format!("^{held}\n"));
+            wanted.push_str(&format!("^{held}\n^{held}^{{tree}}\n"));
         }
 
         let arguments = ["pack-objects", "--revs", "--thin", "--stdout", "-q"];
