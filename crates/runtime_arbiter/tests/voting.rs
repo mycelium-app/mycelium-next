@@ -242,6 +242,8 @@ impl Three {
             relays: Vec::new(),
             told_relays: None,
         };
+        let arbiter_folder = Folder::open(&folder.path().join("arbiter")).unwrap();
+        arbiter_folder.save_joined(&joined).unwrap();
         let arbiter_task = start_arbiter(&network, &arbiter, &folder, joined);
         Self {
             folder,
@@ -584,6 +586,7 @@ async fn an_arbiter_updates_when_a_voter_says_so_and_reports_how_it_went() {
     std::fs::create_dir_all(&share).unwrap();
     std::fs::write(&program, "").unwrap();
     std::fs::write(share.join("portable"), "").unwrap();
+    let joined = three.arbiter_folder().joined().unwrap();
     three.restart_arbiter().await;
     let started = three.folder.path().join("runtime/started/runtime_arbiter");
     eventually(|| started.exists()).await;
@@ -610,6 +613,7 @@ async fn an_arbiter_updates_when_a_voter_says_so_and_reports_how_it_went() {
         panic!("downloaded: {ended:?}");
     };
     assert_eq!(version, "999.0.0");
+    assert_eq!(three.arbiter_folder().joined().unwrap(), joined);
     assert_eq!(order(&three, update()).await.updates.state, running);
 }
 

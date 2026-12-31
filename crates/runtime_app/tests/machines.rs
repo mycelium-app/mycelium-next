@@ -500,7 +500,7 @@ fn a_download_that_could_not_be_fetched_says_when_it_is_tried_again(cx: &mut Tes
     let year_2100 = Timestamp(4_102_496_400_000);
     let mut screen = willow_says(willow_could_not(year_2100), cx);
     cx.update(|cx| ui_appearance::change(cx, |chosen| chosen.times = Times::Absolute));
-    let text = "0.9.0 could not be downloaded. willow tries again at Fri 1 Jan 09:00 UTC.";
+    let text = "0.9.0 could not be downloaded. willow tries again at Fri 1 Jan 14:20 UTC.";
     assert!(screen.sees(text, cx));
     assert!(screen.sees("Online", cx));
     assert!(!screen.sees("Update to 0.9.0", cx));

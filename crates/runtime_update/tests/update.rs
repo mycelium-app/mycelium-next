@@ -148,19 +148,17 @@ impl Machine {
         self.ended().await
     }
 
+    /// The helper holds the lock until it ends, after it has saved the state.
     async fn ended(&self) -> UpdateState {
-        timeout(Duration::from_secs(60), async {
-            loop {
-                let state = self.installation().state();
-                if !matches!(state, UpdateState::Updating { .. }) {
-                    return state;
-                }
-
+        let lock = fs::File::open(self.root().join("update.lock")).unwrap();
+        let ended = async {
+            while lock.try_lock_shared().is_err() {
                 sleep(Duration::from_millis(20)).await;
             }
-        })
-        .await
-        .unwrap()
+        };
+        timeout(Duration::from_secs(60), ended).await.unwrap();
+        lock.unlock().unwrap();
+        self.installation().state()
     }
 
     fn current(&self) -> String {
@@ -257,7 +255,10 @@ fn the_helper() {
         .build()
         .unwrap();
     let arguments = arguments.lines().map(Into::into);
-    runtime.block_on(finish(arguments)).unwrap();
+    let finished = runtime.block_on(finish(arguments));
+    if let Err(error) = finished {
+        println!("The helper could not finish: {error}");
+    }
 }
 
 /// Not a test. A version that works runs it when its service starts.
@@ -503,17 +504,10 @@ async fn a_failure_that_cannot_be_saved_still_goes_back() {
     fs::write(machine.root().join("nobody_answers"), "").unwrap();
     machine.publish("1.1.0", Starts::AndIsSilentOnAFullDisk);
 
-    let installation = machine.installation();
-    let prepared = installation.prepare("1.1.0").await.unwrap();
-    installation.switch(prepared).unwrap();
+    machine.update("1.1.0").await;
 
-    let went_back = async {
-        while machine.restarts() < 2 {
-            sleep(Duration::from_millis(20)).await;
-        }
-    };
-    timeout(Duration::from_secs(60), went_back).await.unwrap();
     assert_eq!(machine.current(), "1.0.0");
+    assert_eq!(machine.restarts(), 2);
 }
 
 #[tokio::test]

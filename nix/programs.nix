@@ -91,6 +91,6 @@ craneLib.buildPackage (
 
     nativeBuildInputs = [ pkg-config ];
 
-    passthru = { inherit manifests; };
+    passthru = { inherit manifests programs; };
   }
 )

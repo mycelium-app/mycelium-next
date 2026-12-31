@@ -84,6 +84,7 @@ pub async fn fetch(folder: &Path, versions: &Path) -> Result<()> {
                 fs::read(beside(there, CONTENTS)).await?
             }
             None => {
+                eprintln!("Fetching {} {}", tool.name, tool.version);
                 fetch_one(&tool, &unfinished).await?;
                 let unpacked = unfinished.clone();
                 let contents = blocking(&tool.name, move || contents_of(&unpacked)).await?;

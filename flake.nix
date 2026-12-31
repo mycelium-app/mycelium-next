@@ -17,15 +17,28 @@
         system = "x86_64-linux";
         config.allowUnfreePredicate = package: nixpkgs.lib.getName package == "claude-code";
       };
-      programs = pkgs.callPackage ./nix/programs.nix { craneLib = crane.mkLib pkgs; };
+      fromSource = pkgs.callPackage ./nix/programs.nix { craneLib = crane.mkLib pkgs; };
+      packageOf =
+        programs:
+        pkgs.callPackage ./nix/package.nix {
+          inherit programs;
+          inherit (fromSource) manifests version;
+          built = self.lastModified;
+          inherit (nixpkgs-stable.legacyPackages.x86_64-linux) opencode;
+        };
     in
     import ./nix/service.nix { package = self.packages.x86_64-linux.default; }
     // {
-      packages.x86_64-linux.default = pkgs.callPackage ./nix/package.nix {
-        inherit programs;
-        inherit (programs) manifests version;
-        built = self.lastModified;
-        inherit (nixpkgs-stable.legacyPackages.x86_64-linux) opencode;
+      packages.x86_64-linux.default = packageOf fromSource;
+      devShells.x86_64-linux.release = pkgs.mkShell {
+        packages = [
+          pkgs.cargo
+          pkgs.rustc
+          pkgs.pkg-config
+        ];
+        inherit (fromSource) buildInputs;
+        RELEASE_PROGRAMS = toString fromSource.programs;
       };
+      lib.packageOf = packageOf;
     };
 }

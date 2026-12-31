@@ -152,7 +152,7 @@ Where the build differs from the design, and problems that cost time. Kept by th
 - **Nothing limits restarts** when a turn itself gets the keeper killed, for example by using up the memory. Each restart uses the account again.
 - **An idle agent is stopped after 30 minutes** without a new log entry. Whatever it left running in the background, and that logs nothing, ends with it. The server cannot tell that something still runs.
 - **Turning "Move chats when a machine goes offline" off and on again** while a chat's machine is gone means that chat no longer moves by itself. A person has to move it.
-- **A deleted chat can return empty.** If a device sends "create this chat" again after every machine has forgotten the deletion, the chat starts anew with only the message sent again.
+- **A deleted chat can return empty.** If a device sends "create this chat" again after every machine has forgotten the deletion, the chat starts anew with only the message sent again. In the same way, a person who imports a chat that they deleted here gets it back, whole. Machines that are on forget a deletion within about ten seconds.
 - **`chats_app`** has no screen for the options of a harness itself, and always loads a long chat from its start.
 - **Unsent messages in `chats_app`** survive closing the app. Killing it, or a power cut, can lose the last ones if the disk had not taken them yet and Runtime had not either. A slow disk can delay the window from opening, and keeps the process running for a while after the window closes. With two windows open, a discarded message can come back.
 - **A new chat deleted elsewhere** just after `chats_app` closed is started again when the app reopens, because Runtime does not remember deleted chats.

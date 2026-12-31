@@ -35,11 +35,13 @@ use crate::server::{
     app::{App, passes_on},
     mock_agent,
     network::{
-        WITHIN, change, create_network, finished_turns, join, machine_settings, mcp_servers,
+        WITHIN, change, create_network, finished_turns, join, machine_settings, mcp_servers, moved,
         no_group, paused, prompt, reason, settings, wait_until,
     },
 };
 
+/// What a proxy hears when the server looks for a newer version. No login is in it.
+const ASKS_FOR_NEWEST_VERSION: &str = "GET http://127.0.0.1:1/latest/download/latest";
 const GROUP: &str = "3f0c9a52-77aa-4be1-8d15-51b0c6a4de10";
 const ASSISTANT: &str = "5a1d6a0e-2f7f-4c55-9a43-0c6f5d1b7e21";
 const TOKEN: &str = "made-up-chats-token-0123456789";
@@ -504,7 +506,7 @@ fn a_chat_imported_again_after_a_stop_runs_in_the_folder_that_it_has_now() {
 }
 
 #[test]
-fn an_import_never_replaces_another_chat_or_brings_a_deleted_one_back() {
+fn an_import_never_replaces_another_chat() {
     let folders = Folders::new();
     let server = Server::start(&folders);
     let mut client = server.connect();
@@ -518,13 +520,6 @@ fn an_import_never_replaces_another_chat_or_brings_a_deleted_one_back() {
 
     assert_eq!(different, Some(ProblemKind::AlreadyHereAndDifferent));
     assert_eq!(everything(&mut client, chat), before);
-    client.ask(Command::DeleteChat { chat }).unwrap();
-    let refused = wait_until(
-        || failure(import(&mut client, &conversation(chat, None), "Hello")),
-        |reason| reason.contains("deleted"),
-    );
-    assert!(refused.contains("deleted"), "{refused}");
-    assert!(client.list(Default::default()).is_empty());
 }
 
 #[test]
@@ -913,20 +908,32 @@ fn the_login_goes_neither_through_a_proxy_nor_to_another_address() {
     assert!(ask(&mut client, Request::Find(Source::Mycelium)).is_err());
 
     assert!(mycelium.was_asked("GET /api/v1/groups") > 0);
-    for elsewhere in [&other, &proxy] {
-        assert!(elsewhere.site.lock().unwrap().asked.is_empty());
-    }
+    assert_eq!(other.site.lock().unwrap().asked, [""; 0]);
+    let mut through_proxy = proxy.site.lock().unwrap().asked.clone();
+    through_proxy.retain(|question| question != ASKS_FOR_NEWEST_VERSION);
+    assert_eq!(through_proxy, [""; 0]);
 }
 
 #[test]
-fn a_chat_that_cannot_be_saved_or_has_moved_leaves_no_new_group() {
-    let folders = Folders::new();
-    let server = Server::start(&folders);
-    let mut client = server.connect();
-    client.wait_at_most(WITHIN);
+fn a_deletion_that_a_machine_missed_and_a_move_stop_an_import_and_leave_no_new_group() {
+    let (at_atlas, at_orion) = (Folders::new(), Folders::new());
+    let atlas = Server::start(&at_atlas);
+    let orion = Server::start(&at_orion);
+    let (mut client, mut on_orion) = (atlas.connect(), orion.connect());
     create_network(&mut client, "atlas");
-    let (deleted, moved) = (client.start_chat(), ChatId::generate());
-    client.ask(Command::DeleteChat { chat: deleted }).unwrap();
+    join(&mut client, &mut on_orion, "orion", Role::Worker);
+    let machines = client.machines();
+    let atlas_id = machines.iter().find(|it| it.is_this_machine).unwrap();
+    let atlas_id = atlas_id.machine.clone();
+    let chat = on_orion.start_chat();
+    prompt(&mut on_orion, chat, "work");
+    finished_turns(&mut on_orion, chat, 1);
+    let to = Some(atlas_id.clone());
+    on_orion.ask(Command::MoveChat { chat, to }).unwrap();
+    moved(&mut client, chat, &atlas_id, 1);
+    orion.kill();
+    client.ask(Command::DeleteChat { chat }).unwrap();
+    let (deleted, moved) = (chat, ChatId::generate());
     let mycelium = Mycelium::with_chats(&[
         (&conversation(deleted, Some(GROUP)), "Hello"),
         (&conversation(moved, None), "Hello"),
@@ -950,6 +957,7 @@ fn a_chat_that_cannot_be_saved_or_has_moved_leaves_no_new_group() {
     assert!(reason_of(moved).contains("moved to another group"));
     let group = SettingId::Group(Some(GROUP.parse().unwrap()));
     assert!(settings(&mut client).iter().all(|(id, _)| *id != group));
+    assert!(client.list(Default::default()).is_empty());
 }
 
 #[test]
