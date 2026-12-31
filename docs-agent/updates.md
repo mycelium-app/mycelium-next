@@ -16,7 +16,7 @@ Agreed: one download that needs no Nix, `install.sh`, updates by itself, and a b
 | `~/.config/systemd/user/mycelium-arbiter.service` | The same for the arbiter, on a machine with that role |
 
 - **The archive** is `mycelium-runtime-<version>-portable-x86_64-linux.tar.xz`, beside `<archive>.sha256`. The release also has a file `latest` that holds the newest version, such as `0.9.0`.
-- **Its programs** are the ones that Nix built, with the system's loader and `$ORIGIN/../lib` as the place of their libraries. They need glibc 2.39 or newer. It has no windows.
+- **Its programs** are the ones that Nix built, with the system's loader and `$ORIGIN/../lib` as the place of their libraries. They need glibc 2.35 or newer, such as in Ubuntu 22.04. It has no windows.
 - **`share/mycelium-runtime/portable`** marks it. A program without this file beside its folder was installed through Nix and never replaces itself.
 - **Agents and helpers** are in `share/mycelium-runtime/tools.json`, each with its version, address and SHA-256. They are downloaded from their makers and checked before the version is used. Claude Code may not be passed on. Each entry has `name`, `version` and `downloads`, and each download `address`, `sha256`, `form` (`tar`, `zip`, `bzip2` or `file`), `to` and `strip`. They are unpacked into `tools/<name>`. `tools/bin`, with the start scripts for `PATH`, comes in the archive and is never changed. The files of a tool that an earlier version has too are hard links, not downloaded again, if they still have the checksums in `tools/<name>.contents.json`. An arbiter gets no tools.
 - **`MYCELIUM_RUNTIME_RELEASES`** replaces `https://github.com/mycelium-app/mycelium-next/releases` for the installer and the programs. Tests use it.
@@ -63,7 +63,7 @@ Shared types: `runtime_protocol::updates`, `MachineSummary::updates` and `Comman
 |---|---|---|
 | Replacing one version | `runtime_update`, a library that uses only `runtime_protocol` | "One update on one machine", for the server and the arbiter |
 | Order | `runtime_server`, `runtime_arbiter` | "One after another" |
-| Download | `nix`, `scripts/release`, `install.sh` | The archive, the installer, and the trial in Ubuntu 24.04 |
+| Download | `nix`, `scripts/release`, `install.sh` | The archive, the installer, and the trial in Ubuntu |
 | Pages | `runtime_app` | Boards 1.4 and 1.9 to 1.12 |
 
 `runtime_update` offers `Installation`, with `installed`, `newest`, `state`, `prepare`, `switch`, `started` and `fetch_tools`, and the function `finish`. `is_newer` is in `runtime_protocol::version`. The program calls `started` once it serves: that is how a new version answers. `prepare` has an error of its own for a download that could not be fetched, and saves nothing for it.

@@ -63,7 +63,7 @@ for program in runtime_server runtime_arbiter; do
     { echo "$program is not $version"; exit 1; }
 done
 diff -r --no-dereference "$work/source/nix/portable/bin" "$unpacked/tools/bin"
-for file in "$work"/source/nix/portable/*.*; do
+for file in "$work"/source/nix/portable/{tools.json,*.service}; do
   cmp "$file" "$unpacked/share/mycelium-runtime/$(basename "$file")"
 done
 

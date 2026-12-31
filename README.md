@@ -27,7 +27,7 @@ It has a few opinionated design decisions:
 
 ## Install it on Ubuntu, or another Linux without Nix
 
-On x86_64 with glibc 2.39 or newer, such as Ubuntu 24.04. This installs Mycelium Runtime for your user, without windows: use the apps on another machine of the network.
+On x86_64 with glibc 2.35 or newer, such as Ubuntu 22.04. This installs Mycelium Runtime for your user, without windows: use the apps on another machine of the network.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/mycelium-app/mycelium-next/main/install.sh | sh

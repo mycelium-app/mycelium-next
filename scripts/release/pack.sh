@@ -45,6 +45,8 @@ from_nixpkgs() {
 }
 
 patchelf=$(from_nixpkgs patchelf)/bin/patchelf
+aws_lc=$(nix --extra-experimental-features 'nix-command flakes' \
+  build "$root#aws-lc-for-older-glibc.out" --no-link --print-out-paths)
 portable=$work/portable/mycelium-runtime-$version
 shared=$portable/share/mycelium-runtime
 mkdir -p "$portable/lib" "$portable/tools" "$shared/apps"
@@ -58,7 +60,7 @@ touch "$shared/portable"
 
 take_libraries() {
   local folders library found
-  folders=$("$patchelf" --print-rpath "$1" | tr : ' ')
+  folders="$aws_lc/lib $("$patchelf" --print-rpath "$1" | tr : ' ')"
   for library in $("$patchelf" --print-needed "$1"); do
     case $library in
       libc.so.6 | libm.so.6 | libgcc_s.so.1 | ld-linux-x86-64.so.2) continue ;;
@@ -81,8 +83,8 @@ done
 install -D -m 755 -t "$portable/lib/node" "$(from_nixpkgs stdenv.cc.cc.lib)/lib/libatomic.so.1"
 "$patchelf" --remove-rpath "$portable/lib/node/libatomic.so.1"
 newest=$(find "$portable/bin" "$portable/lib" -type f -exec objdump -T {} + | grep -oP 'GLIBC_\K2[0-9.]*' | sort -Vu | tail -1)
-if [ "$(printf '%s\n' "$newest" 2.39 | sort -V | tail -1)" != 2.39 ]; then
-  echo "The programs need glibc $newest, and Ubuntu 24.04 has 2.39" >&2
+if [ "$(printf '%s\n' "$newest" 2.35 | sort -V | tail -1)" != 2.35 ]; then
+  echo "The programs need glibc $newest, and Ubuntu 22.04 has 2.35" >&2
   exit 1
 fi
 

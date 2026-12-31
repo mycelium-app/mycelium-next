@@ -27,7 +27,7 @@ use crate::{
         Runner, Settings, SiteRule, TokenLogin,
     },
     sites::{Sites, is_valid},
-    sockets::{Rules, Tcp, Unix},
+    sockets::{self, Rules, Tcp, Unix, one},
 };
 
 /// Groups `nono` adds to every profile unless they are named here.
@@ -93,6 +93,9 @@ const NO_SITE: &str = "nothing.invalid";
 
 /// The file with the rules for `guard.rs`, beside a caller's stand-ins.
 pub const GUARD: &str = "guard.json";
+
+/// Those that a chat may open, and none that a filter of another chat can have.
+const OPEN_PORTS: sockets::Ports = (1024, *filter::PORTS.start() - 1);
 
 const APPROVALS: &str = "runtime";
 
@@ -203,8 +206,12 @@ pub enum Supervision {
     /// `nono`, which cannot tell if they change after that. Programs then get no Unix
     /// sockets of their own.
     ByNono,
-    /// We do. `knows_sockets` says whether we can tell those that a sandbox made.
-    Own { knows_sockets: bool },
+    /// We do. `knows_sockets` says whether we can tell those that a sandbox made, and
+    /// `kernel_limits_ports` whether `nono` can have the kernel limit the ports as well.
+    Own {
+        knows_sockets: bool,
+        kernel_limits_ports: bool,
+    },
 }
 
 /// A command rule whose program is on this machine.
@@ -283,7 +290,7 @@ impl<'a> Translator<'a> {
         })
     }
 
-    pub fn guard(&self, open: &Open) -> std::io::Result<Guard> {
+    pub fn guard(&self, open: &Open, ports: Ports) -> std::io::Result<Guard> {
         let mut change: Vec<PathBuf> = open.change.iter().cloned().collect();
         if self.settings.policy.graphics_card {
             change.extend(graphics_devices()?);
@@ -295,7 +302,7 @@ impl<'a> Translator<'a> {
             stand_ins: (!self.commands.is_empty()).then(|| self.private.of(&Runner::Agent)),
             read: open.read.iter().cloned().collect(),
             change,
-            sockets: self.agent_sockets(),
+            sockets: self.agent_sockets(ports.commands),
             open_files: self.open_files,
             started: self.started().map(Path::to_owned),
             display: self.settings.display.clone(),
@@ -309,11 +316,23 @@ impl<'a> Translator<'a> {
         is_waited_for.then_some(self.private.started.as_path())
     }
 
+    /// Whether any part of the chat may reach some ports and not others.
+    pub fn limits_ports(&self) -> bool {
+        let has_ports = !self.settings.harness.ports.is_empty() || !self.commands.is_empty();
+
+        match self.network {
+            Network::Open => !self.commands.is_empty(),
+            Network::Off => has_ports,
+            Network::Filtered => true,
+        }
+    }
+
     fn is_supervised(&self) -> bool {
         self.supervision != Supervision::ByNono
     }
 
-    fn agent_sockets(&self) -> Rules {
+    /// `commands` is the port where commands with a rule are asked for.
+    fn agent_sockets(&self, commands: Option<u16>) -> Rules {
         let policy = &self.settings.policy;
         let mut reachable = Vec::new();
         if policy.containers {
@@ -326,26 +345,40 @@ impl<'a> Translator<'a> {
 
         let unix = match self.supervision {
             Supervision::ByNono if policy.containers => Unix::ByNono,
-            Supervision::Own { knows_sockets } if knows_sockets || policy.containers => {
+            Supervision::Own { knows_sockets, .. } if knows_sockets || policy.containers => {
                 Unix::Own { reachable }
             }
             _ => Unix::Refused,
         };
-        let ports = self.settings.harness.ports.iter().copied().collect();
-        let has_ports = !self.settings.harness.ports.is_empty() || !self.commands.is_empty();
+        let mut ports: Vec<_> = self
+            .settings
+            .harness
+            .ports
+            .iter()
+            .copied()
+            .map(one)
+            .collect();
+        if policy.open_ports {
+            ports.push(one(0));
+            ports.push(OPEN_PORTS);
+        }
+
+        let mut connects = ports.clone();
+        connects.extend(commands.map(one));
         let tcp = match self.network {
             _ if !self.is_supervised() => Tcp::NotHere,
             Network::Open => Tcp::NotHere,
-            Network::Off if !has_ports => Tcp::Refused,
+            Network::Off if connects.is_empty() => Tcp::Refused,
             Network::Off | Network::Filtered => Tcp::ThisMachine {
-                listens: (!policy.open_ports).then_some(ports),
+                connects,
+                listens: ports,
             },
         };
 
         Rules { unix, tcp }
     }
 
-    fn command_sockets(&self, command: &Command<'_>) -> Rules {
+    fn command_sockets(&self, command: &Command<'_>, commands: Option<u16>) -> Rules {
         let agent = match command.login {
             Some(Login::KeyAgent) => Some(key_agent()),
             _ => None,
@@ -364,7 +397,8 @@ impl<'a> Translator<'a> {
         };
         let tcp = if self.is_supervised() {
             Tcp::ThisMachine {
-                listens: Some(Vec::new()),
+                connects: Vec::from_iter(commands.map(one)),
+                listens: Vec::new(),
             }
         } else {
             Tcp::NotHere
@@ -379,7 +413,12 @@ impl<'a> Translator<'a> {
         match self.supervision {
             Supervision::ByNono => json!({ "af_unix_mediation": "pathname" }),
             Supervision::Own { .. } if network == Network::Open => json!({}),
-            Supervision::Own { .. } => json!({ "sandbox_policy": "landlock" }),
+            Supervision::Own {
+                kernel_limits_ports: true,
+                ..
+            } => json!({ "sandbox_policy": "landlock" }),
+            // `nono` would not start. Our own check is then the only one.
+            Supervision::Own { .. } => json!({ "sandbox_policy": "external" }),
         }
     }
 
@@ -463,7 +502,7 @@ impl<'a> Translator<'a> {
                 stand_ins: Some(folder.clone()),
                 read: open.read.iter().cloned().collect(),
                 change: open.change.iter().cloned().collect(),
-                sockets: self.command_sockets(command),
+                sockets: self.command_sockets(command, ports.commands),
                 open_files: self.open_files,
                 started: None,
                 display: None,
@@ -700,7 +739,7 @@ impl<'a> Translator<'a> {
         if policy.open_ports {
             // Port 0 asks for any free one. `nono` only knows it as a listening port.
             network["listen_port"] = json!([0]);
-            network["open_port_range"] = json!([[1024, filter::PORTS.start() - 1]]);
+            network["open_port_range"] = json!([OPEN_PORTS]);
         }
 
         network

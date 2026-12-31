@@ -1,9 +1,9 @@
-"""ubuntu.py <cloud image of Ubuntu 24.04> <folder that pack.sh wrote> <acp_mock program>
+"""ubuntu.py <cloud image of Ubuntu 22.04 or later> <folder that pack.sh wrote> <acp_mock program>
 
 Installs Mycelium Runtime with install.sh in a new virtual machine without Nix, runs a chat in a
-sandbox, joins a worker and an arbiter, and publishes three versions to them: a newer one, a
-broken one, and one with a wrong checksum. Needs /dev/kvm, the internet, and qemu and cloud-utils
-in PATH:
+sandbox, joins a control plane node and an arbiter, runs a chat on that node too, and publishes
+three versions to them: a newer one, a broken one, and one with a wrong checksum. Needs /dev/kvm,
+the internet, and qemu and cloud-utils in PATH:
 
     nix shell nixpkgs#qemu_kvm nixpkgs#cloud-utils -c python3 -I nix/trials/ubuntu.py ...
 """
@@ -86,7 +86,7 @@ class Machine:
         subprocess.run(["cloud-localds", work / "seed.img", work / "user", work / "meta"], check=True)
         monitor = work / "monitor"
         self.process = subprocess.Popen([
-            "qemu-system-x86_64", "-enable-kvm", "-cpu", "host", "-smp", "4", "-m", "3072",
+            "qemu-system-x86_64", "-enable-kvm", "-cpu", "host", "-smp", "2", "-m", "2048",
             "-display", "none", "-serial", f"file:{work / 'console'}",
             "-monitor", f"unix:{monitor},server,nowait",
             "-drive", f"file={disk},if=virtio,cache=unsafe", "-drive", f"file={work / 'seed.img'},if=virtio,format=raw",
@@ -253,7 +253,8 @@ def installs_and_runs_what_it_printed(machine, address, version):
     commands = re.findall(r"^  (sudo .*)$|Then run: (.*)$", said, re.MULTILINE)
     commands = [first or then for first, then in commands]
     assert any("enable-linger" in it for it in commands), said
-    assert any("apparmor_parser" in it for it in commands), said
+    limit = machine.run("sam", "cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns").stdout.strip()
+    assert any("apparmor_parser" in it for it in commands) == (limit == "1"), said
     for command in commands:
         machine.done("sam", command)
     again = machine.done("sam", f"curl -fsSL {address}/install.sh | MYCELIUM_RUNTIME_RELEASES={address} sh")
@@ -271,19 +272,19 @@ def every_tool_runs(machine):
         assert versions[name] in said, said
 
 
-def wait_for_server(machine):
+def wait_for_server(machine, person):
     socket = "$XDG_RUNTIME_DIR/mycelium-runtime/server.sock"
-    wait_until("the server", lambda: machine.run("sam", f"test -S {socket}").returncode == 0, 60)
+    wait_until("the server", lambda: machine.run(person, f"test -S {socket}").returncode == 0, 60)
 
 
-def a_chat_in_a_sandbox_answers(machine, address, acp_mock):
+def a_chat_in_a_sandbox_answers(machine, person, address, acp_mock):
     tools = f"{INSTALLED}/current/tools"
-    machine.done("sam", f"mkdir -p {tools}/stand-in")
-    machine.write("sam", f"{tools}/stand-in/acp_mock", acp_mock.read_bytes())
-    machine.write("sam", f"{tools}/bin/acp_mock", STAND_IN.encode())
-    set_up_the_service(machine, "sam", "mycelium-runtime", address)
-    wait_for_server(machine)
-    server = Server(machine, "sam")
+    machine.done(person, f"mkdir -p {tools}/stand-in")
+    machine.write(person, f"{tools}/stand-in/acp_mock", acp_mock.read_bytes())
+    machine.write(person, f"{tools}/bin/acp_mock", STAND_IN.encode())
+    set_up_the_service(machine, person, "mycelium-runtime", address)
+    wait_for_server(machine, person)
+    server = Server(machine, person)
     chat, prompt = str(uuid.uuid4()), str(uuid.uuid4())
     server.ask({"start_chat": {
         "chat": chat, "group": None, "folder": "throwaway", "tags": [], "route": None,
@@ -301,10 +302,15 @@ def a_chat_in_a_sandbox_answers(machine, address, acp_mock):
     assert "Echo:" in said.replace("\\", ""), transcript
 
 
+def can_check_connections(machine):
+    release = machine.done("sam", "uname -r")
+    return tuple(map(int, release.split(".")[:2])) >= (6, 7)
+
+
 def others_join(machine, address):
     server = Server(machine, "sam")
     server.ask({"create_network": {"name": "atlas"}})
-    for person, words, name, role in (("alex", "join", "orion", "worker"),
+    for person, words, name, role in (("alex", "join", "orion", "control_plane"),
                                       ("robin", "arbiter join", "willow", "arbiter")):
         code = server.ask("invite")["invitation"]["code"]
         command = f"curl -fsSL {address}/install.sh | MYCELIUM_RUNTIME_RELEASES={address} sh -s -- {words}"
@@ -330,7 +336,7 @@ def others_join(machine, address):
 
     machines = wait_until("three machines online", lambda: all_online(machine), 60)
     own = next(it for it in machines if it["is_this_machine"])
-    assert own["sandbox_gaps"] == [], own
+    assert (own["sandbox_gaps"] == []) == can_check_connections(machine), own
 
 
 def list_machines(machine):
@@ -387,7 +393,7 @@ def a_broken_version_goes_back(machine, site, work, files, version):
         return said if said["version"] == broken and "failed" in said["outcome"] else None
 
     print(wait_until("a failed update", went_back, 300))
-    wait_for_server(machine)
+    wait_for_server(machine, "sam")
     machines = wait_until("three machines online again", lambda: all_online(machine), 120)
     assert_all_stayed(machine, machines, newer, broken)
 
@@ -459,8 +465,9 @@ def main():
             for part in (
                 lambda: installs_and_runs_what_it_printed(machine, address, version),
                 lambda: every_tool_runs(machine),
-                lambda: a_chat_in_a_sandbox_answers(machine, address, acp_mock),
+                lambda: a_chat_in_a_sandbox_answers(machine, "sam", address, acp_mock),
                 lambda: others_join(machine, address),
+                lambda: a_chat_in_a_sandbox_answers(machine, "alex", address, acp_mock),
                 lambda: every_machine_updates_and_the_agent_goes_on(machine, site, work, files, version),
                 lambda: a_broken_version_goes_back(machine, site, work, files, version),
                 lambda: a_wrong_checksum_changes_nothing(machine, address, site, work, files, version),

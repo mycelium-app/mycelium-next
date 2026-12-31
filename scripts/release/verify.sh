@@ -2,7 +2,7 @@
 # verify.sh <version>: installs the newest published release into an empty Nix store, checks
 # that it is this version, and starts it. Without user namespaces it installs into the store
 # of this machine and builds it there once more. Then it installs the release with install.sh
-# in Ubuntu 24.04, and checks that the app for Android can be downloaded.
+# in Ubuntu 22.04, and checks that the app for Android can be downloaded.
 set -euo pipefail
 version=$1
 address=github:mycelium-app/mycelium-next/nix
@@ -43,8 +43,8 @@ nix shell "${store[@]}" "$address" -c sh -c '
     [ "$code" -lt 126 ] || exit 1
   done'
 
-echo "Installing it with install.sh in Ubuntu 24.04"
-docker run --rm -i ubuntu:24.04 bash -euo pipefail -s "$version" <<'EOF'
+echo "Installing it with install.sh in Ubuntu 22.04"
+docker run --rm -i ubuntu:22.04 bash -euo pipefail -s "$version" <<'EOF'
 apt-get update -qq > /dev/null
 apt-get install -y -qq curl xz-utils git bubblewrap > /dev/null 2>&1
 useradd -m sam

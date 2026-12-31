@@ -12,7 +12,7 @@ mod message;
 pub mod supervisor;
 
 use std::{
-    fs,
+    env, fs,
     io::{self, Read},
     os::{
         fd::{AsFd, AsRawFd, OwnedFd},
@@ -30,6 +30,8 @@ use rustix::{
 };
 use serde::{Deserialize, Serialize};
 
+/// Linux 6.2, the first that keeps files from being emptied.
+const LANDLOCK_WITH_TRUNCATION: libc::c_long = 3;
 /// Linux 6.7, the first that limits TCP to some ports.
 const LANDLOCK_WITH_PORTS: libc::c_long = 4;
 
@@ -57,11 +59,19 @@ pub enum Tcp {
     NotHere,
     /// No network socket at all.
     Refused,
-    /// Only this machine, and no other kind of network socket. Landlock limits the ports.
+    /// Only this machine, and no other kind of network socket.
     ThisMachine {
-        /// Where the program may wait for connections. `None` is anywhere.
-        listens: Option<Vec<u16>>,
+        connects: Vec<Ports>,
+        /// Where the program may wait for connections. Port 0 is any that is free.
+        listens: Vec<Ports>,
     },
+}
+
+/// The first and the last of them.
+pub type Ports = (u16, u16);
+
+pub fn one(port: u16) -> Ports {
+    (port, port)
 }
 
 impl Rules {
@@ -80,9 +90,13 @@ impl Rules {
         let (_folder, place) = beside(supervisor)?;
         let mut supervisor = UnixStream::connect(place)?;
         let channel = self.start_helper()?;
-        let calls = filter::catch_calls()?;
+        let (calls, can_be_interrupted) = filter::catch_calls()?;
         filter::refuse(self)?;
-        message::send(&supervisor, &(), &[calls.as_fd(), channel.as_fd()])?;
+        message::send(
+            &supervisor,
+            &can_be_interrupted,
+            &[calls.as_fd(), channel.as_fd()],
+        )?;
         drop((calls, channel));
         let mut is_ready = [0];
         supervisor
@@ -97,10 +111,15 @@ impl Rules {
             SocketFlags::CLOEXEC,
             None,
         )?;
+        let mut rules = self.clone();
+        if let Tcp::ThisMachine { connects, .. } = &mut rules.tcp {
+            connects.extend(port_of_nono()?.map(one));
+        }
+
         // It returns once the helper is no child of the program that starts here.
         let started = Command::new("/proc/self/exe")
             .arg("socket-helper")
-            .arg(serde_json::to_string(self)?)
+            .arg(serde_json::to_string(&rules)?)
             .env_clear()
             .stdin(of_the_helper)
             .stdout(Stdio::null())
@@ -112,6 +131,20 @@ impl Rules {
 
         Ok(channel)
     }
+}
+
+/// Where `nono` listens for what goes to sites, if this sandbox may reach any. Only `nono`
+/// can have set the first variable: it starts without those that have such a name.
+fn port_of_nono() -> anyhow::Result<Option<u16>> {
+    if env::var_os("NONO_PROXY_TOKEN").is_none() {
+        return Ok(None);
+    }
+
+    let proxy = env::var("HTTPS_PROXY").context("the sandbox's proxy has no address")?;
+    let port = proxy.trim_end_matches('/').rsplit(':').next();
+    let port = port.and_then(|port| port.parse().ok());
+
+    Ok(Some(port.context("the sandbox's proxy has no port")?))
 }
 
 /// Another path to `place` that is short enough for the address of a socket. It works in
@@ -127,17 +160,28 @@ fn beside(place: &Path) -> io::Result<(OwnedFd, PathBuf)> {
     Ok((folder, short.join(name)))
 }
 
+/// Whether the kernel can limit TCP to some ports.
+pub fn kernel_limits_ports() -> bool {
+    landlock_version() >= LANDLOCK_WITH_PORTS
+}
+
+/// Whether Landlock keeps a program from emptying a file that it may not change.
+fn kernel_limits_truncation() -> bool {
+    landlock_version() >= LANDLOCK_WITH_TRUNCATION
+}
+
 /// Whether this machine lets a supervisor take over calls. Where it does not, `nono`
 /// looks at the addresses.
 pub fn can_be_supervised() -> bool {
-    may_look_into_children() && landlock_version() >= LANDLOCK_WITH_PORTS && {
+    may_look_into_children() && {
         // A filter stays with the thread that sets it, and ends with it.
         let tried = thread::Builder::new().spawn(filter::try_to_catch_calls);
         tried.is_ok_and(|tried| tried.join().is_ok_and(|tried| tried.is_ok()))
     }
 }
 
-fn may_look_into_children() -> bool {
+/// Whether `kernel.yama.ptrace_scope` lets a supervisor see what a call points to.
+pub fn may_look_into_children() -> bool {
     match fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope") {
         Ok(scope) => matches!(scope.trim(), "0" | "1"),
         Err(error) => error.kind() == io::ErrorKind::NotFound,

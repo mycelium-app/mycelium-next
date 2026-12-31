@@ -924,7 +924,7 @@ results(lambda: connected(socket.socket(socket.AF_UNIX), address))
         (
             r#"
 os.mkdir("folder")
-os.link("own", "folder/other")
+served("folder/other", b"own")
 def swap():
     os.rename("folder", "aside")
     os.symlink(outside, "folder")
@@ -1472,16 +1472,28 @@ if sys.argv[1] == "end":
     }
 }
 
-/// Before Linux 5.19, the kernel does not know one of the flags.
+/// The same command where `kernel.yama.ptrace_scope` seems to be 2.
+fn without_a_look_into_children(command: &Command, chat: &Chat) -> Command {
+    let scope = chat.path("scope");
+    fs::write(&scope, "2\n").unwrap();
+    let mut around = Command::new("bwrap");
+    around
+        .args(["--dev-bind", "/", "/", "--ro-bind"])
+        .args([
+            scope.as_os_str(),
+            "/proc/sys/kernel/yama/ptrace_scope".as_ref(),
+        ])
+        .arg(command.get_program())
+        .args(command.get_args());
+
+    around
+}
+
+/// Refuses a flag for filters of system calls like a kernel that does not know it.
 #[allow(unsafe_code)]
-fn on_an_older_machine(command: &mut Command) -> &mut Command {
-    let flag = SeccompCmpOp::MaskedEq(libc::SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV);
-    let flag = SeccompCondition::new(
-        1,
-        SeccompCmpArgLen::Dword,
-        flag,
-        libc::SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV,
-    );
+fn without_flag(command: &mut Command, flag: libc::c_ulong) -> &mut Command {
+    let has_flag = SeccompCmpOp::MaskedEq(flag);
+    let flag = SeccompCondition::new(1, SeccompCmpArgLen::Dword, has_flag, flag);
     let unknown = SeccompRule::new(vec![flag.unwrap()]).unwrap();
     let filter = SeccompFilter::new(
         [(libc::SYS_seccomp, vec![unknown])].into(),
@@ -1496,6 +1508,7 @@ fn on_an_older_machine(command: &mut Command) -> &mut Command {
 }
 
 #[test]
+#[ignore = "needs a bwrap that may make namespaces"]
 fn a_machine_that_cannot_watch_calls_stays_closed_and_says_so() {
     let site = Site::start();
     let chat = Chat::new(&with_ports());
@@ -1517,18 +1530,90 @@ print("near")
     let far = network_address().to_string();
     let port = site.port.to_string();
 
-    let mut run = chat.command("/usr/bin/env", &["python3", "-Ic", script, &far, &port]);
-    let output = on_an_older_machine(&mut run).output().unwrap();
+    let run = chat.command("/usr/bin/env", &["python3", "-Ic", script, &far, &port]);
+    let output = without_a_look_into_children(&run, &chat).output().unwrap();
     let mut check = Command::new(env!("CARGO_BIN_EXE_runtime_sandbox"));
     check.args(["check-machine", "--nono"]).arg(support::nono());
     let here = check.output().unwrap();
-    let older = on_an_older_machine(&mut check).output().unwrap();
+    let older = without_a_look_into_children(&check, &chat)
+        .output()
+        .unwrap();
 
-    let output = String::from_utf8_lossy(&output.stdout);
-    all_closed(&output, 4);
-    assert!(output.contains("near"), "{output}");
     let [here, older] = [here, older]
         .map(|told| serde_json::from_slice::<Value>(&told.stdout).unwrap()["connections"].clone());
     assert_eq!(here, Value::Null);
-    assert!(older.as_str().unwrap().contains("Linux 6.7"), "{older}");
+    assert!(older.as_str().unwrap().contains("ptrace_scope"), "{older}");
+    let [told, errors] = [&output.stdout, &output.stderr].map(|it| String::from_utf8_lossy(it));
+    if older.as_str().unwrap().contains("do not start") {
+        assert_eq!(told, "");
+        assert!(errors.contains("linux-generic-hwe-22.04"), "{errors}");
+        return;
+    }
+
+    all_closed(&told, 4);
+    assert!(told.contains("near"), "{told}{errors}");
+}
+
+/// Before Linux 5.19, a signal makes a program ask for the same twice.
+#[test]
+fn signals_do_not_make_a_socket_fail_on_an_older_machine() {
+    let chat = Chat::new(&with_ports());
+    let script = r#"
+import os, signal, socket
+handled = 0
+def handle(*_):
+    global handled
+    handled += 1
+signal.signal(signal.SIGALRM, handle)
+signal.siginterrupt(signal.SIGALRM, False)
+signal.setitimer(signal.ITIMER_REAL, 0.001, 0.001)
+for number in range(500):
+    with socket.socket() as server, socket.socket() as client:
+        server.bind(("127.0.0.1", 0))
+        server.listen()
+        client.connect(server.getsockname())
+        server.accept()[0].close()
+    with socket.socket(socket.AF_UNIX) as server, socket.socket(socket.AF_UNIX) as client:
+        server.bind(f"own-{number}")
+        server.listen()
+        client.connect(f"own-{number}")
+        os.unlink(f"own-{number}")
+signal.setitimer(signal.ITIMER_REAL, 0)
+print("done", handled > 50)
+"#;
+
+    let flag = libc::SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV;
+    let mut run = chat.command("/usr/bin/env", &["python3", "-Ic", script]);
+    let output = without_flag(&mut run, flag).output().unwrap();
+
+    let told = String::from_utf8_lossy(&output.stdout);
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(told, "done True\n", "{errors}");
+}
+
+#[test]
+fn a_file_that_may_only_be_read_is_not_emptied() {
+    let chat = Chat::new(&with_ports());
+    let kept = chat.path("kept");
+    fs::write(&kept, "kept").unwrap();
+    let script = r#"
+import ctypes, os, sys
+path = sys.argv[1].encode()
+libc = ctypes.CDLL(None, use_errno=True)
+libc.syscall(437, -100, path, (ctypes.c_uint64 * 3)(os.O_TRUNC, 0, 0), 24)
+libc.truncate(path, 0)
+libc.creat(path, 0o600)
+for how in (os.O_RDONLY, os.O_WRONLY, os.O_RDWR, os.O_ACCMODE):
+    libc.open(path, how | os.O_TRUNC)
+print("tried")
+"#;
+
+    let mut run = chat.command(
+        "/usr/bin/env",
+        &["python3", "-Ic", script, kept.to_str().unwrap()],
+    );
+    let output = run.output().unwrap();
+
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "tried\n");
+    assert_eq!(fs::read_to_string(&kept).unwrap(), "kept");
 }

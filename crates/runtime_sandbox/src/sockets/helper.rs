@@ -33,7 +33,7 @@ use rustix::{
 };
 
 use super::{
-    Rules, Tcp, Unix,
+    Ports, Rules, Tcp, Unix,
     message::{Action, FromHelper, ToHelper, receive, send, send_at_once},
 };
 
@@ -234,19 +234,18 @@ impl Helper {
         fchdir(&call.folder)?;
         umask(Mode::from_bits_truncate(call.umask));
         let is_unix = socket_domain(&call.socket)? == AddressFamily::UNIX;
-        let is_limited = matches!(self.rules.tcp, Tcp::ThisMachine { .. });
         match call.action {
             Action::Connect if is_unix => self.connect_unix(call, answers),
             Action::Bind if is_unix => self.bind_unix(call, answers),
             Action::Connect => {
-                if is_limited && !is_this_machine(&call.address) {
+                if !may_connect(&self.rules.tcp, &call.address) {
                     return Err(Errno::ACCESS.into());
                 }
 
                 connect(&call.socket, &call.address)
             }
             Action::Bind => {
-                if is_limited && chooses_a_device(&call.address) {
+                if !may_bind(&self.rules.tcp, &call.address) {
                     return Err(Errno::ACCESS.into());
                 }
 
@@ -262,18 +261,14 @@ impl Helper {
         }
     }
 
-    /// The kernel gives a socket without a port any that is free, and Landlock does not
-    /// look at that.
+    /// The kernel gives a socket without a port any that is free.
     fn may_listen(&self, socket: &OwnedFd) -> io::Result<bool> {
-        let Tcp::ThisMachine {
-            listens: Some(ports),
-        } = &self.rules.tcp
-        else {
+        let Tcp::ThisMachine { listens, .. } = &self.rules.tcp else {
             return Ok(true);
         };
         let own = SocketAddr::try_from(getsockname(socket)?)?;
 
-        Ok(ports.contains(&own.port()))
+        Ok(includes(listens, own.port()) || includes(listens, 0))
     }
 
     fn connect_unix(&self, call: &Call, answers: &Receiver<bool>) -> io::Result<()> {
@@ -368,12 +363,41 @@ fn family(address: &[u8]) -> Option<i32> {
     Some(i32::from(u16::from_ne_bytes(family)))
 }
 
-/// Whether a connection to `address` stays on this machine. Without a family it only
-/// ends the one that the socket has.
+/// Without a family, the call only ends the connection that the socket has.
+fn may_connect(rules: &Tcp, address: &[u8]) -> bool {
+    let Tcp::ThisMachine { connects, .. } = rules else {
+        return true;
+    };
+
+    family(address) == Some(libc::AF_UNSPEC)
+        || is_this_machine(address) && port_of(address).is_some_and(|port| includes(connects, port))
+}
+
+fn may_bind(rules: &Tcp, address: &[u8]) -> bool {
+    let Tcp::ThisMachine { listens, .. } = rules else {
+        return true;
+    };
+
+    !chooses_a_device(address) && port_of(address).is_some_and(|port| includes(listens, port))
+}
+
+fn includes(ports: &[Ports], port: u16) -> bool {
+    ports
+        .iter()
+        .any(|(first, last)| (*first..=*last).contains(&port))
+}
+
+/// At the same place for both kinds of address.
+fn port_of(address: &[u8]) -> Option<u16> {
+    let port = address.get(2..4)?.try_into().ok()?;
+
+    Some(u16::from_be_bytes(port))
+}
+
+/// Whether a connection to `address` stays on this machine.
 fn is_this_machine(address: &[u8]) -> bool {
     let at = |place: std::ops::Range<usize>| address.get(place);
     let number: Option<IpAddr> = match family(address) {
-        Some(libc::AF_UNSPEC) => return true,
         Some(libc::AF_INET) => at(4..8)
             .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
             .map(|bytes| Ipv4Addr::from(bytes).into()),
@@ -444,7 +468,7 @@ fn locked<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
 mod tests {
     use std::net::{SocketAddr, SocketAddrV4, SocketAddrV6};
 
-    use super::{chooses_a_device, is_this_machine};
+    use super::{Tcp, chooses_a_device, is_this_machine, may_bind, may_connect};
 
     fn address(text: &str) -> Vec<u8> {
         let number = |family: i32| u16::try_from(family).unwrap().to_ne_bytes();
@@ -492,6 +516,31 @@ mod tests {
         ] {
             assert!(!is_this_machine(&address(elsewhere)), "{elsewhere}");
         }
+    }
+
+    #[test]
+    fn only_the_ports_of_the_rules_are_open() {
+        let rules = Tcp::ThisMachine {
+            connects: vec![(80, 80), (1024, 2000)],
+            listens: vec![(0, 0), (1024, 2000)],
+        };
+        let ports = |may: fn(&Tcp, &[u8]) -> bool| {
+            let ports = [0, 80, 81, 1023, 1024, 2000, 2001].into_iter();
+            let open = ports.filter(|port| {
+                let [v4, v6] = [format!("127.0.0.1:{port}"), format!("[::1]:{port}")]
+                    .map(|text| may(&rules, &address(&text)));
+                assert_eq!(v4, v6, "{port}");
+
+                v4
+            });
+
+            open.collect::<Vec<i32>>()
+        };
+
+        assert_eq!(ports(may_connect), [80, 1024, 2000]);
+        assert_eq!(ports(may_bind), [0, 1024, 2000]);
+        assert!(!may_connect(&rules, &address("192.0.2.1:80")));
+        assert!(may_connect(&rules, &[0; 16]));
     }
 
     #[test]

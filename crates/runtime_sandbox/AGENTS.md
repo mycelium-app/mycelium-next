@@ -177,8 +177,19 @@ It needs Sway 1.9 and WayVNC 0.9 or later, and the error says why a desktop did 
   same Landlock rules as the program, so a mistake in it opens no file that is closed.
 - The kernel allows one such supervisor for each sandbox, and `nono` 0.84.0 takes the
   place whenever it filters a network. So the profile sets `sandbox_policy` to `landlock`,
-  and we do what `nono` then leaves out: a program connects only to this machine, and
-  Landlock limits the ports.
+  and we do what `nono` then leaves out: a program connects only to this machine. The
+  helper checks the ports, and Landlock does so a second time.
+- Before Linux 6.7, Landlock knows no ports, and `nono` does not start with `landlock`. The
+  profile then says `external`, and the helper is the only check. The guard reads the port
+  of `nono`'s own proxy from the variables that `nono` gives it.
+- Before Linux 6.2, Landlock does not keep a program from emptying a file that it may only
+  read. A filter then refuses `truncate`, and `O_TRUNC` without write access. It cannot
+  read the arguments of `openat2`, so that call is missing (`ENOSYS`), and programs use
+  `openat`.
+- Before Linux 5.19, a signal ends the wait for the supervisor, and the program asks for
+  the same again. The supervisor joins that to the call that still runs, or gives the
+  first answer again if the repeated call fails because it was already done. It cannot
+  tell whether an answer was heard: the kernel can accept one and still drop it.
 - The filter lists what is allowed: TCP, Unix stream sockets, and pairs of Unix sockets.
   Where the network is open to all, TCP and UDP are left alone. It also refuses the ways
   to connect without `connect`, which are TCP Fast Open and `io_uring`, and the options
@@ -201,9 +212,10 @@ It needs Sway 1.9 and WayVNC 0.9 or later, and the error says why a desktop did 
   that installs a listener, also where `nono` looks at the addresses.
 - If the helper ends, the calls fail with `EACCES`. The helper holds no login, no program in the sandbox can read or trace it, and
   it ends with the chat.
-- Before Linux 6.7, with `kernel.yama.ptrace_scope` above 1, or with an NVIDIA card that
-  the policy opens, `nono` keeps the place and checks addresses itself. A program could
-  then win the race above, so it gets no Unix sockets. `check-machine` says so under
+- With `kernel.yama.ptrace_scope` above 1, or with an NVIDIA card that the policy opens,
+  `nono` keeps the place and checks addresses itself. A program could then win the race
+  above, so it gets no Unix sockets. Before Linux 6.7 it could reach any address that way,
+  so a chat whose policy limits ports does not start. `check-machine` says so under
   `connections`.
 - A command with a rule is a stand-in, first on the agent's path. It asks our filter
   process, over a port on this machine and with a token that names the caller. That
@@ -255,6 +267,10 @@ It needs Sway 1.9 and WayVNC 0.9 or later, and the error says why a desktop did 
   files without a name, which NFS and many FUSE ones cannot.
 - On Btrfs and XFS, a chat that swaps folders during the call, and gets a file with the same
   number, could reach a socket that somebody else made in a folder that the chat may change.
+  With `files` at `whole_machine` and changes allowed, those folders include most of the
+  person's home.
+- A program that installs its own seccomp listener, as some container tools do, gets
+  `EACCES`, also where the network is fully open.
 - A program that the kernel lets nobody look into, such as `ssh-agent` or one without read
   permission, cannot connect, bind or listen. Neither can a thread on a descriptor that
   only it has.
@@ -266,6 +282,13 @@ It needs Sway 1.9 and WayVNC 0.9 or later, and the error says why a desktop did 
   the SSH key agent, or a chat with `containers`, can reach other sockets of the person.
 - The helper counts as one process towards the limit of a chat, and each call that waits
   as one more.
+- Before Linux 5.19, no program moves or links a file into another folder: it gets
+  `EXDEV`. `mv` then copies, but `git mv` fails.
+- Before Linux 6.2, `truncate` fails on every file, also on the chat's own. `ftruncate` on
+  an open file works. `open` with both `O_PATH` and `O_TRUNC` is refused too.
+- Before Linux 5.19, a second `bind` of the same socket to the same address gives 0 instead
+  of `EINVAL`, or of `EADDRINUSE` for a Unix socket. A second `connect` gives 0 instead of
+  `EISCONN`, and `EINPROGRESS` instead of `EALREADY` where it does not wait.
 - Before Linux 6.12 a sandbox cannot refuse signals, so what runs in one can stop any
   process of the person. A command that kills or stops the process that stays with it
   can then outlive the chat, and may no longer count towards the 64. It keeps its own

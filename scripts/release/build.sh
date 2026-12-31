@@ -32,6 +32,8 @@ export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="--remap-path-prefix=$fol
 export CFLAGS="-ffile-prefix-map=$folder=/build" CXXFLAGS="-ffile-prefix-map=$folder=/build"
 nix develop "$flake#release" --command bash -euo pipefail -c '
   packages=() programs=$1
+  # Rust uses these two of glibc 2.39 only where they are there.
+  export NIX_LDFLAGS="$NIX_LDFLAGS --defsym=pidfd_spawnp=0 --defsym=pidfd_getpid=0"
   for program in $RELEASE_PROGRAMS; do packages+=("--package=$program"); done
   cargo build --release --locked "${packages[@]}"
   rm -rf "$programs"

@@ -25,8 +25,8 @@ check_machine() {
     command -v "$needed" >/dev/null 2>&1 || fail "$needed is missing. Install it and run this again."
   done
   glibc="$(getconf GNU_LIBC_VERSION 2>/dev/null | cut -d' ' -f2)"
-  [ "$(printf '%s\n' "${glibc:-0}" 2.39 | sort -V | head -n 1)" = 2.39 ] ||
-    fail "Mycelium Runtime needs glibc 2.39 or newer, such as in Ubuntu 24.04. This machine has ${glibc:-another C library}."
+  [ "$(printf '%s\n' "${glibc:-0}" 2.35 | sort -V | head -n 1)" = 2.35 ] ||
+    fail "Mycelium Runtime needs glibc 2.35 or newer, such as in Ubuntu 22.04. This machine has ${glibc:-another C library}."
   for place in "$units/$service" "$(command -v runtime_server || true)" \
     "$(systemctl --user show -P FragmentPath "$service" 2>/dev/null || true)"; do
     case "$(readlink -m "$place" 2>/dev/null || true)" in

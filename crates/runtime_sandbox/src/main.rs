@@ -319,11 +319,18 @@ fn become_nono(mut settings: Settings, command: &[OsString]) -> anyhow::Result<(
     let supervision = match &supervisor {
         Some(supervisor) => Supervision::Own {
             knows_sockets: supervisor.knows_sockets(),
+            kernel_limits_ports: sockets::kernel_limits_ports(),
         },
         None => Supervision::ByNono,
     };
     let this_program = env::current_exe()?;
     let translator = Translator::new(&settings, &private, this_program, supervision, open_files)?;
+    // `nono` could only look at an address that the program can still change.
+    if supervisor.is_none() && !sockets::kernel_limits_ports() && translator.limits_ports() {
+        let reason = machine::no_connections(is_watched_by_nono, sockets::may_look_into_children());
+        bail!(reason);
+    }
+
     let nono = Nono::new(&settings, &private);
     let ports = if translator.needs_filter() {
         start_filter(&settings, &private, &translator, &nono)?
@@ -341,7 +348,7 @@ fn become_nono(mut settings: Settings, command: &[OsString]) -> anyhow::Result<(
     }
 
     let rules = private.of(&Runner::Agent).join(GUARD);
-    write_json(&rules, &translator.guard(&open)?)?;
+    write_json(&rules, &translator.guard(&open, ports)?)?;
     write_json(&private.profile, &translator.profile(ports, &open))?;
 
     let this_program = env::current_exe()?;

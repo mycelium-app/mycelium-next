@@ -35,6 +35,7 @@ const LONGEST_ADDRESS: usize = 128;
 /// How long a call may take before anybody looks whether it was interrupted.
 const TIME_BETWEEN_LOOKS: Duration = Duration::from_millis(50);
 const MOST_SOCKETS: usize = 4096;
+const MOST_TOLD: usize = 1024;
 
 /// Waits for the guard of one sandbox.
 pub struct Supervisor {
@@ -82,7 +83,7 @@ impl Supervisor {
         let (mut guard, _) = self.guard.accept()?;
         fs::remove_file(&self.place)?;
         let unexpected = || io::Error::other("the guard sent something else");
-        let ((), received) = receive(&guard)?.ok_or_else(unexpected)?;
+        let (can_be_interrupted, received) = receive(&guard)?.ok_or_else(unexpected)?;
         let [caught, helper] = <[OwnedFd; 2]>::try_from(received).map_err(|_| unexpected())?;
         let ready = receive(&helper)?;
         if !matches!(ready, Some((FromHelper::Ready, _))) {
@@ -91,8 +92,9 @@ impl Supervisor {
 
         let calls = Arc::new(Calls {
             caught,
+            can_be_interrupted,
             helper,
-            waiting: Mutex::default(),
+            asked: Mutex::default(),
             one_waits: Condvar::new(),
             made: Mutex::default(),
         });
@@ -108,14 +110,58 @@ impl Supervisor {
 
 struct Calls {
     caught: OwnedFd,
+    /// Whether a signal can end a call that waits for us, as before Linux 5.19.
+    can_be_interrupted: bool,
     helper: OwnedFd,
-    waiting: Mutex<HashMap<u64, Waiting>>,
+    asked: Mutex<Asked>,
     one_waits: Condvar,
     made: Mutex<Vec<Made>>,
 }
 
+#[derive(Default)]
+struct Asked {
+    waiting: HashMap<u64, Waiting>,
+    /// What each thread was told last, where a signal can keep it from hearing that.
+    told: HashMap<u32, (Call, i32)>,
+}
+
+impl Asked {
+    /// A thread that did not hear the answer asks for the same again, which then fails
+    /// because it is done. It gets the first answer.
+    fn answer_to(&mut self, thread: u32, call: Call, error: i32) -> i32 {
+        let before = self.told.remove(&thread);
+        let before = before.filter(|(told, _)| *told == call);
+        let error = match (call.action, before, error) {
+            // The kernel looks at the path of a Unix socket first, and it is taken now.
+            (Action::Bind, Some((_, 0)), libc::EINVAL | libc::EADDRINUSE)
+            | (Action::Connect, Some((_, 0)), libc::EISCONN) => 0,
+            (Action::Connect, Some((_, libc::EINPROGRESS)), libc::EALREADY) => libc::EINPROGRESS,
+            _ => error,
+        };
+        if self.told.len() >= MOST_TOLD {
+            self.told.clear();
+        }
+
+        self.told.insert(thread, (call, error));
+        error
+    }
+}
+
+/// What a thread asks for. The same again right after is the same call.
+#[derive(PartialEq)]
+struct Call {
+    action: Action,
+    socket: u64,
+    address: Vec<u8>,
+    /// Where a path in the address begins.
+    folder: (u64, u64),
+}
+
 struct Waiting {
     thread: u32,
+    call: Call,
+    /// Which question the kernel wants an answer to.
+    question: u64,
     since: Instant,
     /// Our copy of its socket is closed.
     is_let_go: bool,
@@ -149,7 +195,7 @@ impl Calls {
                 continue;
             };
             if let Err(error) = self.pass_on(&call) {
-                locked(&self.waiting).remove(&call.id);
+                locked(&self.asked).waiting.remove(&call.id);
                 self.answer(call.id, error.raw_os_error().unwrap_or(libc::EACCES));
             }
         }
@@ -208,8 +254,27 @@ impl Calls {
             return Err(Errno::SRCH.into());
         }
 
+        let found = fstat(&folder)?;
+        let asked = Call {
+            action,
+            socket: fstat(&socket)?.st_ino,
+            address: address.clone(),
+            folder: (found.st_dev, found.st_ino),
+        };
+        let mut all = locked(&self.asked);
+        let mut waiting = all.waiting.values_mut();
+        let same = waiting.find(|it| it.thread == call.pid && it.call == asked);
+        if let Some(same) = same {
+            drop((socket, folder));
+            same.question = call.id;
+            same.since = Instant::now();
+            return Ok(());
+        }
+
         let waiting = Waiting {
             thread: call.pid,
+            call: asked,
+            question: call.id,
             since: Instant::now(),
             is_let_go: false,
             error: None,
@@ -221,7 +286,8 @@ impl Calls {
             umask: caller.umask,
         };
 
-        locked(&self.waiting).insert(call.id, waiting);
+        all.waiting.insert(call.id, waiting);
+        drop(all);
         self.one_waits.notify_one();
         let sent = send(&self.helper, &told, &[socket.as_fd(), folder.as_fd()]);
         drop((socket, folder));
@@ -235,15 +301,23 @@ impl Calls {
     /// The program can close its socket after the answer and expect that nobody has it.
     /// So the answer waits until both we and the helper are done, whoever is later.
     fn finish(&self, id: u64, change: impl FnOnce(&mut Waiting)) {
-        let mut all = locked(&self.waiting);
-        let Some(waiting) = all.get_mut(&id) else {
+        let mut all = locked(&self.asked);
+        let Some(waiting) = all.waiting.get_mut(&id) else {
             return;
         };
         change(waiting);
-        if let (true, Some(error)) = (waiting.is_let_go, waiting.error) {
-            all.remove(&id);
-            self.answer(id, error);
-        }
+        let (true, Some(error)) = (waiting.is_let_go, waiting.error) else {
+            return;
+        };
+        let Some(done) = all.waiting.remove(&id) else {
+            return;
+        };
+        let error = if self.can_be_interrupted {
+            all.answer_to(done.thread, done.call, error)
+        } else {
+            error
+        };
+        self.answer(done.question, error);
     }
 
     /// If the helper ends, every call is refused.
@@ -268,13 +342,13 @@ impl Calls {
             let _ = send(&self.helper, &ToHelper::May { id, may }, &[]);
         }
 
-        for id in locked(&self.waiting).drain().map(|(id, _)| id) {
-            self.answer(id, libc::EACCES);
+        for (_, left) in locked(&self.asked).waiting.drain() {
+            self.answer(left.question, libc::EACCES);
         }
     }
 
     fn remember(&self, id: u64, socket: &OwnedFd, file: OwnedFd) -> bool {
-        let thread = locked(&self.waiting).get(&id).map(|it| it.thread);
+        let thread = locked(&self.asked).waiting.get(&id).map(|it| it.thread);
         let Some(thread) = thread else {
             return false;
         };
@@ -303,29 +377,32 @@ impl Calls {
         made.any(|Made { found, .. }| (found.st_dev, found.st_ino) == (asked.st_dev, asked.st_ino))
     }
 
-    /// The kernel lets no signal interrupt a call that was passed on. So this looks for
-    /// signals that would have, and for programs that were ended.
+    /// From Linux 5.19 on, no signal interrupts a call that was passed on. So this looks
+    /// for signals that would have, and for programs that no longer wait.
     fn stop_what_is_interrupted(&self) {
         loop {
-            let waiting = self
+            let asked = self
                 .one_waits
-                .wait_while(locked(&self.waiting), |waiting| waiting.is_empty());
-            drop(waiting);
+                .wait_while(locked(&self.asked), |asked| asked.waiting.is_empty());
+            drop(asked);
             thread::sleep(TIME_BETWEEN_LOOKS);
-            let mut long: Vec<(u64, u32)> = locked(&self.waiting)
+            let mut waiting: Vec<(u64, u64, u32, bool)> = locked(&self.asked)
+                .waiting
                 .iter()
-                .filter(|(_, it)| it.since.elapsed() >= TIME_BETWEEN_LOOKS)
-                .map(|(id, it)| (*id, it.thread))
+                .map(|(id, it)| {
+                    let is_long = it.since.elapsed() >= TIME_BETWEEN_LOOKS;
+                    (*id, it.question, it.thread, is_long)
+                })
                 .collect();
             // The kernel gives a signal for the whole process to one thread, and to the
             // first one if that can take it.
-            long.sort_by_key(|(_, thread)| *thread);
+            waiting.sort_by_key(|(_, _, thread, _)| *thread);
             let mut has_taken_one = HashSet::new();
-            for (id, thread) in long {
+            for (id, question, thread, is_long) in waiting {
                 let status = Status::of(thread).unwrap_or_default();
                 let interrupted = status.has_a_signal
                     || (status.may_take_a_signal && has_taken_one.insert(status.process));
-                if interrupted || !still_waits(self.caught.as_fd(), id) {
+                if is_long && (interrupted || !still_waits(self.caught.as_fd(), question)) {
                     let _ = send(&self.helper, &ToHelper::Stop { id }, &[]);
                 }
             }
@@ -459,7 +536,7 @@ fn locked<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
 mod tests {
     use std::path::Path;
 
-    use super::{Status, own_place};
+    use super::{Action, Asked, Call, Status, own_place};
 
     #[test]
     fn a_path_through_the_program_itself_begins_at_what_it_has_open() {
@@ -483,6 +560,44 @@ mod tests {
             "a",
         ] {
             assert_eq!(place(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn only_a_repeated_call_gets_the_first_answer_again() {
+        let call = |action, socket, folder| Call {
+            action,
+            socket,
+            address: b"a".to_vec(),
+            folder: (1, folder),
+        };
+        let second = |first: (Call, i32), then: (Call, i32)| {
+            let mut asked = Asked::default();
+            asked.answer_to(7, first.0, first.1);
+            asked.answer_to(7, then.0, then.1)
+        };
+        let (bind, connect) = (Action::Bind, Action::Connect);
+        for (action, first, then, expected) in [
+            (bind, 0, libc::EADDRINUSE, 0),
+            (bind, 0, libc::EINVAL, 0),
+            (bind, 0, libc::EACCES, libc::EACCES),
+            (bind, libc::EADDRINUSE, libc::EADDRINUSE, libc::EADDRINUSE),
+            (connect, 0, libc::EISCONN, 0),
+            (
+                connect,
+                libc::EINPROGRESS,
+                libc::EALREADY,
+                libc::EINPROGRESS,
+            ),
+            (connect, libc::EINPROGRESS, 0, 0),
+        ] {
+            let told = second((call(action, 1, 1), first), (call(action, 1, 1), then));
+            assert_eq!(told, expected, "{action:?} {first} {then}");
+        }
+
+        for other in [call(bind, 2, 1), call(bind, 1, 2), call(connect, 1, 1)] {
+            let told = second((call(bind, 1, 1), 0), (other, libc::EADDRINUSE));
+            assert_eq!(told, libc::EADDRINUSE);
         }
     }
 

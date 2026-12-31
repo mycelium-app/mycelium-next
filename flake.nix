@@ -29,7 +29,10 @@
     in
     import ./nix/service.nix { package = self.packages.x86_64-linux.default; }
     // {
-      packages.x86_64-linux.default = packageOf fromSource.version fromSource;
+      packages.x86_64-linux = {
+        default = packageOf fromSource.version fromSource;
+        aws-lc-for-older-glibc = pkgs.callPackage ./nix/portable/aws-lc.nix { };
+      };
       devShells.x86_64-linux.release = pkgs.mkShell {
         packages = [
           pkgs.cargo

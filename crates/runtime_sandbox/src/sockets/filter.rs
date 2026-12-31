@@ -15,7 +15,7 @@ use seccompiler::{
     SeccompFilter, SeccompRule, apply_filter,
 };
 
-use super::{Rules, Tcp, Unix};
+use super::{Rules, Tcp, Unix, kernel_limits_truncation};
 
 #[cfg(target_arch = "x86_64")]
 const THIS_ARCH: u32 = 0xc000_003e;
@@ -121,18 +121,67 @@ pub fn refuse(rules: &Rules) -> anyhow::Result<()> {
     )?;
     let program: BpfProgram = filter.try_into()?;
     apply_filter(&program)?;
-    install(
+    let mut rules = for_call(
+        libc::SYS_seccomp,
         &[
-            skip(libc::BPF_JEQ, number_of(libc::SYS_seccomp)?, 1, 0),
-            answer(libc::SECCOMP_RET_ALLOW),
-            load(offset_of!(libc::seccomp_data, args) + size_of::<u64>()),
+            load_argument(1),
             skip(libc::BPF_JSET, NEW_LISTENER, 0, 1),
             answer(REFUSE),
+            answer(libc::SECCOMP_RET_ALLOW),
         ],
-        0,
     )?;
+    if !kernel_limits_truncation() {
+        rules.extend(refuse_truncation()?);
+    }
+
+    install(&rules, 0)?;
 
     Ok(())
+}
+
+/// Emptying a file by its path, or while it is opened for something else than writing.
+/// Whoever may write to a file can still empty it once it is open.
+fn refuse_truncation() -> io::Result<Vec<libc::sock_filter>> {
+    // Programs then use the older call, whose arguments a filter can see.
+    const NOT_THERE: u32 = libc::SECCOMP_RET_ERRNO | libc::ENOSYS.cast_unsigned();
+    const EMPTIES: u32 = libc::O_TRUNC.cast_unsigned();
+    const ACCESS: u32 = libc::O_ACCMODE.cast_unsigned();
+
+    let open = |flags| {
+        [
+            load_argument(flags),
+            instruction(
+                libc::BPF_ALU | libc::BPF_AND | libc::BPF_K,
+                EMPTIES | ACCESS,
+                0,
+                0,
+            ),
+            skip(libc::BPF_JEQ, EMPTIES, 1, 0),
+            // This access is for neither reading nor writing.
+            skip(libc::BPF_JEQ, EMPTIES | ACCESS, 0, 1),
+            answer(REFUSE),
+            answer(libc::SECCOMP_RET_ALLOW),
+        ]
+    };
+    let mut rules = for_call(libc::SYS_truncate, &[answer(REFUSE)])?;
+    rules.extend(for_call(libc::SYS_openat2, &[answer(NOT_THERE)])?);
+    rules.extend(for_call(libc::SYS_openat, &open(2))?);
+    #[cfg(target_arch = "x86_64")]
+    rules.extend(for_call(libc::SYS_open, &open(1))?);
+
+    Ok(rules)
+}
+
+/// `answers` for one call. They have to answer in every case.
+fn for_call(
+    call: libc::c_long,
+    answers: &[libc::sock_filter],
+) -> io::Result<Vec<libc::sock_filter>> {
+    let others = u8::try_from(answers.len()).map_err(io::Error::other)?;
+    let mut rules = vec![skip(libc::BPF_JEQ, number_of(call)?, 0, others)];
+    rules.extend_from_slice(answers);
+
+    Ok(rules)
 }
 
 fn kinds_except(allowed: &[i32]) -> impl Iterator<Item = i32> {
@@ -169,8 +218,9 @@ fn condition(
 }
 
 /// From here on, each call that could reach another socket waits until whoever holds the
-/// result has answered it. Once nobody holds it any more, each of them fails.
-pub fn catch_calls() -> io::Result<OwnedFd> {
+/// result has answered it. Once nobody holds it any more, each of them fails. Also says
+/// whether a signal can end the wait, after which programs ask for the same again.
+pub fn catch_calls() -> io::Result<(OwnedFd, bool)> {
     catch(&[libc::SYS_connect, libc::SYS_bind, libc::SYS_listen])
 }
 
@@ -182,20 +232,27 @@ pub fn try_to_catch_calls() -> io::Result<()> {
 }
 
 #[allow(unsafe_code)]
-fn catch(calls: &[libc::c_long]) -> io::Result<OwnedFd> {
+fn catch(calls: &[libc::c_long]) -> io::Result<(OwnedFd, bool)> {
     let mut program = Vec::new();
     for call in calls {
-        program.push(skip(libc::BPF_JEQ, number_of(*call)?, 0, 1));
-        program.push(answer(libc::SECCOMP_RET_USER_NOTIF));
+        program.extend(for_call(*call, &[answer(libc::SECCOMP_RET_USER_NOTIF)])?);
     }
 
-    // With the second flag, a signal does not make the program ask for the same twice.
+    // Only Linux 5.19 and later know the second flag.
     let flags =
         libc::SECCOMP_FILTER_FLAG_NEW_LISTENER | libc::SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV;
-    let calls = install(&program, flags)?;
+    let (calls, can_be_interrupted) = match install(&program, flags) {
+        Err(error) if error.raw_os_error() == Some(libc::EINVAL) => {
+            let flags = libc::SECCOMP_FILTER_FLAG_NEW_LISTENER;
+            (install(&program, flags)?, true)
+        }
+        calls => (calls?, false),
+    };
 
     // SAFETY: with these flags it is a new descriptor that nobody else holds.
-    Ok(unsafe { OwnedFd::from_raw_fd(calls) })
+    let calls = unsafe { OwnedFd::from_raw_fd(calls) };
+
+    Ok((calls, can_be_interrupted))
 }
 
 fn number_of(call: libc::c_long) -> io::Result<u32> {
@@ -247,6 +304,11 @@ fn load(offset: usize) -> libc::sock_filter {
     )
 }
 
+/// The half of an argument that holds its flags.
+fn load_argument(number: usize) -> libc::sock_filter {
+    load(offset_of!(libc::seccomp_data, args) + number * size_of::<u64>())
+}
+
 /// Leaves out `yes` or `no` instructions.
 fn skip(comparison: u32, value: u32, yes: u8, no: u8) -> libc::sock_filter {
     instruction(libc::BPF_JMP | comparison | libc::BPF_K, value, yes, no)
@@ -263,5 +325,78 @@ fn instruction(code: u32, value: u32, yes: u8, no: u8) -> libc::sock_filter {
         jt: yes,
         jf: no,
         k: value,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{ffi::CString, fs, io, os::unix::ffi::OsStrExt, thread};
+
+    use rustix::thread::set_no_new_privs;
+
+    use super::{OTHER_NUMBERS, install, refuse_truncation};
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn only_who_may_write_to_a_file_can_empty_it() {
+        const X32: libc::c_long = OTHER_NUMBERS as libc::c_long;
+
+        let place = tempfile::tempdir().unwrap();
+        let file = place.path().join("file");
+        let path = CString::new(file.as_os_str().as_bytes()).unwrap();
+        // The flags are the first of three fields.
+        let how = [libc::O_TRUNC.cast_unsigned().into(), 0, 0_u64];
+        // A filter stays with the thread that sets it.
+        let tried = thread::spawn(move || {
+            set_no_new_privs(true).unwrap();
+            install(&refuse_truncation().unwrap(), 0).unwrap();
+            let call = |number, second: libc::c_long, third: libc::c_long, fourth: libc::c_long| {
+                fs::write(&file, "kept").unwrap();
+                let (path, here) = (path.as_ptr(), libc::AT_FDCWD);
+                // SAFETY: `path` and `how` outlive the call.
+                let result = unsafe {
+                    match number & !X32 {
+                        libc::SYS_openat | libc::SYS_openat2 => {
+                            libc::syscall(number, here, path, second, third)
+                        }
+                        _ => libc::syscall(number, path, second, third, fourth),
+                    }
+                };
+                let error = io::Error::last_os_error().raw_os_error().unwrap();
+                let is_kept = fs::read_to_string(&file).unwrap() == "kept";
+
+                ((result == -1).then_some(error), is_kept)
+            };
+            let empties = |access: i32| libc::c_long::from(access | libc::O_TRUNC);
+            let mut refused = vec![
+                call(libc::SYS_truncate, 0, 0, 0),
+                call(libc::SYS_openat, empties(libc::O_RDONLY), 0, 0),
+                call(libc::SYS_openat, empties(libc::O_ACCMODE), 0, 0),
+                call(libc::SYS_truncate | X32, 0, 0, 0),
+                call(libc::SYS_openat | X32, empties(libc::O_RDONLY), 0, 0),
+                call(libc::SYS_openat2 | X32, how.as_ptr() as libc::c_long, 24, 0),
+            ];
+            #[cfg(target_arch = "x86_64")]
+            refused.extend([
+                call(libc::SYS_open, empties(libc::O_RDONLY), 0, 0),
+                call(libc::SYS_open, empties(libc::O_ACCMODE), 0, 0),
+                call(libc::SYS_open | X32, empties(libc::O_RDONLY), 0, 0),
+                call(libc::SYS_creat | X32, 0, 0, 0),
+            ]);
+            let missing = call(libc::SYS_openat2, how.as_ptr() as libc::c_long, 24, 0);
+            let reads = call(libc::SYS_openat, libc::O_RDONLY.into(), 0, 0);
+            let writes = call(libc::SYS_openat, empties(libc::O_WRONLY), 0, 0);
+
+            (refused, missing, reads, writes)
+        });
+
+        let (refused, missing, reads, writes) = tried.join().unwrap();
+        for (number, tried) in refused.into_iter().enumerate() {
+            assert_eq!(tried, (Some(libc::EACCES), true), "{number}");
+        }
+
+        assert_eq!(missing, (Some(libc::ENOSYS), true));
+        assert_eq!(reads, (None, true));
+        assert_eq!(writes, (None, false));
     }
 }
