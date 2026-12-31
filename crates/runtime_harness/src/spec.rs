@@ -81,7 +81,9 @@ pub struct Spec {
     /// again: errors must not show them.
     pub environment: BTreeMap<String, String>,
     /// What Git needs to reach the Git servers of the network. It goes the same way as
-    /// `environment`. Runtime makes it, so nothing in it is refused.
+    /// `environment`, except that `NO_PROXY` takes the place of the machine's own for the
+    /// `wrapper` too, which decides whether the agent gets that. Runtime makes it, so nothing
+    /// in it is refused.
     pub git: BTreeMap<String, String>,
     /// What a person set for all agents together.
     pub shared_settings: MainSettings,

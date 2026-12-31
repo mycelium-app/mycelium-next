@@ -19,7 +19,10 @@ use runtime_protocol::{
     id::{AccountId, ChatId, GitToolId, HarnessId, Mark, ModelId, RouteId},
     log::{AcpSide, Event},
     mcp::{CallPages, GroupFilter, Outcome},
-    settings::{Account, AccountKind, Role, Route, RouteChoice, RouteStep, Rule, SettingId},
+    settings::{
+        Account, AccountKind, Environment, Internet as Sites, Policy, Role, Route, RouteChoice,
+        RouteStep, Rule, SettingId,
+    },
 };
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;
@@ -29,7 +32,7 @@ use crate::{
     server::{
         Client, Folders, Server, Transcript,
         agent::agent,
-        git::{save, set_token, start_with, tool},
+        git::{clone_failures, save, set_token, start_with, tool},
         network::{
             WITHIN, answer, change, create_network, finished_turns, git as run_git, join, no_group,
             prompt, wait_until,
@@ -39,6 +42,8 @@ use crate::{
 };
 
 const HARBOUR: &str = "studio/harbour";
+/// Everyone can read it.
+const OPEN: &str = "studio/open";
 
 /// Does with Git what the prompt says, and says "ok;" or what Git printed.
 fn works_with_git() -> String {
@@ -51,6 +56,7 @@ fn works_with_git() -> String {
       case ${line##*'"text":"'} in
         fetch*) try git pull -q --ff-only ;;
         ssh*) try git ls-remote SSHstudio/harbour.git ;;
+        other*) try git ls-remote https://github.com/studio/harbour.git ;;
         push*)
           echo more >> notes
           git commit -qam more
@@ -85,14 +91,14 @@ fn with_internet(internet: &Internet) -> Folders {
 /// The repository has one commit on `main`.
 fn start_internet(runtime: &Runtime) -> Internet {
     let internet = runtime.block_on(Internet::start());
-    commit_notes(&internet, "first\n");
+    commit_notes(&internet, HARBOUR, "first\n");
     internet
 }
 
 /// Somebody else pushes this to `main`.
-fn commit_notes(internet: &Internet, notes: &str) {
+fn commit_notes(internet: &Internet, repository: &str, notes: &str) {
     let folder = tempfile::tempdir().unwrap();
-    let to = internet.repository(HARBOUR);
+    let to = internet.repository(repository);
     run_git(folder.path(), &["clone", "-q", to.to_str().unwrap(), "."]);
     fs::write(folder.path().join("notes"), notes).unwrap();
     run_git(folder.path(), &["add", "notes"]);
@@ -101,8 +107,13 @@ fn commit_notes(internet: &Internet, notes: &str) {
 }
 
 fn add_tool(client: &mut Client, rules: GitRules) -> GitToolId {
-    let id = GitToolId::generate();
+    let id = add_tool_without_token(client, rules);
     set_token(client, id, TOKEN).unwrap();
+    id
+}
+
+fn add_tool_without_token(client: &mut Client, rules: GitRules) -> GitToolId {
+    let id = GitToolId::generate();
     let tool = git::GitTool {
         ssh_addresses: [SSH.to_owned()].into(),
         no_group_rules: rules,
@@ -112,8 +123,8 @@ fn add_tool(client: &mut Client, rules: GitRules) -> GitToolId {
     id
 }
 
-fn start_chat(client: &mut Client, tool: GitToolId) -> ChatId {
-    let start = start_with(&format!("{ADDRESS}/{HARBOUR}.git"), tool);
+fn start_chat(client: &mut Client, tool: GitToolId, repository: &str) -> ChatId {
+    let start = start_with(&format!("{ADDRESS}/{repository}.git"), tool);
     let chat = start.chat;
     let started = || client.ask(Command::StartChat(start.clone()));
     wait_until(started, Result::is_ok).unwrap();
@@ -172,6 +183,11 @@ fn says(client: &mut Client, chat: ChatId, work: &str, turns: usize, expected: &
     assert!(spoken.ends_with(expected), "{work}: {spoken}");
 }
 
+fn why_not_cloned(client: &mut Client, chat: ChatId) -> String {
+    let failed = client.follow_until(chat, |it| !clone_failures(&it.events()).is_empty());
+    clone_failures(&failed.events()).remove(0)
+}
+
 fn contents(folders: &Folders, chat: ChatId, file: impl AsRef<Path>) -> String {
     let folder = folders.data().join("folders").join(chat.to_string());
     fs::read_to_string(folder.join(file)).unwrap()
@@ -196,10 +212,10 @@ fn a_chat_without_internet_works_with_a_repository_whose_login_another_machine_h
     };
     let tool = add_tool(&mut on_atlas, rules);
 
-    let chat = start_chat(&mut on_orion, tool);
+    let chat = start_chat(&mut on_orion, tool, HARBOUR);
     says(&mut on_orion, chat, "ssh", 1, "ok;");
     assert_eq!(contents(&at_orion, chat, "notes"), "first\n");
-    commit_notes(&internet, "second\n");
+    commit_notes(&internet, HARBOUR, "second\n");
     says(&mut on_orion, chat, "fetch", 2, "ok;ok;");
     assert_eq!(contents(&at_orion, chat, "notes"), "second\n");
     prompt(&mut on_orion, chat, "push");
@@ -262,7 +278,7 @@ fn a_person_who_starts_a_chat_with_a_repository_is_asked_only_for_what_its_agent
         ..GitRules::DENY
     };
     let tool = add_tool(&mut client, rules);
-    let chat = start_chat(&mut client, tool);
+    let chat = start_chat(&mut client, tool, HARBOUR);
 
     says(&mut client, chat, "secrets", 1, "clean;");
     prompt(&mut client, chat, "fetch");
@@ -278,6 +294,144 @@ fn a_person_who_starts_a_chat_with_a_repository_is_asked_only_for_what_its_agent
         (Action::Clone, true, Outcome::Succeeded),
     ];
     assert_eq!(done, expected);
+}
+
+#[test]
+fn a_repository_that_everyone_can_read_needs_no_token() {
+    let runtime = Runtime::new().unwrap();
+    let internet = start_internet(&runtime);
+    commit_notes(&internet, OPEN, "first\n");
+    let folders = with_internet(&internet);
+    folders.install("acp_mock", &works_with_git());
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    create_network(&mut client, "atlas");
+    let rules = GitRules {
+        fetch: Rule::Ask,
+        push: PushRule::Allow,
+        delete: Rule::Deny,
+    };
+    let tool = add_tool_without_token(&mut client, rules);
+
+    let open = start_chat(&mut client, tool, OPEN);
+    prompt(&mut client, open, "fetch");
+    let question = answer_next(&mut client, open, "allow_once");
+    assert!(question.contains("may this chat read"), "{question}");
+    let fetched = finished_turns(&mut client, open, 1).spoken();
+    assert_eq!(fetched, "ok;");
+    assert_eq!(contents(&folders, open, "notes"), "first\n");
+    prompt(&mut client, open, "push");
+    let pushed = finished_turns(&mut client, open, 2).spoken();
+    let no_token = "git.example.com has no access token. Add one on the Tools page";
+    assert!(pushed.contains(no_token), "{pushed}");
+    assert_eq!(runtime.block_on(internet.refs(OPEN)), ["refs/heads/main"]);
+
+    let private = start_chat(&mut client, tool, HARBOUR);
+    prompt(&mut client, private, "fetch");
+    assert_eq!(
+        why_not_cloned(&mut client, private),
+        format!("Git could not clone {HARBOUR}. {no_token}.")
+    );
+    let calls = internet.calls.lock().unwrap();
+    assert!(calls.iter().all(|call| call.login.is_none()));
+}
+
+#[test]
+fn a_refused_token_is_not_followed_by_a_try_without_one() {
+    let runtime = Runtime::new().unwrap();
+    let internet = start_internet(&runtime);
+    let folders = with_internet(&internet);
+    folders.install("acp_mock", &works_with_git());
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    create_network(&mut client, "atlas");
+    let rules = GitRules {
+        fetch: Rule::Allow,
+        ..GitRules::DENY
+    };
+    let tool = add_tool_without_token(&mut client, rules);
+    set_token(&mut client, tool, "expired-made-up-token").unwrap();
+
+    let chat = start_chat(&mut client, tool, HARBOUR);
+    prompt(&mut client, chat, "fetch");
+    let reason = why_not_cloned(&mut client, chat);
+    assert!(reason.contains("refuses the login"), "{reason}");
+    assert!(!reason.contains("unable to access"), "{reason}");
+    let calls = internet.calls.lock().unwrap();
+    let of_git = calls.iter().filter(|call| call.address.contains(HARBOUR));
+    let logins: Vec<_> = of_git.map(|call| call.login.is_some()).collect();
+    assert!(!logins.is_empty());
+    assert!(logins.iter().all(|has_login| *has_login));
+}
+
+/// The whole internet, the local network, open ports and all variables, so that the sandbox
+/// does not look at connections.
+fn open() -> Policy {
+    let mut policy = isolated();
+    policy.limits.internet.value = Sites::Any;
+    policy.limits.local_network.value = true;
+    policy.limits.open_ports.value = true;
+    policy.limits.environment.value = Environment::All;
+    policy
+}
+
+fn a_later_git_server_is_reached_through_runtime(limit: impl Fn(&mut Client)) {
+    let runtime = Runtime::new().unwrap();
+    let internet = start_internet(&runtime);
+    let mut folders = with_internet(&internet).with_sandbox();
+    folders.go_past_proxies_to("git.example.com,github.com");
+    folders.install("acp_mock", &works_with_git());
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    create_network(&mut client, "atlas");
+    limit(&mut client);
+    let rules = GitRules {
+        fetch: Rule::Ask,
+        ..GitRules::DENY
+    };
+    let first = add_tool(&mut client, rules);
+    let chat = start_chat(&mut client, first, HARBOUR);
+    let refuses = |client: &mut Client, work: &str, turns: usize| {
+        prompt(client, chat, work);
+        let question = answer_next(client, chat, "reject");
+        assert!(question.contains("may this chat read"), "{question}");
+        let refused = finished_turns(client, chat, turns).spoken();
+        let said = refused.matches("A person did not allow this").count();
+        assert_eq!(said, turns, "{refused}");
+    };
+    refuses(&mut client, "fetch", 1);
+
+    let later = GitToolId::generate();
+    set_token(&mut client, later, TOKEN).unwrap();
+    let tools = [(first, ADDRESS), (later, "https://github.com")];
+    let tools = tools.map(|(id, address)| {
+        let tool = git::GitTool {
+            no_group_rules: rules,
+            ..tool(address)
+        };
+        (id, tool)
+    });
+    save(&mut client, tools).unwrap();
+    client.follow_until(chat, |it| {
+        let ended = it.pick(|event| matches!(event, Event::AgentExited(_)).then_some(()));
+        !ended.is_empty()
+    });
+    refuses(&mut client, "other", 2);
+}
+
+#[test]
+fn a_git_server_that_the_machine_reaches_without_a_proxy_goes_through_runtime() {
+    a_later_git_server_is_reached_through_runtime(free_throwaway_chats);
+}
+
+#[test]
+fn a_git_server_that_the_machine_reaches_without_a_proxy_goes_through_runtime_in_a_sandbox() {
+    a_later_git_server_is_reached_through_runtime(|client| {
+        limit_throwaway_chats(client, &open());
+    });
 }
 
 /// A file of Git LFS that is on the server: what it holds, and its ID.

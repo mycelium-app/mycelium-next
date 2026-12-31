@@ -8,6 +8,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
+    net::IpAddr,
     path::{Path, PathBuf},
     str::FromStr,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -61,6 +62,7 @@ const SETTINGS: &str = "settings";
 /// The folders with what the agent's Git reads, and the Git of a clone.
 const OF_AGENT: &str = "agent";
 const OF_CLONE: &str = "clone";
+const PAST_PROXIES: [&str; 2] = ["no_proxy", "NO_PROXY"];
 const SEPARATORS: [char; 2] = [',', ' '];
 
 /// Requests of other machines that the proxy of this control plane node has.
@@ -145,7 +147,30 @@ impl Setup {
             eprintln!("Chat {chat} cannot use the Git servers of the network: {error:#}");
         }
 
-        Ok(for_git(folder, network, inherits))
+        let mut git = for_git(folder, inherits);
+        let servers = network.git_servers();
+        for name in PAST_PROXIES {
+            if let Ok(direct) = env::var(name) {
+                let direct = without_servers(&direct, &servers);
+                git.environment.insert(name.to_owned(), direct);
+            }
+        }
+
+        Ok(git)
+    }
+
+    /// Whether the chat's running agent has a Git server among what it reaches without a
+    /// proxy, because the server was added after the agent had started.
+    pub async fn goes_past_git_proxy(&self, network: &Network, chat: ChatId) -> bool {
+        let servers = network.git_servers();
+        if servers.is_empty() {
+            return false;
+        }
+
+        let environment = self.sandbox.environment_in_use(chat).await;
+        let environment = environment.unwrap_or_default();
+        let mut direct = PAST_PROXIES.iter().filter_map(|it| environment.get(*it));
+        direct.any(|direct| without_servers(direct, &servers) != *direct)
     }
 
     /// For the clone that a person started. It takes nothing from this program.
@@ -166,7 +191,7 @@ impl Setup {
         let settings = self.git_settings(network).await?;
         let to = folder.clone();
         blocking(move || settings.write(&to, &pass)).await?;
-        Ok((for_git(folder, network, false), held))
+        Ok((for_git(folder, false), held))
     }
 
     async fn write_git_settings(&self, chat: ChatId, settings: GitSettings) -> Result<()> {
@@ -272,12 +297,12 @@ fn quoted(value: &str) -> String {
 }
 
 /// Has Git read the settings in this folder after its own, each time that it starts.
-fn for_git(folder: PathBuf, network: &Network, inherits: bool) -> ForGit {
+fn for_git(folder: PathBuf, inherits: bool) -> ForGit {
     let read = |name: &str| env::var(name).ok().filter(|_| inherits);
     let count = read("GIT_CONFIG_COUNT").and_then(|count| count.parse().ok());
     let number: usize = count.unwrap_or(0);
     let settings = folder.join(SETTINGS).to_string_lossy().into_owned();
-    let mut environment = BTreeMap::from([
+    let environment = BTreeMap::from([
         ("GIT_CONFIG_COUNT".to_owned(), (number + 1).to_string()),
         (
             format!("GIT_CONFIG_KEY_{number}"),
@@ -285,12 +310,6 @@ fn for_git(folder: PathBuf, network: &Network, inherits: bool) -> ForGit {
         ),
         (format!("GIT_CONFIG_VALUE_{number}"), settings),
     ]);
-    for name in ["no_proxy", "NO_PROXY"] {
-        if let Some(direct) = read(name) {
-            let direct = without_servers(&direct, &network.git_servers());
-            environment.insert(name.to_owned(), direct);
-        }
-    }
 
     ForGit {
         environment,
@@ -303,18 +322,23 @@ fn new_pass(chat: ChatId) -> String {
 }
 
 /// What is reached without a proxy, except these servers. Git would go past Runtime there.
+/// If one of them has an IP address as its name, every range of addresses is left out.
 fn without_servers(direct: &str, servers: &BTreeSet<String>) -> String {
     let hosts = servers.iter().map(|server| {
         let host = server.trim_start_matches("https://");
-        host.split_once(':').map_or(host, |(host, _)| host)
+        let host = host.split_once(':').map_or(host, |(host, _)| host);
+        host.to_ascii_lowercase()
     });
     let hosts: Vec<_> = hosts.collect();
     let stays = |entry: &&str| {
         let name = entry.trim_start_matches('*').trim_start_matches('.');
         let name = name.split_once(':').map_or(name, |(name, _)| name);
-        let is_of = |host: &&str| {
-            let before = host.strip_suffix(name);
-            before.is_some_and(|before| before.is_empty() || before.ends_with('.'))
+        let name = name.trim_end_matches('.').to_ascii_lowercase();
+        let is_network = entry.contains('/');
+        let is_of = |host: &String| {
+            let before = host.strip_suffix(&name);
+            let is_in_network = is_network && host.parse::<IpAddr>().is_ok();
+            is_in_network || before.is_some_and(|it| it.is_empty() || it.ends_with('.'))
         };
         !entry.is_empty() && !name.is_empty() && !hosts.iter().any(is_of)
     };
@@ -421,8 +445,11 @@ impl Chats {
         };
         match way {
             Ok(Way::Here(call)) => {
-                let login = call.login.clone();
-                messages::write(&mut stream, &Answer::Call { login }).await?;
+                let answer = Answer::Call {
+                    login: call.login.clone(),
+                    without_login: call.without_login.clone(),
+                };
+                messages::write(&mut stream, &answer).await?;
                 let ended: Ended = messages::read(&mut stream).await?;
                 let kept = self.network().end_git_call(call, &ended).await;
                 kept.map_err(|error| anyhow!(error.message))
@@ -624,5 +651,12 @@ mod tests {
             without_servers(direct, &servers),
             "localhost,ample.org,10.0.0.0/8,other.example.org"
         );
+        let servers = [
+            "https://192.0.2.7".to_owned(),
+            "https://git.example.com".to_owned(),
+        ]
+        .into();
+        let direct = "GIT.Example.com.,192.0.2.0/24,localhost";
+        assert_eq!(without_servers(direct, &servers), "localhost");
     }
 }

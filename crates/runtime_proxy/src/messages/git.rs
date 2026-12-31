@@ -100,10 +100,16 @@ pub struct Files {
 #[serde(rename_all = "snake_case")]
 pub enum Answer {
     /// The proxy calls the Git server. Without a login the agent gets only what everyone
-    /// can read, and the same answer for a private repository as for one that does not
-    /// exist. The proxy sends one [`Ended`] on this connection when the request is over.
-    /// If it closes without, how the request ended is not known.
-    Call { login: Option<Secret> },
+    /// can read. Git prints `without_login` where the server refuses with 401, 403 or 404,
+    /// the same for each, so a private repository looks like one that does not exist. With
+    /// `None` it prints that there is no repository. With a login it has no effect.
+    ///
+    /// The proxy sends one [`Ended`] on this connection when the request is over. If it
+    /// closes without, how the request ended is not known.
+    Call {
+        login: Option<Secret>,
+        without_login: Option<String>,
+    },
     /// The rest of this connection is HTTP/1.1. The server carries its bytes to a control
     /// plane node, and gives them to the proxy there after a [`Serve`].
     PassOn,

@@ -241,17 +241,23 @@ fn stage_in(said: &str) -> Option<Stage> {
     Some(Stage::Receiving(Some(percent)))
 }
 
-/// What Git and the server say about a failure, without their progress.
+/// What Git and the server say about a failure, without their progress. If the server gave a
+/// reason, Git's own words for the refusal are left out.
 fn reason_in(complaint: &str) -> String {
     let lines = complaint.split(['\n', '\r']).map(str::trim);
-    let reasons = lines.filter_map(|line| {
+    let from_server = |line: &str| {
         let is_progress = line.contains("objects") || line.starts_with("remote: Total ");
-        let from_server = line.strip_prefix("remote: ").filter(|_| !is_progress);
-        let from_git = || {
-            line.strip_prefix("fatal: ")
-                .or(line.strip_prefix("error: "))
-        };
-        from_server.or_else(from_git)
+        line.starts_with("remote: ") && !is_progress
+    };
+    let has_reason = lines.clone().any(from_server);
+    let reasons = lines.filter_map(|line| {
+        if from_server(line) {
+            return line.strip_prefix("remote: ");
+        }
+
+        let from_git = line.strip_prefix("fatal: ");
+        let from_git = from_git.or(line.strip_prefix("error: "));
+        from_git.filter(|it| !has_reason || !is_refusal(it))
     });
     let mut reasons: Vec<_> = reasons
         .map(|it| it.trim().trim_end_matches('.'))
@@ -263,6 +269,11 @@ fn reason_in(complaint: &str) -> String {
     }
 
     reasons.join(", ")
+}
+
+/// Whether Git says no more than that the server refused.
+fn is_refusal(said: &str) -> bool {
+    said.starts_with("unable to access '") || said.starts_with("repository '")
 }
 
 async fn remove(folders: impl IntoIterator<Item = PathBuf> + Send + 'static) -> io::Result<()> {
@@ -284,9 +295,13 @@ mod tests {
         let cut_off = "remote: Enumerating objects: 90, done.\nremote: Counting objects: 50%\r\
              remote: Total 90 (delta 1), reused 0\nReceiving objects:  10% (9/90)\r\
              error: RPC failed\nfatal: early EOF\n";
+        assert_eq!(reason_in(refused), "The project was not found");
+        let unreachable = "fatal: unable to access 'https://git.example.com/sam/harvest/': \
+             Could not resolve host: git.example.com\n";
         assert_eq!(
-            reason_in(refused),
-            "The project was not found, repository 'https://git.example.com/sam/harvest/' not found"
+            reason_in(unreachable),
+            "unable to access 'https://git.example.com/sam/harvest/': \
+             Could not resolve host: git.example.com"
         );
         assert_eq!(reason_in(cut_off), "RPC failed, early EOF");
         assert_eq!(reason_in(""), "Git does not say why");

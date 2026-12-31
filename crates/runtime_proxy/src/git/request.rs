@@ -246,9 +246,16 @@ async fn forward(
         .path_and_query()
         .map_or(target.path, |address| address.as_str());
     match (answer, source) {
-        (Answer::Call { login }, _) => {
+        (
+            Answer::Call {
+                login,
+                without_login,
+            },
+            _,
+        ) => {
             let call = Call {
                 login,
+                without_login,
                 kind: target.kind,
                 server,
                 ending: Ending(stream),
@@ -441,6 +448,8 @@ impl Ending {
 
 struct Call {
     login: Option<Secret>,
+    /// What Git prints if the server wants a login and there is none.
+    without_login: Option<String>,
     kind: Kind,
     server: Url,
     ending: Ending,
@@ -509,7 +518,10 @@ impl Call {
         if self.login.is_none() && is_hidden {
             self.ending.tell(refused);
 
-            return Err(Refusal::new(StatusCode::NOT_FOUND, NOTHING_HERE));
+            return Err(match self.without_login {
+                Some(reason) => Refusal::new(StatusCode::FORBIDDEN, reason),
+                None => Refusal::new(StatusCode::NOT_FOUND, NOTHING_HERE),
+            });
         }
 
         // Git answers a 401 by asking for a login, or by forgetting the one it has.

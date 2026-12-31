@@ -35,6 +35,7 @@ fn a_question_is_read_as_what_it_was() {
 fn printing_an_answer_hides_the_login() {
     let answer = Answer::Call {
         login: Some(Secret::new("made-up-token")),
+        without_login: None,
     };
     assert!(!format!("{answer:?}").contains("made-up-token"));
 }

@@ -115,8 +115,9 @@ For Git:
   which then asks for the new repository.
 - Only the requests in `src/git/target.rs` are passed on. The login of a request that
   an agent makes is left out.
-- Without a login, 401, 403 and 404 give one and the same 404. So a private repository
-  looks like one that does not exist.
+- Without a login, 401, 403 and 404 give one and the same answer: a 403 with the text of
+  `without_login`, or a 404 if there is none. So a private repository looks like one that
+  does not exist.
 - Git never gets a 401. It would ask a person for a login, or remove the one it has saved.
 - An answer of LFS repeats the login of GitLab. It is taken out, and an answer or an error
   that has it anywhere else is not passed on.

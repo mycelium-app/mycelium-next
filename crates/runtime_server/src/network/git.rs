@@ -67,6 +67,8 @@ pub enum GitAnswer {
 /// A request that may go to the Git server.
 pub struct GitCall {
     pub login: Option<Secret>,
+    /// What Git prints if the server refuses the request because it has no login.
+    pub without_login: Option<String>,
     tool: GitToolId,
     /// Those that are written down, and the branches and tags of each.
     actions: Vec<(i64, Vec<GitRef>)>,
@@ -215,7 +217,9 @@ impl Network {
                 let reason = "A person has to allow this and was not asked. Try again";
                 Some((Outcome::NotAnswered, reason.to_owned()))
             }
-            _ if login.is_none() => Some((Outcome::ServerFailed, no_token(&target.host).message)),
+            _ if login.is_none() && wanted != GitUse::Fetch => {
+                Some((Outcome::ServerFailed, no_token(&target.host).message))
+            }
             _ => None,
         };
         let mut begun = begun(machine, request, group, &target, &question.request);
@@ -235,6 +239,7 @@ impl Network {
         let call = GitCall {
             tool: target.tool,
             login: login.filter(|_| !goes_without_login),
+            without_login: (!goes_without_login).then(|| no_token(&target.host).message),
             actions,
         };
         let Some((outcome, reason)) = refused else {

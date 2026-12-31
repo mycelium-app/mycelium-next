@@ -224,6 +224,8 @@ pub(crate) fn set_environment(spec: &Spec, environment: &mut BTreeMap<OsString, 
     }
 }
 
+const PAST_PROXIES: &str = "NO_PROXY";
+
 /// Adds the variables of an app and those of Git. Refuses one of the app that Runtime or the
 /// login decides.
 pub(crate) fn give_environment(
@@ -247,7 +249,7 @@ pub(crate) fn give_environment(
     }
 
     for (name, value) in spec.environment.iter().chain(&spec.git) {
-        let name = if spec.wrapper.is_empty() {
+        let name = if spec.wrapper.is_empty() || name.eq_ignore_ascii_case(PAST_PROXIES) {
             name.clone()
         } else {
             format!("{GIVEN_PREFIX}{name}")
@@ -1067,6 +1069,21 @@ mod tests {
         assert_eq!(give(true, &key, "harbour"), Err(refused));
         let refused = VariableError::Value("TOKEN".to_owned());
         assert_eq!(give(false, "TOKEN", "a\0b"), Err(refused));
+    }
+
+    #[test]
+    fn a_wrapper_gets_what_goes_past_proxies_in_place_of_the_machines_own() {
+        let mut spec = on_its_own_login(Harness::ClaudeCode);
+        spec.wrapper = vec!["/bin/sandbox".into()];
+        let git = [("GIT_CONFIG_COUNT", "1"), ("NO_PROXY", "localhost")];
+        spec.git = git
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            .into();
+        let mut given = environment(&[("NO_PROXY", "localhost,git.example.com")]);
+        give_environment(&spec, &mut given).unwrap();
+        let count = format!("{GIVEN_PREFIX}GIT_CONFIG_COUNT");
+        let expected = environment(&[("NO_PROXY", "localhost"), (&count, "1")]);
+        assert_eq!(given, expected);
     }
 
     #[test]

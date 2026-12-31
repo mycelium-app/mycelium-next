@@ -464,8 +464,8 @@ Where the build differs from the design, and problems that cost time. Kept by th
 - **A login that gives no answer in 30 seconds** (90 for Vibe, which can take half a minute to say its first word) counts as not checked. If an earlier check said how it is, that stays. Otherwise the route goes on with its next choice, and Runtime looks again every minute.
 - **A program on a folder that hangs** keeps one thread of `runtime_server` for each check until the folder answers. The check itself ends in time.
 - **The first Git server of a network** can be used by agents under a policy that already run only after they start again, because their sandbox does not open the port of `runtime_proxy`. Later servers, and changed rules, count from the next Git command.
-- **An agent without a policy whose environment lists a Git server in `no_proxy`** goes past Runtime if that server was added after the agent started, so it has no login there until it starts again.
-- **An agent under a policy that allows the whole internet, the local network, open ports and all variables** goes past Runtime if the machine's `NO_PROXY` names the Git server, so it has no login there. The sandbox filters nothing then, passes `NO_PROXY` on and refuses another one from the server. The repair belongs in `runtime_sandbox`.
+- **An agent under a policy that already ran before Mycelium Runtime 0.13.1** goes past Runtime for a Git server that `NO_PROXY` covers, until it starts again. Nothing says what it was given.
+- **A Git server that the machine's `NO_PROXY` covers** is taken out of it for the agent, because Git and Git LFS have no setting that wins over it. The whole entry goes, such as `.example.com` or `*`. So where the agent has another proxy too, its other programs use that one for these hosts.
 - **A chat whose repository could not be cloned** is Failed for apps, and paused in its log, because the server starts the clone again only from a pause.
 - **When a Git server was last used** counts only the requests that the control plane node which answers has passed on.
 - **A clone has no amount in bytes.** Git says only which part of the objects has arrived, so the progress is a percentage.
@@ -482,4 +482,4 @@ Where the build differs from the design, and problems that cost time. Kept by th
 - **A link to a GitLab group with two or more parts** looks like a repository, so it becomes a chip in a new workspace. The clone then says that there is no such repository.
 - **The cross on a repository's chip** cannot be reached with Tab from the message box. Backspace removes the chip.
 - **A message put back into the box of a new workspace** keeps its repository link as text.
-- **A new workspace clones only with the server's access token,** also a public repository. Without one, the clone fails and names the Tools page. An agent can clone a public repository itself where fetching is denied, because that goes without a login.
+- **Without an access token for a Git server,** a chat reads what everyone can read there, if its group may fetch. Listing and searching the server's repositories still needs a token, so a public repository is chosen by its link. Where fetching is denied, an agent can still read a public repository itself, because that goes without a login.

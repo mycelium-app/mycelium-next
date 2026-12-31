@@ -58,7 +58,7 @@ fn the_tools_are_a_setting_that_older_versions_pass_on() {
 
 #[test]
 fn a_token_stays_hidden_when_its_command_is_printed() {
-    let token = || Secret::new("glpat-hidden");
+    let token = || Secret::new("glpat-made-up");
     let saved = Command::SetSecret(SecretChange::GitTool {
         tool: TOOL.parse::<GitToolId>().unwrap(),
         token: Some(token()),
@@ -70,7 +70,7 @@ fn a_token_stays_hidden_when_its_command_is_printed() {
     });
 
     for command in [saved, checked] {
-        assert!(!format!("{command:?}").contains("hidden"));
+        assert!(!format!("{command:?}").contains("made-up"));
     }
 }
 
@@ -80,7 +80,7 @@ fn chats_from_before_repositories_can_still_be_read() {
     let start = json!({ "chat": chat, "group": null, "folder": "throwaway", "tags": [] });
     let summary = json!({
         "chat": chat, "group": null, "machine": null, "title": null, "status": "idle",
-        "tags": [], "last_active": 0, "archived": false
+        "place": { "machine": null, "policy": null }, "folder": "throwaway", "tags": [], "last_active": 0, "archived": false
     });
     let paused = json!({ "until": null, "detail": "Sign in again" });
 

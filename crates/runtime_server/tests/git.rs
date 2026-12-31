@@ -19,7 +19,7 @@ use runtime_protocol::{
 
 use crate::server::{
     Client, Folders, Server,
-    git::{save, set_token, start_with, tool},
+    git::{clone_failures, save, set_token, start_with, tool},
     network::{
         create_network, git as run_git, join, prompt, prompt_is_taken, reason, settings, wait_until,
     },
@@ -143,14 +143,6 @@ fn silent_server() -> (TcpListener, String) {
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = format!("https://localhost:{}", server.local_addr().unwrap().port());
     (server, address)
-}
-
-fn clone_failures(events: &[Event]) -> Vec<String> {
-    let failures = events.iter().filter_map(|event| match event {
-        Event::ChatPaused(paused) if paused.clone_failed => Some(paused.detail.clone()),
-        _ => None,
-    });
-    failures.collect()
 }
 
 fn wait_until_cloning(client: &mut Client, chat: ChatId) {

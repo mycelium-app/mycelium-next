@@ -3147,8 +3147,8 @@ impl Chat {
 
     /// Whether an agent that has no turn runs with another policy than the chat has or
     /// without what this machine can enforce now, for a route that the chat may no longer
-    /// use, or with tools that changed and that it does not read again. While the control
-    /// plane has not said which policy applies, the agent stays.
+    /// use, with tools that changed and that it does not read again, or past the proxy for a
+    /// Git server. While the control plane has not said which policy applies, the agent stays.
     async fn has_outdated_agent(&mut self) -> bool {
         let is_starting = self.state.is_starting();
         let is_busy = is_starting || self.state.turn.is_some() || self.pending_prompt().is_some();
@@ -3167,6 +3167,10 @@ impl Chat {
         }
 
         if self.has_outdated_tools && !self.rereads_tools().await {
+            return true;
+        }
+
+        if self.setup.goes_past_git_proxy(&self.network, self.id).await {
             return true;
         }
 

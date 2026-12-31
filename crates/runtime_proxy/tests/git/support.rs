@@ -208,6 +208,7 @@ impl Machine {
 pub fn with_login() -> Answer {
     Answer::Call {
         login: Some(Secret::new(TOKEN)),
+        without_login: None,
     }
 }
 

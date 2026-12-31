@@ -9,7 +9,7 @@ use runtime_protocol::{
     command::{Command, CommandError, Reply, SecretChange, StartChat},
     git::{Forge, GIT_TOOLS, GitRules, GitTool, GitTools, Repository},
     id::GitToolId,
-    log::ChatFolder,
+    log::{ChatFolder, Event},
     mcp::Secret,
     settings::SettingId,
 };
@@ -51,4 +51,13 @@ pub fn start_with(address: &str, tool: GitToolId) -> StartChat {
         }),
         ..start_in(Path::new("/"))
     }
+}
+
+/// Why each clone of the chat's repository ended without one.
+pub fn clone_failures(events: &[Event]) -> Vec<String> {
+    let failures = events.iter().filter_map(|event| match event {
+        Event::ChatPaused(paused) if paused.clone_failed => Some(paused.detail.clone()),
+        _ => None,
+    });
+    failures.collect()
 }

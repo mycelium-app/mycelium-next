@@ -316,6 +316,7 @@ async fn a_refused_login_is_told_and_leaves_the_persons_own_logins_alone() {
     let internet = Internet::start().await;
     let mut orion = Machine::deciding(&internet, |_| Answer::Call {
         login: Some(runtime_protocol::mcp::Secret::new("glpat-expired-made-up")),
+        without_login: Some("There is no login".to_owned()),
     })
     .await;
     let folder = started(HARBOUR).await;
@@ -329,10 +330,42 @@ async fn a_refused_login_is_told_and_leaves_the_persons_own_logins_alone() {
     assert_eq!(orion.ended.recv().await, Some(Ended::LoginRefused));
 }
 
+fn without_login(reason: Option<&str>) -> Answer {
+    Answer::Call {
+        login: None,
+        without_login: reason.map(str::to_owned),
+    }
+}
+
+#[tokio::test]
+async fn git_prints_what_is_missing_and_a_private_repository_looks_like_none_at_all() {
+    let internet = Internet::start().await;
+    let closed = "git.example.com/studio/closed.git/info/refs?service=git-upload-pack";
+    internet.say(closed, 403, &[], "studio/closed is private");
+    let missing = "git.example.com has no access token";
+    let mut orion = Machine::deciding(&internet, move |_| without_login(Some(missing))).await;
+    let mut answers = Vec::new();
+    for (name, status) in [("harbour", 401), ("closed", 403), ("open-sea", 404)] {
+        let address = format!("{ADDRESS}/studio/{name}.git/info/refs?service=git-upload-pack");
+        let reply = orion.client().get(address).send().await.unwrap();
+        let mut headers = reply.headers().clone();
+        headers.remove("date");
+        answers.push((reply.status(), headers, reply.text().await.unwrap()));
+        assert_eq!(orion.ended.recv().await, Some(Ended::Refused { status }));
+    }
+
+    assert!(answers.iter().all(|answer| *answer == answers[0]));
+    assert_eq!(answers[0].0, 403);
+
+    let folder = started(HARBOUR).await;
+    let shown = orion.fail(folder.path(), &["fetch", "origin"]).await;
+    assert!(shown.contains(missing), "{shown}");
+}
+
 #[tokio::test]
 async fn without_a_login_a_private_repository_looks_like_none_at_all() {
     let internet = Internet::start().await;
-    let orion = Machine::deciding(&internet, |_| Answer::Call { login: None }).await;
+    let orion = Machine::deciding(&internet, |_| without_login(None)).await;
     let mut answers = Vec::new();
     for name in ["harbour", "nothing"] {
         let address = format!("{ADDRESS}/studio/{name}.git/info/refs?service=git-upload-pack");
@@ -362,7 +395,7 @@ async fn without_a_login_a_private_repository_looks_like_none_at_all() {
 #[tokio::test]
 async fn a_login_of_the_agent_is_not_passed_on() {
     let internet = Internet::start().await;
-    let orion = Machine::deciding(&internet, |_| Answer::Call { login: None }).await;
+    let orion = Machine::deciding(&internet, |_| without_login(None)).await;
     let reply = orion
         .client()
         .get(format!("{HARBOUR}/info/refs?service=git-upload-pack"))
