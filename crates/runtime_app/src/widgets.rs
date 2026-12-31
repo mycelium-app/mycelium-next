@@ -565,6 +565,17 @@ pub fn list_of(
         )
 }
 
+/// Something in the list of a page. The name of the one that is shown is bold.
+pub fn list_entry(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    is_shown: bool,
+    cx: &App,
+) -> ObservedElement<Stateful<Div>> {
+    ui_appearance::list_entry(id, label, is_shown, cx)
+        .when(is_shown, |this| this.font_weight(FontWeight::SEMIBOLD))
+}
+
 /// Text beside something else that is never cut off: it goes on in the next line.
 pub fn whole(id: &'static str, text: impl Into<SharedString>) -> ObservedElement<Stateful<Div>> {
     div()

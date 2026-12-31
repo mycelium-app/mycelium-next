@@ -27,6 +27,7 @@ use crate::{
         Runner, Settings, SiteRule, TokenLogin,
     },
     sites::{Sites, is_valid},
+    sockets::{Rules, Tcp, Unix},
 };
 
 /// Groups `nono` adds to every profile unless they are named here.
@@ -132,6 +133,8 @@ pub struct PrivateFolders {
     pub found: PathBuf,
     /// Not empty once `nono` has started the guard.
     pub started: PathBuf,
+    /// Where the supervisor of the agent's sockets waits.
+    pub supervisor: PathBuf,
     /// Git settings with nothing but who the person is.
     pub git: PathBuf,
     /// What only the agent sees, and what only each command sees.
@@ -149,6 +152,7 @@ impl PrivateFolders {
             profile: folder.join("profile.json"),
             found: folder.join("found.json"),
             started: folder.join("started"),
+            supervisor: folder.join("sockets"),
             git: folder.join("gitconfig"),
             agent: folder.join("agent"),
             commands: folder.join("commands"),
@@ -188,8 +192,19 @@ pub struct Translator<'a> {
     this_program: PathBuf,
     commands: Vec<Command<'a>>,
     network: Network,
+    supervision: Supervision,
     /// How many files the agent and its commands may open, or `None` for no limit.
     open_files: Option<u64>,
+}
+
+/// Who looks at the addresses that programs connect to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Supervision {
+    /// `nono`, which cannot tell if they change after that. Programs then get no Unix
+    /// sockets of their own.
+    ByNono,
+    /// We do. `knows_sockets` says whether we can tell those that a sandbox made.
+    Own { knows_sockets: bool },
 }
 
 /// A command rule whose program is on this machine.
@@ -208,6 +223,7 @@ impl<'a> Translator<'a> {
         settings: &'a Settings,
         private: &'a PrivateFolders,
         this_program: PathBuf,
+        supervision: Supervision,
         open_files: Option<u64>,
     ) -> Result<Self, Refusal> {
         check(settings, &this_program)?;
@@ -262,6 +278,7 @@ impl<'a> Translator<'a> {
             this_program,
             commands,
             network,
+            supervision,
             open_files,
         })
     }
@@ -278,7 +295,7 @@ impl<'a> Translator<'a> {
             stand_ins: (!self.commands.is_empty()).then(|| self.private.of(&Runner::Agent)),
             read: open.read.iter().cloned().collect(),
             change,
-            no_unix_sockets: self.no_unix_sockets(),
+            sockets: self.agent_sockets(),
             open_files: self.open_files,
             started: self.started().map(Path::to_owned),
             display: self.settings.display.clone(),
@@ -292,8 +309,78 @@ impl<'a> Translator<'a> {
         is_waited_for.then_some(self.private.started.as_path())
     }
 
-    fn no_unix_sockets(&self) -> bool {
-        !self.settings.policy.containers
+    fn is_supervised(&self) -> bool {
+        self.supervision != Supervision::ByNono
+    }
+
+    fn agent_sockets(&self) -> Rules {
+        let policy = &self.settings.policy;
+        let mut reachable = Vec::new();
+        if policy.containers {
+            let folders = self.socket_folders().into_iter().map(Path::to_owned);
+            // Its real place is compared, wherever a link leads.
+            let sockets = self.sockets().into_iter();
+            let sockets = sockets.filter_map(|socket| socket.canonicalize().ok());
+            reachable.extend(folders.chain(sockets));
+        }
+
+        let unix = match self.supervision {
+            Supervision::ByNono if policy.containers => Unix::ByNono,
+            Supervision::Own { knows_sockets } if knows_sockets || policy.containers => {
+                Unix::Own { reachable }
+            }
+            _ => Unix::Refused,
+        };
+        let ports = self.settings.harness.ports.iter().copied().collect();
+        let has_ports = !self.settings.harness.ports.is_empty() || !self.commands.is_empty();
+        let tcp = match self.network {
+            _ if !self.is_supervised() => Tcp::NotHere,
+            Network::Open => Tcp::NotHere,
+            Network::Off if !has_ports => Tcp::Refused,
+            Network::Off | Network::Filtered => Tcp::ThisMachine {
+                listens: (!policy.open_ports).then_some(ports),
+            },
+        };
+
+        Rules { unix, tcp }
+    }
+
+    fn command_sockets(&self, command: &Command<'_>) -> Rules {
+        let agent = match command.login {
+            Some(Login::KeyAgent) => Some(key_agent()),
+            _ => None,
+        };
+        let unix = match (agent, self.supervision) {
+            (None, _) => Unix::Refused,
+            (Some(_), Supervision::ByNono) => Unix::ByNono,
+            (Some(agent), Supervision::Own { .. }) => {
+                let agent = agent.as_slice().iter();
+                Unix::Own {
+                    reachable: agent
+                        .filter_map(|it| Path::new(it).canonicalize().ok())
+                        .collect(),
+                }
+            }
+        };
+        let tcp = if self.is_supervised() {
+            Tcp::ThisMachine {
+                listens: Some(Vec::new()),
+            }
+        } else {
+            Tcp::NotHere
+        };
+
+        Rules { unix, tcp }
+    }
+
+    /// Without a supervisor, `nono` looks at the addresses. The kernel lets only one of
+    /// both do so.
+    fn supervision_in_profile(&self, network: Network) -> Value {
+        match self.supervision {
+            Supervision::ByNono => json!({ "af_unix_mediation": "pathname" }),
+            Supervision::Own { .. } if network == Network::Open => json!({}),
+            Supervision::Own { .. } => json!({ "sandbox_policy": "landlock" }),
+        }
     }
 
     pub fn needs_filter(&self) -> bool {
@@ -328,6 +415,7 @@ impl<'a> Translator<'a> {
                 folder: self.private.of(&Runner::Command(command.name.to_owned())),
                 profile: self.command_profile_path(command),
                 start: self.command_start(command),
+                is_supervised: self.is_supervised(),
             };
 
             (command.name.to_owned(), offered)
@@ -375,7 +463,7 @@ impl<'a> Translator<'a> {
                 stand_ins: Some(folder.clone()),
                 read: open.read.iter().cloned().collect(),
                 change: open.change.iter().cloned().collect(),
-                no_unix_sockets: !matches!(command.login, Some(Login::KeyAgent)),
+                sockets: self.command_sockets(command),
                 open_files: self.open_files,
                 started: None,
                 display: None,
@@ -430,8 +518,10 @@ impl<'a> Translator<'a> {
             changed.extend(self.started().map(|started| json!(started)));
         }
 
-        files["unix_socket_subtree_bind"] = json!(self.socket_folders());
-        files["unix_socket"] = json!(self.sockets());
+        if !self.is_supervised() {
+            files["unix_socket_subtree_bind"] = json!(self.socket_folders());
+            files["unix_socket"] = json!(self.sockets());
+        }
 
         let mut network = self.network(ports);
         let mut profile = json!({
@@ -440,7 +530,7 @@ impl<'a> Translator<'a> {
             "workdir": { "access": "none" },
             "filesystem": files,
             "environment": self.environment(open),
-            "linux": { "af_unix_mediation": "pathname" },
+            "linux": self.supervision_in_profile(self.network),
             "security": { "signal_mode": "isolated", "process_info_mode": "isolated" },
             "allow_gpu": self.settings.policy.graphics_card,
         });
@@ -560,7 +650,7 @@ impl<'a> Translator<'a> {
     }
 
     fn socket_folders(&self) -> Vec<&Path> {
-        if self.no_unix_sockets() {
+        if !self.settings.policy.containers {
             return Vec::new();
         }
 
@@ -773,17 +863,17 @@ impl<'a> Translator<'a> {
             "groups": { "include": ["system_read_linux_core"], "exclude": UNWANTED_GROUPS },
             "workdir": { "access": "none" },
             "filesystem": self.files(open),
-            "linux": { "af_unix_mediation": "pathname" },
+            "linux": self.supervision_in_profile(Network::Filtered),
             "security": { "signal_mode": "isolated", "process_info_mode": "isolated" },
         });
         match command.login {
             Some(Login::Token(login)) => {
                 self.add_token(command.name, "login", login, &mut network, &mut profile);
             }
-            Some(Login::KeyAgent) => {
+            Some(Login::KeyAgent) if !self.is_supervised() => {
                 profile["filesystem"]["unix_socket"] = json!(key_agent().as_slice());
             }
-            None => {}
+            Some(Login::KeyAgent) | None => {}
         }
 
         profile["network"] = network;

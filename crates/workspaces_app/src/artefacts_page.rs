@@ -274,6 +274,7 @@ impl ArtefactsPage {
     ) -> ObservedElement<Stateful<Div>> {
         let id: SharedString = id.into();
         list_entry(ElementId::Name(id), label, is_shown, cx)
+            .when(is_shown, StyledExt::font_semibold)
             .w_full()
             .gap(px(9.))
             .pl(indent)

@@ -350,6 +350,49 @@ fn every_control_shows_a_line_while_the_keyboard_is_on_it(cx: &mut TestAppContex
     assert_eq!(edge, Some(true));
 }
 
+struct List;
+
+impl Render for List {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .v_flex()
+            .child(list_entry("shown", "Willow", true, cx))
+            .child(list_entry("other", "Orion", false, cx))
+    }
+}
+
+/// Whether the entry is drawn in the colour of a shown one, and in that of one
+/// under the pointer.
+fn colours_of(id: &'static str, window: AnyWindowHandle, cx: &mut TestAppContext) -> [bool; 2] {
+    act(window, cx, |window, cx| {
+        let colours = *palette(cx);
+        let top = f32::from(window.find(id).bounds().top());
+        let quads = window.painted_quads();
+        let scale = window.scale_factor();
+        [colours.selected, colours.hover].map(|colour| {
+            quads.iter().any(|quad| {
+                let is_here = (quad.bounds.origin.y.0 / scale - top).abs() < 1.;
+                is_here && quad.background == colour.into()
+            })
+        })
+    })
+}
+
+#[gpui_kit::test]
+fn the_shown_entry_of_a_list_keeps_its_colour_under_the_pointer(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("appearance.json");
+    let window = support::open(&file, px(860.), |_, _| List, cx);
+    assert_eq!(colours_of("shown", window, cx), [true, false]);
+    assert_eq!(colours_of("other", window, cx), [false, false]);
+
+    act(window, cx, |window, cx| window.hover("shown", cx));
+    assert_eq!(colours_of("shown", window, cx), [true, false]);
+
+    act(window, cx, |window, cx| window.hover("other", cx));
+    assert_eq!(colours_of("other", window, cx), [false, true]);
+}
+
 fn edges(window: AnyWindowHandle, cx: &mut TestAppContext) -> [bool; 3] {
     act(window, cx, |window, cx| {
         let colours = *palette(cx);

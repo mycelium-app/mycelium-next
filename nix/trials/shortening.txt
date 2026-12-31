@@ -1,0 +1,34 @@
+Person: Prepare a bird census export for atlas. Keep it local.
+You: I'll inspect the sample.
+Person: Use birds.tsv, 417 rows excluding the header.
+You: I counted 417 rows.
+Person: The first column is ring_id. Preserve leading zeroes.
+You: I'll keep it as text.
+Person: Use the UTC day, even near midnight.
+You: Agreed.
+Person: Try grouping by name.
+You: That combined two unrelated birds named Pip.
+Person: Group by ring_id instead.
+You: I changed export.rs to group by ring_id.
+Person: Keep both Pip records. What about missing IDs?
+You: There are three.
+Person: Write those to rejected.tsv. Never invent IDs.
+You: I added rejection handling in export.rs.
+Person: Make the output census.csv.
+You: I set the default filename.
+Person: Correction, use census.tsv with tabs. No CSV.
+You: I updated the default and delimiter in export.rs.
+Person: Did you edit the source data?
+You: No. Only export.rs changed.
+Person: Run the small test.
+You: The small test passed.
+Person: Run the full check in the background.
+You: I started ./check --all > check.log in the background. No result yet.
+Person: No uploads and no commits.
+You: Understood.
+Person: Which row should I check by hand?
+You: Ring 0042 near midnight UTC.
+Person: After the full check, verify 414 accepted rows and three rejects.
+You: I haven't verified the counts yet.
+Person: Leave the final report for Sam. Use the heading "Willow census".
+You: I'll wait for the check before writing the report.

@@ -42,6 +42,15 @@ CONNECT = (
     "    except OSError as error: print(error.strerror)\n"
 )
 
+CONNECT_TO_ITS_OWN = (
+    "import socket, sys\n"
+    "server = socket.create_server(sys.argv[1], family=socket.AF_UNIX)\n"
+    "client = socket.socket(socket.AF_UNIX)\n"
+    "client.connect(sys.argv[1])\n"
+    "server.accept()[0].send(b'answered')\n"
+    "print(client.recv(8).decode())\n"
+)
+
 START_RING = (
     "import ctypes, os\n"
     "io_uring_setup, entries, parameters = 425, 8, ctypes.create_string_buffer(120)\n"
@@ -93,7 +102,8 @@ def holds(done, text):
 
 
 def nothing_is_refused():
-    assert check_machine() == {"namespaces": None, "limits": None}
+    refused = check_machine()
+    assert refused == {"namespaces": None, "limits": None, "connections": None}, refused
 
 
 def an_agent_sees_only_its_own_processes():
@@ -583,13 +593,22 @@ def an_agent_that_may_use_containers_reaches_no_other_socket_of_runtime():
         raise AssertionError(f"the agent reached Runtime with {files} and {bubblewrap}")
 
 
+def an_agent_connects_to_the_sockets_of_its_own_chat_only():
+    for bubblewrap in (BUBBLEWRAP, None):
+        chat, outside = Chat(bubblewrap=bubblewrap), socket.socket(socket.AF_UNIX)
+        outside.bind(str(chat.folder / "outside"))
+        outside.listen()
+        holds(chat.run(*PYTHON, CONNECT_TO_ITS_OWN, chat.folder / "inside"), "answered")
+        holds(chat.run(*PYTHON, CONNECT, chat.folder / "outside"), "refused")
+
+
 def an_agent_that_may_use_containers_gets_no_io_uring():
     outside = subprocess.run([*PYTHON, START_RING], capture_output=True, text=True, timeout=120)
     assert outside.stdout == "started\n", ("this machine refuses it to every program", outside)
     for bubblewrap, local_network in itertools.product((BUBBLEWRAP, None), (False, True)):
         chat = Chat(bubblewrap=bubblewrap, local_network=local_network, containers=True)
         done = chat.run(*PYTHON, START_RING)
-        assert done.stdout == "Operation not permitted\n", (bubblewrap, local_network, done)
+        assert done.stdout in ("Permission denied\n", "Operation not permitted\n"), (bubblewrap, local_network, done)
 
 
 def no_websocket_reaches_the_site_of_a_login():
@@ -652,6 +671,7 @@ PARTS = {
         chats_with_limits_run_side_by_side, a_killed_chat_leaves_no_control_group_for_long,
         an_agent_uses_a_login_that_it_cannot_see,
         an_agent_that_may_use_containers_reaches_no_other_socket_of_runtime,
+        an_agent_connects_to_the_sockets_of_its_own_chat_only,
         an_agent_that_may_use_containers_gets_no_io_uring,
         no_websocket_reaches_the_site_of_a_login,
     ],

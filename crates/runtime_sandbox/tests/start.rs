@@ -213,7 +213,9 @@ fn an_agent_with_the_whole_machine_is_asked_to_end() {
     let input = process.stdin.take().unwrap();
     let mut lines = BufReader::new(process.stdout.take().unwrap()).lines();
     assert_eq!(lines.next().unwrap().unwrap(), "ready");
-    until_it_can_be_asked_to_end(&first_child(&process.id().to_string()));
+    let attends = first_child(&process.id().to_string());
+    until_it_can_be_asked_to_end(&attends);
+    until_it_can_be_asked_to_end(&first_child(&attends));
 
     let kill = Command::new("/bin/kill")
         .args(["-TERM", &process.id().to_string()])

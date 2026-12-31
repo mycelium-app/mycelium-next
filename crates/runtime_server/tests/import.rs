@@ -24,7 +24,7 @@ use runtime_protocol::{
         Start, Status, TOOL_OUTPUTS,
     },
     log::{ChatCreated, ChatFolder, Event},
-    mcp::{McpSecrets, Secret},
+    mcp::{McpSecrets, Secret, ServerState, ServerStatus},
     mycelium::{Answer, Question, Reading},
     settings::{Group, McpServer, McpServerKind, Role, Rule, SettingId},
 };
@@ -32,12 +32,15 @@ use serde_json::{Value, json};
 
 use crate::server::{
     Client, Folders, Server, Transcript,
+    agent::{CALLS_A_TOOL, agent},
     app::{App, passes_on},
+    artefacts::Artefacts,
     mock_agent,
     network::{
         WITHIN, change, create_network, finished_turns, join, machine_settings, mcp_servers, moved,
         no_group, paused, prompt, reason, settings, wait_until,
     },
+    policy::free_throwaway_chats,
 };
 
 /// What a proxy hears when the server looks for a newer version. No login is in it.
@@ -48,6 +51,11 @@ const TOKEN: &str = "made-up-chats-token-0123456789";
 /// Few, so that a chat takes several questions.
 const EVENTS_AT_ONCE: usize = 2;
 const CODE: &str = "WXYZ-2345";
+const ARTEFACT: &str = "0c1f4c1e-6f0a-4a53-9d5e-0a4f7f3b2c11";
+const ARTEFACT_TEXT: &str = "Low water at four";
+const CANNOT_OPEN: &str =
+    "This chat cannot open that artefact. Call request_access and give a reason.";
+const ARTEFACT_SHA256: &str = "e14a6b81633518c0116499355024fc737c203541de33ea072cc8b53bd458da60";
 
 /// A chat as Mycelium's API describes it, which leaves a missing group out.
 fn conversation(chat: ChatId, group: Option<&str>) -> Value {
@@ -80,6 +88,8 @@ struct Site {
     chats: Vec<(Value, Vec<Value>)>,
     /// Its setup export.
     setup: Value,
+    /// What it hands over to Mycelium Artefacts.
+    export: Value,
     /// The files of every assistant.
     files: BTreeMap<String, String>,
     /// Is older than the login that can only read chats.
@@ -260,11 +270,23 @@ impl Mycelium {
             return (200, json!({}));
         }
 
+        if question == "PUT /api/v1/export/read-only" {
+            return (200, json!({}));
+        }
+
         let path = question.strip_prefix("GET /api/v1/").unwrap();
         if path == "groups" {
             let is_held = |site: &mut Site| site.holds_groups;
             site = self.changed.wait_while(site, is_held).unwrap();
             return (200, json!(site.groups));
+        }
+
+        if path == "export" {
+            return (200, site.export.clone());
+        }
+
+        if path == format!("export/files/{ARTEFACT_SHA256}") {
+            return (200, json!(ARTEFACT_TEXT));
         }
 
         if path == "export/setup" {
@@ -1516,4 +1538,155 @@ fn a_refused_import_of_rules_saves_nothing_and_keeps_the_sign_in() {
     let problems = imported.problems.iter().map(|it| (it.kind, it.rules));
     assert_eq!(problems.collect::<Vec<_>>(), [stricter]);
     assert_eq!((imported.total, imported.imported), (3, 3));
+}
+
+/// Everything that Mycelium hands over to Artefacts: one artefact, shared with one chat.
+fn artefact_shared_with(chat: ChatId, others: &[ChatId]) -> Value {
+    let chats = [chat].into_iter().chain(others.iter().copied());
+    let chats = chats.map(|chat| json!({ "id": chat, "title": "Plan the harbour" }));
+    json!({
+        "groups": [], "collections": [], "pages": [], "chats": chats.collect::<Vec<_>>(),
+        "artefacts": [{
+            "id": ARTEFACT, "kind": "markdown", "title": "Tide table", "address": "tide-table",
+            "public": false, "design_system_id": null, "chat_id": null,
+            "access": [{ "chat_id": chat, "level": "view" }],
+            "created_at": "2026-12-01T08:00:00Z", "updated_at": "2026-12-01T08:00:00Z",
+            "versions": [{
+                "version": 1, "media_type": "text/markdown", "sha256": ARTEFACT_SHA256,
+                "note": null, "author": { "kind": "person", "name": "Sam" },
+                "created_at": "2026-12-01T08:00:00Z",
+            }],
+            "comments": [], "data": [],
+        }],
+    })
+}
+
+/// Connects the network to Artefacts, and lets its chats without a group read there.
+fn use_artefacts(client: &mut Client, artefacts: &Artefacts) {
+    let Reply::NetworkIdentity(identity) = client.ask(Command::NetworkIdentity).unwrap() else {
+        panic!("expected the network identity");
+    };
+    let token = artefacts.connect_network(&identity.id, &identity.key.read().unwrap());
+    let server = McpServerId::generate();
+    let settings = McpServer {
+        name: "artefacts".to_owned(),
+        kind: McpServerKind::Http {
+            allow_private_addresses: true,
+            client_id: None,
+            mentions: false,
+        },
+    };
+    change(client, SettingId::McpServer(server), &settings).unwrap();
+    let secrets = McpSecrets {
+        address: Some(Secret::new(format!("{}/mcp", artefacts.address))),
+        token: Some(Secret::new(token)),
+        ..McpSecrets::default()
+    };
+    let secrets = SecretChange::McpServer {
+        server,
+        secrets: Some(secrets),
+    };
+    client.ask(Command::SetSecret(secrets)).unwrap();
+    let is_ready = |servers: &Result<Vec<ServerStatus>, CommandError>| {
+        let mut servers = servers.iter().flatten();
+        servers.any(|it| it.server == server && it.state == ServerState::Ready)
+    };
+    wait_until(|| mcp_servers(client), is_ready).unwrap();
+    let mut group = no_group(client);
+    let may_read = [("read_artifact".to_owned(), Rule::Allow)];
+    group.tools.insert(server, may_read.into());
+    change(client, SettingId::Group(None), &group).unwrap();
+}
+
+/// Has the chat's agent open the artefact in the chat's turn number `turn`.
+fn assert_opens(client: &mut Client, chat: ChatId, turn: usize, may_open: bool) {
+    prompt(client, chat, "artefacts__read_artifact");
+    let transcript = client.follow_until(chat, |transcript| {
+        let ended = transcript.pick(|event| matches!(event, Event::TurnEnded(_)).then_some(()));
+        ended.len() == turn
+    });
+    let answer = if may_open { ARTEFACT_TEXT } else { CANNOT_OPEN };
+    let spoken = transcript.spoken();
+    assert!(spoken.ends_with(answer), "{spoken}");
+}
+
+/// Mycelium shared an artefact with one of its chats. Artefacts and Runtime then both
+/// import from Mycelium.
+fn only_the_chat_it_was_shared_with_opens_an_artefact(is_mycelium_connected: bool) {
+    let [shared, other] = [ChatId::generate(), ChatId::generate()];
+    let conversations = [shared, other].map(|chat| conversation(chat, None));
+    let mycelium = Mycelium::with_chats(&[(&conversations[0], "Hello"), (&conversations[1], "Hi")]);
+    mycelium.change(|site| site.export = artefact_shared_with(shared, &[other]));
+    let artefacts = Artefacts::start(&mycelium.address);
+    let token_of_mycelium = is_mycelium_connected.then(|| artefacts.sign_in_from_mycelium());
+    artefacts.import_from_mycelium(TOKEN);
+    assert_eq!(artefacts.chats_that_open(ARTEFACT), shared.to_string());
+    let read_from_mycelium = || {
+        let token = token_of_mycelium.as_ref()?;
+        Some(artefacts.read_from_mycelium(token, shared, ARTEFACT))
+    };
+    if let Some(answer) = read_from_mycelium() {
+        assert_eq!(answer, ARTEFACT_TEXT);
+    }
+
+    let folders = || {
+        let folders = Folders::new().with_mcp();
+        let arguments = json!({ "artifact": ARTEFACT }).to_string();
+        let reads = CALLS_A_TOOL.replace(r#"{"to":"Sam"}"#, &arguments);
+        folders.install("acp_mock", &agent(&reads));
+        folders
+    };
+    let [at_atlas, at_orion] = [folders(), folders()];
+    let atlas = Server::start(&at_atlas);
+    let mut on_atlas = atlas.connect();
+    on_atlas.wait_at_most(WITHIN);
+    create_network(&mut on_atlas, "atlas");
+    free_throwaway_chats(&mut on_atlas);
+    use_artefacts(&mut on_atlas, &artefacts);
+    begin(&mut on_atlas, &mycelium, &[shared, other]);
+    let run = ended(&mut on_atlas);
+    assert_eq!((run.state, run.imported), (RunState::Finished, 2));
+    choose_agent(&mut on_atlas, shared);
+    choose_agent(&mut on_atlas, other);
+    let new = on_atlas.start_chat();
+
+    assert_opens(&mut on_atlas, other, 2, false);
+    assert_opens(&mut on_atlas, new, 1, false);
+    assert_opens(&mut on_atlas, shared, 2, true);
+    if let Some(answer) = read_from_mycelium() {
+        assert_eq!(answer, CANNOT_OPEN);
+    }
+
+    assert!(atlas.stop().success());
+    let atlas = Server::start(&at_atlas);
+    let mut on_atlas = atlas.connect();
+    on_atlas.wait_at_most(WITHIN);
+    assert_opens(&mut on_atlas, shared, 3, true);
+    assert_opens(&mut on_atlas, other, 3, false);
+
+    let orion = Server::start(&at_orion);
+    let mut on_orion = orion.connect();
+    let orion_id = join(&mut on_atlas, &mut on_orion, "orion", Role::Worker);
+    for (chat, may_open) in [(shared, true), (other, false)] {
+        let to = Some(orion_id.clone());
+        on_atlas.ask(Command::MoveChat { chat, to }).unwrap();
+        wait_until(
+            || on_orion.list(Default::default()),
+            |chats| chats.contains(&chat),
+        );
+        moved(&mut on_orion, chat, &orion_id, 3);
+        assert_opens(&mut on_orion, chat, 4, may_open);
+    }
+}
+
+#[test]
+#[ignore = "needs Docker and the image that ARTEFACTS_IMAGE names"]
+fn an_imported_chat_opens_what_mycelium_shared_with_it() {
+    only_the_chat_it_was_shared_with_opens_an_artefact(false);
+}
+
+#[test]
+#[ignore = "needs Docker and the image that ARTEFACTS_IMAGE names"]
+fn an_imported_chat_opens_what_mycelium_shared_with_it_while_connected_to_artefacts() {
+    only_the_chat_it_was_shared_with_opens_an_artefact(true);
 }

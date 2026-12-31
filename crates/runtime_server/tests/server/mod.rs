@@ -2,6 +2,7 @@
 
 pub mod agent;
 pub mod app;
+pub mod artefacts;
 pub mod network;
 pub mod phone;
 pub mod policy;

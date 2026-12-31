@@ -9,17 +9,19 @@ use std::{
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::namespace::NOT_IN_PLACE;
+use crate::{namespace::NOT_IN_PLACE, sockets::can_be_supervised};
 
 const NO_LIMITS: &str = "This machine cannot limit the memory and processes of a chat, so a chat can use all of the machine's memory and processes. Start Mycelium Runtime as a systemd user service to have the limits.";
 const NO_NAMESPACES: &str = "This machine does not let bubblewrap make namespaces, so a chat can see which other programs run, and change the times and permissions of your files that it can only read. Allow user namespaces for bubblewrap to prevent that.";
 const NO_BUBBLEWRAP: &str = "bubblewrap is missing, so a chat can see which other programs run, and change the times and permissions of your files that it can only read. Install bubblewrap to prevent that.";
+const WEAKER_CONNECTIONS: &str = "This machine cannot check every connection of a chat in full, so a chat could reach other machines on the ports that are open to it, and gets no Unix sockets, which a local Postgres needs. Linux 6.7 or later can, unless kernel.yama.ptrace_scope is above 1.";
 
 /// `None` where it works, or a sentence for the person.
 #[derive(Debug, Serialize)]
 pub struct Refused {
     namespaces: Option<&'static str>,
     limits: Option<&'static str>,
+    connections: Option<&'static str>,
 }
 
 pub fn check(nono: &Path, bubblewrap: Option<&Path>) -> io::Result<Refused> {
@@ -35,6 +37,7 @@ pub fn check(nono: &Path, bubblewrap: Option<&Path>) -> io::Result<Refused> {
     Ok(Refused {
         namespaces,
         limits: (!limits).then_some(NO_LIMITS),
+        connections: (!can_be_supervised()).then_some(WEAKER_CONNECTIONS),
     })
 }
 

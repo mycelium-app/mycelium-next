@@ -102,12 +102,19 @@ Where the build differs from the design, and problems that cost time. Kept by th
 ## Known limits
 
 - **Policies do not contain an agent that tries to get out.** A review found ways to Runtime's own data that are not all closed.
-- **A policy that allows containers** keeps Unix sockets. Docker gives an agent the whole machine anyway.
+- **A policy that allows containers** opens the sockets of Docker and Podman. Docker gives an agent the whole machine anyway.
 - **With the whole machine open to changes,** an agent can change your startup files, such as `.bashrc`. What you start then runs outside the sandbox.
-- **Under a policy, no program can open a Unix socket of its own,** such as a local Postgres. `tsx` stops with `listen EACCES ... .pipe`, but `node --import tsx file.ts` works. Python's `multiprocessing` fails with `forkserver`, its default on Linux from 3.14, and with `Manager`. Linux 7.1 can allow sockets in the chat's folder later.
+- **Under a policy, a program can only use Unix stream sockets with a path that a program of the same chat made.** Datagram and `SEQPACKET` sockets, names without a file, and sockets that the person or another chat made are refused. A command with a rule gets none. A local Postgres needs `-k` with a folder of the chat, because its usual one is closed. Python's `multiprocessing.Pool` fails where `/dev/shm` is closed, which has nothing to do with sockets. A server sees the sandbox's helper as the process of its client, with the right user.
+- **We check the addresses that a chat connects to, not `nono`.** `nono` 0.84.0 tells the kernel to go on after it read the address, so a program could change it in between. The kernel lets one supervisor do this for each sandbox, so ours takes the place of `nono`'s, and its profile sets `sandbox_policy` to `landlock`. The check to make when `nono` is updated is in `crates/runtime_sandbox/AGENTS.md`.
+- **On Linux before 6.7, with `kernel.yama.ptrace_scope` above 1, or with an NVIDIA card that the policy opens,** `nono` still checks the addresses, and a chat gets no Unix sockets. A chat that wins the race can then reach another machine on a port that is open to it on this one. Settings says so for the first two, and the log of the chat for the card.
+- **A call to connect that a signal interrupts** ends with `EINTR`, also where Linux would go on by itself. Programs that handle signals already expect it from `connect`.
+- **Some programs cannot use sockets under a policy:** those that the kernel lets nobody look into, such as `ssh-agent`, and threads on a descriptor that only they have. Their calls fail with `EACCES` or `EBADF`, also on this machine. Linux 6.9 can look at a single thread, which would solve the second.
+- **On Btrfs and XFS,** the kernel does not tell exactly which file a socket belongs to. A chat's socket therefore counts only in a folder that the chat may change. A socket that somebody else made in such a folder could still be reached by a chat that swaps folders at the right moment and gets the same file number. This was not tried on either file system.
+- **A chat's own sockets on NFS and many FUSE file systems** can be made but not connected to, because these cannot make a file without a name, which is how the sandbox checks the folder.
+- **Not tested for the sockets of a chat:** aarch64, for which there is no Linux package, and kernels other than 6.8.
 - **Moving a chat with a policy to another machine:** a chat in a subfolder of a repository takes only that subfolder along. A Git worktree whose repository is outside its folder is not copied, and the chat says why.
 - **The sandbox opens only the tools port it started with.** If another program takes the port while the server restarts, the agent has no tools until the next message.
-- **A command that uses the SSH key agent** keeps its Unix sockets, so what runs in it could reach other sockets of the person. The agent itself cannot.
+- **A command that uses the SSH key agent** reaches only the agent's socket, except where `nono` still checks the addresses. There, what runs in it could reach other sockets of the person.
 - **Commands with a rule** need the Linux setting `kernel.yama.ptrace_scope` at 0 or 1, the usual values.
 - **An agent that starts a program by its full path** runs it with the agent's own access and without the login, so a command rule is not a ban on a program.
 - **An MCP server at an `http://` name that cannot be looked up** shows as Invalid and is not tried again by itself.
@@ -160,6 +167,7 @@ Where the build differs from the design, and problems that cost time. Kept by th
 - **A deleted chat can return empty.** If a device sends "create this chat" again after every machine has forgotten the deletion, the chat starts anew with only the message sent again. In the same way, a person who imports a chat that they deleted here gets it back, whole. Machines that are on forget a deletion within about ten seconds.
 - **`chats_app`** has no screen for the options of a harness itself, and always loads a long chat from its start.
 - **Unsent messages in `chats_app`** survive closing the app. Killing it, or a power cut, can lose the last ones if the disk had not taken them yet and Runtime had not either. A slow disk can delay the window from opening, and keeps the process running for a while after the window closes. With two windows open, a discarded message can come back.
+- **The open chat in the desktop sidebar of `chats_app`** has its name in medium weight, where the board has it semibold. `SidebarMenuItem` of `gpui-component` 1.1.0 sets the weight of the active entry after the style that an app gives it.
 - **A new chat deleted elsewhere** just after `chats_app` closed is started again when the app reopens, because Runtime does not remember deleted chats.
 - **A message the agent turned away** can disappear from `chats_app` in rare orders of entries, until step 4 adds the reason to the log.
 - **Apps on `runtime_connect`** can show old and new entries mixed, if the connection drops just as entries are taken back. If one app answers a permission request with an error, the request stays open for the others.
@@ -383,6 +391,7 @@ Where the build differs from the design, and problems that cost time. Kept by th
 - **The result of an import names only pictures, files, queued messages and tool outputs.** Other things that are left out, such as how many tokens an answer took, are not named.
 - **A group that an import makes** is on the machine that imports. Its icon and colour are the first ones, because Mycelium's are not read.
 - **A chat whose group Mycelium does not list** shows under No Group, but is not imported.
+- **What Mycelium shared in Artefacts with one chat of No Group** moves to Runtime when the imported chat first uses Artefacts. The same chat in Mycelium can then no longer open it. If Mycelium is connected to Artefacts, this needs Mycelium Artefacts v0.1.13 or newer: with an older one, the imported chat cannot open it.
 - **Files that an app puts into a chat before its first turn** are copied to the control plane nodes within about ten seconds, or longer for many files. If the chat's machine is lost before that, the chat goes on elsewhere without them.
 - **A Deny that was chosen before Mycelium Runtime 0.8.0** was saved as no rule at all. An import of rules cannot tell it from a server that nobody set, and gives it Mycelium's rule. The result names every tool that is no longer denied.
 - **An API account with a spending limit** cannot be read by Mycelium Runtime before 0.8.0. Such a machine does not use the account until it is updated.

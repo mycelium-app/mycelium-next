@@ -24,8 +24,8 @@ use runtime_protocol::{
 use serde_json::{Map, Value};
 
 use ui_appearance::{
-    TextBox, agent_icon, dialog_footer, list_entry, main_button, palette, problem, quiet_button,
-    select, spoken, text_field, unavailable,
+    TextBox, agent_icon, dialog_footer, main_button, palette, problem, quiet_button, select,
+    spoken, text_field, unavailable,
 };
 
 use crate::{
@@ -35,8 +35,8 @@ use crate::{
     origin::Origin,
     theme,
     widgets::{
-        DialogTitle, after_menu, cell, header, is_closing, list_of, listed, row, section, segments,
-        switch, whole,
+        DialogTitle, after_menu, cell, header, is_closing, list_entry, list_of, listed, row,
+        section, segments, switch, whole,
     },
 };
 

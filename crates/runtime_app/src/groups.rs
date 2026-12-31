@@ -19,8 +19,7 @@ use runtime_protocol::{
 };
 use ui_appearance::{
     GROUP_COLOURS, GROUP_ICONS, dialog_footer, field, group_colour, group_icon, group_tile,
-    icon_button, list_entry, main_button, no_group_tile, palette, pick, select, text_field,
-    unavailable,
+    icon_button, main_button, no_group_tile, palette, pick, select, text_field, unavailable,
 };
 
 use crate::{
@@ -29,7 +28,8 @@ use crate::{
     origin::Origin,
     tool_rules::tools_of_group,
     widgets::{
-        DialogTitle, after_menu, confirm_delete, header, list_of, more, row, section, whole,
+        DialogTitle, after_menu, confirm_delete, header, list_entry, list_of, more, row, section,
+        whole,
     },
 };
 

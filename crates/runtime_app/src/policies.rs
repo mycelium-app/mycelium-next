@@ -18,7 +18,7 @@ use runtime_protocol::{
     },
 };
 
-use ui_appearance::{filled_button, icon_button, list_entry, palette, pick, select};
+use ui_appearance::{filled_button, icon_button, palette, pick, select};
 
 use crate::{
     accounts::{NameForm, Renamed},
@@ -31,8 +31,8 @@ use crate::{
     origin::Origin,
     theme,
     widgets::{
-        after_menu, all_of, banner, caution, confirm_delete, header, list_of, list_width, more,
-        row, section_title, whole,
+        after_menu, all_of, banner, caution, confirm_delete, header, list_entry, list_of,
+        list_width, more, row, section_title, whole,
     },
     window::side_width,
 };

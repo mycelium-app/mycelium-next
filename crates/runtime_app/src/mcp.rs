@@ -24,8 +24,8 @@ use runtime_protocol::{
 
 use jiff::{ZonedDateTime, tz::TimeZone};
 use ui_appearance::{
-    confirm, dialog_footer, field, footer, icon_button, list_entry, main_button, palette,
-    quiet_button, spoken, text_field, times::exact,
+    confirm, dialog_footer, field, footer, icon_button, main_button, palette, quiet_button, spoken,
+    text_field, times::exact,
 };
 
 use crate::{
@@ -39,8 +39,8 @@ use crate::{
     tool_rules::{access_row, rule_select, title_of},
     widgets::{
         self, DialogTitle, after_menu, all_of, badge, banner, banner_button, confirm_delete,
-        header, header_with, is_closing, list_of, list_title, more, now, row, section, switch,
-        whole,
+        header, header_with, is_closing, list_entry, list_of, list_title, more, now, row, section,
+        switch, whole,
     },
 };
 

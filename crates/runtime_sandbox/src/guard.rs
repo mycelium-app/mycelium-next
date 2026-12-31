@@ -2,8 +2,7 @@
 //! nobody outside can trick it any more, and then becomes the agent.
 
 use std::{
-    collections::BTreeMap,
-    env::{self, consts::ARCH},
+    env,
     ffi::OsString,
     fs::{self, File, OpenOptions},
     io::{self, Write},
@@ -22,15 +21,14 @@ use landlock::{
 use rustix::{
     fs::{CWD, FileType, Mode, OFlags, ResolveFlags, fstat, openat2},
     io::{FdFlags, fcntl_setfd},
-    process::{Resource, Rlimit, fchdir, getrlimit, setrlimit, umask},
-};
-use seccompiler::{
-    BpfProgram, SeccompAction, SeccompCmpArgLen::Dword, SeccompCmpOp, SeccompCondition,
-    SeccompFilter, SeccompRule, apply_filter,
+    process::{
+        Resource, Rlimit, Signal, fchdir, getrlimit, set_parent_process_death_signal, setrlimit,
+        umask,
+    },
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{files::SYSTEM_ROOTS, given, namespace::on_request_to_end, stand_in::Call};
+use crate::{files::SYSTEM_ROOTS, given, namespace::on_request_to_end, sockets, stand_in::Call};
 
 /// More of the system that `nono` opens in part.
 const OTHER_ROOTS: [&str; 14] = [
@@ -61,7 +59,7 @@ pub struct Guard {
     /// All that may be open, apart from the system. None of these is a link.
     pub read: Vec<PathBuf>,
     pub change: Vec<PathBuf>,
-    pub no_unix_sockets: bool,
+    pub sockets: sockets::Rules,
     /// How many files the program may open until it asks for more. `None` is no limit.
     pub open_files: Option<u64>,
     /// Gets a byte once `nono` has done its part. Closed to the program.
@@ -71,8 +69,16 @@ pub struct Guard {
 }
 
 impl Guard {
-    /// `call` is a file with more arguments, a folder and variables.
-    pub fn run(self, call: Option<&Path>, command: &[OsString]) -> anyhow::Result<()> {
+    /// `call` is a file with more arguments, a folder and variables. `supervisor` is where
+    /// somebody waits to look after the program's sockets.
+    pub fn run(
+        self,
+        call: Option<&Path>,
+        supervisor: Option<&Path>,
+        command: &[OsString],
+    ) -> anyhow::Result<()> {
+        // `nono` does this only where it looks at the addresses itself.
+        set_parent_process_death_signal(Some(Signal::KILL))?;
         // `bubblewrap` ignores them, and what it starts would do the same.
         on_request_to_end(libc::SIG_DFL)?;
         if let Some(started) = &self.started {
@@ -90,11 +96,10 @@ impl Guard {
         // The desktop can have ended by now, and the program then starts without one.
         let screen = screen.and_then(Result::ok);
         self.close_the_rest().context("cannot close the machine")?;
-        if self.no_unix_sockets {
-            refuse_unix_sockets().context("cannot close the machine's sockets")?;
-        }
-
         keep_descriptors_from_the_program().context("cannot close what is open")?;
+        self.sockets
+            .enforce(supervisor)
+            .context("cannot close the machine's sockets")?;
         let open_files = Rlimit {
             current: self.open_files,
             ..getrlimit(Resource::Nofile)
@@ -208,30 +213,4 @@ pub fn open_itself(path: &Path, also: OFlags) -> rustix::io::Result<OwnedFd> {
     let flags = OFlags::PATH | OFlags::CLOEXEC | also;
 
     openat2(CWD, path, flags, Mode::empty(), ResolveFlags::NO_SYMLINKS)
-}
-
-/// `nono` looks at the path of a socket before the kernel does, so an agent could
-/// swap it in between. Without a socket there is nothing to connect. A pair of
-/// datagram sockets can still be connected to a path, a pair of streams cannot.
-fn refuse_unix_sockets() -> anyhow::Result<()> {
-    let unix = SeccompCondition::new(0, Dword, SeccompCmpOp::Eq, libc::AF_UNIX as u64)?;
-    let mut pairs = Vec::new();
-    for kind in [libc::SOCK_DGRAM, libc::SOCK_RAW] {
-        let kind = SeccompCondition::new(1, Dword, SeccompCmpOp::MaskedEq(0xf), kind as u64)?;
-        pairs.push(SeccompRule::new(vec![kind])?);
-    }
-
-    let filter = SeccompFilter::new(
-        BTreeMap::from([
-            (libc::SYS_socket, vec![SeccompRule::new(vec![unix])?]),
-            (libc::SYS_socketpair, pairs),
-            (libc::SYS_io_uring_setup, Vec::new()),
-        ]),
-        SeccompAction::Allow,
-        SeccompAction::Errno(libc::EACCES as u32),
-        ARCH.try_into()?,
-    )?;
-    let program: BpfProgram = filter.try_into()?;
-
-    Ok(apply_filter(&program)?)
 }

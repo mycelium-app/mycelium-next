@@ -246,6 +246,7 @@ pub struct McpServer {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[expect(clippy::large_enum_variant, reason = "few servers exist at a time")]
 pub enum ServerKind {
     Http(HttpServer),
     Program(ProgramServer),

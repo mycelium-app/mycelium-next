@@ -182,11 +182,16 @@ fn api_account(address: &str) -> Account {
 fn account_at(client: &mut Client, address: &str) -> AccountId {
     let account = AccountId::generate();
     change(client, SettingId::Account(account), &api_account(address)).unwrap();
+    route_to(client, account, "codex", "Everyday");
+    account
+}
+
+fn route_to(client: &mut Client, account: AccountId, harness: &str, name: &str) -> RouteId {
     let route = Route {
-        name: "Everyday".to_owned(),
+        name: name.to_owned(),
         steps: vec![RouteStep {
             choices: vec![RouteChoice {
-                harness: HarnessId::new("codex"),
+                harness: HarnessId::new(harness),
                 model: ModelId::new("large"),
                 account,
                 effort: None,
@@ -199,7 +204,7 @@ fn account_at(client: &mut Client, address: &str) -> AccountId {
     group.routes.insert(id);
     group.default_route = Some(id);
     change(client, SettingId::Group(None), &group).unwrap();
-    account
+    id
 }
 
 /// An account with a key at the same provider, for when the first one of the route cannot
@@ -963,4 +968,120 @@ fn an_account_that_is_removed_takes_its_key_with_it() {
 
     let reply = agent.ask("large");
     assert!(is_refused(&reply, "no API key"), "{reply:?}");
+}
+
+#[test]
+#[ignore = "run with nix/trials/shortening.py"]
+fn packaged_agents_shorten_a_chat() {
+    use runtime_protocol::harness::HarnessSettings;
+    use runtime_protocol::{id::PromptId, log::MoveReason, raw::RawJson};
+
+    let address = std::env::var("CENSUS_PROVIDER").unwrap();
+    assert!(address.starts_with("http://127.0.0.1:"));
+    let folders = Folders::with_proxy();
+
+    for name in ["claude-agent-acp", "claude", "codex-acp", "codex"] {
+        folders.link(name);
+    }
+
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(std::time::Duration::from_secs(45));
+    create_network(&mut client, "atlas");
+    let mut instructions = HarnessSettings::default();
+    instructions.main.extra_instructions = Some("Use UTC dates".to_owned());
+    change(&mut client, SettingId::Harness(None), &instructions).unwrap();
+
+    let contexts = |transcript: &crate::server::Transcript| {
+        transcript.pick(|event| {
+            let Event::AcpMessage(acp) = event else {
+                return None;
+            };
+            assert!(!acp.message.as_str().contains("takes over this chat"));
+            let payload: Value = acp.message.read().unwrap();
+            let update = &payload["params"]["update"];
+            if update["sessionUpdate"] != "usage_update" {
+                return None;
+            }
+            Some((update["used"].as_u64()?, update["size"].as_u64()?))
+        })
+    };
+
+    let mut routes = Vec::new();
+    for (name, format) in [
+        ("claude", ApiFormat::AnthropicMessages),
+        ("codex", ApiFormat::OpenaiResponses),
+    ] {
+        let account = AccountId::generate();
+        let mut provider = api_account(&address);
+        provider.kind = AccountKind::ApiKey {
+            address: address.clone(),
+            formats: BTreeSet::from([format]),
+        };
+        change(&mut client, SettingId::Account(account), &provider).unwrap();
+        client.ask(set_key(account, Some(KEY))).unwrap();
+        routes.push(route_to(&mut client, account, name, name));
+        let chat = client.start_chat_on_route();
+        prompt(&mut client, chat, "Count the birds");
+        let first = finished_turns(&mut client, chat, 1);
+        assert_eq!(first.spoken(), "heron");
+        let (used, size) = *contexts(&first).last().unwrap();
+        assert_eq!(used * 5, size * 4, "{name} context {used} / {size}");
+        client.follow_until(chat, |seen| {
+            seen.events()
+                .iter()
+                .any(|event| matches!(event, Event::SummaryWritten(_)))
+        });
+        prompt(&mut client, chat, "Carry on counting");
+        let transcript = finished_turns(&mut client, chat, 2);
+        assert!(!contexts(&transcript).is_empty());
+        assert_eq!(transcript.spoken(), "heronheron");
+    }
+
+    let chat = client.start_chat_on_route();
+    let change_route = |chat, route| Command::SetRoute {
+        chat,
+        route: Some(route),
+        agent: None,
+    };
+    client.ask(change_route(chat, routes[0])).unwrap();
+    let content = json!([
+        {"type":"text","text":"Remember this bird"},
+        {"type":"image","mimeType":"image/png","data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="}
+    ]);
+    client
+        .ask(Command::SendPrompt {
+            chat,
+            prompt: PromptId::generate(),
+            content: RawJson::of(&content).unwrap(),
+        })
+        .unwrap();
+    finished_turns(&mut client, chat, 1);
+
+    for (turns, route) in [(2, routes[1]), (3, routes[0])] {
+        client.ask(change_route(chat, route)).unwrap();
+        prompt(&mut client, chat, "Carry on counting with the image");
+        let transcript = finished_turns(&mut client, chat, turns);
+        let summaries = transcript.pick(|event| match event {
+            Event::SummaryWritten(summary) => Some(summary.reason),
+            _ => None,
+        });
+        assert_eq!(summaries, vec![Some(MoveReason::Requested); turns - 1]);
+        assert!(!contexts(&transcript).is_empty());
+        assert_eq!(transcript.spoken(), "heron".repeat(turns));
+    }
+
+    let chat = client.start_chat_on_route();
+    client.ask(change_route(chat, routes[0])).unwrap();
+    prompt(&mut client, chat, "Find the census file");
+    let transcript = finished_turns(&mut client, chat, 1);
+    assert!(contexts(&transcript).contains(&(950_000, 1_000_000)));
+    let accepted = transcript.pick(|event| match event {
+        Event::PromptAccepted(prompt) => Some(prompt.prompt),
+        _ => None,
+    });
+    assert_eq!(accepted.len(), 2);
+    assert_eq!(accepted[0], accepted[1]);
+    assert!(transcript.events().iter().any(|event| matches!(event, Event::SummaryWritten(summary) if summary.reason == Some(MoveReason::Compaction))));
+    assert_eq!(transcript.spoken(), "heron");
 }

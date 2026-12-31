@@ -6,6 +6,7 @@
 # nix build -f nix/trials service
 {
   parts ? "",
+  package ? "",
 }:
 let
   flake = builtins.getFlake "git+file://${toString ../..}";
@@ -15,6 +16,9 @@ let
     config.allowUnfreePredicate = package: pkgs.lib.getName package == "claude-code";
   };
   inherit (flake.inputs.nixpkgs-stable.legacyPackages.${system}) opencode;
+
+  runtime =
+    if package == "" then flake.packages.${system}.default else builtins.storePath package;
 
   machine = {
     virtualisation.memorySize = 3072;
@@ -148,7 +152,7 @@ in
         services.mycelium-runtime.enable = true;
         systemd.user.services.mycelium-runtime.environment.SSH_AUTH_SOCK = "%t/ssh-agent";
         virtualisation.diskSize = 8192;
-        environment.systemPackages = [ flake.packages.${system}.default ];
+        environment.systemPackages = [ runtime ];
       }
       ''
         def as_sam(command):
@@ -235,7 +239,7 @@ in
         imports = [
           (provider "192.0.2.7")
           (places command [
-            flake.packages.${system}.default
+            runtime
             pkgs.curl
             pkgs.sway
             pkgs.util-linux

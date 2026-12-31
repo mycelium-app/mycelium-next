@@ -9,9 +9,7 @@ use std::{
 };
 
 use android_activity::AndroidAppWaker;
-use gpui::{
-    PlatformDispatcher, Priority, RunnableVariant, profiler,
-};
+use gpui::{PlatformDispatcher, Priority, RunnableVariant, profiler};
 use parking_lot::{Condvar, Mutex};
 
 use crate::queue::{PriorityQueueReceiver, PriorityQueueSender};

@@ -6,10 +6,8 @@ import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-CERTIFICATES, ASKED = Path(sys.argv[1]), Path(sys.argv[2])
 WORD = "heron"
 HEADERS = ["authorization", "x-api-key", "chatgpt-account-id", "upgrade", "user-agent"]
-RENEWED = ASKED.parent / "renewed.json"
 FIXED = {
     "/backend-api/wham/accounts/check": {
         "accounts": [{
@@ -33,31 +31,31 @@ def part(text):
     return {"type": "output_text", "text": text, "annotations": []}
 
 
-def response(status, output):
+def response(status, output, used):
     return {
         "id": "resp_1", "object": "response", "created_at": 1, "model": "stand-in", "status": status,
         "output": output, "error": None, "incomplete_details": None, "parallel_tool_calls": True,
         "tool_choice": "auto", "tools": [],
         "usage": {
-            "input_tokens": 9, "output_tokens": 1, "total_tokens": 10,
+            "input_tokens": used, "output_tokens": 1, "total_tokens": used + 1,
             "input_tokens_details": {"cached_tokens": 0},
             "output_tokens_details": {"reasoning_tokens": 0},
         },
     }
 
 
-def responses_events():
+def responses_events(text=WORD, used=9):
     place = {"item_id": "item_1", "output_index": 0, "content_index": 0}
-    said = item("completed", [part(WORD)])
+    said = item("completed", [part(text)])
     events = [
-        {"type": "response.created", "response": response("in_progress", [])},
+        {"type": "response.created", "response": response("in_progress", [], used)},
         {"type": "response.output_item.added", "output_index": 0, "item": item("in_progress", [])},
         {"type": "response.content_part.added", **place, "part": part("")},
-        {"type": "response.output_text.delta", **place, "delta": WORD},
-        {"type": "response.output_text.done", **place, "text": WORD},
-        {"type": "response.content_part.done", **place, "part": part(WORD)},
+        {"type": "response.output_text.delta", **place, "delta": text},
+        {"type": "response.output_text.done", **place, "text": text},
+        {"type": "response.content_part.done", **place, "part": part(text)},
         {"type": "response.output_item.done", "output_index": 0, "item": said},
-        {"type": "response.completed", "response": response("completed", [said])},
+        {"type": "response.completed", "response": response("completed", [said], used)},
     ]
     for number, event in enumerate(events):
         event["sequence_number"] = number
@@ -77,8 +75,8 @@ def chat_events():
     return "".join(f"data: {json.dumps(each)}\n\n" for each in chunks) + "data: [DONE]\n\n"
 
 
-def messages_events():
-    usage = {"input_tokens": 9, "output_tokens": 1}
+def messages_events(text=WORD, used=9, tool=None):
+    usage = {"input_tokens": used, "output_tokens": 1}
     message = {
         "id": "msg_1", "type": "message", "role": "assistant", "model": "stand-in", "content": [],
         "stop_reason": None, "stop_sequence": None, "usage": usage,
@@ -86,11 +84,15 @@ def messages_events():
     events = [
         {"type": "message_start", "message": message},
         {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
-        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": WORD}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}},
         {"type": "content_block_stop", "index": 0},
         {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": usage},
         {"type": "message_stop"},
     ]
+    if tool:
+        events[1]["content_block"] = {"type": "tool_use", "id": "toolu_census", "name": tool, "input": {}}
+        events[2]["delta"] = {"type": "input_json_delta", "partial_json": json.dumps({"file_path": "birds.tsv"})}
+        events[4]["delta"]["stop_reason"] = "tool_use"
     return "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events)
 
 
@@ -157,11 +159,14 @@ class Provider(BaseHTTPRequestHandler):
     do_GET = do_POST = do_HEAD = do_PUT = do_PATCH = do_DELETE = reply
 
 
-ASKED.touch()
-ASKED.chmod(0o644)
-ASKED.parent.chmod(0o777)
-server = ThreadingHTTPServer((sys.argv[3], 443), Provider)
-context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-context.load_cert_chain(CERTIFICATES / "server.pem", CERTIFICATES / "server.key")
-server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
-server.serve_forever()
+if __name__ == "__main__":
+    CERTIFICATES, ASKED = Path(sys.argv[1]), Path(sys.argv[2])
+    RENEWED = ASKED.parent / "renewed.json"
+    ASKED.touch()
+    ASKED.chmod(0o644)
+    ASKED.parent.chmod(0o777)
+    server = ThreadingHTTPServer((sys.argv[3], 443), Provider)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(CERTIFICATES / "server.pem", CERTIFICATES / "server.key")
+    server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
+    server.serve_forever()

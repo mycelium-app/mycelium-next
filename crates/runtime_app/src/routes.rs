@@ -17,7 +17,7 @@ use runtime_protocol::{
     settings::{AccountKind, Group, Route, RouteChoice, RouteStep, SettingId},
 };
 
-use ui_appearance::{agent_icon, icon_button, list_entry, main_button, palette, spoken};
+use ui_appearance::{agent_icon, icon_button, main_button, palette, spoken};
 
 use crate::{
     accounts::{NameForm, Renamed},
@@ -26,7 +26,7 @@ use crate::{
     icons::{self, icon},
     network::{Changes, Edit, Network, load_missing_models, set, without_route},
     theme,
-    widgets::{after_menu, banner, confirm_delete, header, list_of, more, whole},
+    widgets::{after_menu, banner, confirm_delete, header, list_entry, list_of, more, whole},
 };
 
 /// Where a choice is in its route.

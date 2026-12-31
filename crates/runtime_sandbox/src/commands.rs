@@ -37,7 +37,7 @@ use crate::{
     nono::Nono,
     settings::Runner,
     stand_in::{Reply, Request},
-    start::{Start, parent_of},
+    start::{BEFORE_THE_COMMAND, Start, parent_of},
 };
 
 const MAX_REQUEST: u64 = 16 * 1024 * 1024;
@@ -72,6 +72,8 @@ pub struct Offered {
     pub profile: PathBuf,
     /// What runs in the sandbox. The file with the call follows it.
     pub start: Vec<OsString>,
+    /// Whether somebody has to look after its sockets.
+    pub is_supervised: bool,
 }
 
 impl Commands {
@@ -140,12 +142,13 @@ impl Commands {
         let call = CallFile::write(&rule.folder, &serde_json::to_vec(&request.call)?)?;
         drop(request);
         let mut arguments = rule.start.clone();
-        arguments.insert(3, "--call".into());
-        arguments.insert(4, call.0.clone().into());
+        let options = [OsString::from("--call"), call.0.clone().into()];
+        arguments.splice(BEFORE_THE_COMMAND..BEFORE_THE_COMMAND, options);
         let start = Start {
             nono: self.nono.clone(),
             profile: rule.profile.clone(),
             arguments,
+            supervisors: rule.is_supervised.then(|| rule.folder.clone()),
             parent: std::process::id(),
         };
         let mut command = Command::new(env::current_exe()?);

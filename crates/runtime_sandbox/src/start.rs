@@ -1,26 +1,31 @@
 //! One started command. This process stays with it, so that everything the
 //! command started ends with it, also what left its process group.
 
-use std::{ffi::OsString, fs, path::PathBuf, process::exit, time::Duration};
+use std::{
+    ffi::OsString, fs, os::unix::process::CommandExt, path::PathBuf, pin::pin, process::exit,
+    time::Duration,
+};
 
 use anyhow::bail;
 use rustix::{
     io::Errno,
     process::{
         Pid, Signal, WaitOptions, getpid, getppid, kill_process, kill_process_group,
-        set_child_subreaper, set_parent_process_death_signal, waitpid,
+        set_child_subreaper, set_parent_process_death_signal, wait,
     },
 };
 use serde::{Deserialize, Serialize};
 use tokio::{
-    process::Command,
     signal::unix::{SignalKind, signal},
     time::timeout,
 };
 
-use crate::{commands::code, nono::Nono};
+use crate::{attend::end_of, commands::code, nono::Nono, sockets::supervisor::Supervisor};
 
 const TIME_TO_END: Duration = Duration::from_secs(2);
+/// In its arguments, where those of the guard end: after this program, `guard` and the
+/// file with its rules.
+pub const BEFORE_THE_COMMAND: usize = 3;
 
 /// Told to `runtime_sandbox command`.
 #[derive(Serialize, Deserialize)]
@@ -28,6 +33,8 @@ pub struct Start {
     pub nono: Nono,
     pub profile: PathBuf,
     pub arguments: Vec<OsString>,
+    /// Where to wait for the guard, if somebody has to look after the command's sockets.
+    pub supervisors: Option<PathBuf>,
     pub parent: u32,
 }
 
@@ -44,7 +51,7 @@ impl Start {
         exit(ended?)
     }
 
-    async fn command(self) -> anyhow::Result<i32> {
+    async fn command(mut self) -> anyhow::Result<i32> {
         let mut asked_to_end = signal(SignalKind::terminate())?;
         let has_parent = end_with(self.parent, Signal::TERM)?;
         set_child_subreaper(Some(getpid()))?;
@@ -52,20 +59,25 @@ impl Start {
             bail!("the chat ended before its command started");
         }
 
+        if let Some(folder) = &self.supervisors {
+            let place = folder.join(format!("sockets-{}", std::process::id()));
+            Supervisor::new(&place)?.start()?;
+            let options = [OsString::from("--supervisor"), place.into()];
+            self.arguments
+                .splice(BEFORE_THE_COMMAND..BEFORE_THE_COMMAND, options);
+        }
+
         let mut nono = self.nono.command(&self.profile);
-        nono.args(self.arguments);
-        let mut child = Command::from(nono).process_group(0).spawn()?;
-        let group = child.id().and_then(|id| Pid::from_raw(id.cast_signed()));
+        let child = nono.args(self.arguments).process_group(0).spawn()?;
+        let child = Pid::from_child(&child);
+        let mut end = pin!(end_of(child));
         tokio::select! {
-            status = child.wait() => return Ok(code(status?)),
+            status = &mut end => return Ok(code(status?)),
             _ = asked_to_end.recv() => {}
         }
 
-        if let Some(group) = group {
-            let _ = kill_process_group(group, Signal::TERM);
-        }
-
-        let status = timeout(TIME_TO_END, child.wait()).await;
+        let _ = kill_process_group(child, Signal::TERM);
+        let status = timeout(TIME_TO_END, end).await;
 
         Ok(status.map_or(1, |status| status.map_or(1, code)))
     }
@@ -84,7 +96,7 @@ fn end_the_rest() -> anyhow::Result<()> {
         }
 
         loop {
-            match waitpid(None, WaitOptions::NOHANG) {
+            match wait(WaitOptions::NOHANG) {
                 Ok(Some(_)) | Err(Errno::INTR) => {}
                 Ok(None) => break,
                 Err(Errno::CHILD) => return Ok(()),

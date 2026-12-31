@@ -391,11 +391,14 @@ impl SettingsWindow {
                 .rounded_md()
                 .cursor_pointer()
                 .text_color(colours.muted)
-                .hover(|style| style.bg(colours.hover))
-                .when(is_shown, |this| {
-                    this.bg(colours.selected)
-                        .text_color(colours.text)
-                        .font_weight(FontWeight::SEMIBOLD)
+                .map(|this| {
+                    if is_shown {
+                        this.bg(colours.selected)
+                            .text_color(colours.text)
+                            .font_weight(FontWeight::SEMIBOLD)
+                    } else {
+                        this.hover(|style| style.bg(colours.hover))
+                    }
                 })
                 .child(icon(page.picture()).size_4().flex_none())
                 .map(|this| {

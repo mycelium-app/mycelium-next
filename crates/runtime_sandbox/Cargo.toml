@@ -13,7 +13,7 @@ clap.workspace = true
 httparse = "1.10.1"
 landlock = "0.4.8"
 libc = "0.2"
-rustix = { version = "1.1.7", features = ["event", "fs", "net", "process"] }
+rustix = { version = "1.1.7", features = ["event", "fs", "net", "process", "thread"] }
 seccompiler = "0.5.0"
 serde.workspace = true
 serde_json.workspace = true

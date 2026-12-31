@@ -2,6 +2,7 @@
 
 mod address;
 mod again;
+mod attend;
 mod commands;
 mod connect;
 mod control_group;
@@ -20,6 +21,7 @@ mod profile;
 mod question;
 mod settings;
 mod sites;
+mod sockets;
 mod stand_in;
 mod start;
 
@@ -34,7 +36,7 @@ use std::{
         process::{CommandExt, ExitStatusExt},
     },
     path::{self, Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Command, ExitStatus, Stdio},
     sync::Arc,
 };
 
@@ -45,12 +47,13 @@ use serde::Serialize;
 
 use crate::{
     commands::{Commands, code},
-    files::second_places,
+    files::{has_nvidia, second_places},
     filter::{FilterSettings, Ports},
     guard::Guard,
     nono::Nono,
-    profile::{GUARD, PrivateFolders, Translator},
+    profile::{GUARD, PrivateFolders, Supervision, Translator},
     settings::{Files, Runner, Settings},
+    sockets::supervisor::Supervisor,
     stand_in::Access,
     start::{Start, end_with},
 };
@@ -94,9 +97,13 @@ enum Action {
         rules: PathBuf,
         #[arg(long)]
         call: Option<PathBuf>,
+        #[arg(long)]
+        supervisor: Option<PathBuf>,
         #[arg(last = true, required = true)]
         command: Vec<OsString>,
     },
+    #[command(hide = true)]
+    SocketHelper { rules: String },
     #[command(hide = true)]
     Command { start: String },
     #[command(hide = true)]
@@ -152,11 +159,13 @@ fn main() -> anyhow::Result<()> {
         Action::Guard {
             rules,
             call,
+            supervisor,
             command,
         } => {
             let guard: Guard = serde_json::from_slice(&fs::read(rules)?)?;
-            guard.run(call.as_deref(), &command)
+            guard.run(call.as_deref(), supervisor.as_deref(), &command)
         }
+        Action::SocketHelper { rules } => sockets::helper::run(serde_json::from_str(&rules)?),
         Action::Command { start } => serde_json::from_str::<Start>(&start)?.run(),
         Action::StandIn {
             folder,
@@ -205,7 +214,10 @@ fn run(path: &Path, command: &[OsString]) -> anyhow::Result<()> {
         .args(command);
     let private = PrivateFolders::new(&settings.private_folder);
 
-    let status = again::run(&private, start)?;
+    end_like(again::run(&private, start)?)
+}
+
+fn end_like(status: ExitStatus) -> anyhow::Result<()> {
     if let Some(signal) = status.signal() {
         // Only a program that catches no signals can end by any of them.
         let error = Command::new(env::current_exe()?)
@@ -294,7 +306,24 @@ fn become_nono(mut settings: Settings, command: &[OsString]) -> anyhow::Result<(
     make_private(&private.tmp)?;
     make_private(&private.of(&Runner::Agent))?;
     let open_files = allow_more_open_files().context("cannot raise the limit of open files")?;
-    let translator = Translator::new(&settings, &private, env::current_exe()?, open_files)?;
+    let is_watched_by_nono = settings.policy.graphics_card && has_nvidia()?;
+    if is_watched_by_nono {
+        eprintln!(
+            "runtime_sandbox: with the graphics card of this machine, a chat gets only a weaker check of its connections, and no Unix sockets"
+        );
+    }
+
+    let supervisor = (!is_watched_by_nono && sockets::can_be_supervised())
+        .then(|| Supervisor::new(&private.supervisor))
+        .transpose()?;
+    let supervision = match &supervisor {
+        Some(supervisor) => Supervision::Own {
+            knows_sockets: supervisor.knows_sockets(),
+        },
+        None => Supervision::ByNono,
+    };
+    let this_program = env::current_exe()?;
+    let translator = Translator::new(&settings, &private, this_program, supervision, open_files)?;
     let nono = Nono::new(&settings, &private);
     let ports = if translator.needs_filter() {
         start_filter(&settings, &private, &translator, &nono)?
@@ -320,15 +349,30 @@ fn become_nono(mut settings: Settings, command: &[OsString]) -> anyhow::Result<(
     nono.current_dir(&settings.folder)
         .arg(&this_program)
         .arg("guard")
-        .arg(rules)
-        .arg("--")
-        .args(command);
+        .arg(rules);
+    if supervisor.is_some() {
+        nono.arg("--supervisor").arg(&private.supervisor);
+    }
+
+    nono.arg("--").args(command);
+    let is_supervised = supervisor.is_some();
+    if let Some(supervisor) = supervisor {
+        supervisor.start()?;
+    }
+
     if let Some(bubblewrap) = &settings.bubblewrap {
         let around =
             namespace::around(bubblewrap, &settings, &private, &open, &this_program, &nono)?;
         let status = namespace::run(around)
             .with_context(|| format!("cannot start {}", bubblewrap.display()))?;
         std::process::exit(code(status));
+    }
+
+    if is_supervised {
+        let status = attend::attend(nono)
+            .with_context(|| format!("cannot start {}", settings.nono.display()))?;
+
+        return end_like(status);
     }
 
     let error = nono.exec();

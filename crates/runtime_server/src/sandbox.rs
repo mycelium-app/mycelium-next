@@ -167,6 +167,8 @@ pub fn find_own_version(server: &Path) -> Option<PathBuf> {
 pub struct Refusals {
     pub namespaces: Option<String>,
     pub limits: Option<String>,
+    #[serde(default)]
+    pub connections: Option<String>,
 }
 
 impl Refusals {
@@ -176,11 +178,12 @@ impl Refusals {
         Self {
             namespaces: self.namespaces.clone(),
             limits: self.limits.clone().filter(|_| has_limits),
+            connections: self.connections.clone(),
         }
     }
 
     pub fn into_sentences(self) -> Vec<String> {
-        let mut sentences: Vec<_> = [self.namespaces, self.limits]
+        let mut sentences: Vec<_> = [self.namespaces, self.limits, self.connections]
             .into_iter()
             .flatten()
             .collect();
@@ -271,6 +274,7 @@ impl Sandbox {
             Refusals {
                 namespaces: Some(problem.clone()),
                 limits: Some(problem),
+                connections: None,
             }
         });
         *checked = Some(Checked {

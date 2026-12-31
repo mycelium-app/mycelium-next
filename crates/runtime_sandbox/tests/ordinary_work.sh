@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Runs ordinary coding under the Isolated policy, with and without Unix sockets.
+# Runs ordinary coding under the Isolated policy, with and without containers.
 #
 #   heavy mise exec -- crates/runtime_sandbox/tests/ordinary_work.sh <runtime_sandbox>
 #
-# Needs `nono`, cargo, node, pnpm, java and gradle on the path. The internet is
+# Needs `nono`, cargo, node, pnpm, java and gradle on the path, and tries Postgres if
+# `initdb` is there. The internet is
 # used only to fill the caches first, which Isolated has no access to.
 set -euo pipefail
 
@@ -20,6 +21,12 @@ node_folder=$(dirname "$(dirname "$(program node)")")
 pnpm_folder=$(dirname "$(program pnpm)")
 gradle_folder=$(dirname "$(dirname "$(program gradle)")")
 rust_folder=$(realpath "$(rustc --print sysroot)")
+postgres_folder= postgres_read=
+if command -v initdb > /dev/null; then
+  postgres_folder=$(dirname "$(dirname "$(program initdb)")")
+  postgres_read=", \"$postgres_folder\""
+  PATH=$postgres_folder/bin:$PATH
+fi
 PATH=$rust_folder/bin:$node_folder/bin:$pnpm_folder:$gradle_folder/bin:$java_home/bin:$PATH
 
 variables="export HOME='$chat/home' CARGO_HOME='$chat/cargo' GRADLE_USER_HOME='$chat/gradle' \
@@ -61,6 +68,33 @@ J
 echo 'plugins { java }' > "$chat/java/build.gradle.kts"
 echo 'rootProject.name = "atlas"' > "$chat/java/settings.gradle.kts"
 echo 'class Main {}' > "$chat/java/src/main/java/Main.java"
+cat > "$chat/servers.py" <<'J'
+import asyncio, multiprocessing, tempfile
+
+def add(queue):
+    queue.put("python works")
+
+async def answer(reader, writer):
+    writer.write(await reader.readline())
+    writer.close()
+
+async def ask(place):
+    server = await asyncio.start_unix_server(answer, place)
+    reader, writer = await asyncio.open_unix_connection(place)
+    writer.write(b"hello\n")
+    assert await reader.readline() == b"hello\n"
+    server.close()
+
+if __name__ == "__main__":
+    asyncio.run(ask(tempfile.mkdtemp() + "/server"))
+    multiprocessing.set_start_method("forkserver")
+    with multiprocessing.Manager() as manager:
+        queue = manager.Queue()
+        process = multiprocessing.Process(target=add, args=(queue,))
+        process.start()
+        print(queue.get(timeout=30))
+        process.join()
+J
 git -c init.defaultBranch=main init -q "$chat/git"
 echo text > "$chat/git/file"
 
@@ -80,7 +114,8 @@ run() {
 { "nono": "$(program nono)", "folder": "$chat", "private_folder": "$root/private",
   "hidden_folders": ["$root/server", "$root/private"], "approvals": "$root/server/approvals",
   "harness": {
-    "read": ["$java_home", "$node_folder", "$pnpm_folder", "$gradle_folder", "$rust_folder"] },
+    "read": ["$java_home", "$node_folder", "$pnpm_folder", "$gradle_folder",
+      "$rust_folder"$postgres_read] },
   "policy": ${policy/\"containers\": false/\"containers\": $containers} }
 J
   timeout -k 5 240 env -i PATH="$PATH" HOME="$HOME" USER="${USER:-sam}" LANG=C.UTF-8 \
@@ -91,7 +126,7 @@ J
 try() {
   local name=$1 command=$2 containers label code
   for containers in false true; do
-    label=$([ "$containers" = false ] && echo "filter" || echo "no filter")
+    label=$([ "$containers" = false ] && echo "isolated" || echo "containers")
     code=0
     run "$containers" "$command" || code=$?
     if [ "$code" = 0 ]; then
@@ -114,6 +149,14 @@ try "gradle build" "$gradle_build build"
 try "gradle build, no daemon" "$gradle_build --no-daemon build"
 try "git commit" "cd git && git add file && \
   git -c user.name=Sam -c user.email=sam@example.com commit -q --allow-empty -m test"
+try "python servers" "python3 servers.py | grep works"
+if [ -n "$postgres_folder" ]; then
+  try "postgres" "rm -rf pg && initdb -D pg -A peer > /dev/null && \
+    pg_ctl -D pg -w -l pg/log -o \"-k '$chat/pg' -c listen_addresses=''\" start && \
+    psql -h '$chat/pg' -d postgres -Atc 'select 1' | grep 1 && pg_ctl -D pg -w stop"
+else
+  echo "postgres                   not tried: there is no initdb on the path"
+fi
 if [ -S /nix/var/nix/daemon-socket/socket ]; then
   try "nix daemon" "nix --extra-experimental-features nix-command store ping --store daemon"
 else

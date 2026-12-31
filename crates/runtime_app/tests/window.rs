@@ -5,15 +5,16 @@ mod screen;
 use std::time::Duration;
 
 use gpui_kit::{
-    AppContext, TestAppContext, VisualTestContext,
+    AppContext, FontWeight, Role as ElementRole, Styled, TestAppContext, VisualTestContext,
     base::Root,
     component::WindowExt,
     px, size,
-    test::{TestQueryExt, TestWindowExt},
+    test::{TestEventExt, TestQueryExt, TestWindowExt},
 };
 use runtime_app::{
     network::{Network, set},
     theme,
+    widgets::list_entry,
     window::{Page, SettingsWindow, Start},
 };
 use runtime_client::{Connection, Lost, Remedy, Request, Update};
@@ -33,6 +34,7 @@ use screen::{
 };
 use serde_json::Value;
 use tokio::sync::mpsc::{self, error::TryRecvError};
+use ui_appearance::palette;
 
 fn claude_code() -> HarnessSummary {
     HarnessSummary {
@@ -66,6 +68,44 @@ fn logins(account: AccountId, states: [LoginState; 2]) -> AccountStatus {
         credits_left: None,
         through_runtime: None,
     }
+}
+
+#[gpui_kit::test]
+fn the_shown_page_keeps_its_colour_under_the_pointer(cx: &mut TestAppContext) {
+    let screen = Screen::open(Page::Policies, new_network(), cx);
+    for (page, is_shown) in [("Policies", true), ("Routes", false)] {
+        let top = screen.act(cx, |window, cx| {
+            let named = window.find_all_by_label(page).into_iter();
+            let mut links = named.filter(|named| named.role() == Some(ElementRole::Link));
+            let bounds = links.next().unwrap().bounds();
+            window.pointer_move(bounds.center(), None, cx);
+            f32::from(bounds.top())
+        });
+        let is_drawn_in = screen.act(cx, |window, cx| {
+            let colours = *palette(cx);
+            let quads = window.painted_quads();
+            let scale = window.scale_factor();
+            [colours.selected, colours.hover].map(|colour| {
+                quads.iter().any(|quad| {
+                    let is_here = (quad.bounds.origin.y.0 / scale - top).abs() < 1.;
+                    is_here && quad.background == colour.into()
+                })
+            })
+        });
+        assert_eq!(is_drawn_in, [is_shown, !is_shown], "{page}");
+    }
+}
+
+#[gpui_kit::test]
+fn the_shown_entry_of_a_list_is_bold(cx: &mut TestAppContext) {
+    let screen = Screen::open(Page::Policies, new_network(), cx);
+    let weights = screen.act(cx, |_, cx| {
+        [true, false].map(|is_shown| {
+            let mut entry = list_entry("entry", "Willow", is_shown, cx);
+            entry.style().text.font_weight
+        })
+    });
+    assert_eq!(weights, [Some(FontWeight::SEMIBOLD), None]);
 }
 
 #[gpui_kit::test]

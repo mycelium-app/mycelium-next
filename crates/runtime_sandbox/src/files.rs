@@ -88,6 +88,15 @@ pub fn graphics_devices() -> io::Result<Vec<PathBuf>> {
     Ok(found)
 }
 
+/// `nono` watches the programs of a chat itself if they may use one of these.
+pub fn has_nvidia() -> io::Result<bool> {
+    let devices = graphics_devices()?;
+
+    Ok(devices
+        .iter()
+        .any(|device| device.to_string_lossy().starts_with("/dev/nvidia")))
+}
+
 /// Everything on the machine that this user can read, except `hidden`.
 ///
 /// The sandbox can only add access, so a folder that holds something hidden is

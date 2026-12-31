@@ -21,8 +21,8 @@ use runtime_protocol::{
 
 use ui_appearance::{
     TWO_PANE_DIALOG, agent_icon, appearance, dialog_footer, field, focus_line_inside, icon_button,
-    list_entry, main_button, palette, pick, problem, quiet_button, select, short_model_name,
-    text_field, times::moment,
+    main_button, palette, pick, problem, quiet_button, select, short_model_name, text_field,
+    times::moment,
 };
 
 use crate::{
@@ -31,7 +31,7 @@ use crate::{
     origin::Origin,
     routes::{self, Place, Seen, Target},
     theme,
-    widgets::{self, DialogTitle, choice, dollars, state, whole},
+    widgets::{self, DialogTitle, choice, dollars, list_entry, state, whole},
 };
 
 const ABOUT_OPENCODE_FREE: &str = "https://opencode.ai/v2/docs/console/models/";
@@ -631,8 +631,13 @@ impl AddModel {
             .py(px(6.))
             .rounded_md()
             .cursor_pointer()
-            .hover(|style| style.bg(colours.hover))
-            .when(chosen, |this| this.bg(colours.selected))
+            .map(|this| {
+                if chosen {
+                    this.bg(colours.selected)
+                } else {
+                    this.hover(|style| style.bg(colours.hover))
+                }
+            })
             .child(beside_numbers(
                 whole("name", name).children(unconfirmed),
                 cx,

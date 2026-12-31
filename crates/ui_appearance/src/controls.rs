@@ -272,7 +272,8 @@ pub fn link(
 }
 
 /// Something in a list that opens what it names. The caller says what is in
-/// it, and makes it higher where it has two lines.
+/// it, and makes it higher where it has two lines. The one that is shown keeps
+/// its colour while the pointer is on it.
 pub fn list_entry(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
@@ -288,10 +289,14 @@ pub fn list_entry(
         .min_h(row(px(32.), cx))
         .px(px(10.))
         .rounded(px(7.))
-        .text_color(colours.soft)
-        .hover(|style| style.bg(colours.hover).text_color(colours.text))
-        .when(is_shown, |entry| {
-            entry.bg(colours.selected).text_color(colours.text)
+        .map(|entry| {
+            if is_shown {
+                entry.bg(colours.selected).text_color(colours.text)
+            } else {
+                entry
+                    .text_color(colours.soft)
+                    .hover(|style| style.bg(colours.hover).text_color(colours.text))
+            }
         });
     focus_line_inside(entry, cx)
 }

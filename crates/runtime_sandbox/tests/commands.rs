@@ -340,7 +340,7 @@ sys.exit(7)'
 }
 
 #[test]
-fn neither_the_agent_nor_its_commands_get_a_unix_socket() {
+fn a_command_with_a_rule_gets_no_unix_socket() {
     let chat = Chat::new(&policy(
         json!({ "commands": { "env": command(json!({})) } }),
     ));
@@ -350,8 +350,8 @@ fn neither_the_agent_nor_its_commands_get_a_unix_socket() {
          eval $try; eval env $try",
     );
 
-    assert_eq!(output.matches("PermissionError").count(), 2, "{output}");
-    assert!(!output.contains("open\n"), "{output}");
+    assert_eq!(output.matches("PermissionError").count(), 1, "{output}");
+    assert_eq!(output.matches("open\n").count(), 1, "{output}");
 }
 
 #[test]
@@ -360,6 +360,7 @@ fn a_command_ends_with_whoever_started_it() {
     let with_a_site = json!({ "chat_folder": "read", "sites": ["example.com"] });
     let direct = "cat input > /dev/null";
     let detached = "env sh -c 'setsid cat input > /dev/null & wait'";
+    let below_another = "env sh -c 'setsid sh -c \"cat input > /dev/null & wait\" & wait'";
     // Each process starts the next one and ends: 200 in all, for four seconds.
     let chain = r#"env python3 -Ic '
 import os, time
@@ -380,6 +381,7 @@ open("survived", "w")
         (&with_a_site, direct, chat_ends),
         (&read, detached, killed),
         (&with_a_site, detached, chat_ends),
+        (&read, below_another, killed),
         (&json!({ "chat_folder": "change" }), chain, killed),
     ] {
         let name = command_line.split(' ').next().unwrap();

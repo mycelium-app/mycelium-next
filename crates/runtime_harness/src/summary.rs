@@ -30,7 +30,9 @@ pub(crate) const SUMMARY_REQUEST: &str = "Another agent takes over this chat now
 nothing of what was said or done so far, only what you write here. Write a summary it can carry \
 on from: what the person asked for, in their own words where the wording matters; what was \
 decided and why; what is done, and which files changed; what was tried and did not work; what \
-is in progress, and the next step. Commands that still run in the background stop now: say how \
+is in progress, and the next step. Preserve target names, field order, exact values and \
+corrections. Distinguish instructions from observations. Do not infer paths, requirements or \
+results from your surroundings. Commands that still run in the background stop now: say how \
 to start them again. Leave out passwords and keys. Do not use any tools and do \
 not carry on with the work. Answer with the summary only.";
 

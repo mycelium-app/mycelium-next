@@ -195,7 +195,7 @@ mod tests {
         let (mut phones, willow) = (Phones::default(), MachineId::new("willow"));
         let (first, second) = (show(ChatId::generate(), 1), show(ChatId::generate(), 1));
         phones.show(vec![willow.clone()], &first);
-        assert_eq!(phones.begin_to_serve(), [willow.clone()]);
+        assert_eq!(phones.begin_to_serve(), std::slice::from_ref(&willow));
         phones.shows(&willow, &first);
         phones.show(vec![willow.clone()], &second);
         phones.withdraw(first.chat);

@@ -81,7 +81,8 @@ reaches the agent. Start it only for a chat with a policy.
 
     runtime_sandbox check-machine --nono /path/to/nono --bubblewrap /path/to/bwrap
 
-It starts a chat that does nothing and prints `{"namespaces":null,"limits":null}`. A
+It starts a chat that does nothing and prints
+`{"namespaces":null,"limits":null,"connections":null}`. A
 sentence in place of `null` says for the person what this machine cannot enforce. Run
 it as the server runs, because limits need a systemd user service. Where `limits` has a
 sentence, a policy with a limit does not start. It fails without an answer if no chat
@@ -168,8 +169,42 @@ It needs Sway 1.9 and WayVNC 0.9 or later, and the error says why a desktop did 
 - `nono` opens everything that a chat may use at once, so it starts with the highest
   limit of open files that the machine allows. The guard gives the agent and each
   command the limit that the server had.
-- The guard also refuses new Unix sockets. `nono` checks the path of a connection
-  before the kernel follows it, so an agent could swap the path in between.
+- No program in a sandbox connects, binds or listens itself. The kernel reads an address
+  after a filter could check it, so a program can swap the address, a folder on its path
+  or the socket in between. The guard installs a filter that hands these three calls to a
+  supervisor, which is a thread of `runtime_sandbox` outside. It copies the address and
+  the socket, and a helper inside carries the call out on those copies. The helper has the
+  same Landlock rules as the program, so a mistake in it opens no file that is closed.
+- The kernel allows one such supervisor for each sandbox, and `nono` 0.84.0 takes the
+  place whenever it filters a network. So the profile sets `sandbox_policy` to `landlock`,
+  and we do what `nono` then leaves out: a program connects only to this machine, and
+  Landlock limits the ports.
+- The filter lists what is allowed: TCP, Unix stream sockets, and pairs of Unix sockets.
+  Where the network is open to all, TCP and UDP are left alone. It also refuses the ways
+  to connect without `connect`, which are TCP Fast Open and `io_uring`, and the options
+  that send packets by another route. A chat without network, commands with a
+  rule or ports of its harness gets no network socket at all.
+- A program reaches a Unix socket only if a program of the same sandbox made it. The
+  supervisor holds each one that it bound, and compares the file and the socket behind it
+  when somebody connects. The kernel tells only half of a file's number, and on Btrfs not
+  which subvolume it is in, so a stranger's socket can look the same. That is why a socket
+  counts only if it is found in a folder that the chat may change.
+- With `containers`, an agent also reaches the sockets of Docker and Podman, and a command
+  that uses the SSH key agent reaches the agent, both by their real place.
+- Each call has a thread of its own in the helper, so a slow one holds up no other. A call
+  that a signal interrupts ends with `EINTR`.
+- `nono` ties the agent to itself only where it looks at the addresses, so the guard asks
+  the kernel to end the agent with `nono`.
+- If the supervisor ends, the calls fail with `ENOSYS`. That holds only because the last
+  filter refuses every new listener: the kernel gives the place to the next one that asks,
+  and a program could then let its own calls through. So `refuse` comes after everything
+  that installs a listener, also where `nono` looks at the addresses.
+- If the helper ends, the calls fail with `EACCES`. The helper holds no login, no program in the sandbox can read or trace it, and
+  it ends with the chat.
+- Before Linux 6.7, with `kernel.yama.ptrace_scope` above 1, or with an NVIDIA card that
+  the policy opens, `nono` keeps the place and checks addresses itself. A program could
+  then win the race above, so it gets no Unix sockets. `check-machine` says so under
+  `connections`.
 - A command with a rule is a stand-in, first on the agent's path. It asks our filter
   process, over a port on this machine and with a token that names the caller. That
   process takes over the stand-in's own input, output and errors, and starts the
@@ -209,11 +244,28 @@ It needs Sway 1.9 and WayVNC 0.9 or later, and the error says why a desktop did 
 - An agent cannot use WebSockets at the site of an account in `harness.logins`: `nono`
   refuses them there.
 - Linux only. A Mac refuses to start with a policy.
-- Programs in a chat with a policy cannot make Unix sockets of their own, such as a
-  local Postgres, `tsx`, or Python's `multiprocessing.Manager` and `forkserver`.
-  Pairs of stream sockets work, and so does `node --import tsx`.
-- A command that uses the SSH key agent keeps its Unix sockets, so what runs in it
-  could reach other sockets of the person. The agent itself cannot.
+- A program can make Unix stream sockets with a path only. Datagram sockets, `SEQPACKET`
+  ones and names without a file are refused.
+- Postgres wants its socket in a folder that a chat may not change, so start it with `-k`
+  and a folder of the chat.
+- A command with a rule gets no Unix sockets, and an agent cannot reach one that another
+  chat or the person made, even in the chat's folder.
+- A server sees the process ID of the helper as that of its client. The user is right.
+- A chat can keep 4,096 of its own sockets at once. They need a file system that can make
+  files without a name, which NFS and many FUSE ones cannot.
+- On Btrfs and XFS, a chat that swaps folders during the call, and gets a file with the same
+  number, could reach a socket that somebody else made in a folder that the chat may change.
+- A program that the kernel lets nobody look into, such as `ssh-agent` or one without read
+  permission, cannot connect, bind or listen. Neither can a thread on a descriptor that
+  only it has.
+- A path through `/proc/self/fd`, `/dev/fd` or `/proc/self/cwd` works, but the socket then
+  has the name from there on. `/proc/self/fd/3` itself cannot be connected to.
+- Where only this machine can be reached, no program can wait at a link-local IPv6 address.
+- Where `check-machine` has a sentence under `connections`, a chat that wins a race can
+  reach another machine on a port that is open to it on this one, and a command that uses
+  the SSH key agent, or a chat with `containers`, can reach other sockets of the person.
+- The helper counts as one process towards the limit of a chat, and each call that waits
+  as one more.
 - Before Linux 6.12 a sandbox cannot refuse signals, so what runs in one can stop any
   process of the person. A command that kills or stops the process that stays with it
   can then outlive the chat, and may no longer count towards the 64. It keeps its own
@@ -223,8 +275,7 @@ It needs Sway 1.9 and WayVNC 0.9 or later, and the error says why a desktop did 
 - The policy's limits on memory and processes hold for the agent and for each command
   by itself. A chat runs at most 64 commands at once.
 - Commands with a rule need `kernel.yama.ptrace_scope` at 0 or 1, the usual values.
-- With `containers`, Unix sockets stay open because the agent needs them. The agent can
-  then reach other sockets of the person, also Runtime's.
+- With `containers`, the agent can do through Docker or Podman what the person can.
 - With the whole machine open to changes, an agent can change the person's own
   startup files, such as `.bashrc`, and what they start then runs outside the
   sandbox. `runtime_sandbox`, `nono` and what the server lists in `programs` stay
@@ -263,7 +314,7 @@ It needs Sway 1.9 and WayVNC 0.9 or later, and the error says why a desktop did 
   to a bare IP address.
 - An agent without a policy runs as Runtime's own user, so it can reach the desktop's
   other sockets and act there while a person has control. So can one whose policy allows
-  `containers`, or what runs in a command that uses the SSH key agent.
+  `containers` where `check-machine` has a sentence under `connections`.
 - The rest are in `docs-agent/deviations.md` under "Known limits".
 
 ## Tests
@@ -279,5 +330,10 @@ to logins, also run the one that sends a made-up login to a public echo service:
 `cargo test -p runtime_sandbox --test desktop -- --ignored` starts a real desktop through the
 library. It needs `sway` and `wayvnc` on the path.
 
-`tests/ordinary_work.sh` compares ordinary coding under `Isolated` with and without
-Unix sockets. Run it on a built program after a change to what the agent may open.
+`tests/ordinary_work.sh` does ordinary coding under `Isolated`, with and without
+containers. Run it on a built program after a change to what the agent may open.
+
+When `nono` is updated, check that with `sandbox_policy` at `landlock` it still installs no
+filter that waits for an answer (`Seccomp: 2` and a start that does not fail with `EBUSY`),
+still limits ports with Landlock, and still refuses what its other filter did. `escape.rs`
+fails if one of these changes.
