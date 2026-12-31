@@ -1,7 +1,11 @@
 //! The machines of the network, how they reach each other, and a page for each.
 
 use gpui_kit::{
-    component::{Disableable, StyledExt, button::Button},
+    component::{
+        Disableable, StyledExt,
+        button::Button,
+        input::{InputEvent, InputState},
+    },
     prelude::FluentBuilder,
     *,
 };
@@ -14,22 +18,27 @@ use runtime_protocol::{
 };
 
 use ui_appearance::{
-    Times, agent_icon, appearance, confirm, field, focus_line_inside, icon_button, main_button,
-    palette, quiet_button, spoken,
+    TextBox, Times, agent_icon, appearance, confirm, field, focus_line_inside, icon_button,
+    main_button, palette, pick, problem, quiet_button, spoken,
     times::{absolute, date_and_time, distance, has_passed},
 };
 
 use crate::{
     accounts::{Signed, only, signed},
     add_node::{AddNode, role_name},
+    change_role::ChangeRole,
     groups::picture,
     icons::{self, icon},
     logins::Logins,
     map::{Layer, Line, arrange, lines},
     network::{Network, set, subscription, without_machine},
     relays::{ConnectionOrder, confirm_remove, host, relay_state},
+    storage_form::typed,
     theme,
-    widgets::{banner, banner_button, cell, header, now, page_title, row, section, state, switch},
+    widgets::{
+        after_menu, banner, banner_button, cell, header, now, page_title, row, section, state,
+        switch,
+    },
     window::side_width,
 };
 
@@ -100,6 +109,14 @@ pub struct MachinesPage {
     network: Entity<Network>,
     /// `None` is the map.
     shown: Option<Shown>,
+    /// Set while the name of the shown machine is a field.
+    renaming: Option<Renaming>,
+    rename: FocusHandle,
+}
+
+struct Renaming {
+    name: Entity<InputState>,
+    error: Option<SharedString>,
 }
 
 /// A box of the map.
@@ -118,11 +135,52 @@ impl MachinesPage {
         Self {
             network,
             shown: None,
+            renaming: None,
+            rename: cx.focus_handle(),
         }
     }
 
     fn show(&mut self, shown: Option<Shown>, cx: &mut Context<Self>) {
         self.shown = shown;
+        self.renaming = None;
+        cx.notify();
+    }
+
+    fn start_renaming(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let name = cx.new(|cx| InputState::new(window, cx).default_value(name));
+        cx.subscribe_in(&name, window, |this, _, event: &InputEvent, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.save_name(window, cx);
+            }
+        })
+        .detach();
+        name.update(cx, |name, cx| name.focus(window, cx));
+        self.renaming = Some(Renaming { name, error: None });
+        cx.notify();
+    }
+
+    fn save_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(Shown::Machine(id)), Some(renaming)) = (&self.shown, &mut self.renaming) else {
+            return;
+        };
+
+        let name = typed(&renaming.name, cx);
+        if name.is_empty() {
+            renaming.error = Some("Enter a name for the machine".into());
+            cx.notify();
+            return;
+        }
+
+        let setting = SettingId::Machine(id.clone());
+        let change = move |machine: &mut Machine| machine.name.clone_from(&name);
+        self.network
+            .update(cx, |network, cx| network.change(setting, change, cx));
+        self.stop_renaming(window, cx);
+    }
+
+    fn stop_renaming(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.renaming = None;
+        self.rename.focus(window, cx);
         cx.notify();
     }
 
@@ -200,7 +258,7 @@ impl MachinesPage {
     /// The top of a page about one thing in the network.
     fn heading(
         &self,
-        name: String,
+        name: impl IntoElement,
         state: Option<AnyElement>,
         actions: impl IntoIterator<Item = Button>,
         cx: &mut Context<Self>,
@@ -218,14 +276,86 @@ impl MachinesPage {
             .child(
                 div()
                     .h_flex()
+                    .when(self.renaming.is_some(), |this| this.items_start())
                     .min_w_0()
                     .gap(px(10.))
                     .child(back)
-                    .child(page_title(name, cx).truncate()),
+                    .child(name),
             )
             .child(div().flex_1())
             .children(state)
             .children(actions)
+    }
+
+    /// The name of a machine with a way to change it, or the field that does.
+    fn machine_name(&self, name: &str, can_change: bool, cx: &mut Context<Self>) -> Div {
+        let Some(renaming) = self.renaming.as_ref().filter(|_| can_change) else {
+            let shown = name.to_owned();
+            let rename = icon_button("rename", icons::EDIT, format!("Rename {name}"), cx)
+                .flex_none()
+                .track_focus(&self.rename)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.start_renaming(shown.clone(), window, cx);
+                }));
+            return div()
+                .h_flex()
+                .min_w_0()
+                .gap(px(10.))
+                .child(page_title(name.to_owned(), cx).truncate())
+                .children(can_change.then_some(rename));
+        };
+
+        let error = renaming.error.clone();
+        let field = div()
+            .v_flex()
+            .w(px(260.))
+            .min_w_0()
+            .gap(px(5.))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    this.stop_renaming(window, cx);
+                }
+            }))
+            .child(TextBox::new("Name", &renaming.name).wrong(error.is_some()))
+            .children(error.map(|error| problem("name", error, cx)));
+        let save = main_button("save-name", "Save", cx)
+            .on_click(cx.listener(|this, _, window, cx| this.save_name(window, cx)));
+        let cancel = quiet_button("cancel-name", "Cancel", cx)
+            .on_click(cx.listener(|this, _, window, cx| this.stop_renaming(window, cx)));
+        div()
+            .flex()
+            .flex_wrap()
+            .items_start()
+            .min_w_0()
+            .gap(px(10.))
+            .child(field)
+            .child(save)
+            .child(cancel)
+    }
+
+    /// The role of a machine as a menu of the two that it can change between.
+    fn role_menu(&self, id: &MachineId, role: NodeRole, cx: &App) -> AnyElement {
+        let name = role_name(role);
+        let button = quiet_button("role", name, cx)
+            .px(px(12.))
+            .accessibility_label(format!("Role: {name}"))
+            .child(icon(icons::DOWN).size_4().flex_none());
+        let options = [NodeRole::ControlPlane, NodeRole::Worker];
+        let options = options.map(|option| (role_name(option).into(), option, option == role));
+        let (network, id) = (self.network.clone(), id.clone());
+        let menu = pick(button, options.to_vec(), move |chosen, window, cx| {
+            if chosen == role {
+                return;
+            }
+
+            let (network, id) = (network.clone(), id.clone());
+            let ask = after_menu(move |window, cx| {
+                ChangeRole::open(network.clone(), id.clone(), chosen, window, cx);
+            });
+            ask(&ClickEvent::default(), window, cx);
+        });
+        let menu = div().flex().ml(px(-10.)).child(menu);
+        field("Role", menu, cx).into_any_element()
     }
 
     fn relay_page(&self, address: &str, cx: &mut Context<Self>) -> AnyElement {
@@ -255,16 +385,22 @@ impl MachinesPage {
         div()
             .v_flex()
             .size_full()
-            .child(self.heading(host(address).to_owned(), state, remove, cx))
-            .child(facts(
-                [
-                    Some(("Role", "Relay".to_owned())),
-                    Some(("Position", format!("{}, after {before}", place + 2))),
-                    None,
-                    None,
-                ],
+            .child(self.heading(
+                page_title(host(address).to_owned(), cx).truncate(),
+                state,
+                remove,
                 cx,
             ))
+            .child(facts([
+                Some(fact("Role", "Relay".to_owned(), cx)),
+                Some(fact(
+                    "Position",
+                    format!("{}, after {before}", place + 2),
+                    cx,
+                )),
+                None,
+                None,
+            ]))
             .into_any_element()
     }
 
@@ -294,17 +430,18 @@ impl MachinesPage {
             NodeRole::Worker | NodeRole::Viewer => through(network, id, &own),
             NodeRole::Arbiter => None,
         };
-        let facts = facts(
-            [
-                Some(("Role", role_name(role).to_owned())),
-                summary.version.clone().map(|version| ("Version", version)),
-                connected,
-                summary
-                    .joined_at
-                    .map(|at| ("Joined", date_and_time(at.0, &now()))),
-            ],
-            cx,
-        );
+        let shown_role = match role {
+            NodeRole::ControlPlane | NodeRole::Worker if can_change => self.role_menu(id, role, cx),
+            _ => fact("Role", role_name(role).to_owned(), cx),
+        };
+        let version = summary.version.clone();
+        let joined = summary.joined_at.map(|at| date_and_time(at.0, &now()));
+        let facts = facts([
+            Some(shown_role),
+            version.map(|version| fact("Version", version, cx)),
+            connected.map(|(name, others)| fact(name, others, cx)),
+            joined.map(|joined| fact("Joined", joined, cx)),
+        ]);
         let (picture, colour, text) = doing(network, summary, cx);
         let state = state(picture, colour, text.clone());
         let state = spoken(state, "state", Role::Status, text).into_any_element();
@@ -365,7 +502,7 @@ impl MachinesPage {
             .size_full()
             .children(failed)
             .child(self.heading(
-                summary.name.clone(),
+                self.machine_name(&summary.name, can_change, cx),
                 Some(state),
                 update.into_iter().chain(remove),
                 cx,
@@ -640,7 +777,10 @@ impl Render for MachinesPage {
                 let summary = machines.find(|machine| machine.machine == id).cloned();
                 let settings = network.machine(&id);
                 let known = summary.zip(settings);
-                known.map(|(summary, settings)| self.machine_page(&summary, &settings, cx))
+                known.map(|(summary, settings)| {
+                    let name = settings.name.clone();
+                    self.machine_page(&MachineSummary { name, ..summary }, &settings, cx)
+                })
             }
             Some(Shown::Relay(address)) => {
                 let is_known = network.relays().addresses.contains(&address);
@@ -662,7 +802,7 @@ fn nodes(
     let colours = *palette(cx);
     let is_stopped = network.voting_stopped().is_some();
     let machines = machines.iter().filter_map(|machine| {
-        let role = network.machine(&machine.machine)?.role;
+        let Machine { name, role, .. } = network.machine(&machine.machine)?;
         let state = if machine.is_online && is_stopped && role == NodeRole::Worker {
             (
                 icons::BACKUP,
@@ -681,7 +821,7 @@ fn nodes(
         };
         Some(Node {
             shown: Shown::Machine(machine.machine.clone()),
-            name: machine.name.clone(),
+            name,
             kind: role_name(role),
             state: Some(state),
             last,
@@ -937,20 +1077,19 @@ fn label(at: Point<Pixels>, text: String, cx: &App) -> Div {
         )
 }
 
+fn fact(name: &'static str, value: String, cx: &App) -> AnyElement {
+    let label = format!("{name}: {value}");
+    let value = div()
+        .h_flex()
+        .min_h(ui_appearance::row(px(32.), cx))
+        .child(div().min_w_0().child(value));
+    let fact = field(name, value, cx);
+    spoken(fact, name, Role::Label, label).into_any_element()
+}
+
 /// What is known about something, in four columns, or in fewer if they do not fit.
-fn facts(facts: [Option<(&'static str, String)>; 4], cx: &App) -> Div {
-    let facts = facts.map(|fact| {
-        let fact = fact.map(|(name, value)| {
-            let label = format!("{name}: {value}");
-            spoken(
-                field(name, div().child(value), cx),
-                name,
-                Role::Label,
-                label,
-            )
-        });
-        div().flex_1().min_w(px(110.)).children(fact)
-    });
+fn facts(facts: [Option<AnyElement>; 4]) -> Div {
+    let facts = facts.map(|fact| div().flex_1().min_w(px(110.)).children(fact));
     div()
         .flex()
         .flex_wrap()

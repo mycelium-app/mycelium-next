@@ -239,7 +239,7 @@ impl Network {
     pub async fn open_tools(&self, open: OpenTools) -> Answer<ToolsStream> {
         let place = self.place()?;
         let mut result = Err(out_of_contact());
-        if place.ledger.is_some() {
+        if place.takes_part() {
             let (ours, theirs) = tokio::io::duplex(LOCAL_BUFFER);
             let (read, write) = tokio::io::split(theirs);
             let (serving, open) = (place.clone(), open.clone());

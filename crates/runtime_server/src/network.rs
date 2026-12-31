@@ -86,6 +86,7 @@ mod backup;
 mod channels;
 mod instructions;
 mod mentions;
+mod role;
 mod stores;
 mod tools;
 mod updates;
@@ -98,6 +99,7 @@ use channels::{AppServers, CHANNEL};
 pub use channels::{ChannelArriving, ChannelEnd, FromOther, ToOther};
 use mentions::START_FOR_MENTION;
 pub use mentions::{Outlook, WaitingMentions, Waits};
+use role::{LET_GO, role_in};
 use stores::{Followed, STORE, STORE_NEWS};
 pub use stores::{FollowingStore, Query};
 use tools::{
@@ -214,7 +216,7 @@ struct Running {
 
 /// One machine's place in its network.
 struct Place {
-    mesh: Mesh,
+    mesh: Arc<Mesh>,
     saved: Saved,
     file: PathBuf,
     public_relays: Vec<RelayAddress>,
@@ -230,7 +232,7 @@ struct Place {
     gone: watch::Sender<Gone>,
     /// Closed once this machine leaves, so that nothing saves the place again.
     taking_in: Semaphore,
-    rights: Rights,
+    rights: Arc<Rights>,
     copies: mpsc::Sender<CopyArriving>,
     routing: Routing,
     updates: OwnUpdates,
@@ -468,8 +470,12 @@ impl Network {
         .await?;
         if let Some(saved) = saved {
             let secret = SecretKey::from_bytes(&saved.secret);
+            if saved.ledger_key.is_none() {
+                network.delete_ledger(&secret.machine()).await?;
+            }
+
             let mesh = network.reach(secret).await?;
-            network.run(mesh, saved, None).await?;
+            network.run(mesh.into(), None, saved, None).await?;
         }
 
         Ok((network, arriving))
@@ -503,7 +509,7 @@ impl Network {
         };
         let started = async {
             let mesh = self.reach(secret).await?;
-            self.run(mesh, saved, Some(settings)).await
+            self.run(mesh.into(), None, saved, Some(settings)).await
         };
         started.await.map_err(|error| failed(&error))
     }
@@ -628,7 +634,7 @@ impl Network {
             joined_at: Some(now()),
             told: welcome.told,
         };
-        let joined = self.run(mesh, saved, None).await;
+        let joined = self.run(mesh.into(), None, saved, None).await;
         joined.map_err(|error| failed(&error))
     }
 
@@ -793,7 +799,7 @@ impl Network {
         based_on: SettingChanges,
     ) -> Answer<()> {
         let place = self.place()?;
-        if place.ledger.is_some() {
+        if place.takes_part() {
             let me = place.mesh.machine();
             let changed = place.change_settings(me, changes, &based_on, None).await;
             return changed.map(drop);
@@ -814,7 +820,7 @@ impl Network {
     /// Has the control plane keep a secret, or forget it.
     pub async fn set_secret(&self, change: SecretChange) -> Answer<()> {
         let place = self.place()?;
-        if place.ledger.is_some() {
+        if place.takes_part() {
             return place.set_secret(place.mesh.machine(), change).await;
         }
 
@@ -929,7 +935,7 @@ impl Network {
     /// Has the control plane keep the list, unless it has the same models.
     pub async fn keep_models(&self, account: AccountId, list: &ModelList) -> Answer<()> {
         let place = self.place()?;
-        if place.ledger.is_some() {
+        if place.takes_part() {
             return place.keep_models(account, list).await;
         }
 
@@ -1001,7 +1007,7 @@ impl Network {
     /// Records a change to a chat for this machine.
     pub async fn change_chat(&self, chat: ChatId, change: ChatChange) -> Answer<ChatChanged> {
         let place = self.place()?;
-        let changed = if place.ledger.is_some() {
+        let changed = if place.takes_part() {
             place
                 .change_chat(place.mesh.machine(), chat, change.clone())
                 .await
@@ -1295,10 +1301,10 @@ impl Network {
     }
 
     pub async fn wait_until_online(&self, machine: &MachineId) {
-        let Ok(place) = self.place() else {
+        let links = self.place().map(|place| place.mesh.links());
+        let Ok(mut links) = links else {
             return pending().await;
         };
-        let mut links = place.mesh.links();
         if links
             .wait_for(|links| links.contains_key(machine))
             .await
@@ -1637,7 +1643,7 @@ impl Network {
     }
 
     pub fn is_control_plane(&self) -> bool {
-        self.place().is_ok_and(|place| place.ledger.is_some())
+        self.place().is_ok_and(|place| place.takes_part())
     }
 
     /// Those that can be reached now.
@@ -1750,7 +1756,7 @@ impl Network {
         let Ok(place) = self.place() else {
             return Vec::new();
         };
-        if place.ledger.is_some() {
+        if place.takes_part() {
             return place.deleted_chats(place.mesh.machine());
         }
 
@@ -1989,10 +1995,11 @@ impl Network {
     }
 
     /// Takes this machine's place in the network, and saves it. `first` holds
-    /// the settings of a new network.
+    /// the settings of a new network. `rights` are those it had in its earlier role.
     async fn run(
         &self,
-        mesh: Mesh,
+        mesh: Arc<Mesh>,
+        rights: Option<Arc<Rights>>,
         saved: Saved,
         first: Option<BTreeMap<SettingId, RawJson>>,
     ) -> Result<()> {
@@ -2015,13 +2022,18 @@ impl Network {
             ledger.joined_through(contact.clone());
         }
 
-        let rights = format!("rights-{}.json", mesh.machine());
-        let rights = Rights::open(
-            self.0.folder.join(rights),
-            self.0.rights.clone(),
-            self.0.out_of_reach.clone(),
-        )
-        .await?;
+        let rights = match rights {
+            Some(rights) => rights,
+            None => {
+                let file = format!("rights-{}.json", mesh.machine());
+                let rights = Rights::open(
+                    self.0.folder.join(file),
+                    self.0.rights.clone(),
+                    self.0.out_of_reach.clone(),
+                );
+                Arc::new(rights.await?)
+            }
+        };
         let place = Arc::new(Place {
             mesh,
             file: self.file(),
@@ -2239,7 +2251,7 @@ impl Place {
     }
 
     /// Changes settings for `caller`, the machine that asks. Only `confirmed`
-    /// may be new, or get another role.
+    /// may be new, and only control plane nodes and workers can change places.
     async fn change_settings(
         &self,
         caller: &MachineId,
@@ -2251,16 +2263,15 @@ impl Place {
         let allowed = |before: &Facts, after: &Facts| -> Result<(), Box<dyn Error + Send + Sync>> {
             let [rules_before, rules_after] = [before, after].map(|facts| rules(&facts.settings));
             rules_before.may_save(caller, &rules_after)?;
-            let role = |facts: &Facts, machine: &MachineId| {
-                let settings = facts.settings.get(&SettingId::Machine(machine.clone()))?;
-                settings.read::<Machine>().ok().map(|machine| machine.role)
-            };
+            let runs_chats = |role| matches!(role, Some(Role::ControlPlane | Role::Worker));
             let has_new_role = after.machines().any(|(machine, _)| {
-                Some(machine) != confirmed && role(before, machine) != role(after, machine)
+                let (was, is) = (role_in(before, machine), role_in(after, machine));
+                let may_change = runs_chats(was) && runs_chats(is);
+                Some(machine) != confirmed && was != is && !may_change
             });
             if has_new_role {
                 return Err(
-                    "A machine gets its role when it joins. Invite it, and choose the role there"
+                    "Only a control plane node or a worker can get the other of these two roles. For any other role, remove the machine and invite it again"
                         .into(),
                 );
             }
@@ -2311,6 +2322,7 @@ impl Place {
             }
         }
 
+        self.check_new_roles(&changes).await?;
         let gone_too = changes.iter().filter_map(|change| match change {
             (SettingId::Account(account), None) => Some((SettingId::Models(*account), None)),
             (SettingId::McpServer(server), None) => Some((SettingId::Instructions(*server), None)),
@@ -2646,7 +2658,7 @@ impl Place {
     }
 
     async fn find_owner(&self, chat: ChatId) -> Answer<MachineId> {
-        if self.ledger.is_some() {
+        if self.takes_part() {
             return self.owner(self.mesh.machine(), chat);
         }
 
@@ -2699,6 +2711,7 @@ impl Place {
                 None => None,
             },
             WELCOME => encode(&self.welcome(&from)),
+            LET_GO => encode(&self.let_go(&from)),
             SETTINGS => match serde_json::from_slice(&question) {
                 Ok(seen) => encode(&self.newer_settings(&from, seen).await),
                 Err(_) => None,
@@ -3250,8 +3263,10 @@ impl Place {
 
     /// `None` if nobody could renew it.
     async fn renew(&self, request: RenewalRequest) -> Option<Renewal> {
-        if let Some(ledger) = &self.ledger {
-            return ledger.renew(self.mesh.machine(), request).await.ok();
+        if let Some(ledger) = &self.ledger
+            && let Ok(renewal) = ledger.renew(self.mesh.machine(), request).await
+        {
+            return Some(renewal);
         }
 
         let asked = self.control_plane().into_iter().map(|node| async move {
@@ -3575,7 +3590,13 @@ fn not_changed(error: LedgerError) -> CommandError {
                 runtime_ledger::Refusal::TooLarge(_) => ErrorReason::TooLarge,
                 _ => ErrorReason::InvalidRequest,
             };
-            refusal(kind, reason.to_string())
+            let message = match reason {
+                runtime_ledger::Refusal::LastControlPlane => {
+                    "No other control plane node has the network's settings and keys yet. Add one, or wait until it is online".to_owned()
+                }
+                reason => reason.to_string(),
+            };
+            refusal(kind, message)
         }
         LedgerError::Unavailable => out_of_contact(),
         error => failed(&error.into()),

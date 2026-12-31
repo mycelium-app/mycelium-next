@@ -346,6 +346,8 @@ Where the build differs from the design, and problems that cost time. Kept by th
 - **An agent without a sandbox runs as the person who started Runtime.** It can use the socket as a window does, approvals included, and read Runtime's files with the logins and provider keys in them. Choose a policy for the group if you do not trust its agents.
 - **A chat of a worker in a group without a sandbox** can move to a control plane node and runs there without one, because the group's setting decides. Choose a policy for the group if you do not trust the worker.
 - **Removing a machine** also removes the choice of it from every chat. A policy that a chat chose with that machine stays only if a machine that can change settings saved it. An Isolated that a worker chose goes, so the chat follows its group, also if the group has no sandbox.
+- **A control plane node that becomes a worker** deletes its ledger and key, but the key of the network stays the same. An old backup of that machine still opens the ledger as it was then. It also keeps the copies it has of other machines' chats and its own list of tool calls, which no machine shows any more.
+- **A machine changes its role only from Mycelium Runtime 0.12.3 on.** An older one that is connected is refused. One that is offline gets its new role once it is back with a newer version.
 - **A chat without a chosen machine** still waits if its removed machine was still asked to stop, or keeps working offline.
 - **A chat last used by an earlier version** continues in a copy of its folder once when another machine takes it over.
 - **While control plane nodes have different versions,** an older one drops a chat's own machine and policy when it changes the chat. Update every control plane node before you use them.

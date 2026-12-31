@@ -133,7 +133,11 @@ The operator asked for it; where it is stored is proposed.
 - A phone or a computer that only views chats joins the same way.
 - A machine that already has chats keeps them when it joins. They go into the ledger in No Group, and it stays their owner (proposed).
 - A control plane node or worker that joins may run No Group's chats at once. Every other group has to be told to allow it (proposed).
-- A machine's role never changes. For another role, it is removed and joins again, so that both sides confirm it (proposed).
+- A control plane node can become a worker, and a worker a control plane node, while it runs. Any machine that can change settings can do that. For any other role, a machine is removed and joins again, so that both sides confirm it.
+- A new control plane node gets the network's key from another one, and votes once it has the whole ledger.
+- A control plane node that becomes a worker keeps its ledger until another one says that its vote is no longer needed. Then it deletes the ledger and the key. If it was off meanwhile, it does so when it is back.
+- The last control plane node that has the ledger keeps its role.
+- A new role leaves the switch for changing settings as it is. A worker that becomes a control plane node cannot change settings until a person allows it (proposed).
 
 **Leaving** (proposed)
 - A removed machine cannot tell removal from being cut off, so a person on it says that it leaves. It stops its agents, then deletes its key and its copy of the ledger.

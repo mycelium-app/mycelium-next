@@ -161,7 +161,7 @@ impl Network {
         };
         let started = async {
             let mesh = self.reach(secret).await?;
-            self.run(mesh, saved, None).await?;
+            self.run(mesh.into(), None, saved, None).await?;
             for chat in chats {
                 self.take_back(chat).await?;
             }

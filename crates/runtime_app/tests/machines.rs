@@ -8,7 +8,7 @@ use std::{
 };
 
 use gpui_kit::{
-    TestAppContext, VisualTestContext, point, px, size,
+    Role as ElementRole, TestAppContext, VisualTestContext, point, px, size,
     test::{TestQueryExt, TestWindowExt},
 };
 use runtime_app::{
@@ -369,6 +369,272 @@ fn a_node_can_be_kept_from_changing_settings(cx: &mut TestAppContext) {
     let changes = screen.saved(cx);
     let willow: Machine = read(&changes, &SettingId::Machine(id("willow")));
     assert!(!willow.can_change_settings);
+}
+
+const WILLOW: &str = "willow, Worker, Online, No chats";
+const ATLAS: &str = "atlas, Control plane, Online, No chats";
+const MAKE_WORKER: &str = "Make it a worker";
+const MAKE_CONTROL_PLANE: &str = "Make it a control plane node";
+
+/// What the field for the name of a node holds. `None` if there is no such field.
+fn name_in_field(screen: &Screen, cx: &mut TestAppContext) -> Option<String> {
+    screen.act(cx, |window, _| {
+        let fields = window.find_all_by_label("Name");
+        fields.first()?.value().map(str::to_owned)
+    })
+}
+
+/// The only setting that was saved, which is this machine's, and what it was before.
+fn saved_machine(screen: &mut Screen, name: &str, cx: &mut TestAppContext) -> (Machine, Machine) {
+    let setting = SettingId::Machine(id(name));
+    let before = screen.runtime.settings[&setting].read().unwrap();
+    let changes = screen.saved(cx);
+    assert_eq!(changes.len(), 1);
+    (before, read(&changes, &setting))
+}
+
+#[gpui_kit::test]
+fn a_node_is_renamed_on_its_page(cx: &mut TestAppContext) {
+    for save in ["Save", "enter"] {
+        let mut screen = three_machines(cx);
+        screen.click(WILLOW, cx);
+        screen.click("Rename willow", cx);
+        assert_eq!(name_in_field(&screen, cx).as_deref(), Some("willow"));
+        screen.press("ctrl-a", cx);
+        screen.write("willow-agents", cx);
+        if save == "enter" {
+            screen.press("enter", cx);
+        } else {
+            screen.click(save, cx);
+        }
+
+        assert_eq!(name_in_field(&screen, cx), None);
+        assert!(screen.sees("Rename willow-agents", cx));
+        let (before, saved) = saved_machine(&mut screen, "willow", cx);
+        let name = "willow-agents".to_owned();
+        assert_eq!(saved, Machine { name, ..before });
+        screen.click("Back to Network", cx);
+        assert!(screen.sees("willow-agents, Worker, Online, No chats", cx));
+    }
+}
+
+#[gpui_kit::test]
+fn a_name_that_is_not_saved_stays_as_it_was(cx: &mut TestAppContext) {
+    for cancel in ["Cancel", "escape"] {
+        let mut screen = three_machines(cx);
+        screen.click(WILLOW, cx);
+        screen.click("Rename willow", cx);
+        screen.write("other", cx);
+        if cancel == "escape" {
+            screen.press("escape", cx);
+        } else {
+            screen.click(cancel, cx);
+        }
+
+        assert_eq!(name_in_field(&screen, cx), None);
+        assert!(screen.asked(cx).is_empty());
+        let has_keyboard = screen.act(cx, |window, _| {
+            window.find_by_label("Rename willow").focused()
+        });
+        assert_eq!(has_keyboard, Some(true));
+        screen.click("Rename willow", cx);
+        assert_eq!(name_in_field(&screen, cx).as_deref(), Some("willow"));
+    }
+}
+
+#[gpui_kit::test]
+fn a_node_needs_a_name(cx: &mut TestAppContext) {
+    let mut screen = three_machines(cx);
+    screen.click(WILLOW, cx);
+    screen.click("Rename willow", cx);
+    screen.press("ctrl-a", cx);
+    screen.write(" ", cx);
+    screen.click("Save", cx);
+
+    assert!(screen.sees("Enter a name for the machine", cx));
+    assert!(screen.asked(cx).is_empty());
+}
+
+#[gpui_kit::test]
+fn each_node_is_renamed_from_its_own_name(cx: &mut TestAppContext) {
+    let mut screen = three_machines(cx);
+    screen.click(WILLOW, cx);
+    screen.click("Rename willow", cx);
+    screen.write("other", cx);
+    screen.click("Back to Network", cx);
+    screen.click(ATLAS, cx);
+    assert_eq!(name_in_field(&screen, cx), None);
+
+    screen.click("Rename atlas", cx);
+    assert_eq!(name_in_field(&screen, cx).as_deref(), Some("atlas"));
+    assert!(screen.asked(cx).is_empty());
+}
+
+#[gpui_kit::test]
+fn a_refused_name_or_role_goes_back_and_says_why(cx: &mut TestAppContext) {
+    let reason = "A node cannot change this yet";
+    let mut screen = three_machines(cx);
+    screen.click(WILLOW, cx);
+    screen.click("Rename willow", cx);
+    screen.press("ctrl-a", cx);
+    screen.write("elm", cx);
+    screen.press("enter", cx);
+    let (_, answer) = screen.asked_one(cx);
+    assert!(screen.sees("Rename elm", cx));
+    answer.send(refused(reason)).unwrap();
+    assert!(screen.sees("Rename willow", cx));
+    assert!(screen.is_described(reason, cx));
+
+    let mut screen = three_machines(cx);
+    screen.click(WILLOW, cx);
+    screen.choose("Role: Worker", "Control plane", cx);
+    screen.click(MAKE_CONTROL_PLANE, cx);
+    let (_, answer) = screen.asked_one(cx);
+    assert!(screen.sees("Role: Control plane", cx));
+    answer.send(refused(reason)).unwrap();
+    assert!(screen.sees("Role: Worker", cx));
+    assert!(screen.is_described(reason, cx));
+}
+
+/// A network with cedar as its second control plane node.
+fn two_control_planes(cx: &mut TestAppContext) -> Screen {
+    let mut screen = three_machines(cx);
+    let cedar = joined("cedar", Role::ControlPlane).into_iter();
+    let cedar = cedar.map(|(id, value)| (id, value.unwrap()));
+    screen.runtime.settings.extend(cedar);
+    screen.runtime.machines.push(summary("cedar"));
+    screen.read_again(cx);
+    screen
+}
+
+#[gpui_kit::test]
+fn a_node_changes_its_role_once_the_person_agrees(cx: &mut TestAppContext) {
+    for (name, node, from, to, question, action, role) in [
+        (
+            "cedar",
+            "cedar, Control plane, Online, No chats",
+            "Role: Control plane",
+            "Worker",
+            "Make cedar a worker?",
+            MAKE_WORKER,
+            Role::Worker,
+        ),
+        (
+            "willow",
+            WILLOW,
+            "Role: Worker",
+            "Control plane",
+            "Make willow a control plane node?",
+            MAKE_CONTROL_PLANE,
+            Role::ControlPlane,
+        ),
+    ] {
+        let mut screen = two_control_planes(cx);
+        screen.click(node, cx);
+        screen.choose(from, to, cx);
+        assert!(screen.sees(question, cx));
+        screen.click("Cancel", cx);
+        cx.executor().advance_clock(Duration::from_secs(1));
+        assert!(screen.asked(cx).is_empty());
+        assert!(screen.sees(from, cx));
+
+        screen.choose(from, to, cx);
+        screen.click(action, cx);
+        assert!(screen.sees(&format!("Role: {to}"), cx));
+        let (before, saved) = saved_machine(&mut screen, name, cx);
+        assert_eq!(saved, Machine { role, ..before });
+    }
+}
+
+#[gpui_kit::test]
+fn the_only_control_plane_node_stays_one(cx: &mut TestAppContext) {
+    let mut screen = three_machines(cx);
+    screen.click(ATLAS, cx);
+    screen.choose("Role: Control plane", "Worker", cx);
+
+    assert!(screen.sees("atlas is the only control plane node", cx));
+    assert!(screen.is_described("Add another control plane node first", cx));
+    assert!(!screen.sees(MAKE_WORKER, cx));
+    assert!(screen.asked(cx).is_empty());
+}
+
+/// Whether the role on the page is a control.
+fn has_role_menu(screen: &Screen, label: &str, cx: &mut TestAppContext) -> bool {
+    screen.act(cx, |window, _| {
+        window.find_by_label(label).role() == Some(ElementRole::Button)
+    })
+}
+
+#[gpui_kit::test]
+fn the_role_is_text_where_it_cannot_change(cx: &mut TestAppContext) {
+    let mut screen = three_machines(cx);
+    let phone = joined("phone", Role::Viewer).into_iter();
+    let phone = phone.map(|(id, value)| (id, value.unwrap()));
+    screen.runtime.settings.extend(phone);
+    screen.runtime.machines.push(MachineSummary {
+        chats: None,
+        ..summary("phone")
+    });
+    screen.read_again(cx);
+    for (node, name, role) in [
+        (
+            "orion, Arbiter, Online, Votes only",
+            "orion",
+            "Role: Arbiter",
+        ),
+        ("phone, Viewer, Online", "phone", "Role: Viewer"),
+    ] {
+        screen.click(node, cx);
+        assert!(!has_role_menu(&screen, role, cx), "{role}");
+        assert!(screen.sees(&format!("Rename {name}"), cx));
+        screen.click("Back to Network", cx);
+    }
+
+    screen.click(WILLOW, cx);
+    assert!(has_role_menu(&screen, "Role: Worker", cx));
+    let own = SettingId::Machine(atlas());
+    let mut atlas: Machine = screen.runtime.settings[&own].read().unwrap();
+    atlas.can_change_settings = false;
+    screen.change_elsewhere(own, &atlas);
+    screen.read_again(cx);
+    assert!(!has_role_menu(&screen, "Role: Worker", cx));
+    assert!(!screen.sees("Rename willow", cx));
+}
+
+#[gpui_kit::test]
+fn the_role_menu_stands_on_one_line_with_what_is_beside_it(cx: &mut TestAppContext) {
+    let screen = three_machines(cx);
+    screen.click(WILLOW, cx);
+    let [role, version] = screen.act(cx, |window, _| {
+        ["Role: Worker", "Version: 0.1.4"].map(|label| window.find_by_label(label).bounds())
+    });
+    assert_eq!(role.bottom(), version.bottom());
+}
+
+#[gpui_kit::test]
+fn a_narrow_window_cuts_off_nothing_of_a_name_or_a_role(cx: &mut TestAppContext) {
+    for width in [360., 1280.] {
+        let screen = three_machines(cx);
+        screen.click(WILLOW, cx);
+        cx.simulate_window_resize(screen.window, size(px(width), px(900.)));
+        let fit = |labels: &[&str], cx: &mut TestAppContext| {
+            screen.act(cx, |window, _| {
+                for label in labels.iter().copied() {
+                    let bounds = window.find_by_label(label).bounds();
+                    let fits = bounds.left() >= px(0.) && bounds.right() <= px(width);
+                    assert!(fits, "{width}, {label}: {bounds:?}");
+                }
+            });
+        };
+        fit(&["Rename willow", "Role: Worker", "Remove node"], cx);
+        screen.click("Rename willow", cx);
+        fit(&["Name", "Save", "Cancel", "Online", "Remove node"], cx);
+        screen.click("Cancel", cx);
+        screen.click("Role: Worker", cx);
+        fit(&["Control plane", "Worker"], cx);
+        screen.click("Control plane", cx);
+        fit(&["Cancel", MAKE_CONTROL_PLANE], cx);
+    }
 }
 
 #[gpui_kit::test]

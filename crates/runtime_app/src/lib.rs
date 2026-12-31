@@ -5,6 +5,7 @@ pub mod add_model;
 pub mod add_node;
 mod add_rules;
 pub mod backup;
+mod change_role;
 mod command_form;
 mod command_line_tools;
 mod command_rules;

@@ -226,6 +226,7 @@ impl FollowingStore {
     /// Waits for something that the app has to hear. Can be called off at any moment.
     pub async fn next(&mut self) -> Vec<Event> {
         let mut settings = self.network.follow_settings();
+        let mut running = self.network.0.running.subscribe();
         loop {
             let Ok(place) = self.network.place() else {
                 self.newest = None;
@@ -242,7 +243,11 @@ impl FollowingStore {
 
             let queries = lock(&self.followed).queries.clone();
             let newest = self.newest.clone();
-            let Some((node, news)) = place.next_news(&self.app, queries, newest).await else {
+            let news = tokio::select! {
+                news = place.next_news(&self.app, queries, newest) => news,
+                _ = running.changed() => continue,
+            };
+            let Some((node, news)) = news else {
                 self.newest = None;
                 if self.told_in_reach.replace(false) != Some(false) {
                     return vec![Event::StoreInReach(false)];
@@ -251,7 +256,7 @@ impl FollowingStore {
                 continue;
             };
             self.newest = Some((node, news.known.clone()));
-            if place.ledger.is_none() {
+            if !place.takes_part() {
                 lock(&place.followed).insert(self.app.clone(), self.followed.clone());
             }
 
@@ -275,7 +280,7 @@ impl Network {
                 "There is no store until this machine is in a network",
             )
         })?;
-        if place.ledger.is_some() {
+        if place.takes_part() {
             return place.answer_store(place.mesh.machine(), app, command).await;
         }
 
@@ -308,7 +313,7 @@ impl Place {
             queries,
             known,
         };
-        if self.ledger.is_some() {
+        if self.takes_part() {
             let news = self.store_news(me, question).await.ok()?;
             return Some((me.clone(), news));
         }

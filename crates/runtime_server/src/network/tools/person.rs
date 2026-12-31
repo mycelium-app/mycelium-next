@@ -24,7 +24,7 @@ impl Network {
     pub async fn open_person_channel(&self, server: McpServerId) -> Answer<ChannelEnd> {
         let place = self.place()?;
         let mut result = Err(out_of_contact());
-        if place.ledger.is_some() {
+        if place.takes_part() {
             match place.take_person_place(place.mesh.machine(), server) {
                 Ok(taken) => {
                     let [window, end] = ChannelEnd::pair();

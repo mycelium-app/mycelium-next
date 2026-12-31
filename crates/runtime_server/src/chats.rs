@@ -187,6 +187,8 @@ impl Chats {
         ));
         let network = chats.network().clone();
         tokio::spawn(async move { network.spread_news().await });
+        let network = chats.network().clone();
+        tokio::spawn(async move { network.keep_role().await });
         tokio::spawn(follow_owned_chats(
             Arc::downgrade(&chats.0),
             chats.0.network.clone(),

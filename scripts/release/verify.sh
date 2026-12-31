@@ -3,6 +3,7 @@
 # that it is this version, and starts it. Without user namespaces it installs into the store
 # of this machine and builds it there once more. Then it installs the release with install.sh
 # in Ubuntu 22.04, and checks that the app for Android can be downloaded.
+# GITHUB_TOKEN    optional: Nix uses it for GitHub, which limits anonymous requests
 set -euo pipefail
 version=$1
 address=github:mycelium-app/mycelium-next/nix
@@ -11,6 +12,10 @@ trap 'chmod -R u+w "$work"; rm -rf "$work"' EXIT
 export HOME=$work/home XDG_CACHE_HOME=$work/cache
 mkdir "$HOME"
 cd "$HOME"
+if [ -n "${GITHUB_TOKEN:-}" ]; then
+  export NIX_CONFIG="${NIX_CONFIG:+$NIX_CONFIG
+}extra-access-tokens = github.com=$GITHUB_TOKEN"
+fi
 nix() { command nix --extra-experimental-features 'nix-command flakes' "$@"; }
 
 store=(--store "$work/store")

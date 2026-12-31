@@ -346,6 +346,7 @@ def others_join(machine, address):
 
 
 def every_agent_shows_its_page_to_sign_in(machine):
+    without_page = []
     for harness in ("vibe", "claude", "codex"):
         server, account = Server(machine, "sam"), str(uuid.uuid4())
         kind = {"subscription": {"harness": harness}}
@@ -357,8 +358,13 @@ def every_agent_shows_its_page_to_sign_in(machine):
         while "output" in told:
             told = server.next("sign_in")
         server.end()
-        assert "page" in told, f"{harness}: {told}"
-        print(f"{harness}: a page of {urllib.parse.urlsplit(told['page']['address']).hostname}")
+        if "page" in told:
+            print(f"{harness}: a page of {urllib.parse.urlsplit(told['page']['address']).hostname}")
+        else:
+            print(f"{harness}: no page, {told}")
+            without_page.append(harness)
+
+    assert not without_page, f"no page to sign in: {', '.join(without_page)}"
 
 
 def list_machines(machine):
