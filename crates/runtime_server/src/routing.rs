@@ -542,11 +542,11 @@ impl Routing {
         found.is_some_and(|found| found.not_checked.is_none())
     }
 
-    /// Whether the newest check of a login did not say how it is.
-    pub fn has_unchecked_logins(&self) -> bool {
+    /// Whether the newest check of a login of this agent did not say how it is.
+    pub fn has_unchecked_logins(&self, harness: Harness) -> bool {
         let known = self.lock();
-        let mut found = known.own.harnesses.values();
-        found.any(|found| {
+        let found = known.own.harnesses.get(&HarnessId::new(harness.id()));
+        found.is_some_and(|found| {
             let accounts = found.accounts.values();
             let mut logins = accounts.chain(found.sandboxed_accounts.values());
             logins.any(|login| login.not_checked.is_some())
@@ -1484,23 +1484,24 @@ impl Network {
         subscriptions(&accounts_in(&settings))
     }
 
-    /// Whether a route or an account names an agent, or a login of one, that this
+    /// Whether a route or an account names this agent, or a login of it, that this
     /// machine has not looked for.
-    pub fn has_new_agents(&self) -> bool {
+    pub fn is_new(&self, harness: Harness) -> bool {
+        if !self.harnesses_in_use().contains(&harness) {
+            return false;
+        }
+
+        let id = HarnessId::new(harness.id());
         let subscriptions = self.subscriptions();
-        let in_use = self.harnesses_in_use();
         let known = self.routing().lock();
-        in_use.into_iter().any(|harness| {
-            let id = HarnessId::new(harness.id());
-            let Some(found) = known.own.harnesses.get(&id) else {
-                return true;
-            };
-            let mut accounts = subscriptions.get(&id).into_iter().flatten();
-            let can_enforce = known.own.no_policies.is_none();
-            accounts.any(|account| {
-                let has_looked = |has_policy| found.has_looked_for(account, has_policy);
-                !has_looked(false) || (can_enforce && !has_looked(true))
-            })
+        let Some(found) = known.own.harnesses.get(&id) else {
+            return true;
+        };
+        let mut accounts = subscriptions.get(&id).into_iter().flatten();
+        let can_enforce = known.own.no_policies.is_none();
+        accounts.any(|account| {
+            let has_looked = |has_policy| found.has_looked_for(account, has_policy);
+            !has_looked(false) || (can_enforce && !has_looked(true))
         })
     }
 

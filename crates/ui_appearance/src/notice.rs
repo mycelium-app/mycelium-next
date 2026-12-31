@@ -1,9 +1,10 @@
 //! Notices about what did not work.
 
 use gpui_kit::{
-    IntoElement, ParentElement, Role, SharedString, StatefulInteractiveElement, Styled,
+    App, IntoElement, Length, ParentElement, Pixels, Role, SharedString,
+    StatefulInteractiveElement, Styled, Window,
     component::{
-        StyledExt,
+        ActiveTheme, StyledExt,
         notification::{Notification, NotificationType},
     },
     div, rems,
@@ -13,13 +14,18 @@ use crate::spoken::spoken;
 
 /// Says what did not work and why. A screen reader hears `title` as its name and
 /// `reason` as its description, which the kit's own title and message leave out.
+/// The notice is never wider than its window.
 pub fn failure_notice(
     title: impl Into<SharedString>,
     reason: impl Into<SharedString>,
 ) -> Notification {
     let (title, reason) = (title.into(), reason.into());
     let notice = Notification::new().with_type(NotificationType::Error);
-    notice.border_0().content(move |_, _, _| {
+    notice.border_0().content(move |notice, window, cx| {
+        let style = notice.style();
+        style.size.width = Some(Length::Auto);
+        style.margin.left = Some(width_outside(window, cx).into());
+
         let content = div()
             .v_flex()
             .text_sm()
@@ -30,4 +36,10 @@ pub fn failure_notice(
             .aria_description(reason.clone())
             .into_any_element()
     })
+}
+
+fn width_outside(window: &Window, cx: &App) -> Pixels {
+    let settings = &cx.theme().notification;
+    let needed = settings.margins.left + settings.width + settings.margins.right;
+    (needed - window.fully_visible_bounds().size.width).max(Pixels::ZERO)
 }

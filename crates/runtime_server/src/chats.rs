@@ -102,7 +102,8 @@ struct Shared {
     tasks: Mutex<HashMap<ChatId, mpsc::Sender<Request>>>,
     /// Held while a chat's copy grows or goes.
     copies: Mutex<HashMap<(ChatId, CopyOf), CopyLock>>,
-    inspecting: tokio::sync::Mutex<()>,
+    /// Held while an agent of this name is asked about its logins.
+    inspecting: Mutex<HashMap<&'static str, Arc<tokio::sync::Mutex<()>>>>,
     served: Served,
     backups: Backups,
     imports: Imports,
@@ -167,7 +168,7 @@ impl Chats {
             desktops_elsewhere: Mutex::default(),
             tasks: Mutex::default(),
             copies: Mutex::default(),
-            inspecting: tokio::sync::Mutex::default(),
+            inspecting: Mutex::default(),
             served: Served::default(),
             backups: Backups::default(),
             imports,
@@ -193,10 +194,14 @@ impl Chats {
             Arc::downgrade(&chats.0),
             chats.0.network.clone(),
         ));
-        tokio::spawn(keep_inspecting(
-            Arc::downgrade(&chats.0),
-            chats.0.network.clone(),
-        ));
+        for harness in Harness::ALL.into_iter().chain([Harness::Mock]) {
+            tokio::spawn(keep_inspecting(
+                Arc::downgrade(&chats.0),
+                chats.0.network.clone(),
+                harness,
+            ));
+        }
+
         tokio::spawn(keep_asking_versions(
             Arc::downgrade(&chats.0),
             chats.0.network.clone(),
@@ -446,21 +451,17 @@ impl Chats {
     }
 
     /// Starts each agent program for a moment, so it can take a while. Only one
-    /// call at a time does so. What it finds counts for chats as soon as it is known.
+    /// call at a time does so for the same agent. What it finds counts for chats as soon as it is known.
     pub async fn inspect(&self, harnesses: &[Harness]) -> Vec<HarnessSummary> {
-        let _turn = self.0.inspecting.lock().await;
-        let subscriptions = self.network().subscriptions();
         let obstacle = async {
             let obstacle = self.0.setup.sandbox.obstacle().await;
             self.network().routing().found_sandbox(obstacle).await;
             obstacle
         };
         let obstacle = obstacle.boxed().shared();
-        let inspections = harnesses.iter().map(|harness| {
-            let accounts = subscriptions.get(&HarnessId::new(harness.id()));
-            let accounts = accounts.map_or(&[][..], Vec::as_slice);
-            self.inspect_logins(*harness, accounts, obstacle.clone())
-        });
+        let inspections = harnesses
+            .iter()
+            .map(|harness| self.inspect_logins(*harness, obstacle.clone()));
         let (found, _) = join(join_all(inspections), obstacle.clone()).await;
         found.concat()
     }
@@ -473,12 +474,19 @@ impl Chats {
     async fn inspect_logins(
         &self,
         harness: Harness,
-        accounts: &[AccountId],
         obstacle: SharedFuture<BoxFuture<'_, Option<&'static str>>>,
     ) -> Vec<HarnessSummary> {
+        let turn = {
+            let inspecting = self.0.inspecting.lock();
+            let mut inspecting = inspecting.unwrap_or_else(PoisonError::into_inner);
+            inspecting.entry(harness.id()).or_default().clone()
+        };
+        let _turn = turn.lock().await;
         let by = Instant::now() + checked_within(harness);
         let routing = self.network().routing();
         let id = HarnessId::new(harness.id());
+        let accounts = self.network().subscriptions().remove(&id);
+        let accounts = &accounts.unwrap_or_default();
         let looking = blocking(move || harness.find_program(None));
         let program = match timeout_at(by, looking).await {
             Ok(Ok(program)) => Some(program),
@@ -1374,31 +1382,30 @@ async fn follow_owned_chats(chats: Weak<Shared>, network: Network) {
     }
 }
 
-/// Looks again and again for the agents that routes name, because a person may
-/// install one, or sign in or out, at any time.
-async fn keep_inspecting(chats: Weak<Shared>, network: Network) {
+/// Looks again and again for an agent that a route or an account names, because a person may
+/// install it, or sign in or out, at any time. Another agent that is slow does not hold it up.
+async fn keep_inspecting(chats: Weak<Shared>, network: Network, harness: Harness) {
     let mut settings = network.follow_settings();
     loop {
-        let in_use = network.harnesses_in_use();
-        if !in_use.is_empty() {
+        if network.harnesses_in_use().contains(&harness) {
             let Some(chats) = chats.upgrade().map(Chats) else {
                 return;
             };
-            chats.inspect(&in_use).await;
+            chats.inspect(&[harness]).await;
         }
 
-        let has_new_agent = async {
-            while !network.has_new_agents() {
+        let is_new = async {
+            while !network.is_new(harness) {
                 if settings.changed().await.is_err() {
                     return;
                 }
             }
         };
-        let again = match network.routing().has_unchecked_logins() {
+        let again = match network.routing().has_unchecked_logins(harness) {
             true => INSPECT_AGAIN_AFTER,
             false => INSPECT_EVERY,
         };
-        let _ = timeout(again, has_new_agent).await;
+        let _ = timeout(again, is_new).await;
     }
 }
 

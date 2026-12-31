@@ -170,6 +170,7 @@ Where the build differs from the design, and problems that cost time. Kept by th
 - **`chats_app`** has no screen for the options of a harness itself, and always loads a long chat from its start.
 - **Unsent messages in `chats_app`** survive closing the app. Killing it, or a power cut, can lose the last ones if the disk had not taken them yet and Runtime had not either. A slow disk can delay the window from opening, and keeps the process running for a while after the window closes. With two windows open, a discarded message can come back.
 - **The open chat in the desktop sidebar of `chats_app`** has its name in medium weight, where the board has it semibold. `SidebarMenuItem` of `gpui-component` 1.1.0 sets the weight of the active entry after the style that an app gives it.
+- **The notice "Sent to the agent" in Workspaces** is cut off on its left in a window narrower than 398 px. `gpui-component` 1.1.0 gives every notice a fixed width of 382 px. Only `failure_notice` of `ui_appearance` corrects it.
 - **A new chat deleted elsewhere** just after `chats_app` closed is started again when the app reopens, because Runtime does not remember deleted chats.
 - **A message the agent turned away** can disappear from `chats_app` in rare orders of entries, until step 4 adds the reason to the log.
 - **Apps on `runtime_connect`** can show old and new entries mixed, if the connection drops just as entries are taken back. If one app answers a permission request with an error, the request stays open for the others.
@@ -348,6 +349,7 @@ Where the build differs from the design, and problems that cost time. Kept by th
 - **Removing a machine** also removes the choice of it from every chat. A policy that a chat chose with that machine stays only if a machine that can change settings saved it. An Isolated that a worker chose goes, so the chat follows its group, also if the group has no sandbox.
 - **A control plane node that becomes a worker** deletes its ledger and key, but the key of the network stays the same. An old backup of that machine still opens the ledger as it was then. It also keeps the copies it has of other machines' chats and its own list of tool calls, which no machine shows any more.
 - **A machine changes its role only from Mycelium Runtime 0.12.3 on.** An older one that is connected is refused. One that is offline gets its new role once it is back with a newer version.
+- **A new account of an agent** is looked at after the check that already runs for the same agent. That takes up to 30 seconds if another login of it gives no answer, and 90 with Vibe.
 - **A chat without a chosen machine** still waits if its removed machine was still asked to stop, or keeps working offline.
 - **A chat last used by an earlier version** continues in a copy of its folder once when another machine takes it over.
 - **While control plane nodes have different versions,** an older one drops a chat's own machine and policy when it changes the chat. Update every control plane node before you use them.

@@ -5,9 +5,9 @@ mod support;
 use std::{cell::RefCell, fs, rc::Rc};
 
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext, ClickEvent, Context, Entity, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, Pixels, Point, Render, Role, StatefulInteractiveElement, Style,
-    Styled, TestAppContext, VisualTestContext, Window,
+    AnyWindowHandle, App, AppContext, Bounds, ClickEvent, Context, Entity, InteractiveElement,
+    IntoElement, MouseButton, ParentElement, Pixels, Point, Render, Role,
+    StatefulInteractiveElement, Style, Styled, TestAppContext, VisualTestContext, Window,
     component::{
         StyledExt, WindowExt,
         input::{InputState, TextareaState},
@@ -280,6 +280,31 @@ fn a_notice_says_what_did_not_work_and_why(cx: &mut TestAppContext) {
     let notice = nodes.values().find(named).unwrap();
     assert_eq!(notice["role"], "Alert");
     assert_eq!(notice["description"], "The disk is full");
+}
+
+#[gpui_kit::test]
+fn a_notice_fits_its_window_at_any_width(cx: &mut TestAppContext) {
+    let (window, _told, _folder) = open(false, cx);
+    act(window, cx, |window, cx| {
+        let reason = "atlas is the only control plane node. Give another node that role first.";
+        let notice = failure_notice("The role was not changed", reason).autohide(false);
+        window.push_notification(notice, cx);
+    });
+
+    for (width, left) in [(360., 16.), (1280., 882.)] {
+        let view = VisualTestContext::from_window(window, cx);
+        view.simulate_resize(size(px(width), px(800.)));
+        let alerts = act(window, cx, |window, _| window.find_all_by_role(Role::Alert));
+        let edges = |bounds: Bounds<Pixels>| (bounds.left(), bounds.right());
+        let notice = edges(alerts[0].bounds());
+        assert_eq!(notice, (px(left), px(width - 16.)), "{width}");
+
+        let (start, end) = edges(alerts[1].bounds());
+        assert!(
+            start > notice.0 && end < notice.1,
+            "{width}: {start:?} to {end:?}"
+        );
+    }
 }
 
 #[gpui_kit::test]

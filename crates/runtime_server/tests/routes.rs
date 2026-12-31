@@ -535,6 +535,32 @@ fn a_chat_starts_at_once_while_another_program_uses_a_later_login_of_its_route()
 }
 
 #[test]
+fn an_agent_that_is_added_while_another_is_checked_can_be_used_at_once() {
+    let folders = Folders::new();
+    folders.install("acp_mock", &agent(FINISHES));
+    let never_answers = "#!/bin/sh\n: > \"$HOME/asked\"\nexec /bin/sleep 1000\n";
+    folders.install("codex-acp", never_answers);
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(Duration::from_secs(20));
+    create_network(&mut client, "atlas");
+    let slow = add_account(&mut client, "codex");
+    wait_until(|| folders.home().join("asked").exists(), |it| *it);
+    let added = add_account(&mut client, "mock");
+    let steps = [choice("mock", added), choice("codex", slow)];
+    let steps = steps.map(|choice| RouteStep {
+        choices: vec![choice],
+    });
+    use_route(&mut client, steps.into());
+    let chat = client.start_chat_on_route();
+
+    send(&mut client, chat, "work");
+    let transcript = client.follow_until(chat, |it| ended_turns(it) == 1);
+
+    assert_eq!(transcript.spoken(), "done");
+}
+
+#[test]
 fn a_chat_says_that_it_waits_for_a_check_and_goes_on_with_the_next_agent() {
     let folders = Folders::new();
     folders.install("codex-acp", NEVER_ANSWERS);
