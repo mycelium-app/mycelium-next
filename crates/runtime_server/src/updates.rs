@@ -9,8 +9,9 @@ use futures_util::future::BoxFuture;
 use runtime_protocol::{
     id::Timestamp,
     updates::{Installed, UpdateState, UpdateStatus},
+    version::is_newer,
 };
-use runtime_update::{Error, Installation, is_newer};
+use runtime_update::{Error, Installation};
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
@@ -39,7 +40,7 @@ pub struct NotInstalled {
 
 impl Installer for Installation {
     fn version(&self) -> String {
-        env!("CARGO_PKG_VERSION").to_owned()
+        Installation::version(self).to_owned()
     }
 
     fn installed(&self) -> Installed {
@@ -283,6 +284,7 @@ pub fn failed_version(state: &UpdateState) -> Option<String> {
 pub mod tests {
     #![allow(clippy::unwrap_used)]
 
+    use runtime_protocol::version::DEVELOPMENT;
     use tokio::sync::{Semaphore, watch};
 
     use super::*;
@@ -402,10 +404,29 @@ pub mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_development_build_offers_and_starts_no_update() {
+        let folder = tempfile::tempdir().unwrap();
+        let routing = Routing::open(folder.path().join("usage.json"), DEVELOPMENT).await;
+        let updates = OwnUpdates::new(routing);
+        let all = All::new();
+        let atlas = StandIn::new("atlas", &all);
+        let idle = (DEVELOPMENT.to_owned(), UpdateState::Idle);
+        atlas.0.machine.send_replace(idle);
+        updates.start(atlas);
+        updates.look().await.unwrap();
+
+        let told = updates.follow(Order::Report).unwrap();
+
+        assert_eq!(told.status.newer, None);
+        assert!(!updates.install_newest());
+        assert!(all.begun.borrow().is_empty());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn an_ordered_update_whose_download_is_out_of_reach_waits_again_after_an_hour() {
         let folder = tempfile::tempdir().unwrap();
-        let routing = Routing::open(folder.path().join("usage.json")).await;
+        let routing = Routing::open(folder.path().join("usage.json"), "1.0.0").await;
         let mut news = routing.follow_own();
         let updates = OwnUpdates::new(routing);
         let all = All::new();

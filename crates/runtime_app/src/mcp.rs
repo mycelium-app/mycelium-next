@@ -38,8 +38,9 @@ use crate::{
     network::{Network, NewMcpServer, without_mcp_server},
     tool_rules::{access_row, rule_select, title_of},
     widgets::{
-        DialogTitle, all_of, badge, banner, banner_button, confirm_delete, header, header_with,
-        is_closing, list_of, list_title, more, now, row, section, switch, whole,
+        self, DialogTitle, after_menu, all_of, badge, banner, banner_button, confirm_delete,
+        header, header_with, is_closing, list_of, list_title, more, now, row, section, switch,
+        whole,
     },
 };
 
@@ -592,8 +593,8 @@ impl McpPage {
         let last = last.map(|at| fact("Last call", exact(at.0, &now()) + " UTC", cx));
         let lost = status.lost_mentions.as_deref().map(one_line);
         let lost = lost.filter(|lost| !lost.is_empty()).map(|lost| {
-            let shown = div().flex_none().px(px(20.)).pb(px(6.));
-            let shown = shown.text_color(colours.muted).child(lost.clone());
+            let shown = widgets::state(icons::WARNING, colours.warning, lost.clone());
+            let shown = shown.flex_none().px(px(20.)).py_2();
             spoken(shown, "lost-mentions", Role::Note, lost)
         });
         let title = header_with(name.clone(), Some(badge(ROUTER, false, cx)), cx);
@@ -859,22 +860,26 @@ impl McpPage {
                 )
             })
             .when(has_client && !is_invalid, |menu| {
-                menu.item(PopupMenuItem::new("Change client ID").on_click(
-                    move |_, window, cx| {
-                        let wanted = Wanted::OtherClient;
-                        change.update(cx, |page, cx| page.sign_in(id, wanted, window, cx));
-                    },
-                ))
+                menu.item(
+                    PopupMenuItem::new("Change client ID").on_click(after_menu(
+                        move |window, cx| {
+                            let wanted = Wanted::OtherClient;
+                            change.update(cx, |page, cx| page.sign_in(id, wanted, window, cx));
+                        },
+                    )),
+                )
             })
             .when(has_address, |menu| {
-                menu.item(PopupMenuItem::new("Replace address").on_click(
-                    move |_, window, cx| {
-                        let (page, name) = replace.clone();
-                        AddressForm::open(page, id, name, window, cx);
-                    },
-                ))
+                menu.item(
+                    PopupMenuItem::new("Replace address").on_click(after_menu(
+                        move |window, cx| {
+                            let (page, name) = replace.clone();
+                            AddressForm::open(page, id, name, window, cx);
+                        },
+                    )),
+                )
             })
-            .item(PopupMenuItem::new("Rename").on_click(move |_, window, cx| {
+            .item(PopupMenuItem::new("Rename").on_click(after_menu(move |window, cx| {
                 let network = rename.clone();
                 let renamed = Renamed {
                     id: SettingId::McpServer(id),
@@ -883,11 +888,11 @@ impl McpPage {
                 let servers = network.read(cx).mcp_servers();
                 let check = move |name: &str| check_name(name, &servers, Some(id));
                 NameForm::rename("Rename server", network, renamed, check, window, cx);
-            }))
+            })))
             .item(
                 PopupMenuItem::new("Delete")
                     .danger()
-                    .on_click(move |_, window, cx| {
+                    .on_click(after_menu(move |window, cx| {
                         let (network, name) = delete.clone();
                         let consequence = match signed_out {
                             Some(lost) => format!(
@@ -898,7 +903,7 @@ impl McpPage {
                         confirm_delete(&name, consequence, window, cx, move |cx| {
                             network.update(cx, |network, cx| network.remove_mcp_server(id, cx));
                         });
-                    }),
+                    })),
             )
         })
     }
@@ -919,18 +924,21 @@ impl McpPage {
             let replace = (page.clone(), name.clone());
             let remove = (network.clone(), name.clone());
             menu.when(!is_invalid, |menu| {
-                menu.item(sign_in_again(page.clone(), id))
+                menu.item(sign_in_again(page.clone(), id).icon(icon(icons::KEY)))
             })
             .item(
-                PopupMenuItem::new("Change address").on_click(move |_, window, cx| {
-                    let (page, name) = replace.clone();
-                    AddressForm::open(page, id, name, window, cx);
-                }),
+                PopupMenuItem::new("Change address")
+                    .icon(icon(icons::EDIT))
+                    .on_click(after_menu(move |window, cx| {
+                        let (page, name) = replace.clone();
+                        AddressForm::open(page, id, name, window, cx);
+                    })),
             )
             .item(
                 PopupMenuItem::new("Remove")
+                    .icon(icon(icons::REMOVE))
                     .danger()
-                    .on_click(move |_, window, cx| {
+                    .on_click(after_menu(move |window, cx| {
                         let (network, name) = remove.clone();
                         let consequence = match network.read(cx).accounts_of(id) {
                             0 => "Agents can no longer use it.".to_owned(),
@@ -941,7 +949,7 @@ impl McpPage {
                         confirm(title, consequence, "Remove", window, cx, move |_, cx| {
                             network.update(cx, |network, cx| network.remove_mcp_server(id, cx));
                         });
-                    }),
+                    })),
             )
         })
     }
@@ -1165,9 +1173,9 @@ fn open_router_button(page: String, cx: &App) -> Button {
 }
 
 fn sign_in_again(page: Entity<McpPage>, id: McpServerId) -> PopupMenuItem {
-    PopupMenuItem::new("Sign in again").on_click(move |_, window, cx| {
+    PopupMenuItem::new("Sign in again").on_click(after_menu(move |window, cx| {
         page.update(cx, |page, cx| page.sign_in(id, Wanted::Login, window, cx));
-    })
+    }))
 }
 
 fn facts_row() -> Div {

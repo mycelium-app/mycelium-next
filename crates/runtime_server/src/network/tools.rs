@@ -1968,7 +1968,7 @@ pub(super) mod tests {
 
     pub async fn open() -> (Network, TempDir) {
         let folder = tempfile::tempdir().unwrap();
-        let opened = Network::open(folder.path(), PathBuf::new(), false);
+        let opened = Network::open(folder.path(), PathBuf::new(), false, "1.0.0");
         let (network, _arriving) = opened.await.unwrap();
         (network, folder)
     }

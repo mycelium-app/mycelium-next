@@ -409,12 +409,13 @@ impl Network {
         data_folder: &Path,
         mcp: PathBuf,
         uses_public_relays: bool,
+        version: &str,
     ) -> Result<(Self, mpsc::Receiver<CopyArriving>)> {
         let (copies, arriving) = mpsc::channel(COPIES_WAITING);
         let folder = data_folder.join("network");
         let left = data_folder.join("left_chats.json");
         let left = blocking(move || LeftChats::open(left)).await?;
-        let routing = Routing::open(folder.join("usage.json")).await;
+        let routing = Routing::open(folder.join("usage.json"), version).await;
         let network = Self(Arc::new(Shared {
             folder,
             uses_public_relays,
@@ -3538,7 +3539,7 @@ mod tests {
     #[tokio::test]
     async fn a_machine_cannot_interrupt_a_chat_that_another_one_runs() {
         let folder = tempfile::tempdir().unwrap();
-        let (network, _arriving) = Network::open(folder.path(), PathBuf::new(), false)
+        let (network, _arriving) = Network::open(folder.path(), PathBuf::new(), false, "1.0.0")
             .await
             .unwrap();
         network.create("atlas".to_owned()).await.unwrap();
@@ -3582,7 +3583,7 @@ mod tests {
     #[tokio::test]
     async fn a_move_that_two_nodes_were_asked_for_succeeds_twice_and_happens_once() {
         let folder = tempfile::tempdir().unwrap();
-        let (network, _arriving) = Network::open(folder.path(), PathBuf::new(), false)
+        let (network, _arriving) = Network::open(folder.path(), PathBuf::new(), false, "1.0.0")
             .await
             .unwrap();
         network.create("atlas".to_owned()).await.unwrap();

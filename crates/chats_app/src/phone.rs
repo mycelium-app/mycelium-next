@@ -12,6 +12,7 @@ use runtime_protocol::{
     command::{ChatSummary, MachineSummary},
     id::ChatId,
     log::Status,
+    version::{is_newer, numbers},
 };
 use ui_appearance::{
     Accent, Appearance, CodeSize, Times, appearance, change, focus_line_inside, list_entry,
@@ -63,19 +64,16 @@ enum Line {
     Chat(ChatSummary),
 }
 
-/// The newest published version that a machine of the network knows, if it is newer than this app.
-fn newer_app(machines: &[MachineSummary]) -> Option<String> {
+/// The newest published version that a machine of the network knows, if it is newer than
+/// `own`, the version of this app.
+fn newer_app(machines: &[MachineSummary], own: &str) -> Option<String> {
     let known = machines.iter().flat_map(|machine| {
         let newer = machine.updates.as_ref();
         let newer = newer.and_then(|updates| updates.newer.as_ref());
         newer.into_iter().chain(&machine.version)
     });
-    let newest = known.max_by_key(|version| numbers(version))?;
-    (numbers(newest) > numbers(env!("CARGO_PKG_VERSION"))).then(|| newest.clone())
-}
-
-fn numbers(version: &str) -> Option<Vec<u64>> {
-    version.split('.').map(|part| part.parse().ok()).collect()
+    let newer = known.filter(|version| is_newer(version, own));
+    newer.max_by_key(|version| numbers(version)).cloned()
 }
 
 impl ChatsWindow {
@@ -295,7 +293,7 @@ impl ChatsWindow {
             .on_click(
                 cx.listener(|this, _, window, cx| this.show_page(Page::Appearance, window, cx)),
             );
-        let update = newer_app(self.chats.read(cx).machines()).map(|version| {
+        let update = newer_app(self.chats.read(cx).machines(), self.version).map(|version| {
             let name = format!("Update to {version}").into();
             foot("update", rows::icon(DOWNLOAD), name).on_click(|_, _, cx| cx.open_url(NEWEST_APP))
         });

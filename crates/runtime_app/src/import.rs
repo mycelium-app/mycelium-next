@@ -38,7 +38,7 @@ use crate::{
     import_rules::RulesDialog,
     network::Network,
     theme,
-    widgets::{DialogTitle, is_closing, now, row},
+    widgets::{DialogTitle, after_menu, is_closing, now, row},
 };
 
 /// The space that a dialog has on its left and right, which its rows go through.
@@ -155,7 +155,9 @@ impl Import {
             menu.item(
                 PopupMenuItem::new("Import rules")
                     .icon(icon(icons::IMPORT))
-                    .on_click(move |_, window, cx| RulesDialog::open(rules.clone(), window, cx)),
+                    .on_click(after_menu(move |window, cx| {
+                        RulesDialog::open(rules.clone(), window, cx);
+                    })),
             )
         };
         let more = quiet_button("more-to-import", "", cx);

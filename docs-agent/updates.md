@@ -66,4 +66,4 @@ Shared types: `runtime_protocol::updates`, `MachineSummary::updates` and `Comman
 | Download | `nix`, `scripts/release`, `install.sh` | The archive, the installer, and the trial in Ubuntu 24.04 |
 | Pages | `runtime_app` | Boards 1.4 and 1.9 to 1.12 |
 
-`runtime_update` offers `Installation`, with `installed`, `newest`, `state`, `prepare`, `switch`, `started` and `fetch_tools`, and the functions `finish` and `is_newer`. The program calls `started` once it serves: that is how a new version answers. `prepare` has an error of its own for a download that could not be fetched, and saves nothing for it.
+`runtime_update` offers `Installation`, with `installed`, `newest`, `state`, `prepare`, `switch`, `started` and `fetch_tools`, and the function `finish`. `is_newer` is in `runtime_protocol::version`. The program calls `started` once it serves: that is how a new version answers. `prepare` has an error of its own for a download that could not be fetched, and saves nothing for it.

@@ -2,10 +2,17 @@
 # build.sh <commit> <link to make>: builds the programs of a commit with cargo, in a folder
 # that lasts from one release to the next, so that only what changed compiles. Nix then
 # wraps the finished programs.
-# RELEASE_FOLDER  where the source and the target folder are kept
+# MYCELIUM_RUNTIME_VERSION  the version of the release, such as 0.11.0
+# RELEASE_FOLDER            where the source and the target folder are kept
 set -euo pipefail
+version=${MYCELIUM_RUNTIME_VERSION:?set it to the version of the release}
+export MYCELIUM_RUNTIME_VERSION
+if ! [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || [ "$version" = 0.0.0 ]; then
+  echo "$version is not the version of a release" >&2
+  exit 1
+fi
 root=$(realpath "$(dirname "$0")/../..")
-commit=$(git -C "$root" rev-parse "$1^{commit}") link=$(realpath -m "$2")
+commit=$(git -C "$root" rev-parse "$1^{commit}") link=$(realpath -ms "$2")
 folder=${RELEASE_FOLDER:-/var/tmp/mycelium-release}
 mkdir -p "$folder"
 exec 9> "$folder/lock"
@@ -35,7 +42,7 @@ nix develop "$flake#release" --command bash -euo pipefail -c '
 ' build "$folder/programs"
 
 nix build --impure --out-link "$link" --expr "
-  (builtins.getFlake \"$flake\").lib.packageOf (builtins.path {
+  (builtins.getFlake \"$flake\").lib.packageOf \"$version\" (builtins.path {
     path = $folder/programs;
     name = \"mycelium-runtime-programs\";
   })"

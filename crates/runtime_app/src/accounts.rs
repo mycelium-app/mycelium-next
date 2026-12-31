@@ -43,7 +43,7 @@ use crate::{
     spending_limit::SpendingLimitForm,
     theme,
     usage_words::limit_name,
-    widgets::{self, DialogTitle, choice, dollars, header, is_closing, more, state},
+    widgets::{self, DialogTitle, after_menu, choice, dollars, header, is_closing, more, state},
     window::side_width,
 };
 
@@ -321,7 +321,8 @@ impl AccountsPage {
                     let open = open.clone();
                     let (network, logins) = (network.clone(), logins.clone());
                     menu.item(
-                        PopupMenuItem::new(action).on_click(move |_, window, cx| open(window, cx)),
+                        PopupMenuItem::new(action)
+                            .on_click(after_menu(move |window, cx| open(window, cx))),
                     )
                     .item(
                         PopupMenuItem::new("Sign out")
@@ -393,8 +394,9 @@ impl AccountsPage {
                     id,
                     account: account.clone(),
                 };
-                PopupMenuItem::new(label)
-                    .on_click(move |_, window, cx| open(target.clone(), window, cx))
+                PopupMenuItem::new(label).on_click(after_menu(move |window, cx| {
+                    open(target.clone(), window, cx)
+                }))
             };
             menu.item(item("Rename", rename))
                 .when(has_key, |menu| menu.item(item("Replace key", replace_key)))

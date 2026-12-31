@@ -93,6 +93,7 @@ type Commands = UnboundedSender<(Command, Purpose)>;
 struct Bridge {
     app: App,
     socket: PathBuf,
+    version: &'static str,
     connected: Option<Connected>,
     sessions: HashMap<ChatId, Session>,
     /// The latest follow of each open chat.
@@ -114,11 +115,12 @@ struct Connected {
 }
 
 /// Runs until the app closes stdin.
-pub async fn run(socket: PathBuf) -> Result<(), ConnectError> {
+pub async fn run(socket: PathBuf, version: &'static str) -> Result<(), ConnectError> {
     let (app, writer) = App::start();
     let mut bridge = Bridge {
         app,
         socket,
+        version,
         connected: None,
         sessions: HashMap::new(),
         follows: HashMap::new(),
@@ -299,7 +301,7 @@ impl Bridge {
         let info = json!({
             "name": "mycelium-runtime",
             "title": "Mycelium Runtime",
-            "version": env!("CARGO_PKG_VERSION"),
+            "version": self.version,
         });
         let result = if is_v1 {
             json!({

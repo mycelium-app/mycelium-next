@@ -19,17 +19,17 @@
       };
       fromSource = pkgs.callPackage ./nix/programs.nix { craneLib = crane.mkLib pkgs; };
       packageOf =
-        programs:
+        version: programs:
         pkgs.callPackage ./nix/package.nix {
-          inherit programs;
-          inherit (fromSource) manifests version;
+          inherit programs version;
+          inherit (fromSource) manifests;
           built = self.lastModified;
           inherit (nixpkgs-stable.legacyPackages.x86_64-linux) opencode;
         };
     in
     import ./nix/service.nix { package = self.packages.x86_64-linux.default; }
     // {
-      packages.x86_64-linux.default = packageOf fromSource;
+      packages.x86_64-linux.default = packageOf fromSource.version fromSource;
       devShells.x86_64-linux.release = pkgs.mkShell {
         packages = [
           pkgs.cargo

@@ -834,6 +834,30 @@ fn a_policy_is_deleted_only_when_no_group_uses_it(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_dialog_from_a_menu_gives_the_keyboard_back_to_what_opened_the_menu(cx: &mut TestAppContext) {
+    let (id, standard) = policy("Standard");
+    let screen = open(id, &standard, Vec::new(), cx);
+    let is_back = |screen: &Screen, cx: &mut TestAppContext| {
+        screen.act(cx, |window, _| {
+            window.find_by_label("More for Standard").focused()
+        })
+    };
+
+    tab_to(&screen, "More for Standard", cx);
+    screen.press("enter", cx);
+    screen.click("Delete", cx);
+    assert!(screen.is_described("This cannot be undone.", cx));
+    screen.press("escape", cx);
+    assert_eq!(is_back(&screen, cx), Some(true));
+
+    screen.press("enter", cx);
+    screen.click("Rename", cx);
+    assert!(screen.act(cx, |window, cx| window.has_active_dialog(cx)));
+    screen.click("Cancel", cx);
+    assert_eq!(is_back(&screen, cx), Some(true));
+}
+
+#[gpui_kit::test]
 fn chats_with_and_without_a_folder_are_offered_the_same_policies(cx: &mut TestAppContext) {
     let (id, standard) = policy("Standard");
     let settings = [new_network(), saved(id, &standard)].concat();

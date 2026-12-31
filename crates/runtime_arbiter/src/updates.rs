@@ -7,11 +7,11 @@ use std::{
 use runtime_protocol::{
     id::Timestamp,
     updates::{ArbiterOrder, ArbiterReport, UpdateState, UpdateStatus},
+    version::is_newer,
 };
-use runtime_update::{Error, Installation, is_newer};
+use runtime_update::{Error, Installation};
 use tokio::time::sleep;
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
 const LOOK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 const LOOK_AGAIN_AFTER: Duration = Duration::from_secs(5 * 60);
 const DOWNLOAD_AGAIN_AFTER: Duration = Duration::from_secs(60 * 60);
@@ -41,7 +41,7 @@ impl Updates {
         loop {
             let wait = match self.installation.newest().await {
                 Ok(newest) => {
-                    let newer = is_newer(&newest, VERSION).then_some(newest);
+                    let newer = is_newer(&newest, self.installation.version()).then_some(newest);
                     *lock(&self.newer) = newer;
                     LOOK_EVERY
                 }
@@ -75,7 +75,7 @@ impl Updates {
         }
 
         ArbiterReport {
-            version: VERSION.to_owned(),
+            version: self.installation.version().to_owned(),
             updates: UpdateStatus {
                 installed: self.installation.installed(),
                 newer: lock(&self.newer).clone(),

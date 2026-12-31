@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
-# pack.sh <built package> <version> <folder>: writes the files of a GitHub release.
+# pack.sh <built package> <folder>: writes the files of a GitHub release.
 set -euo pipefail
-package=$(realpath "$1") version=$2
-mkdir -p "$3"
-out=$(realpath "$3")
+package=$(realpath "$1")
+version=$("$package/bin/runtime_server" --version)
+version=${version#runtime_server }
+[ "$version" != 0.0.0 ] || { echo "$package is a development build" >&2; exit 1; }
+mkdir -p "$2"
+out=$(realpath "$2")
 root=$(realpath "$(dirname "$0")/../..")
 work=$(mktemp -d)
 trap 'chmod -R u+w "$work"; rm -rf "$work"' EXIT

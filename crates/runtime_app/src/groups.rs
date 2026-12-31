@@ -28,7 +28,9 @@ use crate::{
     network::{Network, changing, set, without_group},
     origin::Origin,
     tool_rules::tools_of_group,
-    widgets::{DialogTitle, confirm_delete, header, list_of, more, row, section, whole},
+    widgets::{
+        DialogTitle, after_menu, confirm_delete, header, list_of, more, row, section, whole,
+    },
 };
 
 /// The tick on a group's colour, which is light in both themes.
@@ -358,15 +360,17 @@ impl GroupsPage {
             let edit = network.clone();
             let delete = (network.clone(), name.clone());
             menu.item(
-                PopupMenuItem::new("Change name and icon").on_click(move |_, window, cx| {
-                    let network = edit.clone();
-                    GroupForm::open(None, network, Some(id), window, cx);
-                }),
+                PopupMenuItem::new("Change name and icon").on_click(after_menu(
+                    move |window, cx| {
+                        let network = edit.clone();
+                        GroupForm::open(None, network, Some(id), window, cx);
+                    },
+                )),
             )
             .item(
                 PopupMenuItem::new("Delete")
                     .danger()
-                    .on_click(move |_, window, cx| {
+                    .on_click(after_menu(move |window, cx| {
                         let (network, name) = delete.clone();
                         let consequence = "This cannot be undone.".to_owned();
                         confirm_delete(&name, consequence, window, cx, move |cx| {
@@ -376,7 +380,7 @@ impl GroupsPage {
                                 network.save(edit, cx);
                             });
                         });
-                    }),
+                    })),
             )
         })
     }

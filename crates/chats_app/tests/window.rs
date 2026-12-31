@@ -131,7 +131,7 @@ impl Screen {
         cx.update(|cx| ui_appearance::init(file, SIZES, cx));
         cx.update(window::init);
         let window = cx.open_window(size(width, px(720.)), |window, cx| {
-            let view = cx.new(|cx| ChatsWindow::new(chats, settings, now, window, cx));
+            let view = cx.new(|cx| ChatsWindow::new(chats, settings, now, "1.0.0", window, cx));
             Root::new(view, window, cx)
         });
         Self {
@@ -2437,6 +2437,24 @@ fn a_chat_stays_when_the_question_to_delete_it_is_refused(cx: &mut TestAppContex
     assert!(!screen.sees("Delete “Older”?", cx));
     assert!(screen.runtime.requests.try_recv().is_err());
     assert!(screen.sees("Restore", cx));
+}
+
+#[gpui_kit::test]
+fn the_message_box_has_the_keyboard_after_the_question_to_delete_a_chat(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(px(1120.), cx);
+    open_older(&mut screen, false, cx);
+    let is_writing = |screen: &Screen, cx: &mut TestAppContext| {
+        screen.act(cx, |window, _| window.find_by_label("Message").focused())
+    };
+
+    choose_for_chat(&screen, "Delete", cx);
+    screen.act(cx, |window, cx| window.press("escape", cx));
+    assert_eq!(is_writing(&screen, cx), Some(true));
+
+    choose_for_chat(&screen, "Delete", cx);
+    screen.click("Delete", cx);
+    assert!(screen.sees("New chat", cx));
+    assert_eq!(is_writing(&screen, cx), Some(true));
 }
 
 #[gpui_kit::test]

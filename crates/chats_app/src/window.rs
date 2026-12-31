@@ -100,6 +100,7 @@ pub struct ChatsWindow {
     pub(crate) view: Entity<ChatView>,
     pub(crate) search: Search,
     now: Rc<dyn Fn() -> ZonedDateTime>,
+    pub(crate) version: &'static str,
     /// The day on which the ages of the chats were last shown.
     today: Date,
     /// Whether the list is in front of the chat, when only one fits.
@@ -114,11 +115,12 @@ pub struct ChatsWindow {
 
 impl ChatsWindow {
     /// `settings_program` is the app that changes the settings of Runtime. `now` is
-    /// the clock and the time zone.
+    /// the clock and the time zone. `version` is that of this app.
     pub fn new(
         chats: Entity<Chats>,
         settings_program: PathBuf,
         now: Rc<dyn Fn() -> ZonedDateTime>,
+        version: &'static str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -171,6 +173,7 @@ impl ChatsWindow {
             view,
             search,
             now,
+            version,
             today,
             list_in_front: false,
             lists_archived: false,

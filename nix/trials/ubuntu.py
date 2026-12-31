@@ -154,6 +154,10 @@ class Server:
         self.send({"hello": {"version": 8}})
         assert "hello" in self.read(), "no hello"
 
+    def end(self):
+        self.process.kill()
+        self.process.wait()
+
     def send(self, message):
         self.process.stdin.write(json.dumps(message) + "\n")
         self.process.stdin.flush()
@@ -320,6 +324,8 @@ def others_join(machine, address):
         assert terminal.wait() == 0, said + shown + rest
         service = "mycelium-arbiter" if role == "arbiter" else "mycelium-runtime"
         machine.done(person, f"systemctl --user is-active {service}")
+        assert f"sudo loginctl enable-linger {person}" in said, said
+        machine.done(person, f"sudo loginctl enable-linger {person}")
         set_up_the_service(machine, person, service, address)
 
     machines = wait_until("three machines online", lambda: all_online(machine), 60)
@@ -327,9 +333,17 @@ def others_join(machine, address):
     assert own["sandbox_gaps"] == [], own
 
 
+def list_machines(machine):
+    server = Server(machine, "sam")
+    try:
+        return server.ask("list_machines")["machines"]
+    finally:
+        server.end()
+
+
 def all_online(machine):
     try:
-        machines = Server(machine, "sam").ask("list_machines")["machines"]
+        machines = list_machines(machine)
     except (AssertionError, BrokenPipeError):
         return None
     return machines if len(machines) == 3 and all(it["is_online"] for it in machines) else None
@@ -419,6 +433,16 @@ def read_to(terminal, text):
     return said
 
 
+def what_happened(machine):
+    try:
+        machines = json.dumps(list_machines(machine), indent=1)
+    except (AssertionError, BrokenPipeError) as error:
+        machines = f"No list of machines: {error}"
+    journal = machine.run("sam", "sudo journalctl --no-pager -n 150 _COMM=systemd + _COMM=runtime_server"
+                          " + _COMM=runtime_arbiter + _TRANSPORT=kernel | grep -v STATUS").stdout
+    return machines + "\n" + journal
+
+
 def main():
     image, files, acp_mock = map(Path, sys.argv[1:])
     with tempfile.TemporaryDirectory(prefix="ubuntu-trial-", dir="/var/tmp") as work:
@@ -447,7 +471,7 @@ def main():
                     part()
                 except BaseException:
                     print(f"FAIL {name}", flush=True)
-                    print(machine.run("sam", "journalctl --user --no-pager -n 60; sudo dmesg | grep -i apparmor | tail -20").stdout)
+                    print(what_happened(machine))
                     raise
                 print(f"ok   {name}, {time.monotonic() - started:.0f} s", flush=True)
         finally:

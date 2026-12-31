@@ -35,6 +35,7 @@ use tokio::{
 const SECRET: &str = "a secret the arbiter must not see";
 /// Nothing listens there.
 const NO_RELEASES: &str = "http://127.0.0.1:1";
+const VERSION: &str = "1.2.3";
 const SECRET_NAME: &str = "the name of that secret";
 
 fn machine(role: Role) -> RawJson {
@@ -176,7 +177,7 @@ fn start_arbiter(
     let mesh = Arc::new(network.start(arbiter.clone()));
     let at = folder.path();
     let folder = Folder::open(&at.join("arbiter")).unwrap();
-    let installation = Installation::of(&program(at), NO_RELEASES);
+    let installation = Installation::of(&program(at), NO_RELEASES, VERSION);
     tokio::spawn(async move { serve(mesh, joined, &folder, installation).await })
 }
 
@@ -569,7 +570,7 @@ async fn an_arbiter_that_was_installed_through_nix_says_so_and_does_not_update()
     for told in [ArbiterOrder::Report, update()] {
         let report = order(&three, told).await;
 
-        assert_eq!(report.version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(report.version, VERSION);
         assert_eq!(report.updates.installed, Installed::Nix);
         assert_eq!(report.updates.state, UpdateState::Idle);
     }

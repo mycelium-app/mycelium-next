@@ -24,6 +24,7 @@ use hyper_util::{
     rt::{TokioIo, TokioTimer},
     server::graceful::{GracefulShutdown, Watcher},
 };
+use runtime_protocol::release_version;
 use runtime_proxy::messages::{self, Caller, Command, Reply};
 use tokio::{
     io::{AsyncRead, AsyncWrite, BufReader},
@@ -34,6 +35,8 @@ use tokio::{
 use tokio_io_timeout::TimeoutStream;
 
 use crate::{provider::CallError, request::Proxy, spending::Book};
+
+const VERSION: &str = release_version!();
 
 /// How long the server may take to say what it wants.
 const COMMAND_TIME: Duration = Duration::from_secs(10);
@@ -46,7 +49,7 @@ const STALLED_TIME: Duration = Duration::from_secs(5 * 60);
 ///
 /// On SIGTERM it takes no new requests, finishes the running ones and exits.
 #[derive(Parser)]
-#[command(version)]
+#[command(version = VERSION)]
 struct Arguments {
     /// The server's socket for questions.
     #[arg(long)]
@@ -157,7 +160,7 @@ async fn obey(
         }
         Command::Status => Reply::Status {
             port,
-            version: env!("CARGO_PKG_VERSION").to_owned(),
+            version: VERSION.to_owned(),
         },
         Command::ListModels(provider) => {
             in_time(

@@ -7,10 +7,10 @@ use std::{
     time::Duration,
 };
 
-use runtime_protocol::updates::UpdateState;
+use runtime_protocol::{updates::UpdateState, version::numbers};
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, Result, beside, numbers};
+use crate::{Error, Result, beside};
 
 const PORTABLE: &str = "share/mycelium-runtime/portable";
 const VERSIONS: &str = "versions";

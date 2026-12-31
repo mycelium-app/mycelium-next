@@ -22,11 +22,14 @@ use runtime_protocol::{
     id::{AccountId, ChatId, HarnessId, ModelId, RouteId},
     log::Event,
     mcp::Secret,
+    release_version,
     settings::{
         Account, AccountKind, ApiFormat, Group, Role, Route, RouteChoice, RouteStep, SettingId,
     },
 };
+use runtime_server::proxy::Proxy;
 use serde_json::{Value, json};
+use tokio::io::AsyncBufReadExt;
 
 use crate::server::{
     Client, Folders, Server,
@@ -462,6 +465,43 @@ fn a_proxy_whose_program_was_replaced_in_its_place_is_replaced_too() {
 
     let left = wait_until(|| folders.proxies(), |proxies| proxies.len() == 1);
     assert_ne!(left, old);
+}
+
+#[test]
+fn a_proxy_whose_file_cannot_be_compared_is_replaced_if_its_version_differs() {
+    let folders = Folders::with_proxy();
+    let folder = tempfile::tempdir().unwrap();
+    let at = |name| folder.path().join(name);
+    let of_version = |version| {
+        let missing = "/nowhere/runtime_proxy".into();
+        Proxy::new(missing, folder.path().to_owned(), at("spending"), version)
+    };
+    let running = tokio::runtime::Runtime::new().unwrap();
+    running.block_on(async {
+        let mut old = tokio::process::Command::new(folders.proxy())
+            .arg("--server")
+            .arg(at("proxy-questions.sock"))
+            .arg("--listen")
+            .arg(at("proxy.sock"))
+            .arg("--spending")
+            .arg(at("spending"))
+            .stdout(process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut port = String::new();
+        let mut output = tokio::io::BufReader::new(old.stdout.take().unwrap());
+        output.read_line(&mut port).await.unwrap();
+
+        let kept = of_version(release_version!()).port().await.unwrap();
+
+        assert_eq!(kept.to_string(), port.trim());
+        let newer = of_version("999.0.0");
+        tokio::select! {
+            started = newer.port() => panic!("{started:?}"),
+            ended = old.wait() => assert!(ended.unwrap().success()),
+        }
+    });
 }
 
 #[test]

@@ -340,6 +340,21 @@ pub fn more(id: impl Into<ElementId>, label: impl std::fmt::Display, cx: &App) -
     icon_button(id, icons::MORE, format!("More for {label}"), cx)
 }
 
+/// What an entry of a menu does that opens a dialog. `open` runs once the menu is
+/// closed and what opened it has the keyboard again, which gets it back from the
+/// dialog too.
+pub fn after_menu(
+    open: impl Fn(&mut Window, &mut App) + 'static,
+) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+    let open = Rc::new(open);
+    move |_, window, cx| {
+        let open = open.clone();
+        window.defer(cx, move |window, cx| {
+            window.defer(cx, move |window, cx| open(window, cx));
+        });
+    }
+}
+
 /// What a dialog is about.
 pub enum DialogTitle {
     Text(SharedString),

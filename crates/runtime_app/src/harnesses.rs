@@ -35,8 +35,8 @@ use crate::{
     origin::Origin,
     theme,
     widgets::{
-        DialogTitle, cell, header, is_closing, list_of, listed, row, section, segments, switch,
-        whole,
+        DialogTitle, after_menu, cell, header, is_closing, list_of, listed, row, section, segments,
+        switch, whole,
     },
 };
 
@@ -578,12 +578,12 @@ impl HarnessesPage {
                 menu.when(is_typed, |menu| {
                     let setting = setting.clone();
                     let change = change.clone();
-                    menu.item(
-                        PopupMenuItem::new("Enter a value").on_click(move |_, window, cx| {
+                    menu.item(PopupMenuItem::new("Enter a value").on_click(after_menu(
+                        move |window, cx| {
                             let change = change.clone();
                             ValueForm::open(setting.clone(), change, window, cx);
-                        }),
-                    )
+                        },
+                    )))
                 })
             })
             .into_any_element()

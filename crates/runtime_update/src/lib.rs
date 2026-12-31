@@ -14,7 +14,10 @@ use std::{
     time::Duration,
 };
 
-use runtime_protocol::updates::{Installed, UpdateState};
+use runtime_protocol::{
+    updates::{Installed, UpdateState},
+    version::{is_newer, numbers},
+};
 use tokio::{fs, process::Command, time::timeout};
 
 pub use finish::finish;
@@ -69,6 +72,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Clone, Debug)]
 pub struct Installation {
     releases: String,
+    version: String,
     place: Option<Place>,
 }
 
@@ -81,12 +85,19 @@ pub struct Prepared {
 }
 
 impl Installation {
-    /// `program` is the file that runs now.
-    pub fn of(program: &Path, releases: &str) -> Self {
+    /// `program` is the file that runs now, and `version` what it was built as.
+    /// A development build is never updated.
+    pub fn of(program: &Path, releases: &str, version: &str) -> Self {
         Self {
             releases: releases.trim_end_matches('/').to_owned(),
+            version: version.to_owned(),
             place: Place::of(program),
         }
+    }
+
+    /// The version that runs.
+    pub fn version(&self) -> &str {
+        &self.version
     }
 
     pub fn installed(&self) -> Installed {
@@ -142,7 +153,8 @@ impl Installation {
 
     fn begin(&self, version: &str) -> Result<(Place, File, Option<Last>)> {
         let place = self.place.clone().ok_or(Error::Nix)?;
-        if !is_newer(version, &place.version) {
+        let runs = [&self.version, &place.version];
+        if !runs.iter().all(|runs| is_newer(version, runs)) {
             return Err(Error::NotNewer(version.to_owned()));
         }
 
@@ -192,21 +204,6 @@ impl Installation {
         let place = self.place.as_ref().ok_or(Error::Nix)?;
         fetch_tools(place, &place.folder_of(&place.version)).await
     }
-}
-
-/// Whether `version` comes after `than`. False if one of them is not a version.
-pub fn is_newer(version: &str, than: &str) -> bool {
-    match (numbers(version), numbers(than)) {
-        (Some(version), Some(than)) => version > than,
-        _ => false,
-    }
-}
-
-fn numbers(version: &str) -> Option<[u64; 3]> {
-    let is_plain = version.bytes().all(|it| it.is_ascii_digit() || it == b'.');
-    let parts = version.split('.').map(|part| part.parse().ok());
-    let parts: Vec<u64> = parts.collect::<Option<_>>()?;
-    parts.try_into().ok().filter(|_| is_plain)
 }
 
 /// Puts `version` beside the others, complete and tried out. One that is there

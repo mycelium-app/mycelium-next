@@ -24,6 +24,7 @@ use runtime_protocol::{
     id::{AccountId, ChatId, HarnessId, MachineId, PromptId, Timestamp},
     log::{AgentExited, ChatFolder, ChatLeaving, Event, ExitCause, MoveReason, Status},
     raw::RawJson,
+    release_version,
     settings::{Account, AccountKind, LimitChoices, Machine, PlaceChoice, Relays, Role, SettingId},
 };
 use runtime_update::Installation;
@@ -512,7 +513,7 @@ fn a_machine_tells_its_version_when_it_joined_and_which_chats_it_runs() {
         ready.count() == 1
     };
     let told = wait_until(|| of_orion(on_atlas.machines()), runs_the_chat);
-    assert_eq!(told.version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+    assert_eq!(told.version.as_deref(), Some(release_version!()));
     let joined_at = told.joined_at.unwrap();
     assert!((before..=now()).contains(&joined_at));
     assert_eq!(told.offline_since, None);
@@ -605,7 +606,7 @@ fn an_arbiter_is_told_the_relays_of_its_network() {
     };
     folder.save_joined(&joined).unwrap();
     let kept = Folder::open(&path).unwrap();
-    let installation = Installation::of(&path, "http://127.0.0.1:1");
+    let installation = Installation::of(&path, "http://127.0.0.1:1", "1.0.0");
     running.spawn(async move { serve(mesh, joined, &folder, installation).await });
 
     let nothing_answers = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();

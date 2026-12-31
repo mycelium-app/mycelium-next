@@ -164,7 +164,7 @@ dependencies = [
 
 [[package]]
 name = "acp_mock"
-version = "0.3.0"
+version = "0.0.0"
 dependencies = [
  "agent-client-protocol",
  "clap",
@@ -1353,7 +1353,7 @@ dependencies = [
 
 [[package]]
 name = "chats_app"
-version = "0.3.0"
+version = "0.0.0"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
@@ -8152,7 +8152,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_access"
-version = "0.3.0"
+version = "0.0.0"
 dependencies = [
  "runtime_protocol",
  "serde",
@@ -8162,7 +8162,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_app"
-version = "0.3.0"
+version = "0.0.0"
 dependencies = [
  "anyhow",
  "env_logger",
@@ -8183,7 +8183,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_arbiter"
-version = "0.3.0"
+version = "0.0.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -8200,7 +8200,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_backup"
-version = "0.3.0"
+version = "0.0.0"
 dependencies = [
  "jiff 1.1.1",
  "runtime_protocol",
@@ -8213,7 +8213,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_client"
-version = "0.3.0"
+version = "0.0.0"
 dependencies = [
  "runtime_protocol",
  "rustix",
@@ -8224,7 +8224,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_connect"
-version = "0.3.0"
+version = "0.0.0"
 dependencies = [
  "acp_mock",
  "agent-client-protocol",
@@ -8241,7 +8241,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_harness"
-version = "0.3.0"
+version = "0.0.0"
 dependencies = [
  "acp_mock",
  "agent-client-protocol",
@@ -8260,7 +8260,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_keeper"
-version = "0.3.0"
+version = "0.0.0"
 dependencies = [
  "crc32fast",
  "rustix",
@@ -8273,7 +8273,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_ledger"
-version = "0.3.0"
+version = "0.0.0"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -8292,7 +8292,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_log"
-version = "0.3.0"
+version = "0.0.0"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -8308,7 +8308,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_mcp"
-version = "0.3.0"
+version = "0.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8333,7 +8333,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_mesh"
-version = "0.3.0"
+version = "0.0.0"
 dependencies = [
  "bytes",
  "data-encoding",
@@ -8356,7 +8356,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_protocol"
-version = "0.3.0"
+version = "0.0.0"
 dependencies = [
  "runtime_protocol",
  "serde",
@@ -8369,7 +8369,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_proxy"
-version = "0.3.0"
+version = "0.0.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -8390,7 +8390,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_router"
-version = "0.3.0"
+version = "0.0.0"
 dependencies = [
  "runtime_protocol",
  "thiserror 2.0.26",
@@ -8398,7 +8398,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_sandbox"
-version = "0.3.0"
+version = "0.0.0"
 dependencies = [
  "acp_mock",
  "anyhow",
@@ -8417,7 +8417,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_server"
-version = "0.3.0"
+version = "0.0.0"
 dependencies = [
  "acp_mock",
  "agent-client-protocol",
@@ -10259,7 +10259,7 @@ dependencies = [
 
 [[package]]
 name = "ui_appearance"
-version = "0.3.0"
+version = "0.0.0"
 dependencies = [
  "ashpd 0.14.3",
  "futures-util",

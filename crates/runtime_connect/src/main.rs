@@ -1,7 +1,7 @@
 use std::{path::PathBuf, process::ExitCode};
 
 use clap::Parser;
-use runtime_protocol::client;
+use runtime_protocol::{client, release_version};
 
 mod app;
 mod bridge;
@@ -9,11 +9,13 @@ mod link;
 mod session;
 mod v1;
 
+const VERSION: &str = release_version!();
+
 /// Lets an app that speaks the Agent Client Protocol, such as Zed, use the
 /// chats of Mycelium Runtime. The app starts it and talks to it over stdin and
 /// stdout.
 #[derive(Parser)]
-#[command(version)]
+#[command(version = VERSION)]
 struct Arguments {
     /// The folder of Runtime's sockets, if Runtime was started with another one
     #[arg(long)]
@@ -28,7 +30,7 @@ async fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
 
-    let code = match bridge::run(client::socket_in(&folder)).await {
+    let code = match bridge::run(client::socket_in(&folder), VERSION).await {
         Ok(()) => 0,
         Err(error) => {
             eprintln!("runtime_connect: {error}");

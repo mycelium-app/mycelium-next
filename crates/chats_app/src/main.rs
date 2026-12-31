@@ -5,7 +5,7 @@ use chats_app::window::{self, ChatsWindow};
 use gpui_kit::{component::TitleBar, *};
 use jiff::ZonedDateTime;
 use runtime_client::{arguments, instance};
-use runtime_protocol::{client, id::Tag};
+use runtime_protocol::{client, id::Tag, release_version};
 use ui_chat::{chats::Chats, later_starts, outbox::Outbox, view::SIZES};
 
 fn main() -> anyhow::Result<()> {
@@ -52,7 +52,8 @@ fn main() -> anyhow::Result<()> {
                 cx.new(|cx| {
                     let settings = runtime_client::program("runtime_app");
                     let now = Rc::new(ZonedDateTime::now);
-                    let mut chats = ChatsWindow::new(chats, settings, now, window, cx);
+                    let mut chats =
+                        ChatsWindow::new(chats, settings, now, release_version!(), window, cx);
                     if let Some(chat) = linked {
                         chats.open(chat, window, cx);
                     }

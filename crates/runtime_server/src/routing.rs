@@ -74,6 +74,7 @@ pub struct Routing(Arc<Shared>);
 
 struct Shared {
     file: PathBuf,
+    version: String,
     known: Mutex<Known>,
     /// Whether the file may be written, which it may not outside a network. Held
     /// while it is written, so that the newest content stays.
@@ -281,8 +282,9 @@ pub struct Told {
 }
 
 impl Routing {
-    /// Goes on with what this machine knew before a restart.
-    pub async fn open(file: PathBuf) -> Self {
+    /// Goes on with what this machine knew before a restart. It tells the others
+    /// that it runs `version`.
+    pub async fn open(file: PathBuf, version: &str) -> Self {
         let path = file.clone();
         let saved = blocking(move || std::fs::read(path).ok()).await;
         let saved = saved.and_then(|saved| serde_json::from_slice(&saved).ok());
@@ -292,6 +294,7 @@ impl Routing {
         known.own = own;
         Self(Arc::new(Shared {
             file,
+            version: version.to_owned(),
             known: Mutex::new(known),
             is_kept: tokio::sync::Mutex::default(),
             changed: watch::Sender::default(),
@@ -337,7 +340,7 @@ impl Routing {
         let agents = known.agents.values();
         let mut report = Report {
             running: agents.filter_map(|agent| agent.turn.clone()).collect(),
-            about: known.about(links),
+            about: known.about(&self.0.version, links),
             server_changes: known.server_changes,
             reached_servers: known.reached_servers.clone(),
             ..known.own.clone()
@@ -351,8 +354,12 @@ impl Routing {
         report
     }
 
+    pub fn version(&self) -> &str {
+        &self.0.version
+    }
+
     pub fn about_this_machine(&self, links: Vec<MachineLink>) -> About {
-        self.lock().about(links)
+        self.lock().about(&self.0.version, links)
     }
 
     /// What another machine last told. `None` if it has not told anything yet.
@@ -951,9 +958,9 @@ impl Known {
         others.chain([&self.own])
     }
 
-    fn about(&self, links: Vec<MachineLink>) -> About {
+    fn about(&self, version: &str, links: Vec<MachineLink>) -> About {
         About {
-            version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+            version: Some(version.to_owned()),
             joined_at: self.joined_at,
             chats: self.agents.values().map(|it| it.chat.clone()).collect(),
             links,
@@ -1873,6 +1880,8 @@ mod tests {
 
     use super::*;
 
+    const VERSION: &str = "1.2.3";
+
     fn reading(account: AccountId) -> UsageReading {
         UsageReading {
             account,
@@ -1885,7 +1894,7 @@ mod tests {
     async fn nothing_of_a_network_is_kept_after_leaving_it() {
         let folder = tempfile::tempdir().unwrap();
         let file = folder.path().join("network/usage.json");
-        let routing = Routing::open(file.clone()).await;
+        let routing = Routing::open(file.clone(), VERSION).await;
         routing.keep().await;
         routing.record_reading(reading(AccountId::generate())).await;
         assert!(file.exists());
@@ -1894,7 +1903,7 @@ mod tests {
         std::fs::remove_dir_all(folder.path().join("network")).unwrap();
 
         let about = About {
-            version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+            version: Some(VERSION.to_owned()),
             ..About::default()
         };
         let knows_nothing = Report {
@@ -1909,7 +1918,7 @@ mod tests {
     #[tokio::test]
     async fn credits_are_those_of_the_newest_reading_of_the_key_in_use() {
         let folder = tempfile::tempdir().unwrap();
-        let routing = Routing::open(folder.path().join("usage.json")).await;
+        let routing = Routing::open(folder.path().join("usage.json"), VERSION).await;
         let account = AccountId::generate();
         let credits = || routing.lock().credits_left(account);
         for (at, left) in [(1, Some(500)), (2, None), (3, Some(400))] {
@@ -1967,7 +1976,7 @@ mod tests {
     #[tokio::test]
     async fn what_cannot_be_read_of_a_report_is_left_out_by_itself() {
         let folder = tempfile::tempdir().unwrap();
-        let routing = Routing::open(folder.path().join("usage.json")).await;
+        let routing = Routing::open(folder.path().join("usage.json"), VERSION).await;
         let machine = MachineId::new("orion");
 
         routing.hear(machine.clone(), report_of_a_newer_version(), Duration::ZERO);
@@ -1980,7 +1989,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let [me, machine] = ["atlas", "orion"].map(MachineId::new);
         let unable = async |no_policies: Option<Value>| {
-            let routing = Routing::open(folder.path().join("usage.json")).await;
+            let routing = Routing::open(folder.path().join("usage.json"), VERSION).await;
             let mut report = report_of_a_newer_version();
             let fields = report.as_object_mut().unwrap();
             fields.remove("no_policies");
@@ -2004,7 +2013,7 @@ mod tests {
     #[tokio::test]
     async fn an_unknown_setting_keeps_the_agent_from_starting_on_the_machines_that_say_so() {
         let folder = tempfile::tempdir().unwrap();
-        let routing = Routing::open(folder.path().join("usage.json")).await;
+        let routing = Routing::open(folder.path().join("usage.json"), VERSION).await;
         let [me, silent, newer] = ["atlas", "orion", "willow"].map(MachineId::new);
         let codex = HarnessId::new("codex");
         let installed = FoundHarness {
@@ -2039,7 +2048,7 @@ mod tests {
     #[tokio::test]
     async fn the_other_machines_of_a_list_stay_known() {
         let folder = tempfile::tempdir().unwrap();
-        let routing = Routing::open(folder.path().join("usage.json")).await;
+        let routing = Routing::open(folder.path().join("usage.json"), VERSION).await;
         let [me, newer, other] = ["atlas", "orion", "willow"].map(MachineId::new);
         let told = |machine: &MachineId, report: Value| {
             let age_ms = 0;
@@ -2061,7 +2070,7 @@ mod tests {
     #[tokio::test]
     async fn a_machine_that_sends_no_report_at_all_still_counts_as_heard() {
         let folder = tempfile::tempdir().unwrap();
-        let routing = Routing::open(folder.path().join("usage.json")).await;
+        let routing = Routing::open(folder.path().join("usage.json"), VERSION).await;
         let machine = MachineId::new("orion");
 
         routing.hear(machine.clone(), Value::Null, Duration::ZERO);
@@ -2122,7 +2131,7 @@ mod tests {
     #[tokio::test]
     async fn only_a_change_of_a_version_is_news() {
         let folder = tempfile::tempdir().unwrap();
-        let routing = Routing::open(folder.path().join("usage.json")).await;
+        let routing = Routing::open(folder.path().join("usage.json"), VERSION).await;
         let mut news = routing.follow_own();
         let mut is_news_after = |version: Option<&str>| {
             routing.tell_harness_version(Harness::Codex, version.map(str::to_owned));
@@ -2159,7 +2168,7 @@ mod tests {
     #[tokio::test]
     async fn an_account_is_used_up_from_its_spending_limit_until_the_month_ends() {
         let folder = tempfile::tempdir().unwrap();
-        let routing = Routing::open(folder.path().join("usage.json")).await;
+        let routing = Routing::open(folder.path().join("usage.json"), VERSION).await;
         let account = AccountId::generate();
         let at = |time: &str| {
             let time: jiff::Timestamp = time.parse().unwrap();

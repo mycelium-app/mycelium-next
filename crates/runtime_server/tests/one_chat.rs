@@ -390,7 +390,12 @@ fn setup() -> Setup {
     let keeper = env::var_os(KEEPER_OF_TEST).unwrap();
     std::fs::create_dir_all(&data).unwrap();
     let data = PathBuf::from(data);
-    let proxy = Proxy::new("no_proxy".into(), data.clone(), data.join("spending"));
+    let proxy = Proxy::new(
+        "no_proxy".into(),
+        data.clone(),
+        data.join("spending"),
+        "1.0.0",
+    );
     let open_sandbox = PathBuf::from(env::var_os("PATH").unwrap()).join(OPEN_SANDBOX);
     let sandbox = Sandbox {
         nono: Some(open_sandbox.clone()),
@@ -422,7 +427,7 @@ fn prompt(text: &str) -> PromptQueued {
 
 /// A chat whose task runs in this process, so that its clock can be moved.
 async fn open(setup: Setup) -> runtime_log::Result<Chats> {
-    let (network, arriving) = Network::open(&setup.data_folder, "".into(), false)
+    let (network, arriving) = Network::open(&setup.data_folder, "".into(), false, "1.0.0")
         .await
         .unwrap();
     Chats::open(setup, network, arriving).await

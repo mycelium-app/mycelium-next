@@ -26,7 +26,7 @@ use crate::{
     icons::{self, icon},
     network::{Changes, Edit, Network, load_missing_models, set, without_route},
     theme,
-    widgets::{banner, confirm_delete, header, list_of, more, whole},
+    widgets::{after_menu, banner, confirm_delete, header, list_of, more, whole},
 };
 
 /// Where a choice is in its route.
@@ -495,9 +495,9 @@ impl RoutesPage {
             menu.item(
                 PopupMenuItem::new("Change model or settings")
                     .icon(icon(icons::EDIT))
-                    .on_click(move |_, window, cx| {
+                    .on_click(after_menu(move |window, cx| {
                         AddModel::open(change.clone(), Some(place), window, cx);
-                    }),
+                    })),
             )
             .item(
                 item(icons::CLOSE, "Remove from route", &seen, move |route| {
@@ -573,18 +573,20 @@ impl RoutesPage {
         more("more-route", route.name.clone(), cx).dropdown_menu(move |menu, _, _| {
             let rename = network.clone();
             let delete = (network.clone(), name.clone());
-            menu.item(PopupMenuItem::new("Rename").on_click(move |_, window, cx| {
-                let renamed = Renamed {
-                    id: SettingId::Route(id),
-                    name: |route: &mut Route| &mut route.name,
-                };
-                let network = rename.clone();
-                NameForm::rename("Rename route", network, renamed, |_| None, window, cx);
-            }))
+            menu.item(
+                PopupMenuItem::new("Rename").on_click(after_menu(move |window, cx| {
+                    let renamed = Renamed {
+                        id: SettingId::Route(id),
+                        name: |route: &mut Route| &mut route.name,
+                    };
+                    let network = rename.clone();
+                    NameForm::rename("Rename route", network, renamed, |_| None, window, cx);
+                })),
+            )
             .item(
                 PopupMenuItem::new("Delete")
                     .danger()
-                    .on_click(move |_, window, cx| {
+                    .on_click(after_menu(move |window, cx| {
                         let (network, name) = delete.clone();
                         let users = network.read(cx).groups().into_iter();
                         let users: Vec<String> = users
@@ -606,7 +608,7 @@ impl RoutesPage {
                                 network.save(edit, cx);
                             });
                         });
-                    }),
+                    })),
             )
         })
     }

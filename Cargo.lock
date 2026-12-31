@@ -176,7 +176,7 @@ dependencies = [
 
 [[package]]
 name = "acp_mock"
-version = "0.10.0"
+version = "0.0.0"
 dependencies = [
  "agent-client-protocol",
  "clap",
@@ -550,7 +550,7 @@ checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
 name = "artefacts_client"
-version = "0.10.0"
+version = "0.0.0"
 dependencies = [
  "jiff 1.1.1",
  "mime_guess",
@@ -1455,7 +1455,7 @@ dependencies = [
 
 [[package]]
 name = "chats_android"
-version = "0.10.0"
+version = "0.0.0"
 dependencies = [
  "chats_app",
  "gpui-kit",
@@ -1476,7 +1476,7 @@ dependencies = [
 
 [[package]]
 name = "chats_app"
-version = "0.10.0"
+version = "0.0.0"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
@@ -5766,7 +5766,7 @@ dependencies = [
 
 [[package]]
 name = "memory_app"
-version = "0.10.0"
+version = "0.0.0"
 dependencies = [
  "anyhow",
  "env_logger",
@@ -5786,7 +5786,7 @@ dependencies = [
 
 [[package]]
 name = "memory_protocol"
-version = "0.10.0"
+version = "0.0.0"
 dependencies = [
  "runtime_protocol",
  "serde",
@@ -5797,7 +5797,7 @@ dependencies = [
 
 [[package]]
 name = "memory_server"
-version = "0.10.0"
+version = "0.0.0"
 dependencies = [
  "anyhow",
  "jiff 1.1.1",
@@ -8443,7 +8443,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_access"
-version = "0.10.0"
+version = "0.0.0"
 dependencies = [
  "runtime_protocol",
  "serde",
@@ -8453,7 +8453,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_app"
-version = "0.10.0"
+version = "0.0.0"
 dependencies = [
  "anyhow",
  "env_logger",
@@ -8475,7 +8475,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_arbiter"
-version = "0.10.0"
+version = "0.0.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -8493,7 +8493,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_backup"
-version = "0.10.0"
+version = "0.0.0"
 dependencies = [
  "jiff 1.1.1",
  "runtime_protocol",
@@ -8506,7 +8506,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_client"
-version = "0.10.0"
+version = "0.0.0"
 dependencies = [
  "agent-client-protocol",
  "base64 0.23.1",
@@ -8523,7 +8523,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_connect"
-version = "0.10.0"
+version = "0.0.0"
 dependencies = [
  "acp_mock",
  "agent-client-protocol",
@@ -8540,7 +8540,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_harness"
-version = "0.10.0"
+version = "0.0.0"
 dependencies = [
  "acp_mock",
  "agent-client-protocol",
@@ -8561,7 +8561,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_import"
-version = "0.10.0"
+version = "0.0.0"
 dependencies = [
  "base64 0.23.1",
  "jiff 1.1.1",
@@ -8578,7 +8578,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_index"
-version = "0.10.0"
+version = "0.0.0"
 dependencies = [
  "runtime_protocol",
  "rusqlite",
@@ -8590,7 +8590,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_keeper"
-version = "0.10.0"
+version = "0.0.0"
 dependencies = [
  "crc32fast",
  "rustix",
@@ -8603,7 +8603,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_ledger"
-version = "0.10.0"
+version = "0.0.0"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -8622,7 +8622,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_log"
-version = "0.10.0"
+version = "0.0.0"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -8638,7 +8638,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_mcp"
-version = "0.10.0"
+version = "0.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8668,7 +8668,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_mesh"
-version = "0.10.0"
+version = "0.0.0"
 dependencies = [
  "bytes",
  "data-encoding",
@@ -8691,7 +8691,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_notify"
-version = "0.10.0"
+version = "0.0.0"
 dependencies = [
  "futures-util",
  "tempfile",
@@ -8702,7 +8702,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_protocol"
-version = "0.10.0"
+version = "0.0.0"
 dependencies = [
  "base64 0.23.1",
  "ed25519-dalek",
@@ -8718,7 +8718,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_proxy"
-version = "0.10.0"
+version = "0.0.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -8739,7 +8739,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_router"
-version = "0.10.0"
+version = "0.0.0"
 dependencies = [
  "runtime_protocol",
  "thiserror 2.0.26",
@@ -8747,7 +8747,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_sandbox"
-version = "0.10.0"
+version = "0.0.0"
 dependencies = [
  "acp_mock",
  "anyhow",
@@ -8768,7 +8768,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_server"
-version = "0.10.0"
+version = "0.0.0"
 dependencies = [
  "acp_mock",
  "agent-client-protocol",
@@ -8810,7 +8810,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_update"
-version = "0.10.0"
+version = "0.0.0"
 dependencies = [
  "bzip2",
  "reqwest 0.13.5",
@@ -8826,7 +8826,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_viewer"
-version = "0.10.0"
+version = "0.0.0"
 dependencies = [
  "futures-util",
  "iroh-relay",
@@ -8844,7 +8844,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_worker_vnc"
-version = "0.10.0"
+version = "0.0.0"
 dependencies = [
  "runtime_protocol",
  "tempfile",
@@ -9946,7 +9946,7 @@ dependencies = [
 
 [[package]]
 name = "swarm_app"
-version = "0.10.0"
+version = "0.0.0"
 dependencies = [
  "anyhow",
  "env_logger",
@@ -9966,7 +9966,7 @@ dependencies = [
 
 [[package]]
 name = "swarm_protocol"
-version = "0.10.0"
+version = "0.0.0"
 dependencies = [
  "memory_protocol",
  "runtime_protocol",
@@ -9978,7 +9978,7 @@ dependencies = [
 
 [[package]]
 name = "swarm_server"
-version = "0.10.0"
+version = "0.0.0"
 dependencies = [
  "anyhow",
  "jiff 1.1.1",
@@ -10742,7 +10742,7 @@ dependencies = [
 
 [[package]]
 name = "ui_appearance"
-version = "0.10.0"
+version = "0.0.0"
 dependencies = [
  "ashpd 0.14.3",
  "futures-util",
@@ -10758,7 +10758,7 @@ dependencies = [
 
 [[package]]
 name = "ui_artefacts"
-version = "0.10.0"
+version = "0.0.0"
 dependencies = [
  "artefacts_client",
  "gpui-kit",
@@ -10771,7 +10771,7 @@ dependencies = [
 
 [[package]]
 name = "ui_chat"
-version = "0.10.0"
+version = "0.0.0"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
@@ -12314,7 +12314,7 @@ dependencies = [
 
 [[package]]
 name = "workspaces_app"
-version = "0.10.0"
+version = "0.0.0"
 dependencies = [
  "agent-client-protocol",
  "alacritty_terminal",
@@ -12341,7 +12341,7 @@ dependencies = [
 
 [[package]]
 name = "workspaces_protocol"
-version = "0.10.0"
+version = "0.0.0"
 dependencies = [
  "runtime_protocol",
  "serde",
@@ -12351,7 +12351,7 @@ dependencies = [
 
 [[package]]
 name = "workspaces_server"
-version = "0.10.0"
+version = "0.0.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",

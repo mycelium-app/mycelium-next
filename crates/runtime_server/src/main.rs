@@ -6,7 +6,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use runtime_harness::harness::Harness;
-use runtime_protocol::id::HarnessId;
+use runtime_protocol::{id::HarnessId, release_version};
 use runtime_server::{
     apps::{self, Installed},
     backup::find_restic,
@@ -27,9 +27,11 @@ use runtime_server::{
 use runtime_update::{FETCH_TOOLS, FINISH_UPDATE, Installation, RELEASES};
 use tokio::signal::unix::{SignalKind, signal};
 
+const VERSION: &str = release_version!();
+
 /// Runs agents on this machine and keeps their chats.
 #[derive(Parser)]
-#[command(version)]
+#[command(version = VERSION)]
 struct Arguments {
     #[command(subcommand)]
     action: Option<Action>,
@@ -122,7 +124,7 @@ async fn main() -> Result<()> {
     }
 
     if action.as_ref().is_some_and(|action| action == FETCH_TOOLS) {
-        let installation = Installation::of(&env::current_exe()?, RELEASES);
+        let installation = Installation::of(&env::current_exe()?, RELEASES, VERSION);
         return Ok(installation.fetch_tools().await?);
     }
 
@@ -160,6 +162,7 @@ async fn main() -> Result<()> {
         proxy,
         folders.runtime().to_owned(),
         folders.data().join("spending"),
+        VERSION,
     );
     let sandbox = Sandbox {
         program: sandbox,
@@ -193,7 +196,7 @@ async fn main() -> Result<()> {
     };
     setup.desktop_apps = DesktopApps::new(&app_programs, apps.named_servers());
     let (network, arriving) =
-        Network::open(folders.data(), mcp, !arguments.no_public_relays).await?;
+        Network::open(folders.data(), mcp, !arguments.no_public_relays, VERSION).await?;
     let chats = Chats::open(setup, network.clone(), arriving).await?;
     let setup = chats.setup().clone();
     let telling = network.clone();
@@ -205,7 +208,7 @@ async fn main() -> Result<()> {
     let questions = chats.setup().proxy.listen()?;
     let apps = apps::Running::start(apps, &folders, &chats, &network);
     println!("Listening on {}", folders.socket().display());
-    let installation = Installation::of(&beside, &arguments.releases);
+    let installation = Installation::of(&beside, &arguments.releases, VERSION);
     if let Err(error) = installation.started() {
         eprintln!("The update could not be told that this version works: {error}");
     }

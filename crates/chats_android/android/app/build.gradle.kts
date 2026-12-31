@@ -13,7 +13,7 @@ android {
         targetSdk = 35
         val version = providers.gradleProperty("runtimeVersion").get()
         val (major, minor, patch) = version.split(".").map(String::toInt)
-        versionCode = major * 1_000_000 + minor * 1_000 + patch
+        versionCode = maxOf(1, major * 1_000_000 + minor * 1_000 + patch)
         versionName = version
     }
 

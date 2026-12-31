@@ -6,16 +6,8 @@
 
 { root, cargoExtraArgs, ... }@args:
 let
-  version = (lib.importTOML (root + "/Cargo.toml")).workspace.package.version;
-  unversioned =
-    text: lib.replaceStrings [ ''version = "${version}"'' ] [ ''version = "0.0.0"'' ] text;
-
-  manifest = builtins.toFile "Cargo.toml" (unversioned (builtins.readFile (root + "/Cargo.toml")));
-  lock = builtins.toFile "Cargo.lock" (
-    lib.concatMapStringsSep "[[package]]" (
-      package: if lib.hasInfix "\nsource = " package then package else unversioned package
-    ) (lib.splitString "[[package]]" (builtins.readFile (root + "/Cargo.lock")))
-  );
+  manifest = builtins.toFile "Cargo.toml" (builtins.readFile (root + "/Cargo.toml"));
+  lock = builtins.toFile "Cargo.lock" (builtins.readFile (root + "/Cargo.lock"));
   manifests = lib.fileset.toSource {
     inherit root;
     fileset = lib.fileset.fileFilter (file: file.name == "Cargo.toml") (root + "/crates");

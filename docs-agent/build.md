@@ -27,11 +27,14 @@ Points marked agreed change only with the project's owner.
 
 ## Publishing a release
 
-Each release has a version of its own, `version` in the root `Cargo.toml`. Raise it in the commit that is released, and in `Cargo.lock` too.
+The version of a release stands in one place: the variable `MYCELIUM_RUNTIME_VERSION`, set when the programs and the app for Android are built. `version` in the root `Cargo.toml` stays `0.0.0`, so that a new version compiles only the programs that tell it.
 
-1. `scripts/release/build.sh <commit> <link>` builds the programs with cargo in `/var/tmp/mycelium-release`, and Nix wraps them. Agreed: that folder lasts from one release to the next, so only what changed compiles. It builds one release at a time. `nix build` still builds everything from source, for people who want that.
-2. `scripts/release/pack.sh <built package> <version> <folder>` writes the programs and the flake that downloads them. Both flakes install through `nix/package.nix`, which sets the paths of the libraries again, so the programs also start with another nixpkgs than they were built with.
-3. `scripts/release/publish.sh <commit> <built package> <version> <notes file>` with the signed app for Android in `APK` (`crates/chats_android/build.sh release`), looks for private words, copies the source to GitHub and publishes the release. It stays a draft until every file is there. Then the flake becomes one more commit on the branch `nix`, the address people install from. Never force that branch: lock files name its commits.
+- **Only the root of a program reads the variable,** through `release_version!` of `runtime_protocol`, and hands the version to its libraries. A library that read it would be compiled for every release, with all that depend on it.
+- **A build without the variable** is a development build with version 0.0.0. It offers and starts no update. `nix build` from source makes one too.
+
+1. `MYCELIUM_RUNTIME_VERSION=<version> scripts/release/build.sh <commit> <link>` builds the programs with cargo in `/var/tmp/mycelium-release`, and Nix wraps them. Agreed: that folder lasts from one release to the next, so only what changed compiles. It builds one release at a time. `nix build` still builds everything from source, for people who want that.
+2. `scripts/release/pack.sh <built package> <folder>` writes the programs and the flake that downloads them. Both flakes install through `nix/package.nix`, which sets the paths of the libraries again, so the programs also start with another nixpkgs than they were built with.
+3. `scripts/release/publish.sh <commit> <built package> <notes file>` with the signed app for Android in `APK` (`crates/chats_android/build.sh release`, with the same variable), looks for private words, copies the source to GitHub and publishes the release. It stays a draft until every file is there. Then the flake becomes one more commit on the branch `nix`, the address people install from. Never force that branch: lock files name its commits.
 4. `scripts/release/verify.sh <version>` installs it from the branch `nix` into an empty Nix store.
 
 Claude Code may not be passed on, so Nix fetches it from its maker. The programs in the release hold none of the agents.

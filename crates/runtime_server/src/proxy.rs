@@ -30,6 +30,8 @@ pub struct Proxy {
     folder: PathBuf,
     /// Where the proxy keeps what each account's requests used.
     spending: PathBuf,
+    /// Of this server, and of the proxy that belongs to it.
+    version: String,
     /// The proxy that this server started last. It can be a child of the program.
     started: Mutex<Option<Pid>>,
 }
@@ -41,11 +43,12 @@ struct Running {
 }
 
 impl Proxy {
-    pub fn new(program: PathBuf, folder: PathBuf, spending: PathBuf) -> Self {
+    pub fn new(program: PathBuf, folder: PathBuf, spending: PathBuf, version: &str) -> Self {
         Self {
             program,
             folder,
             spending,
+            version: version.to_owned(),
             started: Mutex::default(),
         }
     }
@@ -84,7 +87,7 @@ impl Proxy {
             .await;
             let is_same_program = match files {
                 Some((theirs, own)) => theirs == own,
-                None => running.version == env!("CARGO_PKG_VERSION"),
+                None => running.version == self.version,
             };
             if is_same_program {
                 return Ok(running.port);

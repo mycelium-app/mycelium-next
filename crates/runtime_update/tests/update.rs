@@ -13,8 +13,11 @@ use std::{
     time::Duration,
 };
 
-use runtime_protocol::updates::{Installed, UpdateState};
-use runtime_update::{Error, Installation, finish, is_newer};
+use runtime_protocol::{
+    updates::{Installed, UpdateState},
+    version::DEVELOPMENT,
+};
+use runtime_update::{Error, Installation, finish};
 use tempfile::TempDir;
 use tokio::time::{sleep, timeout};
 
@@ -67,7 +70,7 @@ impl Machine {
 
     fn installation(&self) -> Installation {
         let program = self.root().join("current/bin").join(PROGRAM);
-        Installation::of(&program, &self.releases)
+        Installation::of(&program, &self.releases, "1.0.0")
     }
 
     /// The program is a script. For what only the library can do, it runs one
@@ -268,17 +271,9 @@ fn a_version_that_starts() {
     let Ok(program) = env::var("STAND_IN_PROGRAM") else {
         return;
     };
-    Installation::of(Path::new(&program), "").started().unwrap();
-}
-
-#[test]
-fn versions_are_compared_by_number() {
-    assert!(is_newer("0.10.0", "0.9.9"));
-    assert!(!is_newer("0.9.0", "0.9.0"));
-    assert!(!is_newer("0.8.9", "0.9.0"));
-    for unclear in ["", "0.9", "v0.9.1", "+1.0.0", "1.0.0-rc.1", "../../1.0.0"] {
-        assert!(!is_newer(unclear, "0.9.0"), "{unclear}");
-    }
+    Installation::of(Path::new(&program), "", "1.0.0")
+        .started()
+        .unwrap();
 }
 
 #[tokio::test]
@@ -416,6 +411,20 @@ async fn an_installation_through_nix_never_changes_itself() {
         .collect();
     left.sort();
     assert_eq!(left, ["current", "versions"].map(OsStr::new));
+}
+
+#[tokio::test]
+async fn a_development_build_does_not_update() {
+    let machine = Machine::new();
+    machine.publish("1.1.0", Starts::AndSaysSo);
+    let program = machine.root().join("current/bin").join(PROGRAM);
+    let installation = Installation::of(&program, &machine.releases, DEVELOPMENT);
+
+    let refused = installation.prepare("1.1.0").await;
+
+    assert!(matches!(refused, Err(Error::NotNewer(_))), "{refused:?}");
+    assert_eq!(installation.state(), UpdateState::Idle);
+    assert_eq!(machine.versions(), ["1.0.0"]);
 }
 
 #[tokio::test]
@@ -595,7 +604,7 @@ async fn an_arbiter_updates_without_the_tools_that_only_agents_need() {
     }] }]);
     machine.publish_with("1.1.0", Starts::AndSaysSo, &tools.to_string());
     let arbiter = machine.root().join("current/bin").join(ARBITER);
-    let arbiter = Installation::of(&arbiter, &machine.releases);
+    let arbiter = Installation::of(&arbiter, &machine.releases, "1.0.0");
 
     let for_server = machine.installation().prepare("1.1.0").await;
     let for_arbiter = arbiter.prepare("1.1.0").await;

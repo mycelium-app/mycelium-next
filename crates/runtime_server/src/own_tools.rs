@@ -108,7 +108,7 @@ async fn answer_one(
         "initialize" => Ok(json!({
             "protocolVersion": MCP_VERSION,
             "capabilities": { "tools": {} },
-            "serverInfo": { "name": ID, "version": env!("CARGO_PKG_VERSION") },
+            "serverInfo": { "name": ID, "version": chats.network().routing().version() },
         })),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": [{

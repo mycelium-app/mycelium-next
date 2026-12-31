@@ -34,9 +34,9 @@ use runtime_protocol::{
     settings::{Group, GroupPolicy, LimitChoices, PlaceChoice},
 };
 use ui_appearance::{
-    AppearanceForm, FormDialog, Sizes, appearance, confirm, failure_notice, group_symbol,
-    group_tile, main_button, no_group_symbol, no_group_tile, palette, quiet_button, text,
-    times::has_passed, typing_edge,
+    AppearanceForm, FormDialog, Sizes, appearance, confirm_or, failure_notice, filled_button,
+    group_symbol, group_tile, main_button, no_group_symbol, no_group_tile, palette, quiet_button,
+    text, times::has_passed, typing_edge,
 };
 
 use crate::{
@@ -1074,13 +1074,20 @@ impl ChatView {
     pub fn confirm_delete(&mut self, chat: ChatId, window: &mut Window, cx: &mut Context<Self>) {
         let title = self.title(chat, cx);
         let chats = self.chats.clone();
-        confirm(
+        let view = cx.entity();
+        confirm_or(
             format!("Delete “{title}”?"),
             "It is deleted from all your machines. This cannot be undone.",
             "Delete",
             window,
             cx,
-            move |_, cx| chats.update(cx, |chats, cx| chats.act(Action::Delete(chat), cx)),
+            move |is_confirmed, window, cx| {
+                if is_confirmed {
+                    chats.update(cx, |chats, cx| chats.act(Action::Delete(chat), cx));
+                }
+
+                view.update(cx, |this, cx| this.write(window, cx));
+            },
         );
     }
 
@@ -1207,6 +1214,17 @@ impl ChatView {
             .on_click(cx.listener(|this, _, window, cx| {
                 this.choose_images(window, cx);
             }));
+        let colours = *palette(cx);
+        let send = match self.has_route(cx) {
+            HasRoute::NoneToChoose => filled_button(
+                "send",
+                colours.hover,
+                colours.dialog_button_hover,
+                colours.text,
+                cx,
+            ),
+            _ => Button::new("send").primary(),
+        };
         let (first, last) = match is_touch {
             true => (Some(attach), None),
             false => (None, Some(attach)),
@@ -1286,9 +1304,7 @@ impl ChatView {
                     })
                     .when(!(working && empty), |this| {
                         this.child(
-                            Button::new("send")
-                                .primary()
-                                .size(button)
+                            send.size(button)
                                 .rounded(round)
                                 .icon(IconName::ArrowUp)
                                 .accessibility_label("Send")

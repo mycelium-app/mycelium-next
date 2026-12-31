@@ -9,19 +9,21 @@ use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
 use runtime_arbiter::{Folder, confirm, find, serve};
 use runtime_mesh::{JoinCode, Mesh, Settings};
+use runtime_protocol::release_version;
 use runtime_update::{FINISH_UPDATE, Installation, RELEASES, finish};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     signal,
 };
 
+const VERSION: &str = release_version!();
 const ADVICE: &str = "the arbiter stopped. If its copy of the ledger is damaged, do not delete \
                       only that file: remove the arbiter from the network, and join again with an \
                       empty folder";
 
 /// The third vote of a Mycelium Runtime network. It cannot read what it stores.
 #[derive(Parser)]
-#[command(version)]
+#[command(version = VERSION)]
 struct Arguments {
     /// Where the arbiter keeps its key and its copy of the ledger.
     #[arg(long)]
@@ -110,7 +112,7 @@ async fn run(folder: &Folder, releases: &str) -> anyhow::Result<()> {
         .joined()?
         .context("this arbiter has not joined a network. Use the command join first")?;
     let mesh = Arc::new(start_mesh(folder).await?);
-    let installation = Installation::of(&env::current_exe()?, releases);
+    let installation = Installation::of(&env::current_exe()?, releases, VERSION);
     let mut stop = signal::unix::signal(signal::unix::SignalKind::terminate())?;
     tokio::select! {
         failed = serve(mesh, joined, folder, installation) => match failed.context(ADVICE)? {},

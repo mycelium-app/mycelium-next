@@ -3,6 +3,7 @@
 #   check    compiles the Rust part for the emulator
 #   debug    builds the app for the emulator
 #   release  builds target/android/mycelium-chats.apk for phones, signed
+# MYCELIUM_RUNTIME_VERSION  for release: the version, such as 0.11.0
 # ANDROID_HOME  the SDK, with an NDK in it
 # JAVA_HOME     a JDK 21
 # GRADLE        the program
@@ -16,6 +17,8 @@ case $what in
   release)
     target=aarch64-linux-android abi=arm64-v8a profile=release built=release
     : "${CHATS_KEY:?name the folder with the key}"
+    : "${MYCELIUM_RUNTIME_VERSION:?set it to the version of the release}"
+    export MYCELIUM_RUNTIME_VERSION
     export CHATS_KEY
     ;;
   *) echo "Unknown: $what" >&2; exit 2 ;;
@@ -44,9 +47,8 @@ libs=$here/android/app/src/main/jniLibs/$abi
 mkdir -p "$libs"
 "$tools/llvm-strip" -o "$libs/libchats_android.so" "target/$target/$built/libchats_android.so"
 
-version=$(cargo metadata --no-deps --format-version 1 |
-  jq -r '.packages[] | select(.name == "chats_android") | .version')
-"$GRADLE" --no-daemon --max-workers=4 -p "$here/android" -PruntimeVersion="$version" \
+"$GRADLE" --no-daemon --max-workers=4 -p "$here/android" \
+  -PruntimeVersion="${MYCELIUM_RUNTIME_VERSION:-0.0.0}" \
   "assemble${what^}"
 if [ "$what" = release ]; then
   mkdir -p target/android

@@ -31,8 +31,8 @@ use crate::{
     origin::Origin,
     theme,
     widgets::{
-        all_of, banner, caution, confirm_delete, header, list_of, list_width, more, row,
-        section_title, whole,
+        after_menu, all_of, banner, caution, confirm_delete, header, list_of, list_width, more,
+        row, section_title, whole,
     },
     window::side_width,
 };
@@ -180,21 +180,23 @@ impl PoliciesPage {
         more("more-policy", policy.name.clone(), cx).dropdown_menu(move |menu, _, _| {
             let rename = network.clone();
             let delete = (network.clone(), policy.name.clone());
-            menu.item(PopupMenuItem::new("Rename").on_click(move |_, window, cx| {
-                let renamed = Renamed {
-                    id: SettingId::Policy(id),
-                    name: |policy: &mut Policy| &mut policy.name,
-                };
-                let network = rename.clone();
-                NameForm::rename("Rename policy", network, renamed, |_| None, window, cx);
-            }))
+            menu.item(
+                PopupMenuItem::new("Rename").on_click(after_menu(move |window, cx| {
+                    let renamed = Renamed {
+                        id: SettingId::Policy(id),
+                        name: |policy: &mut Policy| &mut policy.name,
+                    };
+                    let network = rename.clone();
+                    NameForm::rename("Rename policy", network, renamed, |_| None, window, cx);
+                })),
+            )
             .item(
                 PopupMenuItem::new("Delete")
                     .danger()
-                    .on_click(move |_, window, cx| {
+                    .on_click(after_menu(move |window, cx| {
                         let (network, name) = delete.clone();
                         delete_policy(network, id, &name, window, cx);
-                    }),
+                    })),
             )
         })
     }

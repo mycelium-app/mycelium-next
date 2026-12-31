@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# publish.sh <commit> <built package> <version> <notes file>
+# publish.sh <commit> <built package> <notes file>
 #
 # Copies the source of the commit to GitHub as one new commit, and publishes a release with
 # the programs, the portable archive for install.sh and the flake. The branch nix gets the
@@ -9,7 +9,9 @@
 # FILES           the folder that pack.sh wrote, to not pack again
 # APK             the signed app for Android, from crates/chats_android/build.sh release
 set -euo pipefail
-commit=$1 package=$(realpath "$2") version=$3 notes=$(realpath "$4")
+commit=$1 package=$(realpath "$2") notes=$(realpath "$3")
+version=$("$package/bin/runtime_server" --version)
+version=${version#runtime_server }
 repository=mycelium-app/mycelium-next
 api=https://api.github.com/repos/$repository
 : "${GITHUB_TOKEN:?set it to a token that may write the contents of $repository}"
@@ -27,7 +29,7 @@ github() {
 
 apk=$(realpath "${APK:?name the signed app for Android}")
 files=${FILES:-$work/files}
-[ -n "${FILES:-}" ] || "$root/scripts/release/pack.sh" "$package" "$version" "$files"
+[ -n "${FILES:-}" ] || "$root/scripts/release/pack.sh" "$package" "$files"
 archive=mycelium-runtime-$version-x86_64-linux.tar.xz
 portable=mycelium-runtime-$version-portable-x86_64-linux.tar.xz
 [ "$(cat "$files/latest")" = "$version" ] || { echo "$files is not $version"; exit 1; }
@@ -49,7 +51,9 @@ has_no_private_words -rI "$work/source" "$work/flake" "$notes"
 find "$work/programs" "$work/portable" -type f -exec strings -n 6 {} + > "$work/strings"
 mkdir "$work/app"
 unzip -q "$apk" -d "$work/app"
-find "$work/app" -type f -exec strings -n 6 {} + -exec strings -n 6 -e l {} + >> "$work/strings"
+# AndroidX brings the public list of all top-level domains, which are ordinary words.
+find "$work/app" -type f -exec strings -n 6 {} + -exec strings -n 6 -e l {} + |
+  sed -E "s/aaa\|aarp\|[][()?:a-z0-9|-]+//g" >> "$work/strings"
 has_no_private_words "$work/strings"
 
 echo "Comparing the portable archive with $commit"

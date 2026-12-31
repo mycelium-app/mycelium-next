@@ -225,7 +225,7 @@ mod tests {
 
         let (to_client, mut messages) = mpsc::channel(16);
         let from = FollowFrom::Start;
-        let (network, _arriving) = Network::open(folder.path(), "".into(), false)
+        let (network, _arriving) = Network::open(folder.path(), "".into(), false, "1.0.0")
             .await
             .unwrap();
         let reader = Reader::here(network);

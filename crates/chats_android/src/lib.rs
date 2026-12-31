@@ -16,6 +16,7 @@ use jiff::ZonedDateTime;
 use runtime_protocol::{
     id::{MachineId, Tag},
     log::Status,
+    release_version,
 };
 use ui_chat::{
     chats::{Chats, ListRead},
@@ -162,7 +163,16 @@ fn chats(
     })
     .detach();
     let now = Rc::new(ZonedDateTime::now);
-    let shown = cx.new(|cx| ChatsWindow::new(chats, "/nowhere".into(), now, window, cx));
+    let shown = cx.new(|cx| {
+        ChatsWindow::new(
+            chats,
+            "/nowhere".into(),
+            now,
+            release_version!(),
+            window,
+            cx,
+        )
+    });
     if let Some(last) = place.last_open() {
         shown.update(cx, |shown, cx| shown.open(last, window, cx));
     }
