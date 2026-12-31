@@ -38,8 +38,8 @@ use crate::{
     network::{Network, NewMcpServer, without_mcp_server},
     tool_rules::{access_row, rule_select, title_of},
     widgets::{
-        DialogTitle, all_of, badge, banner, confirm_delete, header, header_with, is_closing,
-        list_of, list_title, more, now, row, section, switch, whole,
+        DialogTitle, all_of, badge, banner, banner_button, confirm_delete, header, header_with,
+        is_closing, list_of, list_title, more, now, row, section, switch, whole,
     },
 };
 
@@ -1162,13 +1162,6 @@ fn open_router_button(page: String, cx: &App) -> Button {
     quiet_button("open-router", "Open router", cx)
         .icon(icon(icons::OPEN))
         .on_click(move |_, _, cx| cx.open_url(&page))
-}
-
-fn banner_button(id: &'static str, label: &'static str, cx: &App) -> Button {
-    Button::new(id)
-        .link()
-        .label(label)
-        .text_color(palette(cx).on_banner)
 }
 
 fn sign_in_again(page: Entity<McpPage>, id: McpServerId) -> PopupMenuItem {

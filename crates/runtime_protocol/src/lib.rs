@@ -23,5 +23,6 @@ pub mod search;
 pub mod settings;
 #[cfg(feature = "signed_call")]
 pub mod signed_call;
+pub mod updates;
 pub mod usage;
 pub mod variables;

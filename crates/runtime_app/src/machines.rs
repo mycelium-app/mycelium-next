@@ -10,12 +10,13 @@ use runtime_protocol::{
     id::MachineId,
     log::Status,
     settings::{Machine, Role as NodeRole, SettingId},
+    updates::{Installed, UpdateState, UpdateStatus, Updates},
 };
 
 use ui_appearance::{
     Times, agent_icon, appearance, confirm, field, focus_line_inside, icon_button, main_button,
     palette, quiet_button, spoken,
-    times::{absolute, date_and_time, distance},
+    times::{absolute, date_and_time, distance, has_passed},
 };
 
 use crate::{
@@ -25,10 +26,10 @@ use crate::{
     icons::{self, icon},
     logins::Logins,
     map::{Layer, Line, arrange, lines},
-    network::{Network, subscription, without_machine},
+    network::{Network, set, subscription, without_machine},
     relays::{ConnectionOrder, confirm_remove, host, relay_state},
     theme,
-    widgets::{cell, header, now, row, section, state, switch},
+    widgets::{banner, banner_button, cell, header, now, page_title, row, section, state, switch},
     window::side_width,
 };
 
@@ -201,25 +202,30 @@ impl MachinesPage {
         &self,
         name: String,
         state: Option<AnyElement>,
-        remove: Option<Button>,
+        actions: impl IntoIterator<Item = Button>,
         cx: &mut Context<Self>,
     ) -> Div {
+        let back = icon_button("back", icons::BACK, "Back to Network", cx)
+            .on_click(cx.listener(|this, _, _, cx| this.show(None, cx)));
         div()
             .h_flex()
+            .flex_wrap()
             .flex_none()
-            .pl(px(20.))
+            .gap_2()
+            .min_h(px(56.))
+            .py_2()
+            .px(px(20.))
             .child(
-                icon_button("back", icons::BACK, "Back to Network", cx)
-                    .on_click(cx.listener(|this, _, _, cx| this.show(None, cx))),
-            )
-            .child(
-                header(name, cx)
-                    .flex_1()
+                div()
+                    .h_flex()
                     .min_w_0()
-                    .pl(px(10.))
-                    .children(state)
-                    .children(remove),
+                    .gap(px(10.))
+                    .child(back)
+                    .child(page_title(name, cx).truncate()),
             )
+            .child(div().flex_1())
+            .children(state)
+            .children(actions)
     }
 
     fn relay_page(&self, address: &str, cx: &mut Context<Self>) -> AnyElement {
@@ -268,7 +274,6 @@ impl MachinesPage {
         settings: &Machine,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let colours = *palette(cx);
         let network = self.network.read(cx);
         let can_change = network.use_instead().is_none();
         let id = &summary.machine;
@@ -300,11 +305,7 @@ impl MachinesPage {
             ],
             cx,
         );
-        let (picture, colour, text) = if summary.is_online {
-            (icons::CHECK, colours.good, "Online".to_owned())
-        } else {
-            (icons::OFFLINE, colours.muted, offline(summary, cx))
-        };
+        let (picture, colour, text) = doing(network, summary, cx);
         let state = state(picture, colour, text.clone());
         let state = spoken(state, "state", Role::Status, text).into_any_element();
         let remove = (can_change && !summary.is_this_machine).then(|| {
@@ -315,40 +316,60 @@ impl MachinesPage {
                 },
             ))
         });
+        let news = network.updates_of(summary);
+        let to_install = news
+            .as_ref()
+            .and_then(|updates| installable(summary, updates));
+        let to_install = to_install.filter(|_| can_change);
+        let failed = news
+            .as_ref()
+            .and_then(|updates| went_wrong(summary, &updates.state, cx));
+        let is_same_again = failed.as_ref().map(|(version, _)| *version) == to_install;
+        let failed = failed.map(|(_, text)| {
+            let again = to_install.filter(|_| is_same_again);
+            let again = again.map(|_| {
+                let button = banner_button("try-again", "Try again", cx);
+                Self::that_updates(id, button, cx)
+            });
+            banner("update-failed", text, cx).children(again)
+        });
+        let update = to_install.filter(|_| !is_same_again);
+        let update = update.map(|version| {
+            let button = main_button("update", format!("Update to {version}"), cx);
+            Self::that_updates(id, button, cx)
+        });
+        let updates = news.and_then(|updates| self.updates(id, &updates, can_change, cx));
         let runs_chats = matches!(role, NodeRole::ControlPlane | NodeRole::Worker);
         let running = runs_chats.then(|| self.running(summary, cx));
         let logins = runs_chats.then(|| self.logins(summary, cx)).flatten();
         let permissions = (role != NodeRole::Arbiter).then(|| {
             let id = id.clone();
             let network = self.network.clone();
-            div().child(section("Permissions", cx)).child(
-                last_row(true, cx)
-                    .child(div().flex_1().child("Can change settings"))
-                    .child(
-                        switch(
-                            "can-change-settings",
-                            "Can change settings",
-                            settings.can_change_settings,
-                        )
-                        .disabled(!can_change)
-                        .on_change(move |can_change, _, cx| {
-                            let can_change = *can_change;
-                            let change = move |machine: &mut Machine| {
-                                machine.can_change_settings = can_change;
-                            };
-                            network.update(cx, |network, cx| {
-                                network.change(SettingId::Machine(id.clone()), change, cx);
-                            });
-                        }),
-                    ),
-            )
+            let change = move |can_change: bool, cx: &mut App| {
+                let change = move |machine: &mut Machine| {
+                    machine.can_change_settings = can_change;
+                };
+                network.update(cx, |network, cx| {
+                    network.change(SettingId::Machine(id.clone()), change, cx);
+                });
+            };
+            let label = "Can change settings";
+            let is_on = settings.can_change_settings;
+            let row = switch_row("can-change-settings", label, is_on, can_change, change, cx);
+            div().child(section("Permissions", cx)).child(row)
         });
         let connections = (role == NodeRole::Arbiter && !own.is_empty())
             .then(|| connection_rows(self.network.read(cx), id, &own, cx));
         div()
             .v_flex()
             .size_full()
-            .child(self.heading(summary.name.clone(), Some(state), remove, cx))
+            .children(failed)
+            .child(self.heading(
+                summary.name.clone(),
+                Some(state),
+                update.into_iter().chain(remove),
+                cx,
+            ))
             .child(
                 div()
                     .id("machine")
@@ -359,10 +380,64 @@ impl MachinesPage {
                     .child(facts)
                     .children(running)
                     .children(logins)
+                    .children(updates)
                     .children(permissions)
                     .children(connections),
             )
             .into_any_element()
+    }
+
+    /// The button has the machine install the newest version.
+    fn that_updates(id: &MachineId, button: Button, cx: &mut Context<Self>) -> Button {
+        let id = id.clone();
+        button.on_click(cx.listener(move |this, _, _, cx| {
+            this.network.update(cx, |network, cx| {
+                network.update_machine(id.clone(), cx);
+            });
+        }))
+    }
+
+    /// How the machine gets new versions, if there is something to say or to choose.
+    fn updates(
+        &self,
+        id: &MachineId,
+        updates: &UpdateStatus,
+        can_change: bool,
+        cx: &App,
+    ) -> Option<Div> {
+        let row = match updates.installed {
+            Installed::Nix => {
+                let newer = updates.newer.as_ref()?;
+                let text =
+                    format!("{newer} is out. Update it in the Nix configuration of this machine.");
+                let row = last_row(true, cx).child(div().min_w_0().child(text.clone()));
+                spoken(row, "updates", Role::Note, text).into_any_element()
+            }
+            Installed::Download => {
+                let id = id.clone();
+                let network = self.network.clone();
+                let is_on = network.read(cx).updates_by_itself(&id);
+                let change = move |by_itself: bool, cx: &mut App| {
+                    let id = id.clone();
+                    let edit = move |network: &Network| {
+                        let setting = Updates::setting_id();
+                        let mut updates: Updates = network.setting(&setting).unwrap_or_default();
+                        if by_itself {
+                            updates.by_hand.remove(&id);
+                        } else {
+                            updates.by_hand.insert(id.clone());
+                        }
+
+                        Some(vec![set(setting, &updates)])
+                    };
+                    network.update(cx, |network, cx| network.save(edit, cx));
+                };
+                let label = "Update automatically";
+                let row = switch_row("updates", label, is_on, can_change, change, cx);
+                row.into_any_element()
+            }
+        };
+        Some(div().child(section("Updates", cx)).child(row))
     }
 
     fn running(&self, summary: &MachineSummary, cx: &App) -> Div {
@@ -586,16 +661,14 @@ fn nodes(
     let is_stopped = network.voting_stopped().is_some();
     let machines = machines.iter().filter_map(|machine| {
         let role = network.machine(&machine.machine)?.role;
-        let state = if !machine.is_online {
-            (icons::OFFLINE, colours.muted, offline(machine, cx))
-        } else if is_stopped && role == NodeRole::Worker {
+        let state = if machine.is_online && is_stopped && role == NodeRole::Worker {
             (
                 icons::BACKUP,
                 colours.warning,
                 "Waiting for votes".to_owned(),
             )
         } else {
-            (icons::CHECK, colours.good, "Online".to_owned())
+            doing(network, machine, cx)
         };
         let last = match role {
             NodeRole::Arbiter => Some("Votes only".to_owned()),
@@ -643,6 +716,66 @@ fn nodes(
     let mut relays: Vec<Node> = relays.collect();
     relays.sort_by_key(|relay| relay.layer != Layer::BottomBetween);
     machines.chain(relays).collect()
+}
+
+/// Whether a machine is online, and whether it updates or waits to.
+fn doing(network: &Network, machine: &MachineSummary, cx: &App) -> (&'static [u8], Hsla, String) {
+    let colours = *palette(cx);
+    if !machine.is_online {
+        return (icons::OFFLINE, colours.muted, offline(machine, cx));
+    }
+
+    match network.updates_of(machine).map(|updates| updates.state) {
+        Some(UpdateState::Waiting { to }) => {
+            let text = format!("Waiting to update to {to}");
+            (icons::BACKUP, colours.warning, text)
+        }
+        Some(UpdateState::Updating { to }) => {
+            (icons::BACKUP, colours.warning, format!("Updating to {to}"))
+        }
+        Some(
+            UpdateState::Idle | UpdateState::NotDownloaded { .. } | UpdateState::Failed { .. },
+        )
+        | None => (icons::CHECK, colours.good, "Online".to_owned()),
+    }
+}
+
+/// The version that a person can have the machine install now.
+fn installable<'a>(machine: &MachineSummary, updates: &'a UpdateStatus) -> Option<&'a str> {
+    let is_ready = machine.is_online
+        && updates.installed == Installed::Download
+        && !matches!(
+            updates.state,
+            UpdateState::Waiting { .. } | UpdateState::Updating { .. }
+        );
+    updates.newer.as_deref().filter(|_| is_ready)
+}
+
+/// The version that a machine did not get, and what became of that.
+fn went_wrong<'a>(
+    machine: &MachineSummary,
+    state: &'a UpdateState,
+    cx: &App,
+) -> Option<(&'a str, String)> {
+    let name = &machine.name;
+    match state {
+        UpdateState::Idle | UpdateState::Waiting { .. } | UpdateState::Updating { .. } => None,
+        UpdateState::NotDownloaded { version, again_at } => {
+            let now = now();
+            let when = match appearance(cx).times {
+                _ if has_passed(again_at.0, &now) => "soon".to_owned(),
+                Times::Relative => format!("in {}", distance(again_at.0, &now)),
+                Times::Absolute => format!("at {}", absolute(again_at.0, &now)),
+            };
+            let text = format!("{version} could not be downloaded. {name} tries again {when}.");
+            Some((version, text))
+        }
+        UpdateState::Failed { version, reason } => {
+            let own = machine.version.as_deref();
+            let own = own.unwrap_or("the version it had");
+            Some((version, format!("{reason}, so {name} stays on {own}.")))
+        }
+    }
 }
 
 fn offline(machine: &MachineSummary, cx: &App) -> String {
@@ -797,7 +930,7 @@ fn label(at: Point<Pixels>, text: String, cx: &App) -> Div {
         )
 }
 
-/// What is known about something, in four columns.
+/// What is known about something, in four columns, or in fewer if they do not fit.
 fn facts(facts: [Option<(&'static str, String)>; 4], cx: &App) -> Div {
     let facts = facts.map(|fact| {
         let fact = fact.map(|(name, value)| {
@@ -809,10 +942,11 @@ fn facts(facts: [Option<(&'static str, String)>; 4], cx: &App) -> Div {
                 label,
             )
         });
-        div().flex_1().min_w_0().children(fact)
+        div().flex_1().min_w(px(110.)).children(fact)
     });
     div()
         .flex()
+        .flex_wrap()
         .flex_none()
         .gap_4()
         .px(px(20.))
@@ -911,4 +1045,20 @@ fn connection_rows(network: &Network, machine: &MachineId, own: &[Connected], cx
 /// The last row of a table has a line under it too.
 fn last_row(is_last: bool, cx: &App) -> Div {
     row(cx).when(is_last, |row| row.border_b_1())
+}
+
+/// One thing about a machine that is on or off.
+fn switch_row(
+    id: &'static str,
+    label: &'static str,
+    is_on: bool,
+    can_change: bool,
+    change: impl Fn(bool, &mut App) + 'static,
+    cx: &App,
+) -> Div {
+    last_row(true, cx).child(div().flex_1().child(label)).child(
+        switch(id, label, is_on)
+            .disabled(!can_change)
+            .on_change(move |is_on, _, cx| change(*is_on, cx)),
+    )
 }

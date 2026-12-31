@@ -22,6 +22,7 @@ use crate::{
     raw::RawJson,
     search::Found,
     settings::{self, AccountKind, LimitChoices, PlaceChoice, Role, SettingId},
+    updates::UpdateStatus,
 };
 
 /// Goes up when an older client or server can no longer be understood.
@@ -139,6 +140,13 @@ pub enum Command {
     /// The machines of the network, also those that are offline. Empty if this
     /// machine is in none.
     ListMachines,
+    /// Has a machine install the version that its [`UpdateStatus`] calls newer, also if
+    /// that one failed before. Answers once the machine has agreed, and refused with the
+    /// reason if this machine may not change settings, if the other was installed through
+    /// Nix, is offline or has nothing newer, or if the network could not vote meanwhile.
+    UpdateMachine {
+        machine: MachineId,
+    },
     /// The relays of the `relays` setting, in its order. Empty outside a network.
     ListRelays,
     /// Starts a network with only this machine in it, called `name`. Refused if
@@ -466,6 +474,9 @@ pub struct MachineSummary {
     /// The installed version of each harness that says it, as the machine last told it.
     #[serde(default)]
     pub harness_versions: BTreeMap<HarnessId, String>,
+    /// `None` from a machine that does not tell it, such as an older version.
+    #[serde(default)]
+    pub updates: Option<UpdateStatus>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

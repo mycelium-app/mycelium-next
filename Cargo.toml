@@ -4,7 +4,7 @@ members = ["crates/*"]
 default-members = ["crates/acp_mock", "crates/runtime_*"]
 
 [workspace.package]
-version = "0.8.1"
+version = "0.9.0"
 edition = "2024"
 publish = false
 
@@ -34,6 +34,7 @@ runtime_log = { path = "crates/runtime_log" }
 runtime_notify = { path = "crates/runtime_notify" }
 runtime_protocol = { path = "crates/runtime_protocol" }
 runtime_router = { path = "crates/runtime_router" }
+runtime_update = { path = "crates/runtime_update" }
 
 alacritty_terminal = "0.26.0"
 agent-client-protocol = { version = "=5.10.0", features = ["unstable_protocol_v2", "unstable_quota"] }

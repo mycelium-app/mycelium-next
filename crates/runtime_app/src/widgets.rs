@@ -5,7 +5,9 @@ use std::rc::Rc;
 use gpui_kit::{
     base::ObservedElement,
     component::{
-        Disableable, Icon, StyledExt, WindowExt, button::Button, clipboard::Clipboard,
+        Disableable, Icon, StyledExt, WindowExt,
+        button::{Button, ButtonVariants},
+        clipboard::Clipboard,
         switch::Switch,
     },
     prelude::FluentBuilder,
@@ -63,7 +65,8 @@ pub fn header_with(
         .child(div().flex_1())
 }
 
-fn page_title(title: impl Into<SharedString>, cx: &App) -> ObservedElement<Stateful<Div>> {
+/// The name of a page, for a page that draws the rest of its top itself.
+pub fn page_title(title: impl Into<SharedString>, cx: &App) -> ObservedElement<Stateful<Div>> {
     let title = title.into();
     div()
         .id("page-title")
@@ -467,6 +470,13 @@ pub fn banner(
         .text_color(colours.on_banner)
         .child(icon(icons::WARNING).size_4().flex_none())
         .child(div().flex_1().min_w_0().child(text))
+}
+
+pub fn banner_button(id: &'static str, label: &'static str, cx: &App) -> Button {
+    Button::new(id)
+        .link()
+        .label(label)
+        .text_color(palette(cx).on_banner)
 }
 
 /// From millionths of a dollar.

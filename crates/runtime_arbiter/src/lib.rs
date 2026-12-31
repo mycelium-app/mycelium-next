@@ -4,6 +4,7 @@
 mod folder;
 mod join;
 mod serve;
+mod updates;
 
 pub use folder::{Folder, FolderError, Joined};
 pub use join::{JoinFailed, confirm, find};

@@ -29,6 +29,7 @@ runtime_notify.workspace = true
 runtime_protocol = { workspace = true, features = ["client", "signed_call"] }
 runtime_proxy = { path = "../runtime_proxy" }
 runtime_router.workspace = true
+runtime_update.workspace = true
 runtime_worker_vnc = { path = "../runtime_worker_vnc" }
 rustix = { version = "1.1.7", features = ["fs", "process", "system", "time"] }
 serde.workspace = true

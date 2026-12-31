@@ -136,4 +136,5 @@ fn a_machine_that_says_nothing_about_versions_is_still_read() {
     let machine: MachineSummary = serde_json::from_value(told).unwrap();
 
     assert!(machine.harness_versions.is_empty());
+    assert_eq!(machine.updates, None);
 }

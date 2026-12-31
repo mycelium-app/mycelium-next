@@ -248,6 +248,11 @@ impl AddNode {
             Invitation::Open { code: key, until } => content
                 .child(field(
                     "Run this on the new machine",
+                    code("command to install", install_command(role), cx),
+                    cx,
+                ))
+                .child(field(
+                    "Or this, if Mycelium Runtime is installed there",
                     code("command", join_command(role).to_owned(), cx),
                     cx,
                 ))
@@ -277,6 +282,17 @@ impl AddNode {
                 ),
         }
     }
+}
+
+/// Installs Runtime on a machine that has none, and then asks for the code itself.
+fn install_command(role: NodeRole) -> String {
+    let joins = match role {
+        NodeRole::Arbiter => "arbiter join",
+        NodeRole::ControlPlane | NodeRole::Worker | NodeRole::Viewer => "join",
+    };
+    format!(
+        "curl -fsSL https://raw.githubusercontent.com/mycelium-app/mycelium-next/main/install.sh | sh -s -- {joins}"
+    )
 }
 
 /// Asks for the code itself, because other people on that machine can see the

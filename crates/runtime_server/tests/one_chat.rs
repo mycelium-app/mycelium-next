@@ -397,6 +397,7 @@ fn setup() -> Setup {
         checked: Default::default(),
         program: open_sandbox,
         programs: Vec::new(),
+        own_version: None,
         data_folder: data.clone(),
         runtime_folder: data.join("run"),
     };

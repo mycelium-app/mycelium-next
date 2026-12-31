@@ -1,0 +1,4 @@
+#!/bin/sh
+tools=$(dirname "$(dirname "$(readlink -f "$0")")")
+export PATH="$PATH:$tools/ripgrep"
+exec "$tools/opencode/opencode" "$@"

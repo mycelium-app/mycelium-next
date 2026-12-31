@@ -1981,7 +1981,7 @@ pub(super) mod tests {
         [atlas, orion]
     }
 
-    async fn atlas_and_another(atlas: &Network, other: &Network, name: &str, role: Role) {
+    pub async fn atlas_and_another(atlas: &Network, other: &Network, name: &str, role: Role) {
         let mut invitation = atlas.invite().unwrap();
         let code = invitation.code().to_string();
         let joining = async { Ok(invitation.next().await.unwrap()) };

@@ -606,6 +606,7 @@ fn machine(name: &str, is_this_machine: bool) -> MachineSummary {
         chats: None,
         sandbox_gaps: Vec::new(),
         harness_versions: Default::default(),
+        updates: None,
     }
 }
 

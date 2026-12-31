@@ -193,6 +193,17 @@ impl Voter {
         metrics.membership_config.voter_ids().collect()
     }
 
+    /// Whether the network goes on while `machine` restarts: the others of
+    /// `online` are still a majority of the votes. One or two voters can never
+    /// give that, so there it is enough that all of them are online, unless the
+    /// voters are changing right now.
+    pub fn can_restart(&self, machine: &MachineId, online: &BTreeSet<MachineId>) -> bool {
+        let metrics = self.raft.metrics();
+        let metrics = metrics.borrow_watched();
+        let majorities = metrics.membership_config.membership().get_joint_config();
+        votes_stay(majorities, machine, online)
+    }
+
     pub fn leader(&self) -> Option<MachineId> {
         self.raft.metrics().borrow_watched().current_leader.clone()
     }
@@ -376,6 +387,22 @@ pub(crate) async fn close<Owner>(
     ended.map_err(stopped)
 }
 
+/// While the voters change there are two sets, and each needs its majority.
+fn votes_stay(
+    majorities: &[BTreeSet<MachineId>],
+    without: &MachineId,
+    online: &BTreeSet<MachineId>,
+) -> bool {
+    let is_changing = majorities.len() > 1;
+    majorities.iter().all(|voters| {
+        let others = voters
+            .iter()
+            .filter(|id| *id != without && online.contains(*id));
+        let is_majority = others.count() * 2 > voters.len();
+        is_majority || (!is_changing && voters.len() <= 2 && voters.is_subset(online))
+    })
+}
+
 pub(crate) fn encode(answer: &impl Serialize) -> Result<Vec<u8>, VoterError> {
     Ok(serde_json::to_vec(answer)?)
 }
@@ -508,5 +535,21 @@ async fn hand_over_when_possible(raft: Raft<Types, Store>) {
         } else if metrics.changed().await.is_err() {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn while_the_voters_change_both_sets_keep_their_majority() {
+        let [atlas, orion, willow] = ["atlas", "orion", "willow"].map(MachineId::new);
+        let two = BTreeSet::from([atlas.clone(), orion.clone()]);
+        let three = BTreeSet::from([atlas.clone(), orion, willow]);
+
+        assert!(votes_stay(std::slice::from_ref(&two), &atlas, &three));
+        assert!(votes_stay(std::slice::from_ref(&three), &atlas, &three));
+        assert!(!votes_stay(&[two, three.clone()], &atlas, &three));
     }
 }

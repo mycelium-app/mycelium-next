@@ -27,6 +27,7 @@ use runtime_protocol::{
     raw::RawJson,
     settings::{Account, AccountKind, LimitChoices, Machine, PlaceChoice, Relays, Role, SettingId},
 };
+use runtime_update::Installation;
 
 use runtime_server::copies::Copies;
 use serde_json::json;
@@ -614,7 +615,8 @@ fn an_arbiter_is_told_the_relays_of_its_network() {
     };
     folder.save_joined(&joined).unwrap();
     let kept = Folder::open(&path).unwrap();
-    running.spawn(async move { serve(mesh, joined, &folder).await });
+    let installation = Installation::of(&path, "http://127.0.0.1:1");
+    running.spawn(async move { serve(mesh, joined, &folder, installation).await });
 
     let nothing_answers = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let relays = Relays {

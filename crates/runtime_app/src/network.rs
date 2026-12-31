@@ -29,6 +29,7 @@ use runtime_protocol::{
         Account, AccountKind, CommandRule, CommandSet, Group, Handover, Machine, McpServer,
         McpServerKind, Policy, Relays, Role, Route, RouteChoice, Rule, Runner, SettingId,
     },
+    updates::{UpdateState, UpdateStatus, Updates},
 };
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::sync::{mpsc, oneshot};
@@ -85,6 +86,7 @@ pub enum Again {
     ReplaceMcpAddress(McpServerId, Secret),
     CloseSignInNotice(McpServerId),
     TryMcpServerAgain(McpServerId),
+    UpdateMachine(MachineId),
     /// Something that a page asked for by itself.
     Ask(Rc<dyn Fn(&mut App)>),
 }
@@ -142,6 +144,8 @@ pub struct Network {
     link: Link,
     other_server: Option<Lost>,
     machines: Option<Vec<MachineSummary>>,
+    /// Those that were told to update and have not agreed yet, each with the version.
+    told_to_update: HashMap<MachineId, String>,
     settings: Option<Known>,
     /// Runtime saves the first one now.
     saving: VecDeque<Saving>,
@@ -188,6 +192,7 @@ impl Network {
             link: Link::Connecting,
             other_server: None,
             machines: None,
+            told_to_update: HashMap::new(),
             settings: None,
             saving: VecDeque::new(),
             accounts: Vec::new(),
@@ -233,6 +238,25 @@ impl Network {
 
     pub fn machine(&self, machine: &MachineId) -> Option<Machine> {
         self.setting(&SettingId::Machine(machine.clone()))
+    }
+
+    /// What a machine says about new versions. It counts as updating from the moment it
+    /// was told to. `None` if it does not say anything about them.
+    pub fn updates_of(&self, machine: &MachineSummary) -> Option<UpdateStatus> {
+        let mut updates = machine.updates.clone()?;
+        if let Some(version) = self.told_to_update.get(&machine.machine) {
+            updates.state = UpdateState::Updating {
+                to: version.clone(),
+            };
+        }
+
+        Some(updates)
+    }
+
+    /// Whether the machine installs new versions without being told to.
+    pub fn updates_by_itself(&self, machine: &MachineId) -> bool {
+        let updates: Updates = self.setting(&Updates::setting_id()).unwrap_or_default();
+        !updates.by_hand.contains(machine)
     }
 
     /// What to do before the machines that vote can agree on anything again.
@@ -876,6 +900,50 @@ impl Network {
         }
     }
 
+    /// Has a machine install the newest version that it knows of.
+    pub fn update_machine(&mut self, id: MachineId, cx: &mut Context<Self>) {
+        let mut machines = self.machines.iter().flatten();
+        let Some(machine) = machines.find(|machine| machine.machine == id) else {
+            return;
+        };
+        let updates = machine.updates.as_ref();
+        let Some(version) = updates.and_then(|updates| updates.newer.clone()) else {
+            return;
+        };
+
+        let title = format!("{} was not updated", machine.name);
+        self.told_to_update.insert(id.clone(), version.clone());
+        let command = Command::UpdateMachine {
+            machine: id.clone(),
+        };
+        let answer = self.connection.request(command);
+        cx.spawn(async move |this, cx| {
+            let answer = answer.await;
+            let _ = this.update(cx, |this, cx| {
+                this.told_to_update.remove(&id);
+                match answer {
+                    Ok(_) => {
+                        let mut machines = this.machines.iter_mut().flatten();
+                        let machine = machines.find(|machine| machine.machine == id);
+                        if let Some(updates) = machine.and_then(|it| it.updates.as_mut()) {
+                            updates.state = UpdateState::Updating { to: version };
+                        }
+                    }
+                    Err(error) => cx.emit(Refused {
+                        title,
+                        message: error.to_string(),
+                        again: Some(Again::UpdateMachine(id)),
+                    }),
+                }
+
+                this.refresh(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     pub fn sign_out(&mut self, login: Login, cx: &mut Context<Self>) {
         let own = self.this_machine().map(|machine| machine.machine.clone());
         let machine = login.machine.clone().or(own);
@@ -1163,6 +1231,7 @@ impl Network {
             Again::SetMcpSecrets(server, secrets) => self.set_mcp_secrets(server, secrets, cx),
             Again::CloseSignInNotice(server) => self.close_sign_in_notice(server, cx),
             Again::TryMcpServerAgain(server) => self.try_mcp_server_again(server, cx),
+            Again::UpdateMachine(machine) => self.update_machine(machine, cx),
         }
     }
 
@@ -1344,6 +1413,7 @@ fn is_readable(id: &SettingId, value: &RawJson) -> bool {
         SettingId::Named(_) if *id == Notifications::setting_id() => {
             value.read::<Notifications>().is_ok()
         }
+        SettingId::Named(_) if *id == Updates::setting_id() => value.read::<Updates>().is_ok(),
         SettingId::Models(_) | SettingId::Instructions(_) | SettingId::Named(_) => false,
     }
 }
@@ -1381,13 +1451,19 @@ pub fn handover_id() -> SettingId {
     SettingId::Named("handover".to_owned())
 }
 
-/// Removes a machine, and its place in every group.
+/// Removes a machine, its place in every group, and how it updates.
 pub fn without_machine(network: &Network, machine: &MachineId) -> Changes {
     let mut changes: Changes = vec![(SettingId::Machine(machine.clone()), None)];
     for (id, mut group) in network.groups() {
         if group.machines.remove(machine) {
             changes.push(set(SettingId::Group(id), &group));
         }
+    }
+
+    let id = Updates::setting_id();
+    let mut updates: Updates = network.setting(&id).unwrap_or_default();
+    if updates.by_hand.remove(machine) {
+        changes.push(set(id, &updates));
     }
 
     changes

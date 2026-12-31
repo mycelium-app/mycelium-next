@@ -317,6 +317,12 @@ impl Ledger {
         self.inner.voter.voters()
     }
 
+    /// Whether the network goes on while `machine` restarts, if `online` are the
+    /// machines that are there now, `machine` too. The leader knows best.
+    pub fn can_restart(&self, machine: &MachineId, online: &BTreeSet<MachineId>) -> bool {
+        self.inner.voter.can_restart(machine, online)
+    }
+
     pub fn leader(&self) -> Option<MachineId> {
         self.inner.voter.leader()
     }

@@ -305,6 +305,7 @@ impl Screen {
                     chats: None,
                     sandbox_gaps: Vec::new(),
                     harness_versions: Default::default(),
+                    updates: None,
                 }]),
                 Command::ReadSettings => {
                     let groups = [(self.world.work, "Work"), (self.world.home, "Home")];

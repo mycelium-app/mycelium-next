@@ -1,0 +1,7 @@
+#!/bin/sh
+tools=$(dirname "$(dirname "$(readlink -f "$0")")")
+packages=$tools/claude-agent-acp/node_modules
+export CLAUDE_CODE_EXECUTABLE="${CLAUDE_CODE_EXECUTABLE-$tools/claude-code/claude}"
+export DISABLE_AUTOUPDATER=1 DISABLE_INSTALLATION_CHECKS=1
+export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}$(dirname "$tools")/lib/node"
+exec "$tools/node/bin/node" "$packages/@agentclientprotocol/claude-agent-acp/dist/index.js" "$@"

@@ -6,7 +6,8 @@ joins, and its folder.
 Refuses: reading the ledger. It never gets the key. How it votes, when it leads
 and what it tidies is `Voter` in `runtime_ledger`.
 
-Depends on: `runtime_ledger`, `runtime_mesh` and `runtime_protocol`.
+Depends on: `runtime_ledger`, `runtime_mesh`, `runtime_protocol` and
+`runtime_update`.
 
 - Before it is added to the voters it connects to the machine it joined, and to
   the voters that machine names. After that it learns the voters from the
@@ -24,3 +25,6 @@ Depends on: `runtime_ledger`, `runtime_mesh` and `runtime_protocol`.
   relays that it has, so whoever adds a field has to keep telling it without that field.
   Relays that it cannot read in its own file count as never told.
 - It exits when its storage fails, and the service manager starts it again.
+- It updates only when a voter says so, also to a version that failed before. A new
+  version counts as working once it votes with a leader, so one that cannot reach the
+  network is undone.

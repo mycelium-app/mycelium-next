@@ -1,0 +1,5 @@
+#!/bin/sh
+tools=$(dirname "$(dirname "$(readlink -f "$0")")")
+export CODEX_PATH="${CODEX_PATH-$tools/codex/bin/codex}"
+export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}$(dirname "$tools")/lib/node"
+exec "$tools/node/bin/node" "$tools/codex-acp/dist/index.js" "$@"

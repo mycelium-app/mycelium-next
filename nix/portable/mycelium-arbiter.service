@@ -1,0 +1,12 @@
+[Unit]
+Description=Mycelium Runtime arbiter
+
+[Service]
+Environment=PATH=%h/.local/share/mycelium-runtime/current/bin:%h/.local/share/mycelium-runtime/current/tools/bin:%h/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin
+ExecStart=%h/.local/share/mycelium-runtime/current/bin/runtime_arbiter --folder %h/.local/share/mycelium-arbiter run
+Restart=always
+RestartSec=3
+KillMode=process
+
+[Install]
+WantedBy=default.target

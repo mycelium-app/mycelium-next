@@ -152,6 +152,15 @@ pub fn find_bubblewrap(chosen: Option<PathBuf>) -> Option<PathBuf> {
     found?.canonicalize().ok()
 }
 
+/// The folder of the version that `server` belongs to, if it was installed without Nix. It
+/// holds the agents, and is in the data folder.
+pub fn find_own_version(server: &Path) -> Option<PathBuf> {
+    let server = server.canonicalize().ok()?;
+    let version = server.parent()?.parent()?;
+    let is_portable = version.join("share/mycelium-runtime/portable").is_file();
+    is_portable.then(|| version.to_owned())
+}
+
 /// Why this machine cannot give sandboxes everything, for a person to read. Chats run
 /// without what is refused.
 #[derive(Clone, Deserialize)]
@@ -200,6 +209,8 @@ pub struct Sandbox {
     /// The full paths of the programs that the server starts, and its own. No agent
     /// with a policy may change them.
     pub programs: Vec<PathBuf>,
+    /// What [`find_own_version`] found. Every agent with a policy may read it.
+    pub own_version: Option<PathBuf>,
     /// Hidden from every agent with a policy.
     pub data_folder: PathBuf,
     /// Hidden too. It holds what each sandbox needs while its agent runs.
@@ -711,6 +722,8 @@ impl Sandbox {
         let bubblewrap = self.bubblewrap.clone().filter(|_| has_namespaces);
         let own = [self.data_folder.clone(), self.runtime_folder.clone()];
         let programs = self.programs.clone();
+        let mut read = inside.needs.read;
+        read.extend(self.own_version.clone());
         let settings = sandbox.join(SETTINGS);
         let wrapper = vec![
             self.program.clone().into(),
@@ -729,7 +742,7 @@ impl Sandbox {
                 "programs": programs,
                 "approvals": inside.approvals,
                 "harness": {
-                    "read": inside.needs.read,
+                    "read": read,
                     "change": inside.needs.change,
                     "environment": inside.environment,
                     "sites": inside.needs.sites,

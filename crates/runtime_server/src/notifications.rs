@@ -40,6 +40,9 @@ use crate::{
     setup::Setup,
 };
 
+/// How long a chat that just started or moved has to reach the ledger of the machine that
+/// is asked about it. Shorter than what the asking machine waits.
+const OWNER_KNOWN_WITHIN: Duration = Duration::from_secs(1);
 /// How long another machine has to say when it was used.
 const SAYS_WHEN_USED_WITHIN: Duration = Duration::from_secs(2);
 /// How long another machine has to show a notification.
@@ -196,7 +199,8 @@ impl Notifications {
     pub async fn answer(&self, from: MachineId, question: NoticeQuestion, reply: CopyReply) {
         match question {
             NoticeQuestion::WhenUsed(chat) => {
-                let used = self.is_owner(&from, chat).then(|| self.when_used());
+                let is_owner = self.is_owner(&from, chat).await;
+                let used = is_owner.then(|| self.when_used());
                 reply.answer(Ok(used.flatten())).await;
             }
             NoticeQuestion::Show(show) => {
@@ -208,8 +212,12 @@ impl Notifications {
         }
     }
 
-    fn is_owner(&self, machine: &MachineId, chat: ChatId) -> bool {
-        self.0.network.owner_of(chat).as_ref() == Some(machine)
+    async fn is_owner(&self, machine: &MachineId, chat: ChatId) -> bool {
+        let network = &self.0.network;
+
+        network
+            .is_owner_within(machine, chat, OWNER_KNOWN_WITHIN)
+            .await
     }
 
     fn when_used(&self) -> Option<u64> {
@@ -220,7 +228,7 @@ impl Notifications {
 
     /// Shows what another machine asks for, if it runs the chat.
     async fn show_for(&self, from: &MachineId, show: Show) -> Answered {
-        if !self.is_owner(from, show.chat) {
+        if !self.is_owner(from, show.chat).await {
             return Answered::CannotShow;
         }
 

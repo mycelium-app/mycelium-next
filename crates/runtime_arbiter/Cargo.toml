@@ -9,10 +9,11 @@ workspace = true
 
 [dependencies]
 anyhow = "1.0.104"
-clap.workspace = true
+clap = { workspace = true, features = ["env"] }
 runtime_ledger = { path = "../runtime_ledger" }
 runtime_mesh = { path = "../runtime_mesh" }
 runtime_protocol.workspace = true
+runtime_update.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

@@ -42,8 +42,8 @@ pub enum SettingId {
     Models(AccountId),
     Instructions(McpServerId),
     /// A setting there is one of: `handover`, a [`Handover`], `notifications`, a
-    /// [`Notifications`](crate::notifications::Notifications), or `relays`, a
-    /// [`Relays`].
+    /// [`Notifications`](crate::notifications::Notifications), `relays`, a [`Relays`],
+    /// or `updates`, an [`Updates`](crate::updates::Updates).
     Named(String),
 }
 

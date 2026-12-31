@@ -41,6 +41,7 @@ use runtime_protocol::{
         self, Account, AccountKind, ApiFormat, Group, GroupPolicy, LimitChoices, Machine,
         PlaceChoice, Relays, Role, Rule, SettingId,
     },
+    updates::Updates,
 };
 use runtime_proxy::messages::{Provider, Question};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -74,6 +75,7 @@ use crate::{
     refusal::refusal,
     rights::{OutOfReach, Right, Rights},
     routing::{Report, Routing},
+    updates::OwnUpdates,
 };
 
 mod accounts;
@@ -84,6 +86,7 @@ mod instructions;
 mod mentions;
 mod stores;
 mod tools;
+mod updates;
 
 pub use accounts::router_of;
 pub use apps::AppInputs;
@@ -99,6 +102,7 @@ use tools::{
     CHANGE_AGAIN, FIND_ADDRESSES, LIST_MCP_SERVERS, LOCK_LOGIN, MCP, PERSON_CHANNEL, TOOLS, Tools,
 };
 pub use tools::{FromChat, FromTools, OpenTools, ToChat, ToTools, ToolsStream};
+use updates::{Orders, UPDATE_MACHINE, UPDATES};
 
 const WELCOME: &str = "welcome";
 const SETTINGS: &str = "settings";
@@ -180,6 +184,7 @@ struct Shared {
     gaining_chat: RwLock<()>,
     copies: mpsc::Sender<CopyArriving>,
     routing: Routing,
+    updates: OwnUpdates,
     servers: AppServers,
 }
 
@@ -212,6 +217,8 @@ struct Place {
     rights: Rights,
     copies: mpsc::Sender<CopyArriving>,
     routing: Routing,
+    updates: OwnUpdates,
+    orders: Orders,
     servers: AppServers,
 }
 
@@ -419,6 +426,7 @@ impl Network {
             is_leaving: AtomicBool::new(false),
             gaining_chat: RwLock::default(),
             copies,
+            updates: OwnUpdates::new(routing.clone()),
             routing,
             servers: AppServers::default(),
         }));
@@ -631,6 +639,7 @@ impl Network {
                 chats: is_online.then_some(about.chats),
                 sandbox_gaps: about.sandbox_gaps,
                 harness_versions: about.harness_versions,
+                updates: about.updates,
             })
         });
         let mut machines: Vec<_> = machines.collect();
@@ -1120,6 +1129,34 @@ impl Network {
         let recorded = facts.and_then(|facts| Some(facts.chats.get(&chat)?.owner.clone()));
         let is_here = || place.rights.owned_chat(chat).is_some();
         recorded.or_else(|| is_here().then(|| place.mesh.machine().clone()))
+    }
+
+    /// Whether `machine` runs a chat. If the ledger here does not say so, this waits
+    /// until it does, at most for `within`.
+    pub async fn is_owner_within(
+        &self,
+        machine: &MachineId,
+        chat: ChatId,
+        within: Duration,
+    ) -> bool {
+        let Ok(place) = self.place() else {
+            return false;
+        };
+        let mut news = place.ledger.as_ref().map(Ledger::changes);
+        let becomes_owner = async {
+            while self.owner_of(chat).as_ref() != Some(machine) {
+                let Some(news) = &mut news else {
+                    return false;
+                };
+                if !news.next().await {
+                    return false;
+                }
+            }
+
+            true
+        };
+
+        timeout(within, becomes_owner).await.unwrap_or(false)
     }
 
     /// The machine that runs a chat that may be opened here. Asks the control
@@ -1809,6 +1846,8 @@ impl Network {
             rights,
             copies: self.0.copies.clone(),
             routing: self.0.routing.clone(),
+            updates: self.0.updates.clone(),
+            orders: Orders::default(),
             servers: self.0.servers.clone(),
             saved,
             ledger,
@@ -1826,6 +1865,7 @@ impl Network {
             tasks.spawn(place.clone().keep_connected());
             tasks.spawn(place.clone().keep_tools());
             tasks.spawn(place.clone().keep_arbiters_told());
+            tasks.spawn(place.clone().keep_updates_in_order());
         }
 
         tasks.spawn(place.clone().serve());
@@ -1900,15 +1940,21 @@ impl Place {
     }
 
     fn machines_with(&self, role: Role) -> Vec<MachineId> {
+        let machines = self.machines().into_iter();
+        let with_role = machines.filter(|(_, it)| *it == role);
+        with_role.map(|(machine, _)| machine).collect()
+    }
+
+    fn machines(&self) -> Vec<(MachineId, Role)> {
         let told = self.told.borrow();
-        let nodes = told.settings.iter().filter_map(|(id, value)| match id {
+        let machines = told.settings.iter().filter_map(|(id, value)| match id {
             SettingId::Machine(id) => {
                 let machine: Machine = value.read().ok()?;
-                (machine.role == role).then(|| id.clone())
+                Some((id.clone(), machine.role))
             }
             _ => None,
         });
-        nodes.collect()
+        machines.collect()
     }
 
     /// The newest settings this machine has.
@@ -2060,7 +2106,10 @@ impl Place {
             match (id, value) {
                 (SettingId::Named(name), Some(value)) if name == RELAYS => check_relays(value)?,
                 (id, Some(value)) if *id == Notifications::setting_id() => {
-                    check_notifications(value)?;
+                    check_readable::<Notifications>("The notification settings", value)?;
+                }
+                (id, Some(value)) if *id == Updates::setting_id() => {
+                    check_readable::<Updates>("The settings for updates", value)?;
                 }
                 (SettingId::Harness(harness), Some(value)) => {
                     check_harness_settings(harness.as_ref(), value)?;
@@ -2677,6 +2726,16 @@ impl Place {
                 return;
             }
             DELETED_CHATS => encode(&self.deleted_chats(&from)),
+            UPDATES if self.control_plane().contains(&from) => {
+                match serde_json::from_slice(&question) {
+                    Ok(order) => encode(&self.updates.follow(order)),
+                    Err(_) => None,
+                }
+            }
+            UPDATE_MACHINE => match serde_json::from_slice(&question) {
+                Ok(machine) => encode(&self.update_machine(&from, &machine).await),
+                Err(_) => None,
+            },
             CHANGE_CHAT => match serde_json::from_slice(&question) {
                 Ok((chat, change)) => encode(&self.change_chat(&from, chat, change).await),
                 Err(_) => None,
@@ -3142,11 +3201,11 @@ fn check_relays(value: &RawJson) -> Answer<()> {
     Ok(())
 }
 
-fn check_notifications(value: &RawJson) -> Answer<()> {
-    let read = value.read::<Notifications>();
+fn check_readable<T: DeserializeOwned>(what: &str, value: &RawJson) -> Answer<()> {
+    let read = value.read::<T>();
 
     read.map(drop).map_err(|error| {
-        let reason = format!("The notification settings cannot be read: {error}");
+        let reason = format!("{what} cannot be read: {error}");
         refusal(ErrorReason::InvalidRequest, reason)
     })
 }
@@ -3366,6 +3425,26 @@ mod tests {
 
         assert_eq!(refused.unwrap_err().reason, ErrorReason::NotAllowed);
         assert_eq!(network.owned(), [(chat, Term::FIRST)]);
+    }
+
+    #[tokio::test]
+    async fn a_node_waits_for_its_ledger_to_say_which_machine_runs_a_chat() {
+        let nodes = super::tools::tests::atlas_and_orion(Role::ControlPlane).await;
+        let [atlas, orion] = nodes.each_ref().map(|node| &node.0);
+        let [atlas_id, orion_id] = [atlas, orion].map(|node| node.machine().unwrap());
+        let chat = ChatId::generate();
+        let create = ChatChange::create(None, &ChatFolder::Throwaway, PlaceChoice::default());
+        let long_enough = super::tools::tests::LONG_ENOUGH;
+
+        let (is_owner, created) = tokio::join!(
+            biased;
+            orion.is_owner_within(&atlas_id, chat, long_enough),
+            atlas.change_chat(chat, create),
+        );
+
+        created.unwrap();
+        assert!(is_owner);
+        assert!(!orion.is_owner_within(&orion_id, chat, Duration::ZERO).await);
     }
 
     #[tokio::test]

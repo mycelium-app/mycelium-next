@@ -29,6 +29,7 @@ use runtime_protocol::{
         Account, AccountKind, ApiFormat, Group, GroupPolicy, Handover, Machine, Role, Route,
         RouteChoice, RouteStep, SettingId, SummaryBy,
     },
+    updates::UpdateStatus,
     usage::{RefusalReason, UsageReading, UsageRefusal},
 };
 use runtime_proxy::messages::Counted;
@@ -91,6 +92,7 @@ struct Known {
     sandbox_gaps: Vec<String>,
     reached_servers: Vec<McpServerId>,
     harness_versions: BTreeMap<HarnessId, String>,
+    updates: Option<UpdateStatus>,
     server_changes: u64,
     others: BTreeMap<MachineId, Heard>,
     /// What of the reports of each machine was logged as left out.
@@ -158,6 +160,7 @@ impl Report {
                 links: list_of(&mut about, "links", out),
                 sandbox_gaps: list_of(&mut about, "sandbox_gaps", out),
                 harness_versions: map_of(&mut about, "harness_versions", out),
+                updates: value_of(&mut about, "updates", out),
             },
         };
         if left_out.contains("no_policies") {
@@ -190,6 +193,7 @@ pub struct About {
     pub links: Vec<MachineLink>,
     pub sandbox_gaps: Vec<String>,
     pub harness_versions: BTreeMap<HarnessId, String>,
+    pub updates: Option<UpdateStatus>,
 }
 
 /// An agent of this machine.
@@ -309,6 +313,7 @@ impl Routing {
         *known = Known {
             sandbox_gaps: mem::take(&mut known.sandbox_gaps),
             harness_versions: mem::take(&mut known.harness_versions),
+            updates: known.updates.take(),
             ..Known::default()
         };
         drop(known);
@@ -608,6 +613,20 @@ impl Routing {
     pub fn set_joined(&self, at: Option<Timestamp>) {
         self.lock().joined_at = at;
         self.0.own_changed.send_replace(());
+    }
+
+    pub fn tell_updates(&self, updates: UpdateStatus) {
+        let updates = Some(updates);
+        let is_new = {
+            let mut known = self.lock();
+            let is_new = known.updates != updates;
+            known.updates = updates;
+            is_new
+        };
+
+        if is_new {
+            self.0.own_changed.send_replace(());
+        }
     }
 
     /// What the sandboxes of this machine cannot do, for people to see on every machine.
@@ -940,6 +959,7 @@ impl Known {
             links,
             sandbox_gaps: self.sandbox_gaps.clone(),
             harness_versions: self.harness_versions.clone(),
+            updates: self.updates.clone(),
         }
     }
 
@@ -2057,6 +2077,21 @@ mod tests {
         let (read, left_out) = Report::read(report);
 
         assert_eq!((read, left_out), (Report::default(), BTreeSet::new()));
+    }
+
+    #[test]
+    fn what_a_newer_version_tells_about_updates_takes_nothing_else_along() {
+        let report = serde_json::json!({ "about": {
+            "version": "9.0.0",
+            "updates": { "installed": "download", "newer": null, "state": "made_up" },
+            "made_up": 7,
+        } });
+
+        let (read, left_out) = Report::read(report);
+
+        assert_eq!(read.about.version.as_deref(), Some("9.0.0"));
+        assert_eq!(read.about.updates, None);
+        assert_eq!(left_out, BTreeSet::from(["updates"]));
     }
 
     #[test]

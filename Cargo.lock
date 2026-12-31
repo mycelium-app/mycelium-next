@@ -164,7 +164,7 @@ dependencies = [
 
 [[package]]
 name = "acp_mock"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "agent-client-protocol",
  "clap",
@@ -501,7 +501,7 @@ checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
 name = "artefacts_client"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "jiff 1.1.1",
  "mime_guess",
@@ -1261,6 +1261,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
+name = "bzip2"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f3a53fac24f34a81bc9954b5d6cfce0c21e18ec6959f44f56e8e90e4bb7c346c"
+dependencies = [
+ "libbz2-rs-sys",
+]
+
+[[package]]
 name = "c-enum"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1397,7 +1406,7 @@ dependencies = [
 
 [[package]]
 name = "chats_app"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
@@ -5256,6 +5265,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7a79a3332a6609480d7d0c9eab957bca6b455b91bb84e66d19f5ff66294b85b8"
 
 [[package]]
+name = "libbz2-rs-sys"
+version = "0.2.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1d7ec35daa100c021d93d843dffb47767f7a042751403fccb254424fb4ba9252"
+
+[[package]]
 name = "libc"
 version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5622,7 +5637,7 @@ dependencies = [
 
 [[package]]
 name = "memory_app"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "env_logger",
@@ -5642,7 +5657,7 @@ dependencies = [
 
 [[package]]
 name = "memory_protocol"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "runtime_protocol",
  "serde",
@@ -5653,7 +5668,7 @@ dependencies = [
 
 [[package]]
 name = "memory_server"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "jiff 1.1.1",
@@ -8268,7 +8283,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_access"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "runtime_protocol",
  "serde",
@@ -8278,7 +8293,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_app"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "env_logger",
@@ -8299,13 +8314,14 @@ dependencies = [
 
 [[package]]
 name = "runtime_arbiter"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "clap",
  "runtime_ledger",
  "runtime_mesh",
  "runtime_protocol",
+ "runtime_update",
  "rusqlite",
  "serde",
  "serde_json",
@@ -8316,7 +8332,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_backup"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "jiff 1.1.1",
  "runtime_protocol",
@@ -8329,7 +8345,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_client"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "agent-client-protocol",
  "base64 0.23.1",
@@ -8346,7 +8362,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_connect"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "acp_mock",
  "agent-client-protocol",
@@ -8363,7 +8379,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_harness"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "acp_mock",
  "agent-client-protocol",
@@ -8384,7 +8400,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_import"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "base64 0.23.1",
  "jiff 1.1.1",
@@ -8401,7 +8417,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_index"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "runtime_protocol",
  "rusqlite",
@@ -8413,7 +8429,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_keeper"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "crc32fast",
  "rustix",
@@ -8426,7 +8442,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_ledger"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -8445,7 +8461,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_log"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -8461,7 +8477,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_mcp"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8491,7 +8507,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_mesh"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "bytes",
  "data-encoding",
@@ -8514,7 +8530,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_notify"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "futures-util",
  "tempfile",
@@ -8525,7 +8541,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_protocol"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "base64 0.23.1",
  "ed25519-dalek",
@@ -8541,7 +8557,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_proxy"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -8562,7 +8578,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_router"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "runtime_protocol",
  "thiserror 2.0.26",
@@ -8570,7 +8586,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_sandbox"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "acp_mock",
  "anyhow",
@@ -8591,7 +8607,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_server"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "acp_mock",
  "agent-client-protocol",
@@ -8618,6 +8634,7 @@ dependencies = [
  "runtime_proxy",
  "runtime_router",
  "runtime_sandbox",
+ "runtime_update",
  "runtime_worker_vnc",
  "rustix",
  "serde",
@@ -8631,8 +8648,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "runtime_update"
+version = "0.9.0"
+dependencies = [
+ "bzip2",
+ "reqwest 0.13.5",
+ "runtime_protocol",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "thiserror 2.0.26",
+ "tokio",
+ "zip",
+]
+
+[[package]]
 name = "runtime_worker_vnc"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "runtime_protocol",
  "tempfile",
@@ -9734,7 +9767,7 @@ dependencies = [
 
 [[package]]
 name = "swarm_app"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "env_logger",
@@ -9754,7 +9787,7 @@ dependencies = [
 
 [[package]]
 name = "swarm_protocol"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "memory_protocol",
  "runtime_protocol",
@@ -9766,7 +9799,7 @@ dependencies = [
 
 [[package]]
 name = "swarm_server"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "jiff 1.1.1",
@@ -10506,6 +10539,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "typed-path"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9ce898823d8cd0f028662d2f349694b1af0a5cc9be83f1d213a00d3147445e1e"
+
+[[package]]
 name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10524,7 +10563,7 @@ dependencies = [
 
 [[package]]
 name = "ui_appearance"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "ashpd 0.14.3",
  "futures-util",
@@ -10540,7 +10579,7 @@ dependencies = [
 
 [[package]]
 name = "ui_artefacts"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "artefacts_client",
  "gpui-kit",
@@ -10553,7 +10592,7 @@ dependencies = [
 
 [[package]]
 name = "ui_chat"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
@@ -12096,7 +12135,7 @@ dependencies = [
 
 [[package]]
 name = "workspaces_app"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "agent-client-protocol",
  "alacritty_terminal",
@@ -12123,7 +12162,7 @@ dependencies = [
 
 [[package]]
 name = "workspaces_protocol"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "runtime_protocol",
  "serde",
@@ -12133,7 +12172,7 @@ dependencies = [
 
 [[package]]
 name = "workspaces_server"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -12708,6 +12747,25 @@ dependencies = [
  "quote",
  "syn 3.0.12",
  "zbus_utils",
+]
+
+[[package]]
+name = "zip"
+version = "9.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2818a6b0a5ec71ca380f55ac6af397b26bfdb8e3764115e2e628245e096a6611"
+dependencies = [
+ "constant_time_eq",
+ "crc32fast",
+ "flate2",
+ "getrandom 0.4.4",
+ "indexmap 2.15.0",
+ "libc",
+ "memchr",
+ "nix",
+ "typed-path",
+ "windows-sys 0.101.0",
+ "zeroize",
 ]
 
 [[package]]

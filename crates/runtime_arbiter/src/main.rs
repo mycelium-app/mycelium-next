@@ -1,4 +1,5 @@
 use std::{
+    env,
     io::{IsTerminal, Write},
     path::PathBuf,
     sync::Arc,
@@ -8,6 +9,7 @@ use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
 use runtime_arbiter::{Folder, confirm, find, serve};
 use runtime_mesh::{JoinCode, Mesh, Settings};
+use runtime_update::{FINISH_UPDATE, Installation, RELEASES, finish};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     signal,
@@ -34,16 +36,27 @@ enum Command {
     /// from standard input, because other users can see the arguments.
     Join,
     /// Vote. Start it with the server.
-    Run,
+    Run {
+        /// Where new versions of Mycelium Runtime are published
+        #[arg(long, env = "MYCELIUM_RUNTIME_RELEASES", default_value = RELEASES)]
+        releases: String,
+    },
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    if env::args_os()
+        .nth(1)
+        .is_some_and(|action| action == FINISH_UPDATE)
+    {
+        return Ok(finish(env::args_os().skip(2)).await?);
+    }
+
     let arguments = Arguments::parse();
     let folder = Folder::open(&arguments.folder)?;
     match arguments.command {
         Command::Join => join(&folder).await,
-        Command::Run => run(&folder).await,
+        Command::Run { releases } => run(&folder, &releases).await,
     }
 }
 
@@ -92,14 +105,15 @@ async fn join(folder: &Folder) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn run(folder: &Folder) -> anyhow::Result<()> {
+async fn run(folder: &Folder, releases: &str) -> anyhow::Result<()> {
     let joined = folder
         .joined()?
         .context("this arbiter has not joined a network. Use the command join first")?;
     let mesh = Arc::new(start_mesh(folder).await?);
+    let installation = Installation::of(&env::current_exe()?, releases);
     let mut stop = signal::unix::signal(signal::unix::SignalKind::terminate())?;
     tokio::select! {
-        failed = serve(mesh, joined, folder) => match failed.context(ADVICE)? {},
+        failed = serve(mesh, joined, folder, installation) => match failed.context(ADVICE)? {},
         _ = stop.recv() => Ok(()),
         interrupted = signal::ctrl_c() => Ok(interrupted?),
     }

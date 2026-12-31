@@ -2,7 +2,10 @@
 
 mod screen;
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use gpui_kit::{
     TestAppContext, VisualTestContext, point, px, size,
@@ -27,12 +30,13 @@ use runtime_protocol::{
     log::Status,
     raw::RawJson,
     settings::{Group, Machine, Relays, Role, SettingId},
+    updates::{Installed, UpdateState, UpdateStatus, Updates},
 };
 use screen::{
     CHANGED_ELSEWHERE, Screen, atlas, atlas_summary, new_network, no_group, read, refused,
     subscription,
 };
-use ui_appearance::TextSize;
+use ui_appearance::{TextSize, Times};
 
 const RELAY: &str = "https://relay.example.com";
 const OTHER_RELAY: &str = "https://second.example.com";
@@ -113,6 +117,54 @@ fn three_machines(cx: &mut TestAppContext) -> Screen {
     }];
     screen.read_again(cx);
     screen
+}
+
+/// Has willow say this about new versions, and opens its page.
+fn willow_says(updates: UpdateStatus, cx: &mut TestAppContext) -> Screen {
+    let mut screen = three_machines(cx);
+    screen.runtime.machines[2].version = Some("0.8.1".to_owned());
+    screen.click("willow, Worker, Online, No chats", cx);
+    screen.runtime.machines[2].updates = Some(updates);
+    screen.read_again(cx);
+    screen
+}
+
+fn downloaded(newer: Option<&str>, state: UpdateState) -> UpdateStatus {
+    UpdateStatus {
+        installed: Installed::Download,
+        newer: newer.map(str::to_owned),
+        state,
+    }
+}
+
+fn updating() -> UpdateState {
+    UpdateState::Updating {
+        to: "0.9.0".to_owned(),
+    }
+}
+
+fn waiting() -> UpdateState {
+    UpdateState::Waiting {
+        to: "0.9.0".to_owned(),
+    }
+}
+
+fn did_not_start() -> UpdateState {
+    UpdateState::Failed {
+        version: "0.9.0".to_owned(),
+        reason: "0.9.0 did not start".to_owned(),
+    }
+}
+
+fn not_downloaded(again_at: Timestamp) -> UpdateState {
+    let version = "0.9.0".to_owned();
+    UpdateState::NotDownloaded { version, again_at }
+}
+
+fn update_willow() -> Command {
+    Command::UpdateMachine {
+        machine: id("willow"),
+    }
 }
 
 fn invite(screen: &mut Screen, code: &str, cx: &mut TestAppContext) {
@@ -369,6 +421,228 @@ fn trying_again_after_a_lost_connection_does_not_undo_what_changed_since(cx: &mu
 }
 
 #[gpui_kit::test]
+fn a_node_updates_as_soon_as_the_button_is_clicked(cx: &mut TestAppContext) {
+    let mut screen = willow_says(downloaded(Some("0.9.0"), UpdateState::Idle), cx);
+    screen.click("Update to 0.9.0", cx);
+    assert!(screen.sees("Updating to 0.9.0", cx));
+    assert!(!screen.sees("Update to 0.9.0", cx));
+
+    let (command, answer) = screen.asked_one(cx);
+    assert_eq!(command, update_willow());
+    screen.read_again(cx);
+    assert!(screen.sees("Updating to 0.9.0", cx));
+
+    screen.runtime.machines[2].updates = Some(downloaded(Some("0.9.0"), updating()));
+    answer.send(Ok(Reply::Done)).unwrap();
+    assert!(screen.asked(cx).is_empty());
+    assert!(screen.sees("Updating to 0.9.0", cx));
+    screen.click("Back to Network", cx);
+    assert!(screen.sees("willow, Worker, Updating to 0.9.0, No chats", cx));
+
+    screen.runtime.machines[2].version = Some("0.9.0".to_owned());
+    screen.runtime.machines[2].updates = Some(downloaded(None, UpdateState::Idle));
+    screen.read_again(cx);
+    screen.click("willow, Worker, Online, No chats", cx);
+    assert!(screen.sees("Version: 0.9.0", cx));
+    assert!(!screen.sees("Update to 0.9.0", cx));
+}
+
+#[gpui_kit::test]
+fn a_node_whose_turn_has_not_come_says_that_it_waits(cx: &mut TestAppContext) {
+    let mut screen = willow_says(downloaded(Some("0.9.0"), UpdateState::Idle), cx);
+    screen.click("Update to 0.9.0", cx);
+    let (_, answer) = screen.asked_one(cx);
+    screen.runtime.machines[2].updates = Some(downloaded(Some("0.9.0"), waiting()));
+    answer.send(Ok(Reply::Done)).unwrap();
+    assert!(screen.asked(cx).is_empty());
+
+    assert!(screen.sees("Waiting to update to 0.9.0", cx));
+    assert!(!screen.sees("Update to 0.9.0", cx));
+    screen.click("Back to Network", cx);
+    let label = "willow, Worker, Waiting to update to 0.9.0, No chats";
+    assert!(screen.sees(label, cx));
+}
+
+#[gpui_kit::test]
+fn a_refused_update_brings_the_button_back_and_says_why(cx: &mut TestAppContext) {
+    let mut screen = willow_says(downloaded(Some("0.9.0"), UpdateState::Idle), cx);
+    screen.click("Update to 0.9.0", cx);
+    let (_, answer) = screen.asked_one(cx);
+    let reason = "The network could not vote while willow restarts";
+    answer.send(refused(reason)).unwrap();
+    assert!(screen.asked(cx).is_empty());
+
+    assert!(screen.sees("Online", cx));
+    assert!(screen.sees("Update to 0.9.0", cx));
+    assert!(screen.is_described(reason, cx));
+    cx.executor().advance_clock(Duration::from_secs(1));
+    screen.click("Try again", cx);
+    assert_eq!(screen.asked_one(cx).0, update_willow());
+}
+
+#[gpui_kit::test]
+fn a_failed_update_says_what_runs_now_and_can_be_tried_again(cx: &mut TestAppContext) {
+    let mut screen = willow_says(downloaded(Some("0.9.0"), did_not_start()), cx);
+    let failed = "0.9.0 did not start, so willow stays on 0.8.1.";
+    assert!(screen.sees(failed, cx));
+    assert!(screen.sees("Online", cx));
+    assert!(!screen.sees("Update to 0.9.0", cx));
+
+    screen.click("Try again", cx);
+    assert!(!screen.sees(failed, cx));
+    assert!(screen.sees("Updating to 0.9.0", cx));
+    assert_eq!(screen.asked_one(cx).0, update_willow());
+}
+
+#[gpui_kit::test]
+fn a_download_that_could_not_be_fetched_says_when_it_is_tried_again(cx: &mut TestAppContext) {
+    let willow_could_not = |again_at| downloaded(Some("0.9.0"), not_downloaded(again_at));
+    let year_2100 = Timestamp(4_102_496_400_000);
+    let mut screen = willow_says(willow_could_not(year_2100), cx);
+    cx.update(|cx| ui_appearance::change(cx, |chosen| chosen.times = Times::Absolute));
+    let text = "0.9.0 could not be downloaded. willow tries again at Fri 1 Jan 09:00 UTC.";
+    assert!(screen.sees(text, cx));
+    assert!(screen.sees("Online", cx));
+    assert!(!screen.sees("Update to 0.9.0", cx));
+
+    screen.runtime.machines[2].updates = Some(willow_could_not(Timestamp(0)));
+    screen.read_again(cx);
+    let text = "0.9.0 could not be downloaded. willow tries again soon.";
+    assert!(screen.sees(text, cx));
+
+    screen.click("Try again", cx);
+    assert!(screen.sees("Updating to 0.9.0", cx));
+    assert_eq!(screen.asked_one(cx).0, update_willow());
+}
+
+#[gpui_kit::test]
+fn a_version_after_the_failed_one_is_offered_by_its_number(cx: &mut TestAppContext) {
+    let screen = willow_says(downloaded(Some("0.9.1"), did_not_start()), cx);
+    assert!(screen.sees("Update to 0.9.1", cx));
+    assert!(!screen.sees("Try again", cx));
+}
+
+#[gpui_kit::test]
+fn a_node_that_nix_installed_is_updated_there(cx: &mut TestAppContext) {
+    let nix = |newer: Option<&str>| UpdateStatus {
+        installed: Installed::Nix,
+        ..downloaded(newer, UpdateState::Idle)
+    };
+    let mut screen = willow_says(nix(Some("0.9.0")), cx);
+    let text = "0.9.0 is out. Update it in the Nix configuration of this machine.";
+    assert!(screen.sees(text, cx));
+    assert!(!screen.sees("Update to 0.9.0", cx));
+    assert!(!screen.sees("Update automatically", cx));
+
+    screen.runtime.machines[2].updates = Some(nix(None));
+    screen.read_again(cx);
+    assert!(!screen.sees("Updates", cx));
+}
+
+#[gpui_kit::test]
+fn a_node_that_says_nothing_about_updates_has_no_part_for_them(cx: &mut TestAppContext) {
+    let screen = three_machines(cx);
+    screen.click("willow, Worker, Online, No chats", cx);
+    assert!(screen.sees("Permissions", cx));
+    assert!(!screen.sees("Updates", cx));
+}
+
+#[gpui_kit::test]
+fn an_offline_node_is_not_offered_an_update(cx: &mut TestAppContext) {
+    let mut screen = willow_says(downloaded(Some("0.9.0"), UpdateState::Idle), cx);
+    screen.runtime.machines[2].is_online = false;
+    screen.read_again(cx);
+    assert!(!screen.sees("Update to 0.9.0", cx));
+    assert!(screen.sees("Update automatically", cx));
+}
+
+#[gpui_kit::test]
+fn a_node_can_be_kept_from_updating_by_itself(cx: &mut TestAppContext) {
+    let mut screen = willow_says(downloaded(None, UpdateState::Idle), cx);
+    let others = Updates {
+        by_hand: BTreeSet::from([id("orion")]),
+    };
+    screen.change_elsewhere(Updates::setting_id(), &others);
+    screen.read_again(cx);
+
+    screen.click("Update automatically", cx);
+    let saved: Updates = read(&screen.saved(cx), &Updates::setting_id());
+    assert_eq!(saved.by_hand, BTreeSet::from([id("orion"), id("willow")]));
+
+    screen.click("Update automatically", cx);
+    let saved: Updates = read(&screen.saved(cx), &Updates::setting_id());
+    assert_eq!(saved, others);
+}
+
+#[gpui_kit::test]
+fn a_machine_that_may_not_change_settings_cannot_update_others(cx: &mut TestAppContext) {
+    let mut screen = willow_says(downloaded(Some("0.9.0"), did_not_start()), cx);
+    let own = SettingId::Machine(atlas());
+    let mut atlas: Machine = screen.runtime.settings[&own].read().unwrap();
+    atlas.can_change_settings = false;
+    screen.change_elsewhere(own, &atlas);
+    screen.read_again(cx);
+
+    assert!(screen.sees("0.9.0 did not start, so willow stays on 0.8.1.", cx));
+    assert!(!screen.sees("Try again", cx));
+    screen.click("Update automatically", cx);
+    assert!(screen.asked(cx).is_empty());
+}
+
+#[gpui_kit::test]
+fn a_narrow_window_cuts_off_nothing_about_an_update(cx: &mut TestAppContext) {
+    for width in [360., 1280.] {
+        for (state, labels) in [
+            (
+                UpdateState::Idle,
+                ["Online", "Update to 0.9.0", "Remove node"],
+            ),
+            (
+                updating(),
+                ["Back to Network", "Updating to 0.9.0", "Remove node"],
+            ),
+            (
+                waiting(),
+                [
+                    "Back to Network",
+                    "Waiting to update to 0.9.0",
+                    "Remove node",
+                ],
+            ),
+            (did_not_start(), ["Online", "Try again", "Remove node"]),
+            (
+                not_downloaded(Timestamp(0)),
+                ["Online", "Try again", "Remove node"],
+            ),
+        ] {
+            let screen = willow_says(downloaded(Some("0.9.0"), state), cx);
+            cx.simulate_window_resize(screen.window, size(px(width), px(900.)));
+            screen.act(cx, |window, _| {
+                for label in labels.into_iter().chain(["Update automatically"]) {
+                    let bounds = window.find_by_label(label).bounds();
+                    let fits = bounds.left() >= px(0.) && bounds.right() <= px(width);
+                    assert!(fits, "{width}, {label}: {bounds:?}");
+                }
+            });
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn a_removed_node_leaves_the_list_of_those_updated_by_hand(cx: &mut TestAppContext) {
+    let mut screen = three_machines(cx);
+    let by_hand = BTreeSet::from([id("orion"), id("willow")]);
+    screen.change_elsewhere(Updates::setting_id(), &Updates { by_hand });
+    screen.read_again(cx);
+
+    screen.click("willow, Worker, Online, No chats", cx);
+    screen.click("Remove node", cx);
+    screen.click("Remove willow", cx);
+    let saved: Updates = read(&screen.saved(cx), &Updates::setting_id());
+    assert_eq!(saved.by_hand, BTreeSet::from([id("orion")]));
+}
+
+#[gpui_kit::test]
 fn a_removed_node_leaves_its_groups_too(cx: &mut TestAppContext) {
     let mut screen = three_machines(cx);
     let mut group = no_group();
@@ -451,6 +725,54 @@ fn a_machine_is_let_in_once_its_pictures_match(cx: &mut TestAppContext) {
     answer.send(Ok(Reply::Done)).unwrap();
     assert!(screen.asked(cx).is_empty());
     assert!(!screen.sees("Dog", cx));
+}
+
+#[gpui_kit::test]
+fn each_role_has_its_commands_and_a_relay_has_none(cx: &mut TestAppContext) {
+    const INSTALL: &str = "curl -fsSL https://raw.githubusercontent.com/mycelium-app/mycelium-next/main/install.sh | sh -s --";
+    let arbiter = "runtime_arbiter --folder arbiter join && runtime_arbiter --folder arbiter run";
+    let mut screen = three_machines(cx);
+    screen.click("Add node", cx);
+    invite(&mut screen, "7F3K-Q9TD", cx);
+    for (role, install, join) in [
+        ("Worker", "join", "runtime_server join"),
+        ("Control plane", "join", "runtime_server join"),
+        ("Arbiter", "arbiter join", arbiter),
+    ] {
+        screen.click(role, cx);
+        assert!(screen.sees(&format!("{INSTALL} {install}"), cx), "{role}");
+        assert!(screen.sees(join, cx), "{role}");
+        assert!(screen.sees("7F3K-Q9TD", cx), "{role}");
+    }
+
+    screen.click("Relay", cx);
+    assert!(screen.sees("Address your nodes will use", cx));
+    assert!(!screen.sees("Copy command to install", cx));
+    assert!(!screen.sees("Copy command", cx));
+}
+
+#[gpui_kit::test]
+fn a_narrow_window_cuts_off_no_command_for_a_new_machine(cx: &mut TestAppContext) {
+    for width in [360., 1280.] {
+        let mut screen = three_machines(cx);
+        screen.click("Add node", cx);
+        invite(&mut screen, "7F3K-Q9TD", cx);
+        screen.click("Arbiter", cx);
+        cx.simulate_window_resize(screen.window, size(px(width), px(900.)));
+        screen.act(cx, |window, _| {
+            for label in [
+                "Relay",
+                "Copy command to install",
+                "Copy command",
+                "Copy code",
+                "Cancel",
+            ] {
+                let bounds = window.find_by_label(label).bounds();
+                let fits = bounds.left() >= px(0.) && bounds.right() <= px(width);
+                assert!(fits, "{width}, {label}: {bounds:?}");
+            }
+        });
+    }
 }
 
 #[gpui_kit::test]

@@ -5,6 +5,7 @@ use std::{
     convert::Infallible,
     fs::File,
     os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
@@ -21,7 +22,9 @@ use runtime_protocol::{
     id::MachineId,
     raw::RawJson,
     settings::{Machine, RELAYS_FOR_ARBITER, Relays, Role, SettingId},
+    updates::{ArbiterOrder, ArbiterReport, Installed, UPDATES_FOR_ARBITER, UpdateState},
 };
+use runtime_update::Installation;
 use tempfile::TempDir;
 use tokio::{
     sync::mpsc,
@@ -30,6 +33,8 @@ use tokio::{
 };
 
 const SECRET: &str = "a secret the arbiter must not see";
+/// Nothing listens there.
+const NO_RELEASES: &str = "http://127.0.0.1:1";
 const SECRET_NAME: &str = "the name of that secret";
 
 fn machine(role: Role) -> RawJson {
@@ -91,7 +96,9 @@ impl Node {
         let message = serde_json::to_vec(relays).unwrap();
         timeout(Duration::from_secs(60), async {
             loop {
-                if let Ok(answer) = ask_arbiter(&self.mesh, arbiter, &message).await {
+                if let Ok(answer) =
+                    ask_arbiter(&self.mesh, arbiter, RELAYS_FOR_ARBITER, &message).await
+                {
                     return answer;
                 }
 
@@ -106,6 +113,7 @@ impl Node {
 async fn ask_arbiter(
     mesh: &Mesh,
     arbiter: &MachineId,
+    name: &str,
     message: &[u8],
 ) -> Result<Vec<u8>, OpenError> {
     let mut links = mesh.links();
@@ -114,8 +122,7 @@ async fn ask_arbiter(
         .await
         .unwrap()
         .unwrap();
-    mesh.ask(arbiter, RELAYS_FOR_ARBITER, Priority::Normal, message)
-        .await
+    mesh.ask(arbiter, name, Priority::Normal, message).await
 }
 
 async fn connect(
@@ -167,8 +174,15 @@ fn start_arbiter(
     joined: Joined,
 ) -> JoinHandle<Result<Infallible, VoterError>> {
     let mesh = Arc::new(network.start(arbiter.clone()));
-    let folder = Folder::open(&folder.path().join("arbiter")).unwrap();
-    tokio::spawn(async move { serve(mesh, joined, &folder).await })
+    let at = folder.path();
+    let folder = Folder::open(&at.join("arbiter")).unwrap();
+    let installation = Installation::of(&program(at), NO_RELEASES);
+    tokio::spawn(async move { serve(mesh, joined, &folder, installation).await })
+}
+
+/// The arbiter's program, if a test installs one there.
+fn program(folder: &Path) -> PathBuf {
+    folder.join("runtime/versions/0.0.1/bin/runtime_arbiter")
 }
 
 fn own_relays() -> Relays {
@@ -451,7 +465,13 @@ async fn a_machine_that_does_not_vote_cannot_tell_the_arbiter_relays() {
     let three = Three::start(true).await;
     let message = serde_json::to_vec(&own_relays()).unwrap();
 
-    let answer = ask_arbiter(&three.atlas.mesh, &three.arbiter, &message).await;
+    let answer = ask_arbiter(
+        &three.atlas.mesh,
+        &three.arbiter,
+        RELAYS_FOR_ARBITER,
+        &message,
+    )
+    .await;
 
     assert!(answer.is_err());
     assert_eq!(three.told_relays(), None);
@@ -481,7 +501,7 @@ async fn a_control_plane_node_that_does_not_vote_cannot_tell_the_arbiter_relays(
     };
     let message = serde_json::to_vec(&other).unwrap();
 
-    let answer = ask_arbiter(&cedar, &three.arbiter, &message).await;
+    let answer = ask_arbiter(&cedar, &three.arbiter, RELAYS_FOR_ARBITER, &message).await;
 
     assert!(answer.is_err());
     assert_eq!(three.told_relays(), Some(own_relays()));
@@ -510,7 +530,13 @@ async fn the_arbiter_refuses_relays_that_would_cut_it_off_and_goes_on_voting() {
         serde_json::to_vec(&none_that_parses).unwrap(),
         b"nonsense".to_vec(),
     ] {
-        let answer = ask_arbiter(&three.atlas.mesh, &three.arbiter, &message).await;
+        let answer = ask_arbiter(
+            &three.atlas.mesh,
+            &three.arbiter,
+            RELAYS_FOR_ARBITER,
+            &message,
+        )
+        .await;
         assert!(answer.is_err());
     }
 
@@ -518,6 +544,98 @@ async fn the_arbiter_refuses_relays_that_would_cut_it_off_and_goes_on_voting() {
     three.network.split(std::slice::from_ref(&three.orion.id));
     let changed = three.atlas.ledger.set_secret("secret", None, Some(SECRET));
     changed.await.unwrap();
+}
+
+async fn order(three: &Three, order: ArbiterOrder) -> ArbiterReport {
+    let order = serde_json::to_vec(&order).unwrap();
+    let mesh = &three.atlas.mesh;
+    let answer = ask_arbiter(mesh, &three.arbiter, UPDATES_FOR_ARBITER, &order).await;
+    serde_json::from_slice(&answer.unwrap()).unwrap()
+}
+
+fn update() -> ArbiterOrder {
+    ArbiterOrder::Update {
+        to: "999.0.0".to_owned(),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_arbiter_that_was_installed_through_nix_says_so_and_does_not_update() {
+    let three = Three::start(true).await;
+    three.add_arbiter().await;
+
+    for told in [ArbiterOrder::Report, update()] {
+        let report = order(&three, told).await;
+
+        assert_eq!(report.version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(report.updates.installed, Installed::Nix);
+        assert_eq!(report.updates.state, UpdateState::Idle);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_arbiter_updates_when_a_voter_says_so_and_reports_how_it_went() {
+    let mut three = Three::start(true).await;
+    three.add_arbiter().await;
+    let program = program(three.folder.path());
+    let version = program.parent().unwrap().parent().unwrap();
+    let share = version.join("share/mycelium-runtime");
+    std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(&share).unwrap();
+    std::fs::write(&program, "").unwrap();
+    std::fs::write(share.join("portable"), "").unwrap();
+    three.restart_arbiter().await;
+    let started = three.folder.path().join("runtime/started/runtime_arbiter");
+    eventually(|| started.exists()).await;
+
+    let begun = order(&three, update()).await.updates;
+
+    let running = UpdateState::Updating {
+        to: "999.0.0".to_owned(),
+    };
+    assert_eq!(begun.installed, Installed::Download);
+    assert_eq!(begun.state, running);
+    let ended = timeout(Duration::from_secs(120), async {
+        loop {
+            let state = order(&three, ArbiterOrder::Report).await.updates.state;
+            if state != running {
+                return state;
+            }
+
+            sleep(Duration::from_secs(1)).await;
+        }
+    });
+    let ended = ended.await.unwrap();
+    let UpdateState::NotDownloaded { version, .. } = ended else {
+        panic!("downloaded: {ended:?}");
+    };
+    assert_eq!(version, "999.0.0");
+    assert_eq!(order(&three, update()).await.updates.state, running);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_voter_that_does_not_lead_can_ask_for_the_report_but_not_update_the_arbiter() {
+    let three = Three::start(true).await;
+    three.add_arbiter().await;
+    let mesh = &three.orion.mesh;
+    let ask = async |order| {
+        let order = serde_json::to_vec(&order).unwrap();
+        ask_arbiter(mesh, &three.arbiter, UPDATES_FOR_ARBITER, &order).await
+    };
+
+    assert!(ask(ArbiterOrder::Report).await.is_ok());
+    assert!(ask(update()).await.is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_machine_that_does_not_vote_cannot_update_the_arbiter() {
+    let three = Three::start(true).await;
+    let message = serde_json::to_vec(&update()).unwrap();
+    let mesh = &three.atlas.mesh;
+
+    let answer = ask_arbiter(mesh, &three.arbiter, UPDATES_FOR_ARBITER, &message).await;
+
+    assert!(answer.is_err());
 }
 
 #[test]

@@ -157,6 +157,7 @@ impl Server {
             .env("HOME", root)
             .env("PATH", format!("{}/bin:{path}", root.display()))
             .args(["--default-harness", "mock", "--no-public-relays"])
+            .args(["--releases", "http://127.0.0.1:1"])
             .arg("--keeper")
             .arg(keeper)
             .arg("--data-dir")

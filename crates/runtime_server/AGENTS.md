@@ -88,6 +88,12 @@ Depends on: all libraries.
   repeated when an agent starts. The chat's log says what is left out, whenever that changes. The process namespace and
   the limits of the built-in policy are then left out. A chat with limits that a person
   chose waits.
+- The leader of the ledger decides which machine updates next, in `network/updates.rs`, from
+  what each machine tells when it is asked. It remembers only failures and when it gave an
+  order, so a new leader starts afresh. `updates.rs` holds what one machine knows, and hands
+  the replacement to `runtime_update`. The server says that it works once its socket is open.
+  Only control plane nodes may give another machine an order. A machine that no leader has asked
+  for a day decides for itself, in `Place::may_update_alone`.
 - An API key stays in the ledger. The chat's agent gets a pass instead, kept in
   `agents/<chat>/pass`, and sends its requests to the `runtime_proxy` of its machine.
   For each request a control plane node checks who runs the chat and which models its

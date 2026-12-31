@@ -406,6 +406,7 @@ pub fn atlas_summary() -> MachineSummary {
         chats: None,
         sandbox_gaps: Vec::new(),
         harness_versions: Default::default(),
+        updates: None,
     }
 }
 

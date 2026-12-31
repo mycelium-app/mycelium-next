@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # verify.sh <version>: installs the newest published release into an empty Nix store, checks
 # that it is this version, and starts it. Without user namespaces it installs into the store
-# of this machine and builds it there once more.
+# of this machine and builds it there once more. Then it installs the release with install.sh
+# in Ubuntu 24.04.
 set -euo pipefail
 version=$1
 address=github:mycelium-app/mycelium-next/nix
@@ -41,3 +42,17 @@ nix shell "${store[@]}" "$address" -c sh -c '
     echo "$program --help: $code"
     [ "$code" -lt 126 ] || exit 1
   done'
+
+echo "Installing it with install.sh in Ubuntu 24.04"
+docker run --rm -i ubuntu:24.04 bash -euo pipefail -s "$version" <<'EOF'
+apt-get update -qq > /dev/null
+apt-get install -y -qq curl xz-utils git bubblewrap > /dev/null 2>&1
+useradd -m sam
+cd /home/sam
+su sam -c 'curl -fsSL https://raw.githubusercontent.com/mycelium-app/mycelium-next/main/install.sh | sh'
+[ "$(su sam -c '~/.local/bin/runtime_server --version')" = "runtime_server $1" ]
+for tool in "claude-agent-acp --cli --version" "codex-acp cli -V" "opencode --version" \
+  "vibe-acp --version" "nono --version" "restic version"; do
+  su sam -c "~/.local/share/mycelium-runtime/current/tools/bin/$tool" < /dev/null
+done
+EOF

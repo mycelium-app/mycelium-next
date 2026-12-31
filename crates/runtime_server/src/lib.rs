@@ -47,3 +47,4 @@ pub mod setup;
 mod sign_in;
 pub mod socket;
 mod spending;
+mod updates;

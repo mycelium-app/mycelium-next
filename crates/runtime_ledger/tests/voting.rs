@@ -651,3 +651,26 @@ async fn a_new_network_can_start_from_a_copy_of_a_ledger_in_use() {
 
     assert_eq!(ledger.facts().unwrap().secrets["secret"], "copied");
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_machine_can_restart_while_the_others_that_are_online_keep_the_vote() {
+    async fn can_restart(network: &Network, machine: Name, online: &[Name]) -> bool {
+        let online = online.iter().map(|name| id(name)).collect();
+        let asked = network.with(ATLAS, async |ledger| {
+            ledger.can_restart(&id(machine), &online)
+        });
+        asked.await.unwrap()
+    }
+
+    let network = Network::alone().await;
+    assert!(can_restart(&network, ATLAS, &[ATLAS]).await);
+
+    network.add_control_plane_node(ORION).await;
+    assert!(can_restart(&network, ATLAS, &[ATLAS, ORION]).await);
+    assert!(!can_restart(&network, ATLAS, &[ATLAS]).await);
+
+    let network = Network::three().await;
+    assert!(can_restart(&network, ORION, &[ATLAS, ORION, ARBITER]).await);
+    assert!(!can_restart(&network, ORION, &[ATLAS, ORION]).await);
+    assert!(can_restart(&network, WILLOW, &[ATLAS, ORION, WILLOW]).await);
+}

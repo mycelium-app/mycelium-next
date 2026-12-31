@@ -18,12 +18,13 @@ use runtime_server::{
     network::Network,
     proxy::Proxy,
     sandbox::{
-        RUN_FOR_APP, SEND_COPY, Sandbox, TAKE_COPY, find_bubblewrap, find_nono, run_for_app,
-        send_wanted_copy, take_wanted_copy,
+        RUN_FOR_APP, SEND_COPY, Sandbox, TAKE_COPY, find_bubblewrap, find_nono, find_own_version,
+        run_for_app, send_wanted_copy, take_wanted_copy,
     },
     setup::{DesktopApps, Setup},
     socket::Socket,
 };
+use runtime_update::{FETCH_TOOLS, FINISH_UPDATE, Installation, RELEASES};
 use tokio::signal::unix::{SignalKind, signal};
 
 /// Runs agents on this machine and keeps their chats.
@@ -83,6 +84,10 @@ struct Arguments {
     /// Never reach other machines through the public relays of iroh's makers
     #[arg(long, env = "MYCELIUM_RUNTIME_NO_PUBLIC_RELAYS")]
     no_public_relays: bool,
+
+    /// Where new versions of Mycelium Runtime are published
+    #[arg(long, env = "MYCELIUM_RUNTIME_RELEASES", default_value = RELEASES)]
+    releases: String,
 }
 
 #[derive(Subcommand)]
@@ -107,6 +112,18 @@ async fn main() -> Result<()> {
 
     if action.as_ref().is_some_and(|action| action == RUN_FOR_APP) {
         return run_for_app(env::args_os().skip(2));
+    }
+
+    if action
+        .as_ref()
+        .is_some_and(|action| action == FINISH_UPDATE)
+    {
+        return Ok(runtime_update::finish(env::args_os().skip(2)).await?);
+    }
+
+    if action.as_ref().is_some_and(|action| action == FETCH_TOOLS) {
+        let installation = Installation::of(&env::current_exe()?, RELEASES);
+        return Ok(installation.fetch_tools().await?);
     }
 
     if action.is_some_and(|action| action == LOGIN_TOKEN) {
@@ -150,6 +167,7 @@ async fn main() -> Result<()> {
         bubblewrap,
         checked: Default::default(),
         programs,
+        own_version: find_own_version(&beside),
         data_folder: folders.data().to_owned(),
         runtime_folder: folders.runtime().to_owned(),
     };
@@ -187,6 +205,12 @@ async fn main() -> Result<()> {
     let questions = chats.setup().proxy.listen()?;
     let apps = apps::Running::start(apps, &folders, &chats, &network);
     println!("Listening on {}", folders.socket().display());
+    let installation = Installation::of(&beside, &arguments.releases);
+    if let Err(error) = installation.started() {
+        eprintln!("The update could not be told that this version works: {error}");
+    }
+
+    tokio::spawn(network.clone().keep_updated(installation));
 
     tokio::select! {
         () = chats.answer_proxy(questions) => {}

@@ -408,9 +408,7 @@ async fn only_the_machine_used_last_shows_a_notification() {
     let mut without_window = atlas.connect();
     create_network(&mut at_atlas, "atlas");
     join(&mut at_atlas, &mut at_orion, "orion", Role::ControlPlane);
-    let idle = Request::InFront { chat: None };
-    notify(&mut at_atlas, idle.clone()).unwrap();
-    notify(&mut at_orion, idle).unwrap();
+    notify(&mut at_orion, Request::InFront { chat: None }).unwrap();
 
     let chat = start_chat(&mut without_window);
     run_turn(&mut without_window, chat, "go");

@@ -141,6 +141,47 @@ fn an_agent_with_a_policy_reaches_its_folder_and_nothing_else() {
 }
 
 #[test]
+fn an_agent_with_a_policy_can_only_read_the_version_that_was_installed_without_nix() {
+    let mut folders = Folders::new().with_sandbox();
+    let version = folders.install_without_nix();
+    let tool = version.join("tools/made_up");
+    fs::create_dir_all(tool.parent().unwrap()).unwrap();
+    fs::write(&tool, "made up").unwrap();
+    let secret = folders.data().join("secret.txt");
+    fs::write(&secret, "made up").unwrap();
+    let tries = format!(
+        r#"answer '"messageId":"m1"'
+      state '"running"'
+      if /bin/cat '{tool}' > /dev/null; then say "read;"; fi
+      if echo changed > '{tool}'; then say "changed;"; fi
+      if /bin/rm -f '{tool}'; then say "deleted;"; fi
+      if echo mine > '{tool}.new'; then say "added;"; fi
+      if /bin/cat '{secret}' > /dev/null; then say "read the data;"; fi
+      state '"idle","stopReason":"end_turn"'"#,
+        tool = tool.display(),
+        secret = secret.display(),
+    );
+    folders.install("acp_mock", &agent(&tries));
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    create_network(&mut client, "atlas");
+    for files in [Files::FolderOnly, Files::WholeMachine] {
+        let mut policy = isolated();
+        policy.limits.files.value = files;
+        limit_throwaway_chats(&mut client, &policy);
+        let chat = client.start_chat();
+
+        prompt(&mut client, chat, "try it");
+
+        let transcript = finished_turns(&mut client, chat, 1);
+        assert_eq!(transcript.spoken(), "read;");
+    }
+
+    assert_eq!(fs::read_to_string(&tool).unwrap(), "made up");
+}
+
+#[test]
 fn an_isolated_chat_changes_files_in_its_folder_and_reads_none_beside_it() {
     let folders = Folders::new().with_sandbox();
     let around = tempfile::tempdir().unwrap();

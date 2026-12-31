@@ -753,6 +753,7 @@ fn a_moved_chat_names_its_machine_and_the_files_left_behind(cx: &mut TestAppCont
         chats: None,
         sandbox_gaps: Vec::new(),
         harness_versions: Default::default(),
+        updates: None,
     };
 
     screen.receive(entries(chat, 1, vec![moved.into()]));
@@ -1134,6 +1135,7 @@ fn describe_network(screen: &mut Screen, no_group_routes: &[RouteId]) {
         chats: None,
         sandbox_gaps: Vec::new(),
         harness_versions: Default::default(),
+        updates: None,
     }];
 }
 

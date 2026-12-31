@@ -794,6 +794,7 @@ pub fn machine(name: &str, is_this_machine: bool, role: Role) -> (MachineSummary
         chats: None,
         sandbox_gaps: Vec::new(),
         harness_versions: Default::default(),
+        updates: None,
     };
     let setting = Machine {
         name: name.to_owned(),

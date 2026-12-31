@@ -25,6 +25,26 @@ It has a few opinionated design decisions:
 - **Mycelium Swarm:** agents with a duty, which work in rounds and talk with each other.
 - **Mycelium Memories:** what agents learn, shared by the agents of every app.
 
+## Install it on Ubuntu, or another Linux without Nix
+
+On x86_64 with glibc 2.39 or newer, such as Ubuntu 24.04. This installs Mycelium Runtime for your user, without windows: use the apps on another machine of the network.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/mycelium-app/mycelium-next/main/install.sh | sh
+```
+
+It fetches Claude Code, Codex, Mistral Vibe and OpenCode from their makers, about 1 GB, and starts Mycelium Runtime as the systemd user service `mycelium-runtime`. It needs no root. Where something does, it prints the command.
+
+To join a network too, choose to add a machine in Runtime settings on another machine, then run this and type the code:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/mycelium-app/mycelium-next/main/install.sh | sh -s -- join
+```
+
+For an arbiter, end the line with `arbiter join` instead.
+
+It updates itself. Running the first command again repairs the installation, or brings the newest version. Everything is in `~/.local/share/mycelium-runtime`, together with your chats.
+
 ## Install it on NixOS
 
 On x86_64. Nix downloads the programs, and nothing of Mycelium is compiled. The newest version is on [the releases page](https://github.com/mycelium-app/mycelium-next/releases).
@@ -98,7 +118,7 @@ systemd.user.services.mycelium-runtime.environment.SSH_AUTH_SOCK = "%t/ssh-agent
 
 With Home Manager, the line is `systemd.user.services.mycelium-runtime.Service.Environment = [ "SSH_AUTH_SOCK=%t/ssh-agent" ];`.
 
-### On Ubuntu 24.04
+### With Nix on Ubuntu 24.04
 
 Ubuntu refuses user namespaces to most programs, so there a chat can see which other programs run. The chat says so. To allow them for `bubblewrap`, run this once as an administrator:
 

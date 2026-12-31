@@ -2,8 +2,8 @@
 # publish.sh <commit> <built package> <version> <notes file>
 #
 # Copies the source of the commit to GitHub as one new commit, and publishes a release with
-# the programs and the flake. The branch nix gets the flake as one more commit. It can run
-# again after a failure.
+# the programs, the portable archive for install.sh and the flake. The branch nix gets the
+# flake as one more commit. It can run again after a failure.
 # GITHUB_TOKEN    may write the contents of the repository
 # PRIVATE_WORDS   a file with one extended regular expression per line; a match stops it
 # FILES           the folder that pack.sh wrote, to not pack again
@@ -27,20 +27,36 @@ github() {
 files=${FILES:-$work/files}
 [ -n "${FILES:-}" ] || "$root/scripts/release/pack.sh" "$package" "$version" "$files"
 archive=mycelium-runtime-$version-x86_64-linux.tar.xz
+portable=mycelium-runtime-$version-portable-x86_64-linux.tar.xz
+[ "$(cat "$files/latest")" = "$version" ] || { echo "$files is not $version"; exit 1; }
+(cd "$files" && sha256sum --check --quiet "$portable.sha256")
 
 echo "Looking for private words"
 mkdir "$work/source" "$work/flake" "$work/programs"
 git -C "$root" archive "$commit" | tar x -C "$work/source"
 tar xzf "$files/mycelium-next-flake.tar.gz" -C "$work/flake"
 tar xJf "$files/$archive" -C "$work/programs"
-if grep -rniEI -f "$words" "$work/source" "$work/flake" "$notes"; then
-  echo "The source, the flake or the notes hold private words"
-  exit 1
-fi
-if find "$work/programs" -type f -exec strings -n 6 {} + | grep -iE -f "$words"; then
-  echo "The programs hold private words"
-  exit 1
-fi
+mkdir "$work/portable"
+tar xJf "$files/$portable" -C "$work/portable"
+has_no_private_words() {
+  local found=0
+  grep -niE -f "$words" "$@" || found=$?
+  [ "$found" = 1 ] || { echo "Private words were found, or could not be looked for"; exit 1; }
+}
+has_no_private_words -rI "$work/source" "$work/flake" "$notes"
+find "$work/programs" "$work/portable" -type f -exec strings -n 6 {} + > "$work/strings"
+has_no_private_words "$work/strings"
+
+echo "Comparing the portable archive with $commit"
+unpacked=$work/portable/mycelium-runtime-$version
+for program in runtime_server runtime_arbiter; do
+  [ "$("$unpacked/bin/$program" --version)" = "$program $version" ] ||
+    { echo "$program is not $version"; exit 1; }
+done
+diff -r --no-dereference "$work/source/nix/portable/bin" "$unpacked/tools/bin"
+for file in "$work"/source/nix/portable/*.*; do
+  cmp "$file" "$unpacked/share/mycelium-runtime/$(basename "$file")"
+done
 
 echo "Copying the source"
 export GIT_AUTHOR_NAME=Claude GIT_AUTHOR_EMAIL=noreply@anthropic.com
@@ -67,7 +83,7 @@ publish() {
     '{tag_name: $tag, target_commitish: $copy, name: "Mycelium Runtime \($tag)", body: $notes,
       draft: true}' > "$work/release.json"
   id=$(github -X POST -d "@$work/release.json" "$api/releases" | jq -r .id)
-  for file in "$archive" mycelium-next-flake.tar.gz; do
+  for file in "$archive" "$portable" "$portable.sha256" latest mycelium-next-flake.tar.gz; do
     github -X POST -H 'Content-Type: application/octet-stream' -T "$files/$file" \
       "https://uploads.github.com/repos/$repository/releases/$id/assets?name=$file" |
       jq -r '"\(.name) \(.state)"'
@@ -90,9 +106,10 @@ while read -r id is_draft; do
 done <<< "$old"
 if $is_published; then
   echo "v$version is published already"
-  curl -sSL --fail --retry 3 \
-    "https://github.com/$repository/releases/download/v$version/mycelium-next-flake.tar.gz" |
-    cmp - "$files/mycelium-next-flake.tar.gz"
+  for file in mycelium-next-flake.tar.gz "$portable.sha256" latest; do
+    curl -sSL --fail --retry 3 \
+      "https://github.com/$repository/releases/download/v$version/$file" | cmp - "$files/$file"
+  done
 else
   publish
 fi

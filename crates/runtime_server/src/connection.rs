@@ -338,6 +338,13 @@ impl<R: AsyncBufRead + Unpin> Connection<R> {
                 return self.answer_later(id, async move { Ok(chats.harnesses().await) });
             }
             Command::ListMachines => Ok(Reply::Machines(self.network.machines())),
+            Command::UpdateMachine { machine } => {
+                let network = self.network.clone();
+                return self.answer_later(id, async move {
+                    network.update_machine(&machine).await?;
+                    Ok(Reply::Done)
+                });
+            }
             Command::CreateNetwork { name } => {
                 let network = self.network.clone();
                 return self.answer_later(id, async move {
@@ -939,6 +946,7 @@ fn may_app_ask(command: &Command) -> bool {
         Command::CreateNetwork { .. }
         | Command::LeaveNetwork
         | Command::Invite
+        | Command::UpdateMachine { .. }
         | Command::ConfirmMachine { .. }
         | Command::JoinNetwork { .. }
         | Command::ConfirmNetwork

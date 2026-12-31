@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     convert::Infallible,
+    pin::pin,
     sync::Arc,
     time::Duration,
 };
@@ -13,14 +14,19 @@ use runtime_mesh::{Incoming, Mesh, Priority, RelayAddress};
 use runtime_protocol::{
     id::MachineId,
     settings::{RELAYS_FOR_ARBITER, Relays},
+    updates::{ArbiterOrder, UPDATES_FOR_ARBITER},
 };
+use runtime_update::Installation;
 use tokio::{
     sync::{Semaphore, mpsc, oneshot},
     task::JoinSet,
     time::{interval, timeout},
 };
 
-use crate::folder::{Folder, Joined};
+use crate::{
+    folder::{Folder, Joined},
+    updates::Updates,
+};
 
 const CHECK_VOTERS_EVERY: Duration = Duration::from_secs(1);
 const ANSWER_WITHIN: Duration = Duration::from_secs(60);
@@ -28,11 +34,12 @@ const ANSWERS_AT_ONCE_FOR_EACH: usize = 8;
 
 type Telling = (Relays, oneshot::Sender<()>);
 
-/// Votes until the storage fails.
+/// Votes until the storage fails, and updates `installation` when the leader says so.
 pub async fn serve(
     mesh: Arc<Mesh>,
     mut joined: Joined,
     folder: &Folder,
+    installation: Installation,
 ) -> Result<Infallible, VoterError> {
     let (voter, mut outgoing) =
         Voter::open(mesh.machine().clone(), Seat::Arbiter, &folder.ledger()).await?;
@@ -45,6 +52,9 @@ pub async fn serve(
     let mut answering = JoinSet::new();
     let mut places = BTreeMap::new();
     let (tell, mut tellings) = mpsc::channel::<Telling>(1);
+    let updates = Arc::new(Updates::new(installation));
+    let mut looking = pin!(updates.keep_looking());
+    let mut has_voted = false;
     loop {
         tokio::select! {
             _ = check_voters.tick() => {
@@ -54,6 +64,11 @@ pub async fn serve(
                 if reported.as_ref() != Some(&status) {
                     eprintln!("{status}");
                     reported = Some(status);
+                }
+
+                if !has_voted && is_voting(&voter, mesh.machine()) {
+                    updates.started();
+                    has_voted = true;
                 }
 
                 if connected_to.as_ref() != Some(&machines) {
@@ -70,7 +85,7 @@ pub async fn serve(
                     .or_insert_with(|| Arc::new(Semaphore::new(ANSWERS_AT_ONCE_FOR_EACH)));
                 if let Ok(place) = places.clone().try_acquire_owned() {
                     let me = mesh.machine().clone();
-                    let answer = answer(me, voter.clone(), tell.clone(), question);
+                    let answer = answer(me, voter.clone(), tell.clone(), updates.clone(), question);
                     answering.spawn(async move {
                         let _place = place;
                         timeout(ANSWER_WITHIN, answer).await
@@ -96,6 +111,7 @@ pub async fn serve(
                 let _ = saved.send(());
             }
             Some(_) = asking.join_next() => {}
+            never = &mut looking => match never {},
             Some(answered) = answering.join_next() => {
                 if let Ok(Ok(Err(error @ (VoterError::Storage(_) | VoterError::Stopped(_))))) = answered {
                     return Err(error);
@@ -108,7 +124,7 @@ pub async fn serve(
 fn status(voter: &Voter, me: &MachineId, others: &BTreeSet<MachineId>) -> String {
     let others: Vec<_> = others.iter().map(MachineId::as_str).collect();
     let others = others.join(", ");
-    if voter.voters().contains(me) && voter.is_in_touch() {
+    if is_voting(voter, me) {
         format!("Voting with {others}.")
     } else {
         format!(
@@ -116,6 +132,10 @@ fn status(voter: &Voter, me: &MachineId, others: &BTreeSet<MachineId>) -> String
              join again with an empty folder."
         )
     }
+}
+
+fn is_voting(voter: &Voter, me: &MachineId) -> bool {
+    voter.voters().contains(me) && voter.is_in_touch()
 }
 
 async fn ask(mesh: Arc<Mesh>, outgoing: Outgoing) {
@@ -137,6 +157,7 @@ async fn answer(
     me: MachineId,
     voter: Arc<Voter>,
     tell: mpsc::Sender<Telling>,
+    updates: Arc<Updates>,
     incoming: Incoming,
 ) -> Result<(), VoterError> {
     let Incoming {
@@ -144,15 +165,16 @@ async fn answer(
         name,
         mut stream,
     } = incoming;
-    let is_telling = name == RELAYS_FOR_ARBITER && from != me && voter.voters().contains(&from);
-    if name != STREAM && !is_telling {
+    let is_for_arbiter = name == RELAYS_FOR_ARBITER || name == UPDATES_FOR_ARBITER;
+    let is_from_voter = from != me && voter.voters().contains(&from);
+    if name != STREAM && !(is_for_arbiter && is_from_voter) {
         return Ok(());
     }
 
     let Ok(question) = stream.question().await else {
         return Ok(());
     };
-    let answer = if is_telling {
+    let answer = if name == RELAYS_FOR_ARBITER {
         let Ok(relays) = serde_json::from_slice::<Relays>(&question) else {
             return Ok(());
         };
@@ -168,6 +190,15 @@ async fn answer(
         }
 
         Vec::new()
+    } else if name == UPDATES_FOR_ARBITER {
+        let Ok(order) = serde_json::from_slice::<ArbiterOrder>(&question) else {
+            return Ok(());
+        };
+        if order != ArbiterOrder::Report && voter.leader() != Some(from) {
+            return Ok(());
+        }
+
+        serde_json::to_vec(&updates.follow(order))?
     } else {
         voter.answer(&question).await?
     };

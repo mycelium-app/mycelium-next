@@ -64,6 +64,7 @@ pub struct Folders {
     sandbox: (PathBuf, Option<PathBuf>),
     /// The program `runtime_mcp`.
     mcp: Option<PathBuf>,
+    server: PathBuf,
 }
 
 impl Folders {
@@ -91,6 +92,7 @@ impl Folders {
             proxy: None,
             sandbox: (open_sandbox.clone(), Some(open_sandbox)),
             mcp: None,
+            server: env!("CARGO_BIN_EXE_runtime_server").into(),
         };
         folders.link("git");
         folders.install("acp_mock", &run_mock);
@@ -152,6 +154,23 @@ impl Folders {
         let nono = nono.expect("nono 0.84.0 is on the path");
         self.sandbox = (built_sandbox(), Some(nono));
         self
+    }
+
+    /// Puts the server where `install.sh` does. Returns the folder of its version, which
+    /// is in the data folder.
+    pub fn install_without_nix(&mut self) -> PathBuf {
+        let version = self.data.join("versions/1.0.0");
+        for folder in ["bin", "share/mycelium-runtime"] {
+            fs::create_dir_all(version.join(folder)).unwrap();
+        }
+
+        fs::set_permissions(&self.data, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(version.join("share/mycelium-runtime/portable"), "").unwrap();
+        let server = version.join("bin/runtime_server");
+        let copied = Command::new("cp").arg(&self.server).arg(&server).status();
+        assert!(copied.unwrap().success());
+        self.server = server;
+        version
     }
 
     /// Has a server of these folders find the `runtime_mcp` program.
@@ -370,7 +389,7 @@ impl Folders {
     }
 
     fn command(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_runtime_server"));
+        let mut command = Command::new(&self.server);
         if !self.are_agents_real {
             let path = [self.first_on_path(), self.home().join("bin")];
             command
@@ -382,6 +401,7 @@ impl Folders {
 
         command
             .args(["--default-harness", "mock", "--no-public-relays"])
+            .args(["--releases", "http://127.0.0.1:1"])
             .arg("--keeper")
             .arg(keeper())
             .arg("--data-dir")
