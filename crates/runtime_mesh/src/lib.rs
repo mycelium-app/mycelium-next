@@ -11,6 +11,7 @@ mod key;
 mod memory;
 mod mesh;
 mod pictures;
+mod resting;
 mod stream;
 mod transport;
 
@@ -20,4 +21,5 @@ pub use key::{InvalidRelay, RelayAddress, SecretKey};
 pub use memory::MemoryNetwork;
 pub use mesh::{Incoming, Links, Mesh, Network, OpenError, Route, Settings, StartError};
 pub use pictures::{Picture, Pictures};
+pub use resting::wait_for_call;
 pub use stream::{MAX_MESSAGE, Priority, RecvStream, SendStream, Stream};

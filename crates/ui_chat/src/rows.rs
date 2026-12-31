@@ -35,6 +35,7 @@ use crate::{
     images::Message,
     picture::pictures,
     steps::Summary,
+    touch::{self, Entry, Sheet},
     transcript::{
         Answer, Ask, Delivery, Detail, Item, Notice, Question, Tool, ToolState, WaitingPrompt,
     },
@@ -143,6 +144,7 @@ fn prompt(place: Place, message: &Message, cx: &App) -> AnyElement {
     let id = place.id("prompt");
     let images = (!message.images.is_empty()).then(|| pictures(&id, &message.images, cx));
     let text = (!message.text.is_empty()).then(|| message.text.clone());
+    let is_touch = touch::is_on(cx);
     div()
         .h_flex()
         .justify_end()
@@ -152,13 +154,14 @@ fn prompt(place: Place, message: &Message, cx: &App) -> AnyElement {
                 .test_support()
                 .role(Role::Article)
                 .aria_label(SharedString::from(label))
-                .max_w(relative(0.74))
+                .max_w(relative(if is_touch { 0.84 } else { 0.74 }))
                 .v_flex()
                 .gap(px(10.))
                 .px(px(14.))
                 .py(px(10.))
                 .rounded(px(14.))
                 .rounded_br(px(4.))
+                .when(is_touch, |this| this.px_4().rounded(px(18.)))
                 .bg(palette(cx).selected)
                 .children(images)
                 .children(text),
@@ -489,11 +492,10 @@ fn controls(
     let chat = place.chat;
     let request = question.request;
     let buttons = div().h_flex().flex_wrap().gap_2();
-    let decline = quiet_button(place.id("decline"), "Decline", cx).on_click(cx.listener(
-        move |this, _, window, cx| {
-            this.answer(chat, request, form::decline(), window, cx);
-        },
-    ));
+    let decline = touch::fill(quiet_button(place.id("decline"), "Decline", cx), cx);
+    let decline = decline.on_click(cx.listener(move |this, _, window, cx| {
+        this.answer(chat, request, form::decline(), window, cx);
+    }));
     let shown = div().v_flex().gap_4();
     match (&question.ask, form) {
         (Ask::Choice(options), _) => {
@@ -502,25 +504,23 @@ fn controls(
         }
         (Ask::Form(_), Some(form)) => {
             let filled = form.clone();
-            let submit = main_button(place.id("submit"), "Submit", cx).on_click(cx.listener(
-                move |this, _, window, cx| {
-                    let result = filled.update(cx, |form, cx| form.accept(window, cx));
-                    this.remeasure(place, cx);
-                    this.answer(chat, request, result, window, cx);
-                },
-            ));
+            let submit = touch::fill(main_button(place.id("submit"), "Submit", cx), cx);
+            let submit = submit.on_click(cx.listener(move |this, _, window, cx| {
+                let result = filled.update(cx, |form, cx| form.accept(window, cx));
+                this.remeasure(place, cx);
+                this.answer(chat, request, result, window, cx);
+            }));
             shown
                 .child(form)
                 .child(buttons.child(submit).child(decline))
         }
         (Ask::Link(url), _) if opens_in_browser(url) => {
             let address = url.clone();
-            let open = main_button(place.id("open"), "Open link", cx).on_click(cx.listener(
-                move |this, _, window, cx| {
-                    cx.open_url(&address);
-                    this.answer(chat, request, form::accept_link(), window, cx);
-                },
-            ));
+            let open = touch::fill(main_button(place.id("open"), "Open link", cx), cx);
+            let open = open.on_click(cx.listener(move |this, _, window, cx| {
+                cx.open_url(&address);
+                this.answer(chat, request, form::accept_link(), window, cx);
+            }));
             shown
                 .child(div().min_w_0().child(url.clone()))
                 .child(buttons.child(open).child(decline))
@@ -551,7 +551,7 @@ fn choices(
     let chat = place.chat;
     let answering = |button: Button, option: &PermissionOption, cx: &mut Context<ChatView>| {
         let result = chosen(option);
-        button.on_click(cx.listener(move |this, _, window, cx| {
+        touch::fill(button, cx).on_click(cx.listener(move |this, _, window, cx| {
             this.answer(chat, request, result.clone(), window, cx);
         }))
     };
@@ -598,6 +598,42 @@ fn choices(
             )
         };
         let more = filled_button(place.id("answers"), colour, hover, front, cx);
+        if touch::is_on(cx) {
+            let sheet = move |_: &App| {
+                let entries = others.iter().map(|(name, result)| {
+                    let (view, result) = (view.clone(), result.clone());
+                    let entry = Entry::new(name.clone(), move |window, cx| {
+                        view.update(cx, |this, cx| {
+                            this.answer(chat, request, result.clone(), window, cx);
+                        });
+                    });
+                    if all_allow {
+                        entry.icon(Icon::new(IconName::Check))
+                    } else {
+                        entry
+                    }
+                });
+                Sheet::new(name).entries(entries)
+            };
+            let more = more
+                .h_auto()
+                .min_h(touch::PRESSED)
+                .w(px(44.))
+                .rounded(px(12.))
+                .rounded_l(px(4.))
+                .icon(IconName::ChevronDown)
+                .accessibility_label(name)
+                .on_click(move |_, window, cx| touch::open_sheet(sheet.clone(), window, cx));
+            return div()
+                .h_flex()
+                .flex_1()
+                .items_stretch()
+                .gap(px(2.))
+                .child(first.rounded_r(px(4.)))
+                .child(more)
+                .into_any_element();
+        }
+
         let menu = move |menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
             others
                 .iter()

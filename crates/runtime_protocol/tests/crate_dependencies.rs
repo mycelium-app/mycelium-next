@@ -45,7 +45,8 @@ fn parse_crates_document(document: &str) -> DocumentedCrates {
             named: named
                 .map(|name| match name.split_once('_') {
                     Some((
-                        "runtime" | "ui" | "workspaces" | "swarm" | "memory" | "artefacts",
+                        "runtime" | "ui" | "workspaces" | "swarm" | "memory" | "artefacts"
+                        | "chats" | "gpui",
                         _,
                     )) => name.to_owned(),
                     _ => format!("runtime_{name}"),

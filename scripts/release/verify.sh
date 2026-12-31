@@ -2,7 +2,7 @@
 # verify.sh <version>: installs the newest published release into an empty Nix store, checks
 # that it is this version, and starts it. Without user namespaces it installs into the store
 # of this machine and builds it there once more. Then it installs the release with install.sh
-# in Ubuntu 24.04.
+# in Ubuntu 24.04, and checks that the app for Android can be downloaded.
 set -euo pipefail
 version=$1
 address=github:mycelium-app/mycelium-next/nix
@@ -56,3 +56,8 @@ for tool in "claude-agent-acp --cli --version" "codex-acp cli -V" "opencode --ve
   su sam -c "~/.local/share/mycelium-runtime/current/tools/bin/$tool" < /dev/null
 done
 EOF
+
+echo "Downloading the app for Android"
+curl -fsSL -o "$work/mycelium-chats.apk" \
+  https://github.com/mycelium-app/mycelium-next/releases/latest/download/mycelium-chats.apk
+unzip -tq "$work/mycelium-chats.apk"

@@ -23,6 +23,9 @@ Rust, prefixed `runtime_`. Agreed: the prefix, a minimal keeper, SSH and VNC as 
 |---|---|---|
 | `acp_mock` | A pretend agent that speaks ACP version 2 and follows a script. For integration tests only | None of ours |
 | `chats_app` | A simple chat app in GPUI, built once the basics of Runtime work. It proves that Runtime can be used from outside | `runtime_protocol`, `ui_appearance`, `runtime_client`, `ui_chat` |
+| `chats_android` | Chats as an app for Android: its window, its notifications and the service that stays connected | `chats_app`, `gpui_android`, `runtime_client`, `protocol`, `runtime_viewer`, `ui_appearance`, `ui_chat` |
+| `gpui_android` | What GPUI needs from Android to draw a window and take touches | None of ours |
+| `runtime_viewer` | A phone's place in a network without a Runtime of its own | `runtime_client`, `runtime_mesh`, `protocol` |
 | `ui_appearance` | The appearance settings that apps share: options, the saved choice, theme and form | None of ours |
 | `runtime_client` | How an app reaches the server on its own machine: connects, starts it when needed, and sends commands | `protocol` |
 

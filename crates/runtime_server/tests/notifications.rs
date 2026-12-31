@@ -9,26 +9,28 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::{BufRead, BufReader, Write},
+    net::{Ipv4Addr, SocketAddr},
     os::unix::net::UnixStream,
 };
 
 use bus::{Notification, PrivateBus, Server as Desktop};
 use runtime_mesh::{Priority, SecretKey};
 use runtime_protocol::{
-    command::{Command, ErrorReason, Reply, StartChat},
+    command::{Command, ErrorReason, MachineSummary, Reply, StartChat},
     id::{ChatId, PromptId, Tag},
     log::{AcpSide, ChatFolder, Entry, Event},
     notifications::{Level, Notifications, Request},
     raw::RawJson,
-    settings::Role,
+    settings::{Relays, Role, SettingId},
 };
 use serde_json::{Value, json};
 use server::{
     Client, Folders, Server, mock_agent,
     network::{
-        are_online, change, create_network, finished_turns, join, join_as_arbiter, prompt, reason,
-        wait_until,
+        are_online, change, create_network, finished_turns, join, join_as, prompt, reason,
+        start_relay, wait_until,
     },
+    phone::Phone,
     policy::{isolated, limit_throwaway_chats},
 };
 use tokio::runtime::Runtime;
@@ -473,7 +475,7 @@ fn a_machine_can_neither_show_nor_withdraw_what_is_not_its_own() {
     run_turn(&mut client, chat, "go");
     running.block_on(desktop.notification());
     let secret = SecretKey::generate();
-    let (willow, atlas) = join_as_arbiter(&mut client, &running, secret, "willow");
+    let (willow, atlas) = join_as(&mut client, &running, secret, "willow", Role::Arbiter);
     let ask = |question: Value| -> Value {
         let question = question.to_string();
         let asked = willow.ask(&atlas, "notice", Priority::Normal, question.as_bytes());
@@ -513,4 +515,129 @@ async fn a_machine_without_a_notification_server_leaves_it_to_the_next() {
     run_turn(&mut at_atlas, chat, "go");
 
     assert_eq!(desktop.notification().await.title, "go");
+}
+
+fn told_chat(asked: &Value) -> Option<ChatId> {
+    serde_json::from_value(asked["show"]["chat"].clone()).ok()
+}
+
+#[test]
+fn a_phone_is_told_of_a_chat_until_a_person_opens_it() {
+    let folders = saying("All done.");
+    let bus = PrivateBus::stopped();
+    let server = start_on(&folders, &bus);
+    let mut client = server.connect();
+    create_network(&mut client, "atlas");
+    let (phone, _) = Phone::join(&mut client, Role::Viewer);
+
+    let chat = start_chat(&mut client);
+    run_turn(&mut client, chat, "go");
+
+    let asked = phone.next_notice(&json!({ "Ok": null }));
+    assert_eq!(asked, json!({ "when_used": chat }));
+    let asked = phone.next_notice(&json!({ "Ok": "shown" }));
+    assert_eq!(told_chat(&asked), Some(chat), "{asked}");
+    assert_eq!(asked["show"]["title"], "go");
+    assert_eq!(asked["show"]["needs_person"], false);
+
+    notify(&mut client, Request::InFront { chat: Some(chat) }).unwrap();
+    let asked = phone.next_notice(&json!({ "Ok": null }));
+    assert_eq!(asked, json!({ "withdraw": chat }));
+}
+
+#[test]
+fn a_phone_that_has_the_chat_open_closes_its_notification_on_the_desktop() {
+    let folders = saying("All done.");
+    let bus = PrivateBus::started();
+    let running = Runtime::new().unwrap();
+    let mut desktop = running.block_on(Desktop::start(&bus, CAPABILITIES));
+    let server = start_on(&folders, &bus);
+    let mut client = server.connect();
+    create_network(&mut client, "atlas");
+    let (phone, node) = Phone::join(&mut client, Role::Viewer);
+
+    let chat = start_chat(&mut client);
+    run_turn(&mut client, chat, "go");
+    let asked = phone.next_notice(&json!({ "Ok": null }));
+    assert_eq!(asked, json!({ "when_used": chat }));
+    let asked = phone.next_notice(&json!({ "Ok": "shown" }));
+    assert_eq!(told_chat(&asked), Some(chat), "{asked}");
+    let shown = running.block_on(desktop.notification());
+
+    let mut app = phone.connect(&node).unwrap();
+    notify(&mut app, Request::InFront { chat: Some(chat) }).unwrap();
+
+    assert_eq!(running.block_on(desktop.closed()), shown.id);
+}
+
+#[test]
+fn only_the_desktop_in_use_makes_a_sound_and_the_phone_does_if_it_cannot_tell() {
+    let folders = saying("All done.");
+    let bus = PrivateBus::started();
+    let running = Runtime::new().unwrap();
+    let mut desktop = running.block_on(Desktop::start(&bus, CAPABILITIES));
+    let server = start_on(&folders, &bus);
+    let mut client = server.connect();
+    create_network(&mut client, "atlas");
+    let sound = Notifications {
+        sound: true,
+        ..Notifications::default()
+    };
+    change(&mut client, Notifications::setting_id(), &sound).unwrap();
+    let (phone, _) = Phone::join(&mut client, Role::Viewer);
+    notify(&mut client, Request::InFront { chat: None }).unwrap();
+    let unused = json!({ "Ok": null });
+
+    let chat = start_chat(&mut client);
+    run_turn(&mut client, chat, "first");
+    assert_eq!(phone.next_notice(&unused), json!({ "when_used": chat }));
+    assert_eq!(running.block_on(desktop.notification()).title, "first");
+    let asked = phone.next_notice(&json!({ "Ok": "shown" }));
+    assert_eq!(told_chat(&asked), Some(chat), "{asked}");
+    assert_eq!(asked["show"]["sound"], false);
+
+    drop(desktop);
+    let chat = start_chat(&mut client);
+    run_turn(&mut client, chat, "second");
+    assert_eq!(phone.next_notice(&unused), json!({ "when_used": chat }));
+    let asked = phone.next_notice(&json!({ "Ok": "shown" }));
+    assert_eq!(told_chat(&asked), Some(chat), "{asked}");
+    assert_eq!(asked["show"]["sound"], true);
+}
+
+#[test]
+fn a_resting_phone_is_called_again_once_its_relay_is_back() {
+    let folders = saying("All done.");
+    let bus = PrivateBus::stopped();
+    let relays_run = Runtime::new().unwrap();
+    let anywhere = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    let (relay, address) = relays_run.block_on(start_relay(anywhere));
+    let port = relay.http_addr().unwrap();
+    let server = start_on(&folders, &bus);
+    let mut client = server.connect();
+    create_network(&mut client, "atlas");
+    let relays = Relays {
+        addresses: vec![address.clone()],
+        use_public: false,
+    };
+    let setting = SettingId::Named("relays".to_owned());
+    change(&mut client, setting, &relays).unwrap();
+    let (phone, node) = Phone::join(&mut client, Role::Viewer);
+    let willow = phone.machine();
+    let resting = phone.rest();
+    let rests = |machines: &Vec<MachineSummary>| {
+        let mut machines = machines.iter();
+        machines.any(|it| it.machine == willow && it.is_resting)
+    };
+    wait_until(|| client.machines(), rests);
+    relays_run.block_on(relay.shutdown()).unwrap();
+
+    let chat = start_chat(&mut client);
+    run_turn(&mut client, chat, "go");
+    wait_until(|| client.machines(), |machines| !rests(machines));
+    let (_relay, _) = relays_run.block_on(start_relay(port));
+    let phone = resting.wake_when_called(&address.parse().unwrap(), &node);
+
+    let asked = phone.next_notice(&json!({ "Ok": "shown" }));
+    assert_eq!(told_chat(&asked), Some(chat), "{asked}");
 }

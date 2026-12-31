@@ -35,6 +35,7 @@ struct Look {
     chosen: Appearance,
     /// The choices that are not in the file, and why.
     unsaved: Option<(Map<String, Value>, io::Error)>,
+    text_scale: f32,
     system_dark: bool,
     system_accent: Option<Hsla>,
     palette: Palette,
@@ -71,6 +72,7 @@ pub fn init(file: PathBuf, sizes: Sizes, cx: &mut App) {
         sizes,
         chosen: Appearance::of(chosen),
         unsaved: None,
+        text_scale: 1.,
         system_dark: is_dark(cx.window_appearance()),
         system_accent: None,
         palette: Palette::new(true, Accent::default(), None),
@@ -145,6 +147,13 @@ pub(crate) fn desktop_accent(cx: &App) -> Option<Hsla> {
     cx.global::<Look>().system_accent
 }
 
+/// Makes all text larger or smaller than the person chose here, as a phone does for every
+/// app. It is 1 until this is called.
+pub fn scale_text(scale: f32, cx: &mut App) {
+    cx.global_mut::<Look>().text_scale = scale;
+    show(cx);
+}
+
 /// The colours to draw with now.
 pub fn palette(cx: &App) -> &Palette {
     &cx.global::<Look>().palette
@@ -152,7 +161,12 @@ pub fn palette(cx: &App) -> &Palette {
 
 /// A text size of the boards, at the size the person chose.
 pub fn text(size: Pixels, cx: &App) -> Pixels {
-    size * appearance(cx).text_size.scale()
+    size * scale_of_text(cx)
+}
+
+fn scale_of_text(cx: &App) -> f32 {
+    let look = cx.global::<Look>();
+    look.chosen.text_size.scale() * look.text_scale
 }
 
 /// The size of code, at the sizes the person chose.
@@ -164,8 +178,7 @@ pub fn code_size(cx: &App) -> Pixels {
 /// The height of a row of the boards, at the density the person chose. Large
 /// text makes it taller, and it is never too low to click.
 pub fn row(height: Pixels, cx: &App) -> Pixels {
-    let chosen = appearance(cx);
-    let height = height * chosen.density.scale() * chosen.text_size.scale().max(1.);
+    let height = height * appearance(cx).density.scale() * scale_of_text(cx).max(1.);
     height.max(LOWEST_ROW)
 }
 

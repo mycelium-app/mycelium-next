@@ -19,6 +19,12 @@ Depends on: all libraries.
 - Only the machine that runs a chat decides what to tell about it, in `notices.rs`, and
   `notifications.rs` asks one machine after another to show it. It stops after a lost
   answer, so a person is not told twice.
+- `phones.rs` holds what each phone is to show and what it shows, and `notifications.rs` has one
+  task for each phone that something is new for. It ends once the phone is up to date.
+- A phone is a machine with the role Viewer that opens the stream `viewer` on a control plane
+  node, and then speaks the socket's protocol. `may_phone_ask` in `connection.rs` lists what it
+  may do, and a new command has to say it there. `reader.rs` says for whom chats are read:
+  what a phone sees is what both the phone and the node may open.
 - A click on a button of a notification goes the way of an answer from a window.
 - Each notification gets a key that no later one of this machine reuses. A click
   that was on its way when a replacement was shown therefore answers nothing, and
@@ -219,7 +225,7 @@ Depends on: all libraries.
 - SIGTERM and SIGINT stop it. Agents keep running in their keepers.
 - `apps.rs` runs the server of each installed app and starts it again when it ends. It
   talks over the same `connection.rs` as a client, which refuses it what only a person
-  may do. A new command has to say there which of the two it is.
+  may do. A new command has to say there which of them it is.
 - `network/stores.rs` answers an app's store from the ledger. A control plane node checks
   the machine that asks, for each scope. A worker keeps the records that it follows in
   memory, and reads only those while it is cut off.

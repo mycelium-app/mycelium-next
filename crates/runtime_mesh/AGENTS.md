@@ -29,6 +29,9 @@ Depends on: `runtime_protocol`.
   can only be found at the old ones.
 - A relay sends to the newest sign-in of a key. So checking a relay takes its
   packets from a connection through it for that moment, and they are repeated.
+- A phone whose app is closed has no connections, because iroh sends something
+  on each at least every five seconds. It waits at a relay with `wait_for_call`.
+  The other machines list it in `Network::called` and reach it with `Mesh::call`.
 - The pictures and how they are calculated come from Matrix's specification.
   Never change the list, its order or the text that is hashed: older machines
   would show different pictures.

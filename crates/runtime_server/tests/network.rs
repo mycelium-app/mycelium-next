@@ -12,7 +12,6 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use iroh_relay::server::{RelayConfig, Server as Relay, ServerConfig};
 use runtime_arbiter::{Folder, Joined, serve};
 use runtime_ledger::renewal::RightToRun;
 use runtime_log::Log;
@@ -38,8 +37,8 @@ use crate::server::{
     kill, mock_agent,
     network::{
         WITHIN, a_deleted_worktree_comes_back, are_online, change, create_network, finished_turns,
-        invite, join, join_as_arbiter, machine_settings, moved, no_group, prompt, prompt_is_taken,
-        reason, reasons, settings, wait_until,
+        invite, join, join_as, machine_settings, moved, no_group, prompt, prompt_is_taken, reason,
+        reasons, settings, start_relay, wait_until,
     },
 };
 
@@ -544,15 +543,6 @@ fn a_machine_tells_its_version_when_it_joined_and_which_chats_it_runs() {
     assert!((killed..=now()).contains(&gone.offline_since.unwrap()));
 }
 
-async fn start_relay() -> (Relay, String) {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let mut config = ServerConfig::default();
-    config.relay = Some(RelayConfig::from_http_listener(listener).unwrap());
-    let relay = Relay::spawn(config).await.unwrap();
-    let address = format!("http://{}", relay.http_addr().unwrap());
-    (relay, address)
-}
-
 fn relays(client: &mut Client) -> Vec<RelayStatus> {
     match client.ask(Command::ListRelays).unwrap() {
         Reply::Relays(relays) => relays,
@@ -563,7 +553,7 @@ fn relays(client: &mut Client) -> Vec<RelayStatus> {
 #[test]
 fn every_machine_uses_the_relays_of_its_network_without_a_restart() {
     let running = tokio::runtime::Runtime::new().unwrap();
-    let (_relay, address) = running.block_on(start_relay());
+    let (_relay, address) = running.block_on(start_relay((Ipv4Addr::LOCALHOST, 0).into()));
     let nothing_answers = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let silent = format!("http://{}", nothing_answers.local_addr().unwrap());
     drop(nothing_answers);
@@ -604,7 +594,7 @@ fn an_arbiter_is_told_the_relays_of_its_network() {
     let folder = Folder::open(&path).unwrap();
     let running = tokio::runtime::Runtime::new().unwrap();
     let secret = folder.secret().unwrap();
-    let (mesh, atlas) = join_as_arbiter(&mut client, &running, secret, "willow");
+    let (mesh, atlas) = join_as(&mut client, &running, secret, "willow", Role::Arbiter);
     let joined = Joined {
         machine: atlas,
         relays: Vec::new(),

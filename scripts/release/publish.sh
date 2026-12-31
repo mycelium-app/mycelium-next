@@ -7,6 +7,7 @@
 # GITHUB_TOKEN    may write the contents of the repository
 # PRIVATE_WORDS   a file with one extended regular expression per line; a match stops it
 # FILES           the folder that pack.sh wrote, to not pack again
+# APK             the signed app for Android, from crates/chats_android/build.sh release
 set -euo pipefail
 commit=$1 package=$(realpath "$2") version=$3 notes=$(realpath "$4")
 repository=mycelium-app/mycelium-next
@@ -24,6 +25,7 @@ github() {
     <<< "Authorization: Bearer $GITHUB_TOKEN"
 }
 
+apk=$(realpath "${APK:?name the signed app for Android}")
 files=${FILES:-$work/files}
 [ -n "${FILES:-}" ] || "$root/scripts/release/pack.sh" "$package" "$version" "$files"
 archive=mycelium-runtime-$version-x86_64-linux.tar.xz
@@ -45,6 +47,9 @@ has_no_private_words() {
 }
 has_no_private_words -rI "$work/source" "$work/flake" "$notes"
 find "$work/programs" "$work/portable" -type f -exec strings -n 6 {} + > "$work/strings"
+mkdir "$work/app"
+unzip -q "$apk" -d "$work/app"
+find "$work/app" -type f -exec strings -n 6 {} + -exec strings -n 6 -e l {} + >> "$work/strings"
 has_no_private_words "$work/strings"
 
 echo "Comparing the portable archive with $commit"
@@ -57,6 +62,9 @@ diff -r --no-dereference "$work/source/nix/portable/bin" "$unpacked/tools/bin"
 for file in "$work"/source/nix/portable/*.*; do
   cmp "$file" "$unpacked/share/mycelium-runtime/$(basename "$file")"
 done
+
+strings -n 5 -e l "$work/app/AndroidManifest.xml" | grep -Fx "$version" > /dev/null ||
+  { echo "$apk is not $version"; exit 1; }
 
 echo "Copying the source"
 export GIT_AUTHOR_NAME=Claude GIT_AUTHOR_EMAIL=noreply@anthropic.com
@@ -83,9 +91,13 @@ publish() {
     '{tag_name: $tag, target_commitish: $copy, name: "Mycelium Runtime \($tag)", body: $notes,
       draft: true}' > "$work/release.json"
   id=$(github -X POST -d "@$work/release.json" "$api/releases" | jq -r .id)
-  for file in "$archive" "$portable" "$portable.sha256" latest mycelium-next-flake.tar.gz; do
-    github -X POST -H 'Content-Type: application/octet-stream' -T "$files/$file" \
-      "https://uploads.github.com/repos/$repository/releases/$id/assets?name=$file" |
+  mkdir "$work/assets"
+  cp "$files/$archive" "$files/$portable" "$files/$portable.sha256" "$files/latest" \
+    "$files/mycelium-next-flake.tar.gz" "$work/assets"
+  cp "$apk" "$work/assets/mycelium-chats.apk"
+  for file in "$work"/assets/*; do
+    github -X POST -H 'Content-Type: application/octet-stream' -T "$file" \
+      "https://uploads.github.com/repos/$repository/releases/$id/assets?name=$(basename "$file")" |
       jq -r '"\(.name) \(.state)"'
   done
   github -X PATCH -d '{"draft": false, "make_latest": "true"}' "$api/releases/$id" |

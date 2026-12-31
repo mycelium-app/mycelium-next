@@ -13,19 +13,15 @@ use tokio::sync::{
     mpsc, watch,
 };
 
-use crate::{blocking::blocking, changes::Changes, network::Network};
+use crate::{blocking::blocking, changes::Changes, network::Network, reader::Reader};
 
-/// The chats with all of these tags that a person may open on this machine.
-pub async fn list(
-    log: Arc<Log>,
-    network: &Network,
-    tags: BTreeSet<Tag>,
-) -> Result<Vec<ChatSummary>> {
+/// The chats with all of these tags that `reader` may open.
+pub async fn list(log: Arc<Log>, reader: &Reader, tags: BTreeSet<Tag>) -> Result<Vec<ChatSummary>> {
     let chats = blocking(move || log.chats(&tags)).await?;
     Ok(chats
         .into_iter()
-        .filter(|(chat, state)| network.may_open_here(*chat, state.group).is_ok())
-        .map(|(chat, state)| summarise(network, chat, state))
+        .filter(|(chat, state)| reader.may_open(*chat, state.group).is_ok())
+        .map(|(chat, state)| summarise(reader.network(), chat, state))
         .collect())
 }
 
@@ -54,7 +50,7 @@ fn summarise(network: &Network, chat: ChatId, state: ChatState) -> ChatSummary {
 /// to one of them.
 pub struct FollowingList {
     log: Arc<Log>,
-    network: Network,
+    reader: Reader,
     settings: watch::Receiver<()>,
     tags: BTreeSet<Tag>,
     changes: Receiver<ChatId>,
@@ -66,19 +62,19 @@ impl FollowingList {
     /// Returns the list as it is now, to be sent before running this.
     pub async fn begin(
         log: Arc<Log>,
-        network: Network,
+        reader: Reader,
         tags: BTreeSet<Tag>,
         changes: &Changes,
         to_client: mpsc::Sender<FromServer>,
     ) -> Result<(Reply, Self)> {
         let changes = changes.follow();
-        let settings = network.follow_settings();
-        let chats = list(log.clone(), &network, tags.clone()).await?;
+        let settings = reader.network().follow_settings();
+        let chats = list(log.clone(), &reader, tags.clone()).await?;
         let known = chats.iter().map(|chat| (chat.chat, chat.clone())).collect();
         let following = Self {
             log,
             settings,
-            network,
+            reader,
             tags,
             changes,
             known,
@@ -107,7 +103,7 @@ impl FollowingList {
 
     /// False once the client is gone.
     async fn catch_up(&mut self) -> Result<bool> {
-        let listed = list(self.log.clone(), &self.network, self.tags.clone()).await?;
+        let listed = list(self.log.clone(), &self.reader, self.tags.clone()).await?;
         let mut chats: BTreeSet<ChatId> = self.known.keys().copied().collect();
         chats.extend(listed.iter().map(|chat| chat.chat));
         for chat in chats {
@@ -128,11 +124,11 @@ impl FollowingList {
             }
             Err(error) => return Err(error),
         };
-        if self.network.may_open_here(chat, state.group).is_err() {
+        if self.reader.may_open(chat, state.group).is_err() {
             return self.send_gone(chat).await;
         }
 
-        let summary = summarise(&self.network, chat, state);
+        let summary = summarise(self.reader.network(), chat, state);
         let before = self.known.get(&chat);
         let is_listed = summary.tags.is_superset(&self.tags);
         let is_news = before != Some(&summary);

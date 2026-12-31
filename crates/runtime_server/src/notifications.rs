@@ -3,6 +3,7 @@
 
 use std::{
     collections::{BTreeSet, HashMap},
+    future::pending,
     process::Stdio,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError, Weak,
@@ -11,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-use futures_util::future::join_all;
+use futures_util::future::{join, join_all};
 use runtime_log::{ChatState, Log, OpenRequest};
 use runtime_notify::{Bus, Button, Chosen, NotShown, Notice as DesktopNotice, Notifier};
 use runtime_protocol::{
@@ -19,15 +20,14 @@ use runtime_protocol::{
     command::{CommandError, ErrorReason, FollowFrom},
     id::{ChatId, GroupId, MachineId, Mark, Tag},
     log::{Entry, Event},
-    notifications::Notifications as Setting,
+    notifications::{Answered, NoticeQuestion, Notifications as Setting, Show},
     raw::RawJson,
 };
-use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::{
     process::Command,
     sync::{broadcast::error::RecvError, mpsc},
-    time::{Instant, timeout},
+    time::{Instant, sleep, timeout},
 };
 
 use crate::{
@@ -35,9 +35,10 @@ use crate::{
     changes::Changes,
     chat::read_entries,
     network::{CopyReply, Network},
-    notices::{Answerable, Saying, is_wanted},
+    notices::{Saying, is_wanted},
+    phones::{News, Phones},
     refusal::{refusal, refused},
-    setup::Setup,
+    setup::{CHAT_TAG, Setup},
 };
 
 /// How long a chat that just started or moved has to reach the ledger of the machine that
@@ -47,6 +48,11 @@ const OWNER_KNOWN_WITHIN: Duration = Duration::from_secs(1);
 const SAYS_WHEN_USED_WITHIN: Duration = Duration::from_secs(2);
 /// How long another machine has to show a notification.
 const SHOWS_WITHIN: Duration = Duration::from_secs(10);
+/// A person who used a machine within this time still is at it.
+const IN_USE: Duration = Duration::from_mins(5);
+/// How long a phone that could not be told something is left alone at first, and at most.
+const FIRST_RETRY: Duration = Duration::from_secs(10);
+const LAST_RETRY: Duration = Duration::from_mins(15);
 const TEST_KEY: &str = "test";
 
 /// What a chat's task has to tell.
@@ -56,44 +62,6 @@ pub struct Notice {
     pub tags: BTreeSet<Tag>,
     pub title: Option<String>,
     pub saying: Saying,
-}
-
-/// What one machine asks another.
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum NoticeQuestion {
-    /// Answered with the milliseconds since a person last used an app there, if
-    /// the asking machine runs the chat.
-    WhenUsed(ChatId),
-    Show(Box<Show>),
-    /// A person opened the chat on the asking machine.
-    Seen(ChatId),
-}
-
-/// A notification as it travels. It never names a program.
-#[derive(Clone, Serialize, Deserialize)]
-pub struct Show {
-    pub chat: ChatId,
-    /// The tag that names the app.
-    pub app: String,
-    pub title: String,
-    pub text: String,
-    pub about: Mark,
-    pub is_question: bool,
-    /// Set if it can be answered with a button.
-    pub question: Option<Answerable>,
-    pub sound: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Answered {
-    Shown,
-    /// The chat is open in a window in front, so nothing is shown anywhere.
-    IsOpen,
-    CannotShow,
-    /// It took too long, and it may be on the screen.
-    MayBeShown,
 }
 
 /// A button that a person clicked.
@@ -116,6 +84,7 @@ struct Shared {
     windows: Mutex<Windows>,
     shown: Mutex<HashMap<ChatId, Remembered>>,
     generation: AtomicU64,
+    phones: Mutex<Phones>,
     /// Held while what is on the screen changes.
     changing: tokio::sync::Mutex<()>,
 }
@@ -150,6 +119,7 @@ impl Notifications {
             windows: Mutex::default(),
             shown: Mutex::default(),
             generation: AtomicU64::default(),
+            phones: Mutex::default(),
             changing: tokio::sync::Mutex::default(),
         }));
         tokio::spawn(deliver(Arc::downgrade(&notifications.0), to_deliver));
@@ -209,6 +179,18 @@ impl Notifications {
             NoticeQuestion::Seen(chat) => {
                 reply.answer(self.seen_by(&from, chat).await).await;
             }
+            NoticeQuestion::Withdraw(chat) => {
+                let withdrawn = if self.is_owner(&from, chat).await {
+                    self.withdraw(chat).await;
+                    Ok(())
+                } else {
+                    Err(refusal(
+                        ErrorReason::NotAllowed,
+                        "Only the machine that runs the chat can withdraw its notification",
+                    ))
+                };
+                reply.answer(withdrawn).await;
+            }
         }
     }
 
@@ -233,11 +215,8 @@ impl Notifications {
         }
 
         let network = &self.0.network;
-        let group = match network.recorded_group(show.chat) {
-            Some(group) => Some(group),
-            None => self.state(show.chat).await.ok().map(|state| state.group),
-        };
-        let may_open = group.is_some_and(|group| network.may_open_here(show.chat, group).is_ok());
+        let group = self.group(show.chat).await;
+        let may_open = group.is_ok_and(|group| network.may_open_here(show.chat, group).is_ok());
         if !may_open {
             return Answered::CannotShow;
         }
@@ -246,10 +225,7 @@ impl Notifications {
     }
 
     async fn seen_by(&self, from: &MachineId, chat: ChatId) -> Result<(), CommandError> {
-        let group = match self.0.network.recorded_group(chat) {
-            Some(group) => group,
-            None => self.state(chat).await?.group,
-        };
+        let group = self.group(chat).await?;
         self.0.network.may_open(group, from)?;
         self.withdraw(chat).await;
 
@@ -382,7 +358,15 @@ impl Notifications {
         }
     }
 
+    /// A person opened the chat here or on a phone, so no machine shows it any more.
+    pub async fn seen(&self, chat: ChatId) {
+        self.withdraw(chat).await;
+        self.tell_seen(chat).await;
+    }
+
     async fn withdraw(&self, chat: ChatId) {
+        self.phones().withdraw(chat);
+        self.tell_phones();
         let _changing = self.0.changing.lock().await;
         self.close(chat).await;
     }
@@ -395,7 +379,41 @@ impl Notifications {
         }
     }
 
+    /// Whether what was told is over. `None` if this machine's log does not have the chat.
+    async fn has_ended(&self, chat: ChatId, is_question: bool, about: Mark) -> Option<bool> {
+        let log = self.0.log.clone();
+        let read = blocking(move || {
+            let state = log.state(chat)?;
+            let is_reached = has_reached(state.newest, about);
+            let since = match is_reached {
+                true => read_entries(&log, chat, FollowFrom::After(about))?,
+                false => Vec::new(),
+            };
+            runtime_log::Result::Ok((state, since))
+        });
+
+        match read.await {
+            Ok((state, since)) => Some(is_over(is_question, about, &state, &since)),
+            Err(runtime_log::Error::ChatNotFound(_)) => None,
+            Err(error) => {
+                eprintln!("Chat {chat} could not be read: {error}");
+                Some(false)
+            }
+        }
+    }
+
     async fn withdraw_if_over(&self, chat: ChatId) {
+        let told = self.phones().told(chat).cloned();
+        if let Some(told) = told
+            && self
+                .has_ended(chat, told.is_question, told.about)
+                .await
+                .unwrap_or(true)
+        {
+            self.phones().withdraw_told(&told);
+            self.tell_phones();
+        }
+
         let remembered = self.shown().get(&chat).map(|it| {
             (
                 it.key.clone(),
@@ -407,33 +425,15 @@ impl Notifications {
         let Some((key, is_question, about, was_here)) = remembered else {
             return;
         };
-        let log = self.0.log.clone();
-        let read = blocking(move || {
-            let state = log.state(chat)?;
-            let is_reached = has_reached(state.newest, about);
-            let since = match is_reached {
-                true => read_entries(&log, chat, FollowFrom::After(about))?,
-                false => Vec::new(),
-            };
-            runtime_log::Result::Ok((state, since))
-        });
-        let is_over = match read.await {
-            Ok((state, since)) => {
-                if let Some(remembered) = self.shown().get_mut(&chat)
-                    && remembered.key == key
-                {
-                    remembered.was_here = true;
-                }
+        let ended = self.has_ended(chat, is_question, about).await;
+        if ended.is_some()
+            && let Some(remembered) = self.shown().get_mut(&chat)
+            && remembered.key == key
+        {
+            remembered.was_here = true;
+        }
 
-                is_over(is_question, about, &state, &since)
-            }
-            Err(runtime_log::Error::ChatNotFound(_)) => was_here,
-            Err(error) => {
-                eprintln!("Chat {chat} could not be read: {error}");
-                false
-            }
-        };
-        if !is_over {
+        if !ended.unwrap_or(was_here) {
             return;
         }
 
@@ -462,47 +462,156 @@ impl Notifications {
         let Some(app) = self.0.setup.desktop_apps.tag_of(&notice.tags) else {
             return;
         };
-        let show = Show {
+        let phones = if app == CHAT_TAG {
+            self.0.network.phones(notice.group)
+        } else {
+            Vec::new()
+        };
+        let mut show = Show {
             chat: notice.chat,
             app,
             title: notice.title.unwrap_or_else(|| "New chat".to_owned()),
             text,
             about,
             is_question,
+            needs_person,
             question,
             sound: setting.sound,
         };
 
-        for machine in self.machines(notice.chat, notice.group).await {
-            let answered = match machine {
+        let (machines, phones_used) = join(
+            self.machines(notice.chat, notice.group),
+            self.used(notice.chat, phones.clone()),
+        )
+        .await;
+        let machine_used = machines.iter().filter_map(|(_, used)| *used).min();
+        let phone_used = phones_used.into_iter().filter_map(|(_, used)| used).min();
+        let phone_rings = rings_on_phone(machine_used, phone_used);
+        if phone_rings {
+            self.show_on_phones(phones.clone(), &show).await;
+            show.sound &= !self.phones().ring(&phones);
+        }
+
+        let mut answered = Answered::CannotShow;
+        for (machine, _) in machines {
+            answered = match machine {
                 None => self.show_here(show.clone(), false).await,
                 Some(machine) => self.ask_to_show(&machine, show.clone()).await,
             };
             if answered != Answered::CannotShow {
-                return;
+                break;
             }
+        }
+
+        if phone_rings {
+            return;
+        }
+
+        if answered == Answered::IsOpen {
+            self.phones().withdraw(show.chat);
+            self.tell_phones();
+        } else {
+            show.sound &= answered == Answered::CannotShow;
+            self.show_on_phones(phones, &show).await;
         }
     }
 
+    /// Does not wait for the phones.
+    async fn show_on_phones(&self, phones: Vec<MachineId>, show: &Show) {
+        self.phones().show(phones, show);
+        self.tell_phones();
+        self.withdraw_if_over(show.chat).await;
+    }
+
+    /// Has a task for each phone that something is new for.
+    fn tell_phones(&self) {
+        let unserved = self.phones().begin_to_serve();
+        for phone in unserved {
+            tokio::spawn(serve_phone(
+                Arc::downgrade(&self.0),
+                self.0.network.clone(),
+                phone,
+            ));
+        }
+    }
+
+    /// Whether the phone heard it.
+    async fn tell_phone(&self, phone: &MachineId, news: News) -> bool {
+        let network = &self.0.network;
+        match news {
+            News::Show(show) => {
+                let group = self.group(show.chat).await;
+                if !group.is_ok_and(|group| network.may_open(group, phone).is_ok()) {
+                    self.phones().give_up(phone, &show);
+                    return true;
+                }
+
+                self.phones().may_show(phone, show.chat);
+                let question = NoticeQuestion::Show(Box::new(show.clone()));
+                let asked = network.ask_about_notice::<Answered>(phone, &question);
+                let answered = timeout(SHOWS_WITHIN, asked).await;
+                match answered.ok().flatten() {
+                    Some(Answered::Shown | Answered::MayBeShown) => {
+                        self.phones().shows(phone, &show);
+                    }
+                    Some(Answered::IsOpen) => {
+                        self.phones().shows_nothing(phone, show.chat);
+                        self.seen(show.chat).await;
+                    }
+                    Some(Answered::CannotShow) => self.phones().give_up(phone, &show),
+                    None => return false,
+                }
+            }
+            News::Withdraw(chat) => {
+                let question = NoticeQuestion::Withdraw(chat);
+                let asked = network.ask_about_notice::<()>(phone, &question);
+                if !matches!(timeout(SHOWS_WITHIN, asked).await, Ok(Some(()))) {
+                    return false;
+                }
+
+                self.phones().shows_nothing(phone, chat);
+            }
+        }
+
+        true
+    }
+
     /// Those that hold the chat's log and may open it, the one used last first.
-    /// `None` is this one.
-    async fn machines(&self, chat: ChatId, group: Option<GroupId>) -> Vec<Option<MachineId>> {
+    /// `None` is this one. Each with how long ago that was.
+    async fn machines(
+        &self,
+        chat: ChatId,
+        group: Option<GroupId>,
+    ) -> Vec<(Option<MachineId>, Option<Duration>)> {
         let network = &self.0.network;
         let here = (None, self.windows().since_used(Instant::now()));
-        let others = network.copy_targets(group).into_iter();
-        let others =
-            others
+        let others = self.used(chat, network.copy_targets(group)).await;
+        let others = others
+            .into_iter()
+            .map(|(machine, used)| (Some(machine), used));
+        let here = network.may_open_here(chat, group).is_ok().then_some(here);
+
+        in_order(here.into_iter().chain(others).collect())
+    }
+
+    /// How long ago each was used, of those that are online and answer.
+    async fn used(
+        &self,
+        chat: ChatId,
+        machines: impl IntoIterator<Item = MachineId>,
+    ) -> Vec<(MachineId, Option<Duration>)> {
+        let network = &self.0.network;
+        let machines = machines.into_iter();
+        let asked =
+            machines
                 .filter(|machine| network.is_online(machine))
                 .map(|machine| async move {
                     let question = NoticeQuestion::WhenUsed(chat);
                     let asked = network.ask_about_notice::<Option<u64>>(&machine, &question);
                     let used = timeout(SAYS_WHEN_USED_WITHIN, asked).await.ok()??;
-                    Some((Some(machine), used.map(Duration::from_millis)))
+                    Some((machine, used.map(Duration::from_millis)))
                 });
-        let others = join_all(others).await.into_iter().flatten();
-        let here = network.may_open_here(chat, group).is_ok().then_some(here);
-
-        in_order(here.into_iter().chain(others).collect())
+        join_all(asked).await.into_iter().flatten().collect()
     }
 
     async fn ask_to_show(&self, machine: &MachineId, show: Show) -> Answered {
@@ -541,6 +650,14 @@ impl Notifications {
         join_all(told).await;
     }
 
+    /// The control plane says it, or the log if this machine does not hear it from there.
+    async fn group(&self, chat: ChatId) -> Result<Option<GroupId>, CommandError> {
+        match self.0.network.recorded_group(chat) {
+            Some(group) => Ok(group),
+            None => Ok(self.state(chat).await?.group),
+        }
+    }
+
     async fn state(&self, chat: ChatId) -> Result<ChatState, CommandError> {
         let log = self.0.log.clone();
         let state = blocking(move || log.state(chat)).await;
@@ -568,6 +685,10 @@ impl Notifications {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn phones(&self) -> MutexGuard<'_, Phones> {
+        self.0.phones.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn shown(&self) -> MutexGuard<'_, HashMap<ChatId, Remembered>> {
         self.0.shown.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -582,6 +703,51 @@ async fn deliver(notifications: Weak<Shared>, mut notices: mpsc::UnboundedReceiv
     }
 }
 
+/// Brings one phone up to date, however long it is out of reach, and then ends.
+async fn serve_phone(notifications: Weak<Shared>, network: Network, phone: MachineId) {
+    let mut retry = FIRST_RETRY;
+    loop {
+        let next = {
+            let Some(notifications) = notifications.upgrade().map(Notifications) else {
+                return;
+            };
+            if !network.is_viewer(&phone) {
+                notifications.phones().forget(&phone);
+            }
+
+            notifications.phones().go_on(&phone)
+        };
+        let Some((news, changed)) = next else {
+            return;
+        };
+
+        let is_there = network.call(&phone).await;
+        let Some(notifications) = notifications.upgrade().map(Notifications) else {
+            return;
+        };
+        if is_there && notifications.tell_phone(&phone, news).await {
+            retry = FIRST_RETRY;
+            continue;
+        }
+
+        notifications.phones().missed(&phone);
+        drop(notifications);
+        let comes_back = async {
+            if network.is_online(&phone) {
+                pending().await
+            } else {
+                network.wait_until_online(&phone).await
+            }
+        };
+        tokio::select! {
+            () = comes_back => {}
+            () = changed.notified() => {}
+            () = sleep(retry) => {}
+        }
+        retry = LAST_RETRY.min(retry * 2);
+    }
+}
+
 async fn follow_changes(
     notifications: Weak<Shared>,
     mut changes: tokio::sync::broadcast::Receiver<ChatId>,
@@ -593,7 +759,11 @@ async fn follow_changes(
         };
         let chats = match changed {
             Ok(chat) => vec![chat],
-            Err(RecvError::Lagged(_)) => notifications.shown().keys().copied().collect(),
+            Err(RecvError::Lagged(_)) => {
+                let mut chats = notifications.phones().chats();
+                chats.extend(notifications.shown().keys());
+                chats.into_iter().collect()
+            }
             Err(RecvError::Closed) => return,
         };
         for chat in chats {
@@ -657,12 +827,22 @@ fn is_overtaken(is_question: bool, about: Mark, open: &[OpenRequest], since: &[E
     has_new_prompt || open.iter().any(|open| open.position > about.position)
 }
 
+/// Whether a phone makes the sound, and not a desktop. Each was used this long ago.
+fn rings_on_phone(desktop: Option<Duration>, phone: Option<Duration>) -> bool {
+    let Some(desktop) = desktop.filter(|used| *used < IN_USE) else {
+        return true;
+    };
+
+    phone.is_some_and(|phone| phone < desktop)
+}
+
 /// The one used last first. Those not used at all come last, this one first
 /// among them.
-fn in_order(mut machines: Vec<(Option<MachineId>, Option<Duration>)>) -> Vec<Option<MachineId>> {
+fn in_order(
+    mut machines: Vec<(Option<MachineId>, Option<Duration>)>,
+) -> Vec<(Option<MachineId>, Option<Duration>)> {
     machines.sort_by_key(|(machine, used)| (used.is_none(), *used, machine.is_some()));
-
-    machines.into_iter().map(|(machine, _)| machine).collect()
+    machines
 }
 
 /// What the connections say about their windows.
@@ -712,10 +892,7 @@ impl Window {
             return;
         };
         let notifications = self.notifications.clone();
-        tokio::spawn(async move {
-            notifications.withdraw(chat).await;
-            notifications.tell_seen(chat).await;
-        });
+        tokio::spawn(async move { notifications.seen(chat).await });
     }
 
     pub fn not_in_front(&self) {
@@ -740,6 +917,7 @@ mod tests {
     use runtime_protocol::{
         id::{Position, PromptId, Term},
         log::{ArchiveChanged, PromptQueued},
+        notifications::Answerable,
     };
 
     use super::*;
@@ -784,10 +962,22 @@ mod tests {
             (machine("newer"), seconds(1)),
         ]);
 
+        let order: Vec<_> = order.into_iter().map(|(machine, _)| machine).collect();
         assert_eq!(
             order,
             [machine("newer"), machine("older"), None, machine("unused")]
         );
+    }
+
+    #[test]
+    fn a_phone_rings_unless_a_desktop_was_used_a_moment_ago_and_after_it() {
+        let minutes = |minutes| Some(Duration::from_mins(minutes));
+
+        assert!(rings_on_phone(None, None));
+        assert!(rings_on_phone(minutes(5), None));
+        assert!(rings_on_phone(minutes(3), minutes(1)));
+        assert!(!rings_on_phone(minutes(4), None));
+        assert!(!rings_on_phone(minutes(1), minutes(3)));
     }
 
     #[tokio::test(start_paused = true)]
@@ -828,6 +1018,7 @@ mod tests {
             text: format!("Question {position}"),
             about: mark(position),
             is_question: true,
+            needs_person: true,
             question: Some(Answerable {
                 request: mark(position),
                 allow: "allow".to_owned(),

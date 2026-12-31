@@ -35,6 +35,7 @@ use runtime_protocol::{
 };
 use runtime_proxy::messages::Provider;
 use tokio::{
+    io::AsyncWriteExt,
     sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
     task::JoinHandle,
     time::{Instant, interval, sleep, timeout},
@@ -46,6 +47,7 @@ use crate::{
     changes::Changes,
     chat::{self, Change, Request, read_entries},
     clock::now,
+    connection,
     copying::{LogCopy, SessionFilesCopy},
     copying_folders::{CopySender, FolderCopy, may_be_filled},
     desktop::{Tickets, Viewer},
@@ -61,6 +63,7 @@ use crate::{
     },
     notifications::Notifications,
     providers::Served,
+    reader::Reader,
     refusal::{refusal, refused},
     rights::Right,
     search::Search,
@@ -388,26 +391,26 @@ impl Chats {
 
     pub async fn follow(
         &self,
+        reader: Reader,
         chat: ChatId,
         from: FollowFrom,
         to_client: mpsc::Sender<FromServer>,
     ) -> Result<(Reply, Following), CommandError> {
         let log = self.log();
         let state = blocking(move || log.state(chat)).await.map_err(refused)?;
-        self.network().may_open_here(chat, state.group)?;
-        let network = self.network().clone();
-        Following::begin(self.0.log.clone(), network, chat, from, to_client)
+        reader.may_open(chat, state.group)?;
+        Following::begin(self.0.log.clone(), reader, chat, from, to_client)
             .await
             .map_err(refused)
     }
 
     pub async fn follow_list(
         &self,
+        reader: Reader,
         tags: BTreeSet<Tag>,
         to_client: mpsc::Sender<FromServer>,
     ) -> Result<(Reply, FollowingList), CommandError> {
-        let (log, network) = (self.0.log.clone(), self.network().clone());
-        FollowingList::begin(log, network, tags, &self.0.changes, to_client)
+        FollowingList::begin(self.0.log.clone(), reader, tags, &self.0.changes, to_client)
             .await
             .map_err(refused)
     }
@@ -791,41 +794,67 @@ impl Chats {
         Ok(false)
     }
 
-    pub async fn list(&self, tags: BTreeSet<Tag>) -> Result<Reply, CommandError> {
-        let (log, network) = (self.0.log.clone(), self.network());
-        let chats = list(log, network, tags).await.map_err(refused)?;
+    /// Refuses a chat that `reader` may not open. This machine need not have its log yet.
+    pub async fn may_open(&self, reader: &Reader, chat: ChatId) -> Result<(), CommandError> {
+        let log = self.log();
+        let group = match blocking(move || log.state(chat)).await {
+            Ok(state) => state.group,
+            Err(error) => match self.network().recorded_group(chat) {
+                Some(group) => group,
+                None => return Err(refused(error)),
+            },
+        };
+
+        reader.may_open(chat, group)
+    }
+
+    pub async fn list(&self, reader: &Reader, tags: BTreeSet<Tag>) -> Result<Reply, CommandError> {
+        let chats = list(self.0.log.clone(), reader, tags)
+            .await
+            .map_err(refused)?;
         Ok(Reply::Chats(chats))
     }
 
-    /// Looks only at the chats with all of these tags that a person may open on this machine.
+    /// Looks only at the chats of this machine with all of these tags that `reader` may open.
     pub async fn search_here(
         &self,
+        reader: Reader,
         text: String,
         tags: BTreeSet<Tag>,
         limit: u32,
     ) -> Result<Reply, CommandError> {
-        let network = self.network().clone();
-        let groups = network.groups_open_here();
+        let groups = self.network().groups_open_here();
         let among = groups.map_or(Among::EveryGroup, Among::Groups);
         let limit = usize::try_from(limit).unwrap_or(usize::MAX);
         let is_wanted = move |chat, state: &ChatState| {
-            state.tags.is_superset(&tags) && network.may_open_here(chat, state.group).is_ok()
+            state.tags.is_superset(&tags) && reader.may_open(chat, state.group).is_ok()
         };
         let found = self.search().find(text, among, limit, is_wanted).await?;
         Ok(Reply::Found(found.into_iter().map(|it| it.found).collect()))
     }
 
-    /// In a network the control plane decides, for the person at this machine. The chat's
-    /// machine hears of it from there.
-    pub async fn set_place(&self, chat: ChatId, place: PlaceChoice) -> Result<Reply, CommandError> {
+    /// In a network the control plane decides, for the person at this machine or at `phone`.
+    /// The chat's machine hears of it from there.
+    pub async fn set_place(
+        &self,
+        chat: ChatId,
+        place: PlaceChoice,
+        phone: Option<&MachineId>,
+    ) -> Result<Reply, CommandError> {
         let network = self.network();
         if network.machine().is_none() || network.right(chat) == Right::Left {
             let requested = self.request(chat, Change::SetPlace(place)).await;
             return self.finish(requested).await;
         }
 
-        let changed = network.change_chat(chat, ChatChange::SetPlace { place });
-        if changed.await? == ChatChanged::IsDeleted {
+        let changed = match phone {
+            Some(phone) => network.set_place_for(phone, chat, place).await?,
+            None => {
+                let change = ChatChange::SetPlace { place };
+                network.change_chat(chat, change).await?
+            }
+        };
+        if changed == ChatChanged::IsDeleted {
             return Err(refused(runtime_log::Error::ChatNotFound(chat)));
         }
 
@@ -1444,6 +1473,18 @@ async fn receive_copies(chats: Weak<Shared>, mut arriving: mpsc::Receiver<CopyAr
                     let served = chats.serve_model_request(from, request, stream).await;
                     if let Err(error) = served {
                         eprintln!("A model request was cut off: {error:#}");
+                    }
+                }
+                Arriving::Phone(mut stream) => {
+                    let admitted = chats.network().admit_phone(&from);
+                    let Ok(reply) = serde_json::to_vec(&admitted) else {
+                        return;
+                    };
+                    let told = write_message(&mut stream.send, &reply).await;
+                    if told.is_ok() && admitted.is_ok() {
+                        connection::serve_phone(stream, from, chats).await;
+                    } else {
+                        let _ = stream.send.shutdown().await;
                     }
                 }
                 Arriving::Notice(question, reply) => {

@@ -51,7 +51,8 @@ impl Stream {
         self.write_message(answer).await
     }
 
-    pub(crate) async fn write_message(&mut self, message: &[u8]) -> io::Result<()> {
+    /// Sends one message of a longer exchange, with its length in front.
+    pub async fn write_message(&mut self, message: &[u8]) -> io::Result<()> {
         if message.len() > MAX_MESSAGE {
             return Err(io::ErrorKind::FileTooLarge.into());
         }
@@ -60,7 +61,8 @@ impl Stream {
         self.send.write_all(message).await
     }
 
-    pub(crate) async fn read_message(&mut self) -> io::Result<Vec<u8>> {
+    /// The next message of a longer exchange.
+    pub async fn read_message(&mut self) -> io::Result<Vec<u8>> {
         let length = self.recv.read_u32().await? as usize;
 
         if length > MAX_MESSAGE {

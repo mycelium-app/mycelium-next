@@ -29,7 +29,8 @@ const SANDBOXED: &str = "-sandboxed";
 /// No chat can see what is in such a login folder.
 const HIDDEN: &str = "-hidden";
 /// The tag of the chats of Chats, which is no installed app.
-const CHAT_TAG: &str = "chat";
+/// The tag of the chats that belong to Chats.
+pub const CHAT_TAG: &str = "chat";
 /// Chats can see only the logins in such a login folder.
 const SHARED: &str = "-shared";
 /// Of the file that a worktree has in place of a Git folder.

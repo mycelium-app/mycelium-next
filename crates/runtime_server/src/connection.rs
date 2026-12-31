@@ -5,16 +5,16 @@ use std::{
     time::Duration,
 };
 
-use runtime_mesh::Joining;
+use runtime_mesh::{Joining, Stream};
 use runtime_protocol::{
     account::Login,
     app::{self, Manifest, Started},
     command::{
         Command, CommandError, ErrorReason, FollowFrom, FromClient, FromServer, Picture, Reply,
-        VERSION,
+        StartChat, VERSION,
     },
-    id::{AppId, ChatId, Tag, Timestamp},
-    log::PromptQueued,
+    id::{AppId, ChatId, MachineId, Tag, Timestamp},
+    log::{ChatFolder, PromptQueued},
     mcp::Secret,
     notifications,
     settings::{LimitChoices, PlaceChoice, SettingId},
@@ -45,6 +45,7 @@ use crate::{
     harness_settings::list_harness_settings,
     network::{FollowingStore, FoundNetwork, Network, Query, router_of},
     notifications::Window,
+    reader::Reader,
     refusal::refusal,
 };
 
@@ -52,19 +53,51 @@ const MESSAGES_WAITING_FOR_CLIENT: usize = 16;
 const LONGEST_LINE: u64 = 64 * 1024 * 1024;
 const INVITATION_LASTS: Duration = Duration::from_mins(15);
 
-/// Returns once the client is gone or breaks the protocol. `manifest` is set if the client
-/// is the server of an app.
+/// Who is at the other end of a connection.
+pub enum Client<'a> {
+    /// A program of the person at this machine.
+    Window,
+    /// The server of an app.
+    App(&'a Manifest),
+    Phone(MachineId),
+}
+
+/// Serves the app of a phone until it is gone, or is no phone of this network any more.
+pub async fn serve_phone(stream: Stream, phone: MachineId, chats: Chats) {
+    let network = chats.network().clone();
+    let mut settings = network.follow_settings();
+    let until_refused =
+        async { while network.admit_phone(&phone).is_ok() && settings.changed().await.is_ok() {} };
+    let Stream { send, recv } = stream;
+    let client = Client::Phone(phone.clone());
+    let served = serve(recv, send, client, chats, network.clone());
+
+    tokio::select! {
+        () = served => {}
+        () = until_refused => {}
+    }
+}
+
+/// Returns once the client is gone or breaks the protocol.
 pub async fn serve(
     read: impl AsyncRead + Unpin,
     write: impl AsyncWrite + Unpin,
-    manifest: Option<&Manifest>,
+    client: Client<'_>,
     chats: Chats,
     network: Network,
 ) {
-    let app = manifest.map(|manifest| manifest.app.clone());
-    let name = match &app {
-        Some(app) => format!("the server of the app {app}"),
-        None => "a client".to_owned(),
+    let name = match &client {
+        Client::Window => "a client".to_owned(),
+        Client::App(manifest) => format!("the server of the app {}", manifest.app),
+        Client::Phone(_) => "a phone".to_owned(),
+    };
+    let (app, opens_desktops) = match &client {
+        Client::App(manifest) => (Some(manifest.app.clone()), manifest.opens_desktops),
+        Client::Window | Client::Phone(_) => (None, false),
+    };
+    let reader = match client {
+        Client::Phone(phone) => Reader::at_phone(network.clone(), phone),
+        Client::Window | Client::App(_) => Reader::here(network.clone()),
     };
     let (to_client, messages) = mpsc::channel(MESSAGES_WAITING_FOR_CLIENT);
     let mut from_client = BufReader::new(read);
@@ -73,7 +106,8 @@ pub async fn serve(
         channels: Channels::new(to_client.clone(), network.clone(), app.clone()),
         to_client,
         app,
-        opens_desktops: manifest.is_some_and(|manifest| manifest.opens_desktops),
+        opens_desktops,
+        reader,
         chats,
         network,
         joining: Arc::default(),
@@ -130,6 +164,7 @@ struct Connection<R> {
     app: Option<AppId>,
     /// Whether that server may open the desktops of chats.
     opens_desktops: bool,
+    reader: Reader,
     channels: Channels,
     chats: Chats,
     network: Network,
@@ -207,7 +242,7 @@ impl<R: AsyncBufRead + Unpin> Connection<R> {
             self.answers.spawn(self.channels.clone().accept(arriving));
         }
 
-        let mut may_become_desktop = self.app.is_none();
+        let mut may_become_desktop = self.app.is_none() && self.reader.phone().is_none();
         while let Some(line) = self.next_line().await? {
             let is_for_desktop = mem::take(&mut may_become_desktop);
             while self.answers.try_join_next().is_some() {}
@@ -300,6 +335,18 @@ impl<R: AsyncBufRead + Unpin> Connection<R> {
             )));
         }
 
+        if let Some(phone) = self.reader.phone().cloned()
+            && let Err(error) = self.check_phone(&phone, &command).await
+        {
+            let is_gone = error.reason == ErrorReason::ChatNotFound;
+            let is_deleted = is_gone && matches!(command, Command::DeleteChat { .. });
+            return Some(if is_deleted {
+                Ok(Reply::Done)
+            } else {
+                Err(error)
+            });
+        }
+
         let is_persons_work = matches!(
             command,
             Command::StartChat(_)
@@ -324,20 +371,28 @@ impl<R: AsyncBufRead + Unpin> Connection<R> {
                 self.starting.insert(chat, starting);
                 return None;
             }
-            Command::ListChats { tags } => self.chats.list(tags).await,
+            Command::ListChats { tags } => self.chats.list(&self.reader, tags).await,
             Command::SearchChats { text, tags, limit } => {
-                let chats = self.chats.clone();
-                return self.answer_later(
-                    id,
-                    async move { chats.search_here(text, tags, limit).await },
-                );
+                let (chats, reader) = (self.chats.clone(), self.reader.clone());
+                return self.answer_later(id, async move {
+                    chats.search_here(reader, text, tags, limit).await
+                });
             }
             Command::FollowChats { tags } => return self.follow_list(id, tags).await,
             Command::ListHarnesses => {
                 let chats = self.chats.clone();
                 return self.answer_later(id, async move { Ok(chats.harnesses().await) });
             }
-            Command::ListMachines => Ok(Reply::Machines(self.network.machines())),
+            Command::ListMachines => {
+                let mut machines = self.network.machines();
+                if self.reader.phone().is_some() {
+                    for running in machines.iter_mut().filter_map(|it| it.chats.as_mut()) {
+                        running.retain(|it| self.reader.may_open(it.chat, it.group).is_ok());
+                    }
+                }
+
+                Ok(Reply::Machines(machines))
+            }
             Command::UpdateMachine { machine } => {
                 let network = self.network.clone();
                 return self.answer_later(id, async move {
@@ -495,8 +550,10 @@ impl<R: AsyncBufRead + Unpin> Connection<R> {
             }
             Command::SetPlace { chat, place } => {
                 self.wait_until_started(chat).await;
-                let chats = self.chats.clone();
-                return self.answer_later(id, async move { chats.set_place(chat, place).await });
+                let (chats, reader) = (self.chats.clone(), self.reader.clone());
+                return self.answer_later(id, async move {
+                    chats.set_place(chat, place, reader.phone()).await
+                });
             }
             Command::SetRoute { chat, route, agent } => {
                 let change = Change::SetRoute { route, agent };
@@ -545,6 +602,17 @@ impl<R: AsyncBufRead + Unpin> Connection<R> {
             } => {
                 let change = Change::AnswerAgent { request, result };
                 return self.change(id, chat, change).await;
+            }
+            Command::Notifications(notifications::Request::InFront { chat })
+                if self.reader.phone().is_some() =>
+            {
+                if let Some(chat) = chat {
+                    let notifications = self.chats.notifications().clone();
+                    self.answers
+                        .spawn(async move { notifications.seen(chat).await });
+                }
+
+                Ok(Reply::Done)
             }
             Command::Notifications(notifications::Request::InFront { chat }) => {
                 let chats = &self.chats;
@@ -670,6 +738,41 @@ impl<R: AsyncBufRead + Unpin> Connection<R> {
         self.answer_later(id, async move { chats.finish(requested).await })
     }
 
+    /// Refuses what a phone may not ask, or not of this chat.
+    async fn check_phone(
+        &mut self,
+        phone: &MachineId,
+        command: &Command,
+    ) -> Result<(), CommandError> {
+        match may_phone_ask(command) {
+            PhoneMay::Ask => Ok(()),
+            PhoneMay::AskOf(chat) => {
+                self.wait_until_started(chat).await;
+                self.chats.may_open(&self.reader, chat).await
+            }
+            PhoneMay::Start(start) => {
+                if start.folder != ChatFolder::Throwaway {
+                    return Err(refusal(
+                        ErrorReason::NotAllowed,
+                        "A chat from a phone cannot use a folder of another machine",
+                    ));
+                }
+
+                self.wait_until_started(start.chat).await;
+                match self.chats.may_open(&self.reader, start.chat).await {
+                    Err(error) if error.reason == ErrorReason::ChatNotFound => self
+                        .network
+                        .may_start_at_phone(phone, start.group, &start.place),
+                    known => known,
+                }
+            }
+            PhoneMay::Never => Err(refusal(
+                ErrorReason::NotAllowed,
+                "A phone cannot do this. Do it on another machine of the network",
+            )),
+        }
+    }
+
     /// What a client asks of a chat waits for its earlier request to start it.
     async fn wait_until_started(&mut self, chat: ChatId) {
         if let Some(starting) = self.starting.remove(&chat) {
@@ -725,8 +828,8 @@ impl<R: AsyncBufRead + Unpin> Connection<R> {
     ) -> Option<Result<Reply, CommandError>> {
         self.wait_until_started(chat).await;
         stop(self.following.remove(&chat)).await;
-        let to_client = self.to_client.clone();
-        let (reply, following) = match self.chats.follow(chat, from, to_client).await {
+        let (to_client, reader) = (self.to_client.clone(), self.reader.clone());
+        let (reply, following) = match self.chats.follow(reader, chat, from, to_client).await {
             Ok(following) => following,
             Err(error) => return Some(Err(error)),
         };
@@ -746,8 +849,8 @@ impl<R: AsyncBufRead + Unpin> Connection<R> {
         tags: BTreeSet<Tag>,
     ) -> Option<Result<Reply, CommandError>> {
         stop(self.following_list.take()).await;
-        let to_client = self.to_client.clone();
-        let (reply, following) = match self.chats.follow_list(tags, to_client).await {
+        let (to_client, reader) = (self.to_client.clone(), self.reader.clone());
+        let (reply, following) = match self.chats.follow_list(reader, tags, to_client).await {
             Ok(following) => following,
             Err(error) => return Some(Err(error)),
         };
@@ -969,6 +1072,77 @@ fn may_app_ask(command: &Command) -> bool {
         | Command::SetPlace { .. }
         | Command::Notifications(_)
         | Command::AnswerAgent { .. } => false,
+    }
+}
+
+enum PhoneMay<'a> {
+    Ask,
+    /// Only if a person at the phone may open the chat.
+    AskOf(ChatId),
+    Start(&'a StartChat),
+    Never,
+}
+
+/// The rest is done on another machine, so that a lost phone gives nobody the accounts, the
+/// secrets or a way to change the network.
+fn may_phone_ask(command: &Command) -> PhoneMay<'_> {
+    match command {
+        Command::StartChat(start) => PhoneMay::Start(start),
+        Command::ListChats { .. }
+        | Command::SearchChats { .. }
+        | Command::FollowChats { .. }
+        | Command::Unfollow { .. }
+        | Command::ListHarnesses
+        | Command::ListMachines
+        | Command::ReadSettings
+        | Command::FollowNetwork
+        | Command::ListRoutes
+        | Command::ListModels { .. }
+        | Command::Notifications(
+            notifications::Request::InFront { chat: None } | notifications::Request::NotInFront,
+        ) => PhoneMay::Ask,
+        Command::Follow { chat, .. }
+        | Command::SendPrompt { chat, .. }
+        | Command::WithdrawPrompt { chat, .. }
+        | Command::StopTurn { chat, .. }
+        | Command::StopOwnTurn { chat, .. }
+        | Command::SetOption { chat, .. }
+        | Command::SetRoute { chat, .. }
+        | Command::SetArchived { chat, .. }
+        | Command::SetPlace { chat, .. }
+        | Command::SetLimits { chat, .. }
+        | Command::DeleteChat { chat }
+        | Command::AnswerAgent { chat, .. }
+        | Command::Notifications(notifications::Request::InFront { chat: Some(chat) }) => {
+            PhoneMay::AskOf(*chat)
+        }
+        Command::Notifications(notifications::Request::SendTest)
+        | Command::App(_)
+        | Command::SetTags { .. }
+        | Command::MoveChat { .. }
+        | Command::ListAccounts
+        | Command::CreateNetwork { .. }
+        | Command::LeaveNetwork
+        | Command::Invite
+        | Command::UpdateMachine { .. }
+        | Command::ConfirmMachine { .. }
+        | Command::JoinNetwork { .. }
+        | Command::ConfirmNetwork
+        | Command::ChangeSettings { .. }
+        | Command::SetSecret(_)
+        | Command::NetworkIdentity
+        | Command::StartSignIn(_)
+        | Command::SendSignInInput(_)
+        | Command::CancelSignIn
+        | Command::SignOut(_)
+        | Command::CheckAccount { .. }
+        | Command::ListRelays
+        | Command::CheckCommandLogin { .. }
+        | Command::ListHarnessSettings { .. }
+        | Command::ListMcpServers
+        | Command::Mcp(_)
+        | Command::Backup(_)
+        | Command::ImportChats(_) => PhoneMay::Never,
     }
 }
 

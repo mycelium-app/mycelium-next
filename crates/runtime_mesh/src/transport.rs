@@ -69,6 +69,12 @@ impl Transport {
         }
     }
 
+    pub async fn network_changed(&self) {
+        if let Self::Iroh(transport) = self {
+            transport.network_changed().await;
+        }
+    }
+
     pub async fn relays(&self) -> Vec<RelayStatus> {
         match self {
             Self::Iroh(transport) => transport.relays().await,

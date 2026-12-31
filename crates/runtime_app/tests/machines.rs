@@ -752,6 +752,31 @@ fn each_role_has_its_commands_and_a_relay_has_none(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_phone_scans_the_code_or_gets_it_pasted(cx: &mut TestAppContext) {
+    let mut screen = three_machines(cx);
+    screen.click("Add node", cx);
+    invite(&mut screen, "7F3K-Q9TD", cx);
+    screen.click("Viewer", cx);
+    assert!(screen.sees("QR code", cx));
+    assert!(!screen.sees("Copy command", cx));
+
+    screen.click("Copy the code instead", cx);
+    let copied = cx.read_from_clipboard().and_then(|copied| copied.text());
+    assert_eq!(copied.as_deref(), Some("7F3K-Q9TD"));
+
+    machine_joins(&screen, Some("cedar"));
+    screen.click("They match", cx);
+    let (command, _) = screen.asked_one(cx);
+    assert!(matches!(
+        command,
+        Command::ConfirmMachine {
+            role: Role::Viewer,
+            ..
+        }
+    ));
+}
+
+#[gpui_kit::test]
 fn a_narrow_window_cuts_off_no_command_for_a_new_machine(cx: &mut TestAppContext) {
     for width in [360., 1280.] {
         let mut screen = three_machines(cx);
@@ -761,7 +786,7 @@ fn a_narrow_window_cuts_off_no_command_for_a_new_machine(cx: &mut TestAppContext
         cx.simulate_window_resize(screen.window, size(px(width), px(900.)));
         screen.act(cx, |window, _| {
             for label in [
-                "Relay",
+                "Viewer",
                 "Copy command to install",
                 "Copy command",
                 "Copy code",
@@ -935,6 +960,28 @@ fn a_node_offline_for_a_day_says_so(cx: &mut TestAppContext) {
     screen.read_again(cx);
 
     assert!(screen.sees("willow, Worker, Offline for 1 day, No chats", cx));
+}
+
+#[gpui_kit::test]
+fn a_phone_whose_app_is_closed_is_in_the_background(cx: &mut TestAppContext) {
+    let mut screen = three_machines(cx);
+    let (_, phone) = joined("willow", Role::Viewer).remove(0);
+    let willow = SettingId::Machine(id("willow"));
+    screen.runtime.settings.insert(willow, phone.unwrap());
+    screen.runtime.machines[2].is_online = false;
+    screen.runtime.machines[2].is_resting = true;
+    screen.runtime.machines[2].offline_since = Some(Timestamp(0));
+    screen.read_again(cx);
+    assert!(screen.sees("willow, Viewer, In the background", cx));
+
+    screen.runtime.machines[2].is_resting = false;
+    screen.runtime.machines[2].offline_since = None;
+    screen.read_again(cx);
+    assert!(screen.sees("willow, Viewer, Offline", cx));
+
+    screen.runtime.machines[2].is_online = true;
+    screen.read_again(cx);
+    assert!(screen.sees("willow, Viewer, Online", cx));
 }
 
 #[test]

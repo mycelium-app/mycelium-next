@@ -12,7 +12,7 @@ use std::{
 use gpui_kit::{App, Hsla, Rgba, TestAppContext, component::ActiveTheme, px};
 use ui_appearance::{
     Accent, Appearance, ChatWidth, CodeSize, Density, ReduceMotion, Sizes, TextSize, Theme, Times,
-    appearance, change, code_size, palette, row, text,
+    appearance, change, code_size, palette, row, scale_text, text,
 };
 
 const SIZES: Sizes = Sizes {
@@ -277,6 +277,26 @@ fn sizes_follow_the_choice(cx: &mut TestAppContext) {
         chosen.text_size = TextSize::Large;
     });
     close(sizes(cx), [16.1, 17.25, 46., 29.9]);
+}
+
+#[gpui_kit::test]
+fn a_phone_scales_text_on_top_of_the_choice(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    start(&folder.path().join("appearance.json"), cx);
+    let sizes = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let theme = [cx.theme().font_size, cx.theme().mono_font_size];
+            [theme[0], theme[1], row(px(40.), cx)].map(f32::from)
+        })
+    };
+
+    cx.update(|cx| scale_text(2., cx));
+    assert_eq!(sizes(cx), [28., 25., 80.]);
+    choose(cx, |chosen| chosen.density = Density::Compact);
+    assert_eq!(sizes(cx), [28., 25., 64.]);
+
+    cx.update(|cx| scale_text(0.5, cx));
+    assert_eq!(sizes(cx), [7., 6.25, 32.]);
 }
 
 #[gpui_kit::test]

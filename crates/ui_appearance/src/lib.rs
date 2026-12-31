@@ -47,4 +47,4 @@ pub use notice::failure_notice;
 pub use palette::{Palette, Syntax};
 pub use sign_in::{sign_in_steps, working};
 pub use spoken::spoken;
-pub use theme::{Sizes, appearance, change, code_size, init, palette, row, text};
+pub use theme::{Sizes, appearance, change, code_size, init, palette, row, scale_text, text};

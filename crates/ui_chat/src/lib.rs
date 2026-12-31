@@ -14,5 +14,6 @@ pub mod picture;
 pub mod place;
 pub mod rows;
 pub mod steps;
+pub mod touch;
 pub mod transcript;
 pub mod view;

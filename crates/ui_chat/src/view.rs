@@ -34,8 +34,9 @@ use runtime_protocol::{
     settings::{Group, GroupPolicy, LimitChoices, PlaceChoice},
 };
 use ui_appearance::{
-    AppearanceForm, FormDialog, Sizes, appearance, confirm, failure_notice, group_tile,
-    main_button, no_group_tile, palette, quiet_button, text, times::has_passed, typing_edge,
+    AppearanceForm, FormDialog, Sizes, appearance, confirm, failure_notice, group_symbol,
+    group_tile, main_button, no_group_symbol, no_group_tile, palette, quiet_button, text,
+    times::has_passed, typing_edge,
 };
 
 use crate::{
@@ -51,6 +52,7 @@ use crate::{
     place::Setup,
     rows::{self, Place},
     steps::{self, Summary},
+    touch::{self, Entry, Sheet},
     transcript::{Answer, Ask, Delivery, Item},
 };
 
@@ -228,7 +230,9 @@ impl ChatView {
             show_problem(problem.clone(), window, cx);
         })
         .detach();
-        input.update(cx, |input, cx| input.focus(window, cx));
+        if !touch::is_on(cx) {
+            input.update(cx, |input, cx| input.focus(window, cx));
+        }
 
         cx.observe_window_activation(window, |this, window, cx| {
             this.in_front = window.is_window_active();
@@ -357,8 +361,15 @@ impl ChatView {
             .collect()
     }
 
-    /// Puts the cursor in the message box.
+    /// Puts the cursor in the message box, unless that brings up the keyboard of a phone.
     pub fn write(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if !touch::is_on(cx) {
+            self.start_typing(window, cx);
+        }
+    }
+
+    /// Puts the cursor in the message box, also on a phone.
+    pub fn start_typing(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.input.update(cx, |input, cx| input.focus(window, cx));
     }
 
@@ -1182,6 +1193,24 @@ impl ChatView {
             None => self.new_chat_choices(window, cx),
         };
         let is_typing = self.input.focus_handle(cx).is_focused(window);
+        let is_touch = touch::is_on(cx);
+        let button = if is_touch { touch::PRESSED } else { px(34.) };
+        let round = if is_touch { px(24.) } else { px(9.) };
+        let attach = Button::new("attach")
+            .ghost()
+            .when(is_touch, |this| this.with_size(touch::KIT_SIZE))
+            .size(button)
+            .rounded(round)
+            .icon(rows::icon(rows::ATTACH))
+            .accessibility_label("Attach images")
+            .tooltip("Attach images")
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.choose_images(window, cx);
+            }));
+        let (first, last) = match is_touch {
+            true => (Some(attach), None),
+            false => (None, Some(attach)),
+        };
         let content = div()
             .v_flex()
             .gap_3()
@@ -1190,6 +1219,14 @@ impl ChatView {
             .pb(px(9.))
             .pl(px(15.))
             .rounded(px(14.))
+            .when(is_touch, |this| {
+                this.gap_1()
+                    .pt(px(12.))
+                    .pr_1()
+                    .pb_1()
+                    .pl_4()
+                    .rounded(px(24.))
+            })
             .bg(palette(cx).raised)
             .when(has_images, |this| this.child(self.attached.clone()))
             .children(problem)
@@ -1210,6 +1247,8 @@ impl ChatView {
                     .items_end()
                     .gap(px(6.))
                     .ml(px(-8.))
+                    .when(is_touch, |this| this.gap_1().ml(px(-12.)))
+                    .children(first)
                     .child(
                         div()
                             .h_flex()
@@ -1224,30 +1263,19 @@ impl ChatView {
                                     .map(|choice| div().min_w_0().max_w_full().child(choice)),
                             ),
                     )
-                    .child(
-                        Button::new("attach")
-                            .ghost()
-                            .size(px(34.))
-                            .rounded(px(9.))
-                            .icon(rows::icon(rows::ATTACH).size(px(18.)))
-                            .accessibility_label("Attach images")
-                            .tooltip("Attach images")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.choose_images(window, cx);
-                            })),
-                    )
+                    .children(last)
                     .when_some(stoppable.filter(|_| working), |this, (chat, turn)| {
                         this.child(
                             Button::new("stop")
                                 .border_0()
-                                .size(px(34.))
-                                .rounded(px(9.))
-                                .child(
-                                    div()
-                                        .size(px(12.))
-                                        .rounded(px(2.))
-                                        .bg(cx.theme().foreground),
-                                )
+                                .size(button)
+                                .rounded(round)
+                                .when(is_touch, |this| this.bg(cx.theme().foreground))
+                                .child(div().size(px(12.)).rounded(px(2.)).bg(if is_touch {
+                                    cx.theme().background
+                                } else {
+                                    cx.theme().foreground
+                                }))
                                 .accessibility_label("Stop")
                                 .tooltip("Stop")
                                 .loading(stopping)
@@ -1260,8 +1288,8 @@ impl ChatView {
                         this.child(
                             Button::new("send")
                                 .primary()
-                                .size(px(34.))
-                                .rounded(px(9.))
+                                .size(button)
+                                .rounded(round)
                                 .icon(IconName::ArrowUp)
                                 .accessibility_label("Send")
                                 .tooltip("Send")
@@ -1271,7 +1299,11 @@ impl ChatView {
                         )
                     }),
             );
-        typing_edge(content, is_typing, false, cx)
+        if is_touch {
+            content
+        } else {
+            typing_edge(content, is_typing, false, cx)
+        }
     }
 
     /// What the person can choose for a new chat.
@@ -1302,6 +1334,18 @@ impl ChatView {
         let shown = network.and_then(|network| network.group(chosen));
         let name = shown.map_or_else(String::new, |group| group.name.clone());
         let shown_tile = shown.map(|group| tile(chosen, group, cx));
+        if touch::is_on(cx) {
+            let symbol = shown.map(|group| symbol(chosen, group, cx));
+            let view = cx.entity();
+            return pill("group", "Group", symbol, name.into())
+                .on_click(move |_, window, cx| {
+                    let view = view.clone();
+                    let sheet = move |cx: &App| view.read(cx).group_sheet(&view, cx);
+                    touch::open_sheet(sheet, window, cx);
+                })
+                .into_any_element();
+        }
+
         let window = cx.entity();
         Button::new("group")
             .ghost()
@@ -1330,17 +1374,33 @@ impl ChatView {
                     });
                     let item = item.accessibility_label(label).checked(id == chosen);
                     menu.item(item.on_click(move |_, _, cx| {
-                        window.update(cx, |this, cx| {
-                            this.group = id;
-                            this.route = None;
-                            this.follow_group();
-                            this.held = false;
-                            cx.notify();
-                        });
+                        window.update(cx, |this, cx| this.choose_group(id, cx));
                     }))
                 })
             })
             .into_any_element()
+    }
+
+    fn group_sheet(&self, view: &Entity<Self>, cx: &App) -> Sheet {
+        let chosen = self.group(cx);
+        let groups = self.network(cx).map(Network::groups).unwrap_or_default();
+        let entries = groups.iter().map(|(id, group)| {
+            let (view, id) = (view.clone(), *id);
+            Entry::new(group.name.clone(), move |_, cx| {
+                view.update(cx, |this, cx| this.choose_group(id, cx));
+            })
+            .icon(symbol(id, group, cx))
+            .chosen(id == chosen)
+        });
+        Sheet::new("Group").heading("Group").entries(entries)
+    }
+
+    fn choose_group(&mut self, group: Option<GroupId>, cx: &mut Context<Self>) {
+        self.group = group;
+        self.route = None;
+        self.follow_group();
+        self.held = false;
+        cx.notify();
     }
 
     /// How the next turn of a chat runs. Empty if there are no routes for it, or
@@ -1423,6 +1483,23 @@ impl ChatView {
             None => Anchor::TopLeft,
         };
         let view = cx.entity();
+        if touch::is_on(cx) {
+            let route = pill(
+                "route",
+                "Route",
+                Some(rows::icon(rows::ROUTE)),
+                label.into(),
+            );
+            let route = route
+                .track_focus(&self.route_focus)
+                .on_click(move |_, window, cx| {
+                    let view = view.clone();
+                    let sheet = move |cx: &App| view.read(cx).route_sheet(&view, chat, cx);
+                    touch::open_sheet(sheet, window, cx);
+                });
+            return vec![route.into_any_element()];
+        }
+
         let controls = setup.as_ref().map(|setup| setup.controls(&view, cx));
         let route = Button::new("route")
             .track_focus(&self.route_focus)
@@ -1471,6 +1548,68 @@ impl ChatView {
             .into_iter()
             .chain(controls.into_iter().flatten())
             .collect()
+    }
+
+    fn route_sheet(&self, view: &Entity<Self>, chat: Option<ChatId>, cx: &App) -> Sheet {
+        let summary = chat.and_then(|chat| self.chats.read(cx).summary(chat));
+        let (group, chosen) = match chat {
+            Some(chat) => (
+                summary.and_then(|summary| summary.group),
+                self.route_of(chat, cx),
+            ),
+            None => (self.group(cx), self.route(cx)),
+        };
+        let routes = self.route_entries(group, cx).into_iter().map(|route| {
+            let only = chosen.as_ref().filter(|(id, _)| *id == route.id);
+            let is_chosen = only.is_some();
+            let only = only.and_then(|(_, only)| only.as_ref());
+            let mut models = route.models.iter();
+            let used = models.find(|model| only.is_none_or(|only| *only == model.only));
+            let used = used.map(|model| model.name.clone());
+            let (view, id) = (view.clone(), route.id);
+            let entry = Entry::new(route.name, move |window, cx| {
+                view.update(cx, |this, cx| {
+                    this.choose_route(chat, id, None, window, cx);
+                });
+            });
+            let entry = entry.chosen(is_chosen);
+            match used {
+                Some(model) => entry.detail(model),
+                None => entry,
+            }
+        });
+        let sheet = Sheet::new("Route").heading("Route").entries(routes);
+        let phone = touch::machine(cx);
+        let network = self.network(cx);
+        let may_change = phone.zip(network);
+        let may_change = may_change.is_some_and(|(phone, it)| it.may_change_settings(phone));
+        match self.setup(chat, group, cx) {
+            Some(setup) => setup.choices(sheet, view, may_change),
+            None => sheet,
+        }
+    }
+
+    /// Changes what a chat runs on next, or new ones.
+    fn choose_route(
+        &mut self,
+        chat: Option<ChatId>,
+        route: RouteId,
+        only: Option<AgentChoice>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(chat) = chat {
+            let new = RouteChanged {
+                route: Some(route),
+                agent: only,
+            };
+            self.act(Action::ChangeRoute(chat, new), window, cx);
+            return;
+        }
+
+        self.route = Some((route, only));
+        self.write(window, cx);
+        self.sync(window, cx);
     }
 
     fn route_entries(&self, group: Option<GroupId>, cx: &App) -> Vec<RouteEntry> {
@@ -1529,7 +1668,7 @@ impl ChatView {
             .on_click(cx.listener(|this, _, window, cx| {
                 this.open_settings("routes", window, cx);
             }));
-        let problem = problem_row("no-routes".into(), text.into(), set_up);
+        let problem = problem_row("no-routes".into(), text.into(), set_up, cx);
         Some(self.problem_panel(vec![problem], None, cx))
     }
 
@@ -1658,7 +1797,9 @@ impl Render for ChatView {
             Link::Lost(lost) => Some(lost.clone()),
             Link::Connecting | Link::Connected => None,
         };
+        let is_touch = touch::is_on(cx);
         let restart = lost.clone().or_else(|| chats.other_server().cloned());
+        let restart = restart.filter(|_| !is_touch);
         let paused = lost.is_none().then(|| self.paused(cx)).flatten();
         let chat_problem = lost.is_none().then(|| self.chat_problem(cx)).flatten();
         let no_routes = self.no_routes(cx);
@@ -1701,7 +1842,27 @@ impl Render for ChatView {
                 .v_flex()
                 .size_full()
                 .child(messages)
-                .child(div().h_flex().justify_center().px_3().pb_4().child(dock))
+                .child(
+                    div()
+                        .h_flex()
+                        .justify_center()
+                        .px_3()
+                        .pb(if is_touch { px(4.) } else { px(16.) })
+                        .child(dock),
+                )
+                .into_any_element();
+        }
+
+        if is_touch {
+            return div()
+                .v_flex()
+                .size_full()
+                .justify_end()
+                .gap_2()
+                .px_3()
+                .pb_1()
+                .children(new_chat_routes)
+                .child(dock)
                 .into_any_element();
         }
 
@@ -1763,6 +1924,38 @@ impl Render for AppearanceDialog {
     }
 }
 
+/// As [`chat_items`], for a phone.
+pub fn chat_sheet(chat: ChatId, view: &Entity<ChatView>, cx: &App) -> Sheet {
+    let it = view.read(cx);
+    let chats = it.chats.read(cx);
+    let archived = chats.summary(chat).and_then(|chat| chats.archived(chat));
+    let archive = archived.map(|archived| {
+        let (name, picture) = archive_or_restore(archived);
+        let view = view.clone();
+        Entry::new(name, move |window, cx| {
+            let action = Action::SetArchived(chat, !archived);
+            view.update(cx, |this, cx| this.act(action, window, cx));
+        })
+        .icon(rows::icon(picture))
+    });
+    let title = it.title(chat, cx);
+    let view = view.clone();
+    let delete = Entry::new("Delete", move |window, cx| {
+        view.update(cx, |this, cx| this.confirm_delete(chat, window, cx));
+    });
+    Sheet::new(title)
+        .entries(archive)
+        .entry(delete.icon(rows::icon(rows::DELETE)))
+}
+
+fn archive_or_restore(archived: bool) -> (&'static str, &'static [u8]) {
+    if archived {
+        ("Restore", rows::RESTORE)
+    } else {
+        ("Archive", rows::ARCHIVE)
+    }
+}
+
 /// What can be done with a chat. `archived` is `None` if Runtime does not have it.
 pub fn chat_items(
     menu: PopupMenu,
@@ -1771,11 +1964,7 @@ pub fn chat_items(
     view: &Entity<ChatView>,
 ) -> PopupMenu {
     let archive = archived.map(|archived| {
-        let (name, picture) = if archived {
-            ("Restore", rows::RESTORE)
-        } else {
-            ("Archive", rows::ARCHIVE)
-        };
+        let (name, picture) = archive_or_restore(archived);
         let view = view.clone();
         PopupMenuItem::new(name)
             .icon(rows::icon(picture))
@@ -1841,19 +2030,7 @@ fn route_items(
         let (view, id) = (view.clone(), route.id);
         menus::ticked(item, chosen == Some(&only), window).on_click(move |_, window, cx| {
             view.update(cx, |this, cx| {
-                let only = only.clone();
-                if let Some(chat) = chat {
-                    let new = RouteChanged {
-                        route: Some(id),
-                        agent: only,
-                    };
-                    this.act(Action::ChangeRoute(chat, new), window, cx);
-                    return;
-                }
-
-                this.route = Some((id, only));
-                this.write(window, cx);
-                this.sync(window, cx);
+                this.choose_route(chat, id, only.clone(), window, cx);
             });
         })
     };
@@ -1931,11 +2108,11 @@ fn signed_out(name: &str, login: Login, cx: &mut Context<ChatView>) -> Div {
         .accessibility_label(format!("{label} to sign in to {name}"))
         .on_click(cx.listener(move |this, _, window, cx| this.sign_in(&login, window, cx)));
     let text = format!("{name} is signed out");
-    problem_row(format!("signed-out-{id}").into(), text.into(), sign_in)
+    problem_row(format!("signed-out-{id}").into(), text.into(), sign_in, cx)
 }
 
-/// What is wrong, and the button that helps.
-fn problem_row(id: SharedString, text: SharedString, remedy: Button) -> Div {
+/// What is wrong, and the button that helps. A phone has no settings of Runtime to open.
+fn problem_row(id: SharedString, text: SharedString, remedy: Button, cx: &App) -> Div {
     div()
         .h_flex()
         .flex_wrap()
@@ -1950,7 +2127,33 @@ fn problem_row(id: SharedString, text: SharedString, remedy: Button) -> Div {
                 .font_semibold()
                 .child(text),
         )
-        .child(remedy)
+        .when(!touch::is_on(cx), |this| this.child(remedy))
+}
+
+/// Shows what is chosen, and opens the sheet to choose another on a phone.
+fn pill(id: &'static str, of: &str, icon: Option<Icon>, name: SharedString) -> Button {
+    Button::new(id)
+        .ghost()
+        .h(touch::PRESSED)
+        .px(px(5.))
+        .rounded(px(24.))
+        .accessibility_label(format!("{of}: {name}"))
+        .child(
+            div()
+                .h_flex()
+                .min_w_0()
+                .gap(px(5.))
+                .children(icon.map(|icon| icon.size(px(20.)).flex_none()))
+                .child(div().min_w_0().truncate().child(name))
+                .child(Icon::new(IconName::ChevronDown).size(px(16.)).flex_none()),
+        )
+}
+
+pub fn symbol(id: Option<GroupId>, group: &Group, cx: &App) -> Icon {
+    match id {
+        Some(_) => group_symbol(&group.icon, &group.colour, cx),
+        None => no_group_symbol(cx),
+    }
 }
 
 pub fn chat_title(summary: &ChatSummary) -> SharedString {

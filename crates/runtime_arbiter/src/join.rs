@@ -72,6 +72,7 @@ impl Joined {
 
         Network {
             machines,
+            called: BTreeSet::new(),
             relays,
             public_relays: Vec::new(),
         }
@@ -81,6 +82,7 @@ impl Joined {
 fn network(machines: BTreeSet<MachineId>, relays: &[RelayAddress]) -> Network {
     Network {
         machines,
+        called: BTreeSet::new(),
         relays: relays.to_vec(),
         public_relays: public_relays(),
     }

@@ -814,6 +814,7 @@ mod tests {
         let mesh = atlas.network.reach(secret).await.unwrap();
         mesh.set_network(runtime_mesh::Network {
             machines: BTreeSet::from([atlas.machine()]),
+            called: BTreeSet::new(),
             relays: Vec::new(),
             public_relays: Vec::new(),
         });

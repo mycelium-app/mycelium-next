@@ -225,6 +225,9 @@ pub struct Replaced {
 /// The machines and the settings of the network were read again.
 pub struct NetworkRead;
 
+/// The list has come from Runtime, which it does after each new connection.
+pub struct ListRead;
+
 pub struct Chats {
     connection: Connection,
     /// Only chats that have it are listed, and every new one gets it.
@@ -261,6 +264,7 @@ impl EventEmitter<TakenBack> for Chats {}
 impl EventEmitter<Replaced> for Chats {}
 impl EventEmitter<Problem> for Chats {}
 impl EventEmitter<app::Event> for Chats {}
+impl EventEmitter<ListRead> for Chats {}
 impl EventEmitter<NetworkRead> for Chats {}
 
 impl Chats {
@@ -1098,6 +1102,8 @@ impl Chats {
                     for change in this.early.take().unwrap_or_default() {
                         this.receive(change, cx);
                     }
+
+                    cx.emit(ListRead);
                 });
             }
         })

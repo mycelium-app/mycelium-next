@@ -459,6 +459,10 @@ pub struct MachineSummary {
     pub name: String,
     pub is_this_machine: bool,
     pub is_online: bool,
+    /// Not online, but its notifications reach it as far as this machine knows. Only a
+    /// machine that shows chats rests, such as a phone whose app is closed.
+    #[serde(default)]
+    pub is_resting: bool,
     /// `None` until the machine has told it.
     pub version: Option<String>,
     pub joined_at: Option<Timestamp>,

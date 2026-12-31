@@ -9,7 +9,11 @@ use std::{
 use anyhow::{Context, Result};
 use tokio::{net::UnixListener, task::JoinSet, time::sleep};
 
-use crate::{chats::Chats, connection, network::Network};
+use crate::{
+    chats::Chats,
+    connection::{self, Client},
+    network::Network,
+};
 
 const PAUSE_AFTER_FAILED_ACCEPT: Duration = Duration::from_millis(100);
 
@@ -43,7 +47,7 @@ impl Socket {
                 stream = accept(|| self.listener.accept()) => {
                     let (read, write) = stream.into_split();
                     let (chats, network) = (chats.clone(), network.clone());
-                    let served = connection::serve(read, write, None, chats, network);
+                    let served = connection::serve(read, write, Client::Window, chats, network);
                     connections.spawn(served);
                 }
                 Some(_) = connections.join_next() => {}

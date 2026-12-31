@@ -298,6 +298,7 @@ impl Screen {
                     name: "atlas".to_owned(),
                     is_this_machine: true,
                     is_online: true,
+                    is_resting: false,
                     version: None,
                     joined_at: None,
                     offline_since: None,

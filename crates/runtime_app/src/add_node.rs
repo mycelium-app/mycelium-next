@@ -6,6 +6,7 @@ use gpui_kit::{
     component::{StyledExt, WindowExt, input::InputState},
     *,
 };
+use qrcode::QrCode;
 use runtime_protocol::{
     command::{Command, Reply},
     id::Timestamp,
@@ -14,7 +15,7 @@ use runtime_protocol::{
 
 use ui_appearance::{
     Times, WIDE_DIALOG, appearance, busy, dialog_footer, field, footer, main_button, palette,
-    problem, quiet_button, text_field,
+    problem, quiet_button, spoken, text_field,
     times::{absolute, distance},
 };
 
@@ -32,16 +33,21 @@ enum Added {
     Relay,
 }
 
-const ADDED: [(&str, Added); 4] = [
+const ADDED: [(&str, Added); 5] = [
     ("Worker", Added::Node(NodeRole::Worker)),
     ("Control plane", Added::Node(NodeRole::ControlPlane)),
     ("Arbiter", Added::Node(NodeRole::Arbiter)),
     ("Relay", Added::Relay),
+    ("Viewer", Added::Node(NodeRole::Viewer)),
 ];
 
 enum Invitation {
     Asking,
-    Open { code: String, until: Timestamp },
+    Open {
+        code: String,
+        until: Timestamp,
+        is_copied: bool,
+    },
     Over(SharedString),
 }
 
@@ -132,6 +138,7 @@ impl AddNode {
                 Ok(Reply::Invitation { code, expires_at }) => Invitation::Open {
                     code,
                     until: expires_at,
+                    is_copied: false,
                 },
                 Ok(_) => return,
                 Err(error) => Invitation::Over(error.to_string().into()),
@@ -245,7 +252,16 @@ impl AddNode {
                 colours.muted,
                 "Getting a code for the machine",
             )),
-            Invitation::Open { code: key, until } => content
+            Invitation::Open {
+                code: key,
+                until,
+                is_copied,
+            } if role == NodeRole::Viewer => content
+                .child(self.for_phone(key, *is_copied, cx))
+                .child(waiting("phone", *until, cx)),
+            Invitation::Open {
+                code: key, until, ..
+            } => content
                 .child(field(
                     "Run this on the new machine",
                     code("command to install", install_command(role), cx),
@@ -261,17 +277,7 @@ impl AddNode {
                     code("code", key.clone(), cx),
                     cx,
                 ))
-                .child(state(
-                    icons::BACKUP,
-                    colours.muted,
-                    format!(
-                        "Waiting for the machine. The code works once, {}.",
-                        match appearance(cx).times {
-                            Times::Relative => format!("for {}", distance(until.0, &now())),
-                            Times::Absolute => format!("until {}", absolute(until.0, &now())),
-                        }
-                    ),
-                )),
+                .child(waiting("machine", *until, cx)),
             Invitation::Over(reason) => content
                 .child(problem("invitation", reason.clone(), cx))
                 .child(
@@ -282,6 +288,72 @@ impl AddNode {
                 ),
         }
     }
+
+    /// The code as a picture. The name of this computer is on a second line of
+    /// it, because joining does not tell the phone.
+    fn for_phone(&self, code: &str, is_copied: bool, cx: &mut Context<Self>) -> Div {
+        let computer = self.network.read(cx).this_machine();
+        let text = match computer {
+            Some(computer) => format!("{code}\n{}", computer.name),
+            None => code.to_owned(),
+        };
+        let picture = qr_code(&text).map(|picture| {
+            let picture = div()
+                .p_4()
+                .rounded(px(12.))
+                .bg(white())
+                .child(icon(&picture).size(px(224.)).text_color(black()));
+            let picture = spoken(picture, "qr-code", Role::Image, "QR code");
+            let label = "Scan this with Chats on the phone";
+            field(label, div().flex().child(picture), cx)
+        });
+        let code = code.to_owned();
+        let copy = quiet_button("copy-code", "Copy the code instead", cx)
+            .icon(icon(if is_copied { icons::CHECK } else { icons::COPY }))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
+                if let Invitation::Open { is_copied, .. } = &mut this.invitation {
+                    *is_copied = true;
+                }
+
+                cx.notify();
+            }));
+
+        div()
+            .v_flex()
+            .gap_4()
+            .children(picture)
+            .child(div().flex().child(copy))
+    }
+}
+
+fn waiting(what: &str, until: Timestamp, cx: &App) -> Div {
+    let within = match appearance(cx).times {
+        Times::Relative => format!("for {}", distance(until.0, &now())),
+        Times::Absolute => format!("until {}", absolute(until.0, &now())),
+    };
+    state(
+        icons::BACKUP,
+        palette(cx).muted,
+        format!("Waiting for the {what}. The code works once, {within}."),
+    )
+}
+
+/// `None` if the text is too long for one.
+fn qr_code(text: &str) -> Option<Vec<u8>> {
+    let code = QrCode::new(text).ok()?;
+    let width = code.width();
+    let mut dots = String::new();
+    for (place, dot) in code.to_colors().into_iter().enumerate() {
+        if dot == qrcode::Color::Dark {
+            dots += &format!("M{} {}h1v1h-1z", place % width, place / width);
+        }
+    }
+
+    let picture = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {width}" shape-rendering="crispEdges"><path d="{dots}"/></svg>"#
+    );
+    Some(picture.into_bytes())
 }
 
 /// Installs Runtime on a machine that has none, and then asks for the code itself.

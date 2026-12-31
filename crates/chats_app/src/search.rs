@@ -17,10 +17,13 @@ use runtime_protocol::{
     search::{Found, Source},
 };
 use ui_appearance::{
-    group_symbol, list_entry, no_group_symbol, palette, problem, quiet_button, row,
-    small_icon_button, text, typing_edge,
+    list_entry, palette, problem, quiet_button, row, small_icon_button, text, typing_edge,
 };
-use ui_chat::{network::Network, rows, view::chat_title};
+use ui_chat::{
+    network::Network,
+    rows, touch,
+    view::{chat_title, symbol},
+};
 
 use crate::window::{ChatsWindow, TAG, group_of};
 
@@ -151,6 +154,7 @@ impl ChatsWindow {
                 .into_any_element()
         };
         let is_typing = self.search.input.focus_handle(cx).is_focused(window);
+        let is_touch = touch::is_on(cx);
         let field = div()
             .h_flex()
             .flex_none()
@@ -163,6 +167,17 @@ impl ChatsWindow {
             .gap(px(8.))
             .bg(colours.raised)
             .rounded(px(8.))
+            .when(is_touch, |this| {
+                this.h_auto()
+                    .min_h(touch::PRESSED)
+                    .mt_0()
+                    .mb_2()
+                    .mx_4()
+                    .pl_4()
+                    .pr_0()
+                    .gap_3()
+                    .rounded(px(24.))
+            })
             .child(symbol)
             .child(
                 div().flex_1().min_w_0().child(
@@ -174,10 +189,17 @@ impl ChatsWindow {
             .when(has_text, |this| {
                 this.child(
                     small_icon_button("clear-search", rows::CLOSE, "Clear search", cx)
+                        .when(is_touch, |button| {
+                            button.size(touch::PRESSED).rounded(px(24.))
+                        })
                         .on_click(cx.listener(|this, _, window, cx| this.clear_search(window, cx))),
                 )
             });
-        typing_edge(field, is_typing, false, cx)
+        if is_touch {
+            field
+        } else {
+            typing_edge(field, is_typing, false, cx)
+        }
     }
 
     pub(crate) fn search_results(
@@ -265,6 +287,7 @@ impl ChatsWindow {
         let network = self.view.read(cx).network(cx);
         let groups = network.map(Network::groups).unwrap_or_default();
         let colours = *palette(cx);
+        let is_touch = touch::is_on(cx);
         let mut shown = Vec::new();
         for (summary, finds) in by_chat {
             let chat = summary.chat;
@@ -274,10 +297,7 @@ impl ChatsWindow {
                 Some((_, group)) => format!("{title}, {}", group.name),
                 None => title.to_string(),
             };
-            let symbol = group.map(|(id, group)| match id {
-                Some(_) => group_symbol(&group.icon, &group.colour, cx),
-                None => no_group_symbol(cx),
-            });
+            let symbol = group.map(|(id, group)| symbol(*id, group, cx));
             let matches = finds
                 .iter()
                 .filter(|find| find.source == Source::Title)
@@ -290,6 +310,9 @@ impl ChatsWindow {
                 .gap(px(8.))
                 .font_semibold()
                 .text_color(colours.text)
+                .when(is_touch, |this| {
+                    this.min_h(touch::PRESSED).mt_1().px_3().gap_3()
+                })
                 .children(symbol)
                 .child(div().flex_1().min_w_0().truncate().child(marked(
                     title.to_string(),
@@ -319,6 +342,14 @@ impl ChatsWindow {
                     .pl(px(34.))
                     .text_size(text(px(13.), cx))
                     .line_height(text(px(18.), cx))
+                    .when(is_touch, |this| {
+                        this.min_h(touch::PRESSED)
+                            .py_2()
+                            .pr_3()
+                            .pl(px(48.))
+                            .text_size(text(px(15.), cx))
+                            .line_height(text(px(22.), cx))
+                    })
                     .when(!is_opened, |this| this.text_color(colours.muted))
                     .child(
                         div()

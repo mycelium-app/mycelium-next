@@ -5,9 +5,8 @@ use runtime_log::OpenRequest;
 use runtime_protocol::{
     id::{Mark, Position, Timestamp},
     log::{AcpSide, AgentExited, ChatPaused, Entry, Event, ExitCause, TurnOutcome},
-    notifications::Level,
+    notifications::{Answerable, Level},
 };
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 const ASKS: &str = "Mycelium Runtime asks: ";
@@ -21,15 +20,6 @@ pub struct Saying {
     /// Whether it is over once its request is closed.
     pub is_question: bool,
     pub question: Option<Answerable>,
-}
-
-/// A question that can be answered with a button.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Answerable {
-    pub request: Mark,
-    /// The `optionId`s.
-    pub allow: String,
-    pub reject: String,
 }
 
 pub fn is_wanted(level: Level, needs_person: bool) -> bool {

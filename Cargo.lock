@@ -23,6 +23,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "accesskit_android"
+version = "0.7.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8e27dedd5e1932e1f52fedcde681bc2ae4213df53bad5b295103aa36b1d0ffb6"
+dependencies = [
+ "accesskit 0.24.1",
+ "accesskit_consumer 0.38.0",
+ "jni 0.21.1",
+ "log",
+]
+
+[[package]]
 name = "accesskit_atspi_common"
 version = "0.19.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -164,7 +176,7 @@ dependencies = [
 
 [[package]]
 name = "acp_mock"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "agent-client-protocol",
  "clap",
@@ -365,6 +377,43 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 
 [[package]]
+name = "android-activity"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "39293b3bf2f082f97795562c97b34b3b0838d487ca06675fbb6756db721ffbaa"
+dependencies = [
+ "android_system_properties",
+ "bitflags 2.13.2",
+ "cc",
+ "jni 0.22.5",
+ "libc",
+ "log",
+ "ndk",
+ "ndk-context",
+ "ndk-sys",
+ "num_enum",
+ "simd_cesu8",
+ "thiserror 2.0.26",
+]
+
+[[package]]
+name = "android_log-sys"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "84521a3cf562bc62942e294181d9eef17eb38ceb8c68677bc49f144e4c3d4f8d"
+
+[[package]]
+name = "android_logger"
+version = "0.15.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dbb4e440d04be07da1f1bf44fb4495ebd58669372fe0cffa6e48595ac5bd88a3"
+dependencies = [
+ "android_log-sys",
+ "env_filter 0.1.4",
+ "log",
+]
+
+[[package]]
 name = "android_system_properties"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -501,7 +550,7 @@ checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
 name = "artefacts_client"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "jiff 1.1.1",
  "mime_guess",
@@ -1405,8 +1454,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "chats_android"
+version = "0.10.0"
+dependencies = [
+ "chats_app",
+ "gpui-kit",
+ "gpui_android",
+ "jiff 1.1.1",
+ "jni 0.22.5",
+ "log",
+ "ndk-context",
+ "runtime_client",
+ "runtime_protocol",
+ "runtime_viewer",
+ "rust-embed",
+ "serde_json",
+ "tokio",
+ "ui_appearance",
+ "ui_chat",
+]
+
+[[package]]
 name = "chats_app"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
@@ -2374,6 +2444,16 @@ dependencies = [
 
 [[package]]
 name = "env_filter"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1bf3c259d255ca70051b30e2e95b5446cdb8949ac4cd22c0d7fd634d89f568e2"
+dependencies = [
+ "log",
+ "regex",
+]
+
+[[package]]
+name = "env_filter"
 version = "2.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "288efae2d67fb0418d01f837feb55c7a9cdc4c5db38d3dee91324a1c7ec6fd31"
@@ -2390,7 +2470,7 @@ checksum = "75847ee931171ade8f5ed56a733d210d192a925283b9f32a7cff9d50cd82fe47"
 dependencies = [
  "anstream",
  "anstyle",
- "env_filter",
+ "env_filter 2.1.0",
  "jiff 1.1.1",
  "log",
 ]
@@ -2862,6 +2942,34 @@ dependencies = [
  "pin-project-lite",
  "slab",
 ]
+
+[[package]]
+name = "g2gen"
+version = "1.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2c5c1b042097b9fc05991db35ac14ce81de96911ac373fbfc800a3d87dcac148"
+dependencies = [
+ "g2poly",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "g2p"
+version = "1.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a2fb2916a5196656eaeda350632a13fb562ff01f0c2aecdcee1fe45eceede0e"
+dependencies = [
+ "g2gen",
+ "g2poly",
+]
+
+[[package]]
+name = "g2poly"
+version = "1.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a961754eeacdb04c44ab933048356f612bdcd729c9a35c942208b796ee518b1c"
 
 [[package]]
 name = "generator"
@@ -3638,6 +3746,27 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "gpui_android"
+version = "0.3.0"
+dependencies = [
+ "accesskit 0.24.1",
+ "accesskit_android",
+ "android-activity",
+ "android_logger",
+ "anyhow",
+ "futures",
+ "gpui",
+ "gpui_renderer_wgpu",
+ "jni 0.22.5",
+ "log",
+ "ndk",
+ "parking_lot",
+ "rand 0.9.5",
+ "raw-window-handle",
+ "uuid",
 ]
 
 [[package]]
@@ -5637,7 +5766,7 @@ dependencies = [
 
 [[package]]
 name = "memory_app"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "env_logger",
@@ -5657,7 +5786,7 @@ dependencies = [
 
 [[package]]
 name = "memory_protocol"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "runtime_protocol",
  "serde",
@@ -5668,7 +5797,7 @@ dependencies = [
 
 [[package]]
 name = "memory_server"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "jiff 1.1.1",
@@ -5929,6 +6058,21 @@ dependencies = [
  "hashbrown 0.17.2",
  "indexmap 2.15.0",
  "rustc-hash 1.1.0",
+]
+
+[[package]]
+name = "ndk"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3f42e7bbe13d351b6bead8286a43aac9534b82bd3cc43e47037f012ebfd62d4"
+dependencies = [
+ "bitflags 2.13.2",
+ "jni-sys 0.3.1",
+ "log",
+ "ndk-sys",
+ "num_enum",
+ "raw-window-handle",
+ "thiserror 1.0.69",
 ]
 
 [[package]]
@@ -7630,6 +7774,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "qrcode"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ace1a365f55004297f2cf24acfd96d02966246ca423385273b58a7dc873ee14d"
+
+[[package]]
 name = "quick-error"
 version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8273,6 +8423,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rqrr"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8d084c50c5cfa397a081850da329566c8667b0b6c4e81da16abff1fef27de93b"
+dependencies = [
+ "g2p",
+ "lru 0.18.5",
+]
+
+[[package]]
 name = "rsqlite-vfs"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8283,7 +8443,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_access"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "runtime_protocol",
  "serde",
@@ -8293,13 +8453,14 @@ dependencies = [
 
 [[package]]
 name = "runtime_app"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "env_logger",
  "gpui-kit",
  "jiff 1.1.1",
  "log",
+ "qrcode",
  "runtime_client",
  "runtime_protocol",
  "rustix",
@@ -8314,7 +8475,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_arbiter"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -8332,7 +8493,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_backup"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "jiff 1.1.1",
  "runtime_protocol",
@@ -8345,7 +8506,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_client"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "agent-client-protocol",
  "base64 0.23.1",
@@ -8362,7 +8523,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_connect"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "acp_mock",
  "agent-client-protocol",
@@ -8379,7 +8540,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_harness"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "acp_mock",
  "agent-client-protocol",
@@ -8400,7 +8561,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_import"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "base64 0.23.1",
  "jiff 1.1.1",
@@ -8417,7 +8578,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_index"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "runtime_protocol",
  "rusqlite",
@@ -8429,7 +8590,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_keeper"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "crc32fast",
  "rustix",
@@ -8442,7 +8603,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_ledger"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -8461,7 +8622,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_log"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -8477,7 +8638,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_mcp"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8507,7 +8668,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_mesh"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "bytes",
  "data-encoding",
@@ -8530,7 +8691,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_notify"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "futures-util",
  "tempfile",
@@ -8541,7 +8702,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_protocol"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "base64 0.23.1",
  "ed25519-dalek",
@@ -8557,7 +8718,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_proxy"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -8578,7 +8739,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_router"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "runtime_protocol",
  "thiserror 2.0.26",
@@ -8586,7 +8747,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_sandbox"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "acp_mock",
  "anyhow",
@@ -8607,7 +8768,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_server"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "acp_mock",
  "agent-client-protocol",
@@ -8649,7 +8810,7 @@ dependencies = [
 
 [[package]]
 name = "runtime_update"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "bzip2",
  "reqwest 0.13.5",
@@ -8664,8 +8825,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "runtime_viewer"
+version = "0.10.0"
+dependencies = [
+ "futures-util",
+ "iroh-relay",
+ "qrcode",
+ "rqrr",
+ "runtime_client",
+ "runtime_mesh",
+ "runtime_protocol",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.26",
+ "tokio",
+]
+
+[[package]]
 name = "runtime_worker_vnc"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "runtime_protocol",
  "tempfile",
@@ -9767,7 +9946,7 @@ dependencies = [
 
 [[package]]
 name = "swarm_app"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "env_logger",
@@ -9787,7 +9966,7 @@ dependencies = [
 
 [[package]]
 name = "swarm_protocol"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "memory_protocol",
  "runtime_protocol",
@@ -9799,7 +9978,7 @@ dependencies = [
 
 [[package]]
 name = "swarm_server"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "jiff 1.1.1",
@@ -10563,7 +10742,7 @@ dependencies = [
 
 [[package]]
 name = "ui_appearance"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "ashpd 0.14.3",
  "futures-util",
@@ -10579,7 +10758,7 @@ dependencies = [
 
 [[package]]
 name = "ui_artefacts"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "artefacts_client",
  "gpui-kit",
@@ -10592,7 +10771,7 @@ dependencies = [
 
 [[package]]
 name = "ui_chat"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
@@ -12135,7 +12314,7 @@ dependencies = [
 
 [[package]]
 name = "workspaces_app"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "agent-client-protocol",
  "alacritty_terminal",
@@ -12162,7 +12341,7 @@ dependencies = [
 
 [[package]]
 name = "workspaces_protocol"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "runtime_protocol",
  "serde",
@@ -12172,7 +12351,7 @@ dependencies = [
 
 [[package]]
 name = "workspaces_server"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",

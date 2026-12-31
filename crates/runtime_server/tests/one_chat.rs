@@ -21,7 +21,8 @@ use runtime_protocol::{
     raw::RawJson,
 };
 use runtime_server::{
-    chat::Change, chats::Chats, network::Network, proxy::Proxy, sandbox::Sandbox, setup::Setup,
+    chat::Change, chats::Chats, network::Network, proxy::Proxy, reader::Reader, sandbox::Sandbox,
+    setup::Setup,
 };
 use serde_json::{Value, json};
 use tokio::{sync::mpsc, time};
@@ -473,8 +474,17 @@ impl OneChat {
         self.change(Change::SetTags(BTreeSet::new())).await;
     }
 
+    fn reader(&self) -> Reader {
+        Reader::here(self.chats.network().clone())
+    }
+
     async fn status(&self) -> Status {
-        let Reply::Chats(chats) = self.chats.list(BTreeSet::new()).await.unwrap() else {
+        let Reply::Chats(chats) = self
+            .chats
+            .list(&self.reader(), BTreeSet::new())
+            .await
+            .unwrap()
+        else {
             panic!("expected chats");
         };
         chats[0].status
@@ -492,7 +502,10 @@ impl OneChat {
     async fn entries_until(&self, is_enough: impl Fn(&[Entry]) -> bool) -> Vec<Entry> {
         let (to_client, mut messages) = mpsc::channel(16);
         let from = FollowFrom::Start;
-        let following = self.chats.follow(self.chat, from, to_client).await;
+        let following = self
+            .chats
+            .follow(self.reader(), self.chat, from, to_client)
+            .await;
         let (_, following) = following.unwrap();
         let task = tokio::spawn(following.run());
         let mut seen = Vec::new();

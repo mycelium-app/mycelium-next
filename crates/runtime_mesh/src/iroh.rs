@@ -116,6 +116,10 @@ impl IrohTransport {
         });
     }
 
+    pub async fn network_changed(&self) {
+        self.endpoint.network_change().await;
+    }
+
     /// Our own relays in their order, and whether each lets this machine in.
     pub async fn relays(&self) -> Vec<RelayStatus> {
         let own = self.relays.borrow().own.clone();
@@ -542,6 +546,7 @@ mod tests {
     fn use_relay(mesh: &Mesh, relay: &RelayAddress, other: &Mesh) {
         mesh.set_network(Network {
             machines: BTreeSet::from([other.machine().clone()]),
+            called: BTreeSet::new(),
             relays: vec![relay.clone()],
             public_relays: Vec::new(),
         });

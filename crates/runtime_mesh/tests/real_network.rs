@@ -6,6 +6,7 @@
 mod common;
 
 use std::{
+    collections::BTreeSet,
     net::{Ipv4Addr, TcpListener},
     process::Stdio,
     time::Duration,
@@ -14,7 +15,7 @@ use std::{
 use common::{PATIENCE, connected, hears, lost, only, say, secrets, stream_between, until};
 use iroh_relay::server::{RelayConfig, Server, ServerConfig};
 use runtime_mesh::{
-    Mesh, Network, Priority, RelayAddress, Route, SecretKey, Settings, public_relays,
+    Mesh, Network, Priority, RelayAddress, Route, SecretKey, Settings, public_relays, wait_for_call,
 };
 use runtime_protocol::id::MachineId;
 use tokio::{
@@ -486,4 +487,83 @@ async fn machine_in_another_process() {
 #[test]
 fn knows_the_public_relays() {
     assert!(!public_relays().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resting_machine_wakes_for_a_call_and_not_for_a_stranger() {
+    let relay = Relay::start().await;
+    let [atlas_key, stranger_key, orion_key] = secrets::<3>();
+    let orion_id = orion_key.machine();
+    let atlas = start(atlas_key, false).await;
+    let stranger = start(stranger_key, false).await;
+    let callers = BTreeSet::from([atlas.machine().clone()]);
+    let relays = [relay.address.clone()];
+    let mut waiting = Box::pin(wait_for_call(&orion_key, &relays, &callers));
+
+    stranger.set_network(through(&relay)(&[&orion_id]));
+    assert!(
+        timeout(Duration::from_secs(5), &mut waiting).await.is_err(),
+        "a stranger woke it"
+    );
+
+    atlas.set_network(Network {
+        called: BTreeSet::from([orion_id.clone()]),
+        ..through(&relay)(&[&orion_id])
+    });
+    let answered = async {
+        let caller = timeout(PATIENCE, waiting).await.unwrap();
+        assert_eq!(&caller, atlas.machine());
+
+        let orion = start(orion_key.clone(), false).await;
+        orion.set_network(Network {
+            called: BTreeSet::from([caller.clone()]),
+            ..through(&relay)(&[&caller])
+        });
+        orion
+    };
+    let (called, orion) = tokio::join!(atlas.call(&orion_id), answered);
+    called.unwrap();
+
+    let (mut from_atlas, mut at_orion) = stream_between(&atlas, &orion).await;
+    say(&mut from_atlas, b"ping").await;
+    hears(&mut at_orion, b"ping").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resting_machine_moves_to_the_next_relay_when_its_own_goes_away() {
+    let first = Relay::start().await;
+    let second = Relay::start().await;
+    let relays = [first.address.clone(), second.address.clone()];
+    let [atlas_key, orion_key] = secrets::<2>();
+    let orion_id = orion_key.machine();
+    let waiting = tokio::spawn({
+        let callers = BTreeSet::from([atlas_key.machine()]);
+        let relays = relays.clone();
+        async move { wait_for_call(&orion_key, &relays, &callers).await }
+    });
+    visited(&first).await;
+    assert_eq!(second.visits(), 0);
+
+    first.server.shutdown().await.unwrap();
+    visited(&second).await;
+
+    let atlas = start(atlas_key, false).await;
+    atlas.set_network(Network {
+        relays: relays.to_vec(),
+        called: BTreeSet::from([orion_id.clone()]),
+        ..only(&[&orion_id])
+    });
+    let (_, caller) = tokio::join!(atlas.call(&orion_id), timeout(PATIENCE, waiting));
+
+    assert_eq!(&caller.unwrap().unwrap(), atlas.machine());
+}
+
+async fn visited(relay: &Relay) {
+    timeout(PATIENCE, async {
+        while relay.visits() == 0 {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("nobody came to this relay");
 }

@@ -2,10 +2,10 @@
 
 mod common;
 
-use std::time::Duration;
+use std::{collections::BTreeSet, time::Duration};
 
 use common::{connected, hears, lost, only, say, secrets, stream_between, until};
-use runtime_mesh::{MemoryNetwork, Mesh, OpenError, Priority};
+use runtime_mesh::{MemoryNetwork, Mesh, Network, OpenError, Priority};
 use runtime_protocol::id::MachineId;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -309,4 +309,40 @@ async fn refuses_a_name_that_is_too_long() {
     let opened = atlas.open(orion.machine(), &name, Priority::Low).await;
 
     assert!(matches!(opened, Err(OpenError::NameTooLong)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn connects_to_a_resting_machine_only_for_a_call() {
+    let network = MemoryNetwork::new();
+    let [atlas, orion] = secrets::<2>().map(|secret| network.start(secret.machine()));
+    let calling = |machine: &MachineId| Network {
+        called: BTreeSet::from([machine.clone()]),
+        ..only(&[machine])
+    };
+    atlas.set_network(calling(orion.machine()));
+    orion.set_network(calling(atlas.machine()));
+
+    sleep(A_WHILE).await;
+    assert!(atlas.links().borrow().is_empty());
+
+    atlas.call(orion.machine()).await.unwrap();
+    connected(&orion, atlas.machine()).await;
+
+    network.drop_connection(atlas.machine(), orion.machine());
+    lost(&atlas, orion.machine()).await;
+    sleep(A_WHILE).await;
+    assert!(atlas.links().borrow().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_call_that_nobody_answers_fails() {
+    let network = MemoryNetwork::new();
+    let [atlas, orion] = secrets::<2>().map(|secret| secret.machine());
+    let atlas = network.start(atlas);
+    atlas.set_network(only(&[&orion]));
+
+    assert!(matches!(
+        atlas.call(&orion).await,
+        Err(OpenError::NotConnected)
+    ));
 }

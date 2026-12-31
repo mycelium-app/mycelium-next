@@ -14,8 +14,9 @@ use std::{
 
 use chats_app::window::{self, ChatsWindow};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext, ClipboardEntry, ClipboardItem, Decorations, Entity, Image,
-    ImageFormat, Pixels, Role, ScrollDelta, TestAppContext, Tiling, VisualTestContext, Window,
+    AnyWindowHandle, App, AppContext, BackGestureEvent, BackGesturePhase, ClipboardEntry,
+    ClipboardItem, Decorations, Entity, Image, ImageFormat, Pixels, PlatformInput, Role,
+    ScrollDelta, TestAppContext, Tiling, VisualTestContext, Window,
     base::Root,
     component::WindowExt,
     point, px, size,
@@ -35,10 +36,10 @@ use runtime_protocol::{
         PromptId, RouteId, Tag, Term, Timestamp,
     },
     log::{
-        AcpMessage, AcpSide, AgentChoice, AgentExited, AgentStarting, ChatCreated, ChatMoved,
-        ChatNotShortened, ChatPaused, Entry, Event, ExitCause, LimitsChanged, MoveReason,
-        PlaceChanged, PromptAccepted, PromptQueued, PromptWithdrawn, RouteChanged, Status,
-        SummaryWritten, TurnEnded, TurnOutcome, WithdrawnBy,
+        AcpMessage, AcpSide, AgentChoice, AgentExited, AgentStarting, ChatCreated, ChatFolder,
+        ChatMoved, ChatNotShortened, ChatPaused, Entry, Event, ExitCause, LimitsChanged,
+        MoveReason, PlaceChanged, PromptAccepted, PromptQueued, PromptWithdrawn, RouteChanged,
+        Status, SummaryWritten, TurnEnded, TurnOutcome, WithdrawnBy,
     },
     notifications::Request as Notification,
     raw::RawJson,
@@ -47,13 +48,14 @@ use runtime_protocol::{
         Group, GroupPolicy, Internet, Limit, LimitChoices, Limits, Machine, PlaceChoice, Policy,
         Role as MachineRole, Route, RouteChoice, RouteStep, SettingId,
     },
+    updates::{Installed, UpdateState, UpdateStatus},
 };
 use serde_json::{Value, json};
 use support::{Runtime, red_image, refused, summary};
 use tempfile::TempDir;
 use tokio::sync::oneshot;
 use ui_appearance::Times;
-use ui_chat::{chats::Chats, images::Message, rows::when, view::SIZES};
+use ui_chat::{chats::Chats, images::Message, rows::when, touch, view::SIZES};
 
 struct Screen {
     runtime: Runtime,
@@ -65,6 +67,34 @@ impl Screen {
     fn new(width: Pixels, cx: &mut TestAppContext) -> Self {
         let (runtime, chats) = Runtime::new(cx);
         Self::open(runtime, chats, width, cx)
+    }
+
+    fn on_phone(cx: &mut TestAppContext) -> Self {
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            touch::init(MachineId::new("phone-id"), cx);
+        });
+        Self::new(px(360.), cx)
+    }
+
+    /// Returns whether the window took the back gesture, and did not leave it to Android.
+    fn go_back(&self, cx: &mut TestAppContext) -> bool {
+        let back = |phase| BackGestureEvent {
+            phase,
+            ..BackGestureEvent::default()
+        };
+        self.act(cx, |window, cx| {
+            let started = window.dispatch_event(
+                PlatformInput::BackGesture(back(BackGesturePhase::Started)),
+                cx,
+            );
+            if started.default_prevented {
+                let committed = back(BackGesturePhase::Committed);
+                window.dispatch_event(PlatformInput::BackGesture(committed), cx);
+            }
+
+            started.default_prevented
+        })
     }
 
     fn open(
@@ -462,6 +492,11 @@ fn asked_to_allow(options: &[(&str, &str, &str)], cx: &mut TestAppContext) -> Sc
     screen.runtime.asked();
     let status = Status::Waiting;
     screen.receive(FromServer::StatusChanged { chat, status });
+    screen.receive(asks_to_allow(chat, options));
+    screen
+}
+
+fn asks_to_allow(chat: ChatId, options: &[(&str, &str, &str)]) -> FromServer {
     let options = options
         .iter()
         .map(|(id, name, kind)| json!({ "optionId": id, "name": name, "kind": kind }));
@@ -470,8 +505,7 @@ fn asked_to_allow(options: &[(&str, &str, &str)], cx: &mut TestAppContext) -> Sc
         "jsonrpc": "2.0", "id": 1, "method": "session/request_permission",
         "params": { "sessionId": "s", "title": "Create a note with Notes?", "options": options }
     });
-    screen.receive(acp(chat, AcpSide::Runtime, request));
-    screen
+    acp(chat, AcpSide::Runtime, request)
 }
 
 const FOR_A_TOOL: [(&str, &str, &str); 4] = [
@@ -746,6 +780,7 @@ fn a_moved_chat_names_its_machine_and_the_files_left_behind(cx: &mut TestAppCont
         name: "Orion".to_owned(),
         is_this_machine: false,
         is_online: true,
+        is_resting: false,
         version: None,
         joined_at: None,
         offline_since: None,
@@ -1128,6 +1163,7 @@ fn describe_network(screen: &mut Screen, no_group_routes: &[RouteId]) {
         name: "atlas".to_owned(),
         is_this_machine: true,
         is_online: true,
+        is_resting: false,
         version: None,
         joined_at: None,
         offline_since: None,
@@ -1585,6 +1621,7 @@ fn describe_workshop(screen: &mut Screen) {
             name: name.to_owned(),
             is_this_machine: false,
             is_online,
+            is_resting: false,
             ..atlas.clone()
         });
     }
@@ -3566,4 +3603,185 @@ fn a_search_asks_for_the_newest_finds_in_the_chats_of_this_app(cx: &mut TestAppC
         limit: 200,
     };
     assert_eq!(command, asked);
+}
+
+#[gpui_kit::test]
+fn back_closes_a_sheet_then_the_list_and_then_leaves_a_phone(cx: &mut TestAppContext) {
+    let mut screen = Screen::on_phone(cx);
+    screen.runtime.connect(vec![summary("Older")], cx);
+    screen.click("Chats", cx);
+    screen.click("Older", cx);
+    assert!(!screen.sees("Archived", cx));
+
+    screen.click("Chats", cx);
+    screen.click("Appearance", cx);
+    screen.click("Times: Relative", cx);
+    assert!(screen.sees("Absolute", cx));
+
+    assert!(screen.go_back(cx));
+    assert!(!screen.sees("Absolute", cx));
+    assert!(screen.go_back(cx));
+    assert!(screen.sees("Archived", cx));
+    assert!(screen.go_back(cx));
+    assert!(!screen.sees("Archived", cx));
+    assert!(!screen.go_back(cx));
+}
+
+#[gpui_kit::test]
+fn the_sheet_of_the_route_on_a_phone_has_the_machine_and_the_sandbox(cx: &mut TestAppContext) {
+    let mut screen = Screen::on_phone(cx);
+    write_in_workshop(&mut screen, cx);
+
+    screen.click("Route: Everyday", cx);
+    assert!(screen.sees("willow, Offline", cx));
+    assert!(!screen.sees("No sandbox", cx));
+    screen.click("orion", cx);
+    screen.click("Message", cx);
+    let start = start(&mut screen, cx);
+
+    assert_eq!(start.place.machine, Some(MachineId::new("orion-id")));
+    assert_eq!(start.folder, ChatFolder::Throwaway);
+}
+
+#[gpui_kit::test]
+fn a_phone_that_may_change_settings_chooses_the_sandbox(cx: &mut TestAppContext) {
+    let mut screen = Screen::on_phone(cx);
+    write_in_workshop(&mut screen, cx);
+    let phone = Machine {
+        name: "phone".to_owned(),
+        role: MachineRole::Viewer,
+        can_change_settings: true,
+        vnc: false,
+    };
+    let id = SettingId::Machine(MachineId::new("phone-id"));
+    screen
+        .runtime
+        .settings
+        .push((id, RawJson::of(&phone).unwrap()));
+    change_network(&mut screen, cx);
+
+    choose(&screen, &["Route: Everyday", "No sandbox"], cx);
+    screen.click("Route: Everyday", cx);
+    screen.click("Web search", cx);
+    assert!(screen.sees("No sandbox", cx));
+    screen.go_back(cx);
+    screen.click("Message", cx);
+    let start = start(&mut screen, cx);
+
+    assert_eq!(start.place.policy, Some(GroupPolicy::None));
+    assert_eq!(start.limits.web_search, Some(false));
+}
+
+#[gpui_kit::test]
+fn a_chat_on_a_phone_goes_on_with_the_route_of_the_sheet(cx: &mut TestAppContext) {
+    let mut screen = Screen::on_phone(cx);
+    let (everyday, heavy) = routes();
+    in_network(&mut screen, &[everyday, heavy], cx);
+    let older = summary("Older");
+    let chat = older.chat;
+    let created = ChatCreated {
+        group: None,
+        folder: older.folder.clone(),
+        tags: BTreeSet::new(),
+        route: None,
+        agent: None,
+        limits: Default::default(),
+    };
+    screen.receive(FromServer::ChatChanged(older));
+    screen.click("Chats", cx);
+    screen.click("Older, No Group", cx);
+    screen.runtime.asked();
+    screen.receive(entries(chat, 1, vec![created.into(), starting()]));
+
+    screen.click("Route: Everyday", cx);
+    screen.click("Heavy work, Large", cx);
+
+    let (command, _answer) = screen.runtime.asked();
+    assert_eq!(command, set_route(chat, heavy, None).0);
+    assert!(screen.sees("Route: Heavy work", cx));
+    assert!(!screen.sees("Heavy work, Large", cx));
+}
+
+#[gpui_kit::test]
+fn a_tool_is_allowed_for_the_chat_from_a_sheet(cx: &mut TestAppContext) {
+    let mut screen = Screen::on_phone(cx);
+    let older = summary("Older");
+    let chat = older.chat;
+    screen.runtime.connect(vec![older], cx);
+    screen.click("Chats", cx);
+    screen.click("Older", cx);
+    screen.runtime.asked();
+    screen.receive(asks_to_allow(chat, &FOR_A_TOOL));
+
+    screen.click("More ways to allow", cx);
+    screen.click("Allow for this chat", cx);
+
+    assert_answered_with(&mut screen, "2", cx);
+}
+
+#[gpui_kit::test]
+fn a_phone_without_a_connection_says_so_above_the_chat(cx: &mut TestAppContext) {
+    let mut screen = Screen::on_phone(cx);
+    screen.runtime.connect(vec![summary("Older")], cx);
+    let reason = "No connection to your network";
+    screen.lose(reason, None);
+    assert!(screen.sees(reason, cx));
+
+    screen.runtime.updates.send(Update::Connected).unwrap();
+    assert!(!screen.sees(reason, cx));
+}
+
+#[gpui_kit::test]
+fn a_network_that_is_newer_than_the_phone_offers_the_new_app(cx: &mut TestAppContext) {
+    let mut screen = Screen::on_phone(cx);
+    screen.runtime.connect(vec![summary("Older")], cx);
+    let reason = "Update this app";
+    let newer = Update::OtherServer(Lost {
+        reason: reason.to_owned(),
+        remedy: None,
+    });
+    screen.runtime.updates.send(newer).unwrap();
+
+    screen.click(reason, cx);
+
+    let opened = cx.opened_url().unwrap();
+    assert!(opened.ends_with("/mycelium-chats.apk"), "{opened}");
+}
+
+#[gpui_kit::test]
+fn the_list_on_a_phone_offers_a_newer_app_that_is_out(cx: &mut TestAppContext) {
+    let mut screen = Screen::on_phone(cx);
+    in_network(&mut screen, &[routes().0], cx);
+    screen.click("Chats", cx);
+    assert!(!screen.sees("Update to 999.10.0", cx));
+
+    let atlas = screen.runtime.machines.first_mut().unwrap();
+    atlas.version = Some("999.9.0".to_owned());
+    atlas.updates = Some(UpdateStatus {
+        installed: Installed::Download,
+        newer: Some("999.10.0".to_owned()),
+        state: UpdateState::Idle,
+    });
+    change_network(&mut screen, cx);
+    screen.click("Update to 999.10.0", cx);
+
+    let opened = cx.opened_url().unwrap();
+    assert!(opened.ends_with("/mycelium-chats.apk"), "{opened}");
+}
+
+#[gpui_kit::test]
+fn an_archived_chat_is_restored_on_a_phone(cx: &mut TestAppContext) {
+    let mut screen = Screen::on_phone(cx);
+    let older = ChatSummary {
+        archived: true,
+        ..summary("Older")
+    };
+    let chat = older.chat;
+    screen.runtime.connect(vec![older], cx);
+    choose(&screen, &["Chats", "Archived", "Restore Older"], cx);
+
+    let (command, _answer) = screen.runtime.asked();
+    let archived = false;
+    assert_eq!(command, Command::SetArchived { chat, archived });
+    assert!(screen.sees("No archived chats", cx));
 }

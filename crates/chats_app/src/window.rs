@@ -22,17 +22,17 @@ use runtime_protocol::{
     settings::Group,
 };
 use ui_appearance::{
-    focus_line_inside, group_symbol, icon_button, no_group_symbol, palette, quiet_button, row,
-    text, times::age,
+    focus_line_inside, icon_button, palette, quiet_button, row, spoken, text, times::age,
 };
 use ui_chat::{
     chats::{Action, Chats, NewPlace},
     network::Network,
-    rows,
-    view::{ChatView, Host, TEXT, chat_items, chat_title, show_appearance},
+    rows, touch,
+    view::{ChatView, Host, TEXT, chat_items, chat_title, show_appearance, symbol},
 };
 
 use crate::{
+    phone::{Drawer, Page},
     search::{Search, SearchChats},
     section::Section,
 };
@@ -50,10 +50,10 @@ const MOST_MODEL_ROOM: Pixels = px(96.);
 const MINUTE: Duration = Duration::from_secs(60);
 const LIST_WIDTH: Pixels = px(244.);
 const MYCELIUM: &[u8] = include_bytes!("../icons/mycelium.svg");
-const ADD: &[u8] = include_bytes!("../icons/add.svg");
-const BACK: &[u8] = include_bytes!("../icons/back.svg");
-const MENU: &[u8] = include_bytes!("../icons/menu.svg");
-const MORE: &[u8] = include_bytes!("../icons/more.svg");
+pub(crate) const ADD: &[u8] = include_bytes!("../icons/add.svg");
+pub(crate) const BACK: &[u8] = include_bytes!("../icons/back.svg");
+pub(crate) const MENU: &[u8] = include_bytes!("../icons/menu.svg");
+pub(crate) const MORE: &[u8] = include_bytes!("../icons/more.svg");
 const BRAND: u32 = 0x7ccba0;
 
 pub fn init(cx: &mut App) {
@@ -103,10 +103,13 @@ pub struct ChatsWindow {
     /// The day on which the ages of the chats were last shown.
     today: Date,
     /// Whether the list is in front of the chat, when only one fits.
-    list_in_front: bool,
+    pub(crate) list_in_front: bool,
     /// Whether the list has the archived chats, and not the others.
     lists_archived: bool,
-    list_focus: FocusHandle,
+    pub(crate) list_focus: FocusHandle,
+    /// What covers the chat of a phone.
+    pub(crate) page: Option<Page>,
+    pub(crate) drawer: Drawer,
 }
 
 impl ChatsWindow {
@@ -172,10 +175,12 @@ impl ChatsWindow {
             list_in_front: false,
             lists_archived: false,
             list_focus: cx.focus_handle(),
+            page: None,
+            drawer: Drawer::default(),
         }
     }
 
-    fn write_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn write_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.list_in_front = false;
         self.lists_archived = false;
         self.chats.update(cx, Chats::write_new);
@@ -197,6 +202,7 @@ impl ChatsWindow {
     /// Opens a chat, also before Runtime has listed it.
     pub fn open(&mut self, chat: ChatId, window: &mut Window, cx: &mut Context<Self>) {
         self.list_in_front = false;
+        self.page = None;
         self.chats.update(cx, |chats, cx| chats.open(chat, cx));
         self.view.update(cx, |view, cx| view.write(window, cx));
         cx.notify();
@@ -215,6 +221,30 @@ impl ChatsWindow {
         cx.notify();
     }
 
+    /// The chats that are archived, or the others, by when they were last active.
+    pub(crate) fn by_age<'a>(
+        &self,
+        archived: bool,
+        cx: &'a App,
+    ) -> Vec<(SharedString, Vec<&'a ChatSummary>)> {
+        let chats = self.chats.read(cx);
+        let now = (self.now)();
+        let mut sections: Vec<(SharedString, Vec<&ChatSummary>)> = Vec::new();
+        for summary in chats.list().into_iter().flatten() {
+            if chats.archived(summary).unwrap_or_default() != archived {
+                continue;
+            }
+
+            let heading = SharedString::from(age(chats.last_active(summary).0, &now));
+            match sections.last_mut() {
+                Some((last, listed)) if *last == heading => listed.push(summary),
+                _ => sections.push((heading, vec![summary])),
+            }
+        }
+
+        sections
+    }
+
     fn chat_list(
         &self,
         alone: bool,
@@ -226,38 +256,28 @@ impl ChatsWindow {
         let chats_window = cx.entity();
         let network = self.view.read(cx).network(cx);
         let groups = network.map(Network::groups).unwrap_or_default();
-        let now = (self.now)();
         let mut sections: Vec<Section> = Vec::new();
-        for summary in chats.list().into_iter().flatten() {
-            let archived = chats.archived(summary);
-            if archived.unwrap_or_default() != self.lists_archived {
-                continue;
-            }
-
-            let heading = SharedString::from(age(chats.last_active(summary).0, &now));
-            if sections
-                .last()
-                .is_none_or(|section| section.heading != heading)
-            {
-                sections.push(Section {
-                    heading,
-                    chats: Vec::new(),
-                    groups: Vec::new(),
-                    is_first: sections.is_empty(),
-                });
-            }
-
-            let group = group_of(summary.group, groups);
-            let refused = chats.has_refused(summary.chat);
-            let entry = list_entry(summary, refused, current, group, &chats_window, cx);
-            let (chat, view) = (summary.chat, self.view.clone());
-            let entry =
-                entry.context_menu(move |menu, _, _| chat_items(menu, chat, archived, &view));
-            if let Some(section) = sections.last_mut() {
+        for (heading, listed) in self.by_age(self.lists_archived, cx) {
+            let mut section = Section {
+                heading,
+                chats: Vec::new(),
+                groups: Vec::new(),
+                is_first: sections.is_empty(),
+            };
+            for summary in listed {
+                let archived = chats.archived(summary);
+                let group = group_of(summary.group, groups);
+                let refused = chats.has_refused(summary.chat);
+                let entry = list_entry(summary, refused, current, group, &chats_window, cx);
+                let (chat, view) = (summary.chat, self.view.clone());
+                let entry =
+                    entry.context_menu(move |menu, _, _| chat_items(menu, chat, archived, &view));
                 section.chats.push(entry);
                 let name = group.map(|(_, group)| group.name.clone().into());
                 section.groups.extend(name);
             }
+
+            sections.push(section);
         }
 
         let colours = *palette(cx);
@@ -383,13 +403,7 @@ impl ChatsWindow {
             .child(brand)
             .child(field)
             .when(is_bare && !is_searched, |this| {
-                this.child(
-                    div()
-                        .px(px(20.))
-                        .pt_3()
-                        .text_color(colours.muted)
-                        .child("No archived chats"),
-                )
+                this.child(nothing_archived(cx))
             })
             .child(
                 div()
@@ -532,6 +546,10 @@ impl ChatsWindow {
 
 impl Render for ChatsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if touch::is_on(cx) {
+            return self.on_phone(window, cx);
+        }
+
         let narrow = window.viewport_size().width < NARROW;
         let list_only = narrow && self.list_in_front;
         let chat = (!list_only).then(|| {
@@ -568,6 +586,7 @@ impl Render for ChatsWindow {
                 this.child(self.chat_list(list_only, window, cx))
             })
             .children(chat)
+            .into_any_element()
     }
 }
 
@@ -577,6 +596,28 @@ pub(crate) fn group_of(
 ) -> Option<&(Option<GroupId>, Group)> {
     let known = groups.iter().find(|(id, _)| *id == group);
     known.or(groups.last()).filter(|_| groups.len() > 1)
+}
+
+pub(crate) fn nothing_archived(cx: &App) -> impl IntoElement + use<> {
+    let words = "No archived chats";
+    let content = div()
+        .px(px(20.))
+        .pt_3()
+        .text_color(palette(cx).muted)
+        .child(words);
+    spoken(content, "nothing-archived", Role::Status, words)
+}
+
+/// What a chat does now, in words.
+pub(crate) fn state_of(status: Status, refused: bool) -> Option<&'static str> {
+    match status {
+        _ if refused => Some("Message not sent"),
+        Status::Starting | Status::Working => Some("Working"),
+        Status::Waiting => Some("Waiting for your answer"),
+        Status::Paused => Some("Paused"),
+        Status::Failed => Some("Failed"),
+        Status::Idle => None,
+    }
 }
 
 fn list_entry(
@@ -589,24 +630,14 @@ fn list_entry(
 ) -> SidebarMenuItem {
     let chat = summary.chat;
     let title = chat_title(summary);
-    let state = match summary.status {
-        _ if refused => Some("Message not sent"),
-        Status::Starting | Status::Working => Some("Working"),
-        Status::Waiting => Some("Waiting for your answer"),
-        Status::Paused => Some("Paused"),
-        Status::Failed => Some("Failed"),
-        Status::Idle => None,
-    };
+    let state = state_of(summary.status, refused);
     let mut label = title.to_string();
     let group_name = group.map(|(_, group)| group.name.as_str());
     for detail in state.into_iter().chain(group_name) {
         label = format!("{label}, {detail}");
     }
 
-    let symbol = group.map(|(id, group)| match id {
-        Some(_) => group_symbol(&group.icon, &group.colour, cx),
-        None => no_group_symbol(cx),
-    });
+    let symbol = group.map(|(id, group)| symbol(*id, group, cx));
     let status = summary.status;
     let open = window.clone();
     SidebarMenuItem::new(title)

@@ -410,7 +410,9 @@ impl MachinesPage {
                 let newer = updates.newer.as_ref()?;
                 let text =
                     format!("{newer} is out. Update it in the Nix configuration of this machine.");
-                let row = last_row(true, cx).child(div().min_w_0().child(text.clone()));
+                let row = last_row(true, cx)
+                    .py_2()
+                    .child(div().min_w_0().child(text.clone()));
                 spoken(row, "updates", Role::Note, text).into_any_element()
             }
             Installed::Download => {
@@ -718,9 +720,14 @@ fn nodes(
     machines.chain(relays).collect()
 }
 
-/// Whether a machine is online, and whether it updates or waits to.
+/// Whether a machine is online or rests, and whether it updates or waits to.
 fn doing(network: &Network, machine: &MachineSummary, cx: &App) -> (&'static [u8], Hsla, String) {
     let colours = *palette(cx);
+    if !machine.is_online && machine.is_resting {
+        let text = "In the background".to_owned();
+        return (icons::BACKUP, colours.muted, text);
+    }
+
     if !machine.is_online {
         return (icons::OFFLINE, colours.muted, offline(machine, cx));
     }

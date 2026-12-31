@@ -20,6 +20,7 @@ use crate::{
     menus,
     network::Sandbox,
     rows,
+    touch::{Entry, Sheet},
     view::{ChatView, two_part_item},
 };
 
@@ -151,6 +152,72 @@ impl Setup {
         }
 
         controls
+    }
+
+    /// Adds all that can be chosen to the sheet of the route, in place of menus.
+    /// `may_change_sandbox` says whether the phone may choose another policy.
+    pub fn choices(
+        &self,
+        sheet: Sheet,
+        view: &Entity<ChatView>,
+        may_change_sandbox: bool,
+    ) -> Sheet {
+        let place = |name: String, place: PlaceChoice, is_chosen: bool| {
+            let choose = self.choose_place(place, view);
+            Entry::new(name, move |window, cx| {
+                choose(&ClickEvent::default(), window, cx);
+            })
+            .chosen(is_chosen)
+        };
+        let policy = self.place.policy;
+        let on = |machine: Option<MachineId>| PlaceChoice { machine, policy };
+        let sheet = match &self.machines {
+            Some(machines) => {
+                let any = self.place.machine.is_none();
+                let machines = machines.iter().map(|machine| {
+                    let id = Some(machine.machine.clone());
+                    let is_chosen = self.place.machine == id;
+                    let entry = place(machine.name.clone(), on(id), is_chosen);
+                    if machine.is_online {
+                        entry
+                    } else {
+                        entry.detail("Offline").quiet()
+                    }
+                });
+                sheet
+                    .heading(MACHINE)
+                    .entry(place(ANY_MACHINE.to_owned(), on(None), any))
+                    .entries(machines)
+            }
+            None => sheet,
+        };
+
+        let Some(sandbox) = &self.sandbox else {
+            return sheet;
+        };
+
+        let policies = sandbox.policies.iter().enumerate();
+        let policies = policies.filter(|_| may_change_sandbox);
+        let policies = policies.map(|(index, (name, policy))| {
+            let chosen = PlaceChoice {
+                machine: self.place.machine.clone(),
+                policy: (index > 0).then_some(*policy),
+            };
+            place(name.clone(), chosen, sandbox.used == *policy)
+        });
+        let web = limits::web_search(&sandbox.limits, &sandbox.choices).map(|web| {
+            let switch = self.choose_limits(web.switched(), view);
+            Entry::new(web.name, move |window, cx| {
+                switch(&ClickEvent::default(), window, cx);
+            })
+            .icon(rows::icon(rows::WEB))
+            .switch(web.is_on == Some(true))
+        });
+        if !may_change_sandbox && web.is_none() {
+            return sheet;
+        }
+
+        sheet.heading(SANDBOX).entries(policies).entries(web)
     }
 
     fn machine_items(

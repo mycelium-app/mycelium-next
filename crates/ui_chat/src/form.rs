@@ -8,15 +8,18 @@ use agent_client_protocol::v2::schema::{
 };
 use gpui_kit::{
     component::{
-        ActiveTheme, StyledExt,
+        ActiveTheme, Sizable, StyledExt,
         checkbox::Checkbox,
         input::InputState,
         radio::{Radio, RadioGroup},
     },
+    prelude::FluentBuilder,
     *,
 };
 use runtime_protocol::raw::RawJson;
 use ui_appearance::{TextBox, field, palette, problem, text};
+
+use crate::touch;
 
 pub struct Form {
     fields: Vec<Field>,
@@ -321,6 +324,7 @@ impl Field {
     }
 
     fn draw(&self, index: usize, cx: &mut Context<Form>) -> AnyElement {
+        let is_touch = touch::is_on(cx);
         match &self.control {
             Control::Text { input, .. } | Control::Number { input, .. } => {
                 TextBox::new(self.title.clone(), input)
@@ -334,6 +338,9 @@ impl Field {
                         Radio::new(ElementId::Name(format!("one-{index}-{number}").into()))
                             .label(option.title.clone())
                             .children(option.explanation(cx))
+                            .when(is_touch, |radio| {
+                                radio.large().items_center().min_h(touch::PRESSED)
+                            })
                     }))
                     .on_change(cx.listener(move |this, picked, _, cx| {
                         if let Control::One { chosen, .. } = &mut this.fields[index].control {
@@ -351,6 +358,9 @@ impl Field {
                         .label(option.title.clone())
                         .children(option.explanation(cx))
                         .checked(chosen.contains(&number))
+                        .when(is_touch, |checkbox| {
+                            checkbox.large().items_center().min_h(touch::PRESSED)
+                        })
                         .on_change(cx.listener(move |this, checked, _, cx| {
                             if let Control::Many { chosen, .. } = &mut this.fields[index].control {
                                 if *checked {

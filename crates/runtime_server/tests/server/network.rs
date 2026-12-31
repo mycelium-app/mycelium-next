@@ -1,6 +1,7 @@
 use std::{
     collections::BTreeSet,
     fs,
+    net::{SocketAddr, TcpListener},
     path::{Path, PathBuf},
     process::Command as Program,
     sync::Arc,
@@ -8,6 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use iroh_relay::server::{RelayConfig, Server as Relay, ServerConfig};
 use runtime_ledger::{Ledger, LedgerKey};
 use runtime_mesh::{JoinCode, Mesh, SecretKey, Settings};
 use runtime_protocol::{
@@ -74,11 +76,12 @@ pub fn join(inviter: &mut Client, newcomer: &mut Client, name: &str, role: Role)
 
 /// Joins a machine that is only a mesh to the network of `inviter`. Returns it
 /// and the machine that let it in.
-pub fn join_as_arbiter(
+pub fn join_as(
     inviter: &mut Client,
     running: &Runtime,
     secret: SecretKey,
     name: &str,
+    role: Role,
 ) -> (Arc<Mesh>, MachineId) {
     inviter.wait_at_most(WITHIN);
     let code: JoinCode = invite(inviter).parse().unwrap();
@@ -93,7 +96,7 @@ pub fn join_as_arbiter(
     let admission = Command::ConfirmMachine {
         machine,
         name: name.to_owned(),
-        role: Role::Arbiter,
+        role,
     };
     let (let_in, there) = thread::scope(|scope| {
         let let_in = scope.spawn(|| inviter.ask(admission));
@@ -115,6 +118,16 @@ pub fn join_as_arbiter(
     assert_eq!(let_in, Ok(Reply::Done));
 
     (mesh, there)
+}
+
+/// On port 0 it takes a free one. Also returns its address as the settings name it.
+pub async fn start_relay(at: SocketAddr) -> (Relay, String) {
+    let listener = TcpListener::bind(at).unwrap();
+    let mut config = ServerConfig::default();
+    config.relay = Some(RelayConfig::from_http_listener(listener).unwrap());
+    let relay = Relay::spawn(config).await.unwrap();
+    let address = format!("http://{}", relay.http_addr().unwrap());
+    (relay, address)
 }
 
 pub fn wait_until<T>(mut read: impl FnMut() -> T, is_right: impl Fn(&T) -> bool) -> T

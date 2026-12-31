@@ -35,7 +35,7 @@ use runtime_protocol::{
     id::{AccountId, AppId, ChatId, GroupId, MachineId, McpServerId, RouteId, Term, Timestamp},
     log::{AgentChoice, ChatFolder},
     mcp::{McpSecrets, Secret},
-    notifications::Notifications,
+    notifications::{NoticeQuestion, Notifications},
     raw::RawJson,
     settings::{
         self, Account, AccountKind, ApiFormat, Group, GroupPolicy, LimitChoices, Machine,
@@ -70,7 +70,6 @@ use crate::{
     mentions::StartForMention,
     models::nobody_can_read_them,
     moves::{Fetch, Holding},
-    notifications::NoticeQuestion,
     providers::ModelRequest,
     refusal::refusal,
     rights::{OutOfReach, Right, Rights},
@@ -134,6 +133,8 @@ const SET_SECRET: &str = "set_secret";
 const REPORT: &str = "report";
 const BACKUP: &str = "backup";
 const NOTICE: &str = "notice";
+/// What a phone opens to use this machine. Its app speaks the protocol of the socket on it.
+const VIEWER: &str = "viewer";
 const LOOK_FOR_MEMBERS_EVERY: Duration = Duration::from_secs(1);
 const REPORT_EVERY: Duration = Duration::from_secs(10);
 const TAKE_REQUEST_WITHIN: Duration = Duration::from_secs(10);
@@ -174,6 +175,8 @@ struct Shared {
     /// Told of each change to the settings, and when the network changes.
     settings: watch::Sender<()>,
     gone: watch::Sender<Gone>,
+    /// When each phone last did not answer a call.
+    silent: watch::Sender<Gone>,
     out_of_reach: OutOfReach,
     /// Held while a chat is added to the ledger, so that many do not compete.
     recording: Mutex<()>,
@@ -316,6 +319,7 @@ pub enum Arriving {
     ModelRequest(ModelRequest, ModelStream),
     Backup(BackupQuestion, CopyReply),
     Notice(NoticeQuestion, CopyReply),
+    Phone(Stream),
     SignIn(Login, Stream),
     SignOut(Login, CopyReply),
     CheckLogin(settings::Login, CopyReply),
@@ -420,6 +424,7 @@ impl Network {
             rights: watch::Sender::default(),
             settings: watch::Sender::default(),
             gone: watch::Sender::default(),
+            silent: watch::Sender::default(),
             out_of_reach: OutOfReach::default(),
             recording: Mutex::default(),
             left,
@@ -524,6 +529,7 @@ impl Network {
         let mesh = mesh.map_err(|error| failed(&error))?;
         mesh.set_network(runtime_mesh::Network {
             machines: BTreeSet::new(),
+            called: BTreeSet::new(),
             relays: code.relays().to_vec(),
             public_relays: self.public_relays(),
         });
@@ -578,6 +584,7 @@ impl Network {
         self.refuse_second_network()?;
         mesh.set_network(runtime_mesh::Network {
             machines: BTreeSet::from([contact.clone()]),
+            called: BTreeSet::new(),
             relays,
             public_relays: self.public_relays(),
         });
@@ -615,6 +622,12 @@ impl Network {
         let links = place.mesh.links().borrow().clone();
         let gone = place.gone.borrow().clone();
         let told = place.told.borrow().clone();
+        let silent = self.0.silent.borrow().clone();
+        let mut resting = place.viewers();
+        resting.retain(|id| match (silent.get(id), gone.get(id)) {
+            (Some(silent), Some(gone)) => silent < gone,
+            (silent, _) => silent.is_none(),
+        });
         let machines = told.settings.iter().filter_map(|(id, value)| {
             let SettingId::Machine(id) = id else {
                 return None;
@@ -632,6 +645,7 @@ impl Network {
                     .map_or_else(|_| id.to_string(), |machine| machine.name),
                 is_this_machine,
                 is_online,
+                is_resting: !is_online && resting.contains(id),
                 version: about.version,
                 joined_at: about.joined_at,
                 offline_since: gone.get(id).copied().filter(|_| !is_online),
@@ -1009,6 +1023,23 @@ impl Network {
         changed
     }
 
+    /// Only on a control plane node.
+    pub async fn set_place_for(
+        &self,
+        phone: &MachineId,
+        chat: ChatId,
+        chosen: PlaceChoice,
+    ) -> Answer<ChatChanged> {
+        let place = self.place()?;
+        let change = ChatChange::SetPlace { place: chosen };
+        let changed = place.change_chat(phone, chat, change).await?;
+        if changed == ChatChanged::Done {
+            place.renew_right().await?;
+        }
+
+        Ok(changed)
+    }
+
     /// Adds a chat that is older than this machine's place in the network. Only
     /// one is added at a time. A policy that was chosen for it here holds here only.
     pub async fn record(
@@ -1299,6 +1330,90 @@ impl Network {
         }
 
         self.may_open(group, &machine)
+    }
+
+    /// Whether a person at a phone may read a chat of this machine. This machine has to be
+    /// allowed to hold it too, because otherwise its copy is an old one.
+    pub fn may_open_at_phone(
+        &self,
+        phone: &MachineId,
+        chat: ChatId,
+        group: Option<GroupId>,
+    ) -> Answer<()> {
+        if self.0.left.contains(chat) {
+            return Err(refusal(
+                ErrorReason::NotAllowed,
+                "This chat is not in the network of the phone",
+            ));
+        }
+
+        let group = self.recorded_group(chat).unwrap_or(group);
+        let place = self.place()?;
+        let rules = place.rules();
+        rules
+            .may_open(group, place.mesh.machine())
+            .and_then(|()| rules.may_open(group, phone))
+            .map_err(not_allowed)
+    }
+
+    /// Whether a machine may use the chats of this one as a phone does.
+    pub fn admit_phone(&self, machine: &MachineId) -> Answer<()> {
+        let place = self.place()?;
+        place.ledger()?;
+        if self.is_viewer(machine) {
+            return Ok(());
+        }
+
+        Err(refusal(
+            ErrorReason::NotAllowed,
+            "Only a machine with the role Viewer can use another machine's chats",
+        ))
+    }
+
+    /// Whether a person at a phone may start a chat in this group and place.
+    pub fn may_start_at_phone(
+        &self,
+        phone: &MachineId,
+        group: Option<GroupId>,
+        chosen: &PlaceChoice,
+    ) -> Answer<()> {
+        let rules = self.rules()?;
+        rules.may_open(group, phone).map_err(not_allowed)?;
+        let before = PlaceChoice::default();
+        let allowed = rules.may_place(phone, group, &before, false, chosen);
+        allowed.map(drop).map_err(not_allowed)
+    }
+
+    pub fn is_viewer(&self, machine: &MachineId) -> bool {
+        self.place()
+            .is_ok_and(|place| place.viewers().contains(machine))
+    }
+
+    /// The phones that may open this group's chats, also those that are not connected.
+    pub fn phones(&self, group: Option<GroupId>) -> Vec<MachineId> {
+        let Ok(place) = self.place() else {
+            return Vec::new();
+        };
+        let rules = place.rules();
+        let phones = place.viewers().into_iter();
+        phones
+            .filter(|phone| rules.may_open(group, phone).is_ok())
+            .collect()
+    }
+
+    /// Connects to a phone that rests. Returns whether it can be asked something now.
+    pub async fn call(&self, phone: &MachineId) -> bool {
+        let Ok(place) = self.place() else {
+            return false;
+        };
+        let is_there = place.mesh.call(phone).await.is_ok();
+        if !is_there {
+            self.0.silent.send_modify(|silent| {
+                silent.insert(phone.clone(), now());
+            });
+        }
+
+        is_there
     }
 
     /// The groups whose chats a person on this machine may read. `None` in no network, where
@@ -2611,6 +2726,11 @@ impl Place {
 
                 return;
             }
+            VIEWER => {
+                let copy = Arriving::Phone(stream);
+                let _ = self.copies.send(CopyArriving { from, copy }).await;
+                return;
+            }
             SIGN_OUT => {
                 if let Ok(login) = serde_json::from_slice(&question) {
                     let copy = Arriving::SignOut(login, CopyReply(stream));
@@ -2789,9 +2909,21 @@ impl Place {
         let public_relays = self.public_relays.iter().filter(|_| uses_public);
         self.mesh.set_network(runtime_mesh::Network {
             machines,
+            called: self.viewers(),
             relays: self.own_relays(),
             public_relays: public_relays.cloned().collect(),
         });
+    }
+
+    /// The machines that only show chats, such as phones.
+    fn viewers(&self) -> BTreeSet<MachineId> {
+        let told = self.told.borrow();
+        let machines = told.settings.iter().filter_map(|(id, value)| match id {
+            SettingId::Machine(id) => Some((id, value.read::<Machine>().ok()?)),
+            _ => None,
+        });
+        let viewers = machines.filter(|(_, machine)| machine.role == Role::Viewer);
+        viewers.map(|(id, _)| id.clone()).collect()
     }
 
     fn own_relays(&self) -> Vec<RelayAddress> {
@@ -3645,6 +3777,7 @@ mod tests {
         let mesh = atlas.reach(secret).await.unwrap();
         mesh.set_network(runtime_mesh::Network {
             machines: orion.machine().into_iter().collect(),
+            called: BTreeSet::new(),
             relays: Vec::new(),
             public_relays: Vec::new(),
         });
@@ -3719,6 +3852,7 @@ mod tests {
         let mesh = network.reach(secret).await.unwrap();
         mesh.set_network(runtime_mesh::Network {
             machines: BTreeSet::from([place.mesh.machine().clone()]),
+            called: BTreeSet::new(),
             relays: Vec::new(),
             public_relays: Vec::new(),
         });

@@ -8,7 +8,7 @@ use runtime_protocol::{
 };
 use tokio::sync::{mpsc, watch};
 
-use crate::{blocking::blocking, network::Network};
+use crate::{blocking::blocking, reader::Reader};
 
 const LARGEST_PAGE: usize = 500;
 
@@ -20,7 +20,7 @@ pub struct Following {
     chat: ChatId,
     group: Option<GroupId>,
     log: Arc<Log>,
-    network: Network,
+    reader: Reader,
     settings: watch::Receiver<()>,
     changes: Follower,
     from: FollowFrom,
@@ -34,7 +34,7 @@ impl Following {
     /// Returns what to answer the client before running this.
     pub async fn begin(
         log: Arc<Log>,
-        network: Network,
+        reader: Reader,
         chat: ChatId,
         from: FollowFrom,
         to_client: mpsc::Sender<FromServer>,
@@ -54,8 +54,8 @@ impl Following {
             chat,
             group: state.group,
             log,
-            settings: network.follow_settings(),
-            network,
+            settings: reader.network().follow_settings(),
+            reader,
             changes,
             from,
             status,
@@ -158,7 +158,7 @@ impl Following {
     /// `None` once the chat was deleted or may not be opened here any more.
     async fn read(&mut self) -> Result<Option<(Page, ChatState)>> {
         self.settings.borrow_and_update();
-        if self.network.may_open_here(self.chat, self.group).is_err() {
+        if self.reader.may_open(self.chat, self.group).is_err() {
             return Ok(None);
         }
 
@@ -192,6 +192,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::network::Network;
 
     const AT: Timestamp = Timestamp(0);
 
@@ -227,7 +228,8 @@ mod tests {
         let (network, _arriving) = Network::open(folder.path(), "".into(), false)
             .await
             .unwrap();
-        let following = Following::begin(atlas.clone(), network, chat, from, to_client);
+        let reader = Reader::here(network);
+        let following = Following::begin(atlas.clone(), reader, chat, from, to_client);
         let (reply, following) = following.await.unwrap();
         let Reply::Following { newest, .. } = reply else {
             panic!("expected to follow, got {reply:?}");

@@ -17,17 +17,19 @@ use std::{
     future::Future,
     io,
     os::unix::fs::DirBuilderExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
+use runtime_client::Connection;
 use runtime_protocol::{
-    command::StartChat,
+    client::RequestError,
+    command::{Command, ErrorReason, StartChat},
     id::{ChatId, PromptId},
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
 
-use crate::images::Picture;
+use crate::images::{Message, Picture};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Unsent {
@@ -72,6 +74,84 @@ impl Outbox {
     }
 }
 
+/// Sends what an app has left in `folder`, for when it has no window that does.
+/// Returns whether nothing is left that Runtime may still take: without a
+/// connection, call it again. A message that an app sends at the same time
+/// arrives once, because the ID stays the same.
+pub async fn send_unsent(folder: &Path, connection: &Connection) -> io::Result<bool> {
+    let mut store = Store {
+        folder: folder.to_owned(),
+        saved: read(folder)?,
+    };
+    let unsent: Vec<Unsent> = store.saved.values().cloned().collect();
+    for mut unsent in unsent {
+        if unsent.refused.is_some() {
+            continue;
+        }
+
+        match send(&unsent, connection).await {
+            Ok(()) => store.remove(unsent.prompt)?,
+            Err(RequestError::Disconnected) => return Ok(false),
+            Err(RequestError::Refused(error)) => match error.reason {
+                ErrorReason::Conflict | ErrorReason::Unavailable => return Ok(false),
+                _ => {
+                    unsent.refused = Some(error.message);
+                    store.write(unsent)?;
+                }
+            },
+        }
+    }
+
+    Ok(true)
+}
+
+/// Whether [`send_unsent`] has something to send.
+pub fn has_unsent(folder: &Path) -> io::Result<bool> {
+    let unsent = read(folder)?;
+    Ok(unsent.values().any(|unsent| unsent.refused.is_none()))
+}
+
+async fn send(unsent: &Unsent, connection: &Connection) -> Result<(), RequestError> {
+    if let Some(start) = &unsent.start {
+        connection
+            .request(Command::StartChat(start.clone()))
+            .await?;
+    }
+
+    let message = Message {
+        text: unsent.text.clone(),
+        images: unsent.images.clone(),
+    };
+    let prompt = Command::SendPrompt {
+        chat: unsent.chat,
+        prompt: unsent.prompt,
+        content: message.content(),
+    };
+    connection.request(prompt).await?;
+
+    Ok(())
+}
+
+fn read(folder: &Path) -> io::Result<BTreeMap<PromptId, Unsent>> {
+    let mut saved = BTreeMap::new();
+    for file in fs::read_dir(folder)? {
+        let path = file?.path();
+        if path.extension() != Some(OsStr::new("json")) {
+            continue;
+        }
+
+        let unsent = fs::read(&path).and_then(|json| Ok(serde_json::from_slice::<Unsent>(&json)?));
+        match unsent {
+            Ok(unsent) => {
+                saved.insert(unsent.prompt, unsent);
+            }
+            Err(error) => log::error!("{} cannot be read: {error}", path.display()),
+        }
+    }
+
+    Ok(saved)
+}
+
 /// One file for each message, so that two windows never undo each other's
 /// changes.
 struct Store {
@@ -85,27 +165,14 @@ impl Store {
             .recursive(true)
             .mode(0o700)
             .create(&folder)?;
-        let mut saved = BTreeMap::new();
         for file in fs::read_dir(&folder)? {
             let path = file?.path();
             if path.extension() == Some(OsStr::new("part")) {
                 fs::remove_file(&path)?;
             }
-
-            if path.extension() != Some(OsStr::new("json")) {
-                continue;
-            }
-
-            let unsent =
-                fs::read(&path).and_then(|json| Ok(serde_json::from_slice::<Unsent>(&json)?));
-            match unsent {
-                Ok(unsent) => {
-                    saved.insert(unsent.prompt, unsent);
-                }
-                Err(error) => log::error!("{} cannot be read: {error}", path.display()),
-            }
         }
 
+        let saved = read(&folder)?;
         Ok(Self { folder, saved })
     }
 

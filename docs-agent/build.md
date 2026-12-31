@@ -31,7 +31,7 @@ Each release has a version of its own, `version` in the root `Cargo.toml`. Raise
 
 1. `scripts/release/build.sh <commit> <link>` builds the programs with cargo in `/var/tmp/mycelium-release`, and Nix wraps them. Agreed: that folder lasts from one release to the next, so only what changed compiles. It builds one release at a time. `nix build` still builds everything from source, for people who want that.
 2. `scripts/release/pack.sh <built package> <version> <folder>` writes the programs and the flake that downloads them. Both flakes install through `nix/package.nix`, which sets the paths of the libraries again, so the programs also start with another nixpkgs than they were built with.
-3. `scripts/release/publish.sh <commit> <built package> <version> <notes file>` looks for private words, copies the source to GitHub and publishes the release. It stays a draft until both files are there. Then the flake becomes one more commit on the branch `nix`, the address people install from. Never force that branch: lock files name its commits.
+3. `scripts/release/publish.sh <commit> <built package> <version> <notes file>` with the signed app for Android in `APK` (`crates/chats_android/build.sh release`), looks for private words, copies the source to GitHub and publishes the release. It stays a draft until every file is there. Then the flake becomes one more commit on the branch `nix`, the address people install from. Never force that branch: lock files name its commits.
 4. `scripts/release/verify.sh <version>` installs it from the branch `nix` into an empty Nix store.
 
 Claude Code may not be passed on, so Nix fetches it from its maker. The programs in the release hold none of the agents.

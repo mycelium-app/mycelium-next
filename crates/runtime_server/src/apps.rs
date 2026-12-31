@@ -24,7 +24,7 @@ use tokio::{
 use crate::{
     blocking::blocking,
     chats::Chats,
-    connection,
+    connection::{self, Client},
     folders::{Folders, make_private},
     network::Network,
     own_tools,
@@ -212,7 +212,7 @@ impl AppServer {
         let process = process.context("it has no process")?;
         let from_server = server.stdout.take().context("it has no output")?;
         let to_server = server.stdin.take().context("it has no input")?;
-        let app = Some(&self.manifest);
+        let app = Client::App(&self.manifest);
         let (chats, network) = (self.chats.clone(), self.network.clone());
         let had_to_end = tokio::select! {
             () = connection::serve(from_server, to_server, app, chats, network) => false,

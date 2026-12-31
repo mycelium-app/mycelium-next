@@ -35,6 +35,8 @@ pub(crate) const GREETING_TIMEOUT: Duration = Duration::from_secs(10);
 const GREETING: u8 = 1;
 const FIRST_RETRY: Duration = Duration::from_secs(1);
 const LAST_RETRY: Duration = Duration::from_secs(5);
+/// A resting machine takes some seconds to start after the first call.
+const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const WAITING_STREAMS: usize = 64;
 
 #[derive(Clone, Debug)]
@@ -50,6 +52,10 @@ pub struct Network {
     /// The machines to stay connected to. Every other machine is refused. An
     /// ID that is not a key never connects.
     pub machines: BTreeSet<MachineId>,
+    /// Those of `machines` that this one connects to only for [`Mesh::call`],
+    /// because they rest while nobody uses them. They connect by themselves
+    /// when they need to.
+    pub called: BTreeSet<MachineId>,
     /// The network's own. Each machine waits at the first one that lets it in,
     /// and looks for the others at all of them.
     pub relays: Vec<RelayAddress>,
@@ -116,6 +122,7 @@ impl Mesh {
             machine,
             transport,
             machines: Mutex::default(),
+            dialling: watch::Sender::default(),
             links: watch::Sender::default(),
             invitation: Mutex::default(),
             incoming: incoming_sender,
@@ -170,6 +177,31 @@ impl Mesh {
     /// before that shows. The others are checked now, for up to five seconds.
     pub async fn relays(&self) -> Vec<RelayStatus> {
         self.shared.transport.relays().await
+    }
+
+    /// Connects to one of [`Network::called`], unless it is connected already.
+    /// Fails if it does not answer within 30 seconds. Nothing keeps the
+    /// connection afterwards: the other machine closes it to rest again.
+    pub async fn call(&self, machine: &MachineId) -> Result<(), OpenError> {
+        if !self.shared.is_listed(machine) {
+            return Err(OpenError::NotConnected);
+        }
+
+        let _call = Call::begin(&self.shared, machine);
+        let mut links = self.links();
+        let connected = links.wait_for(|links| links.contains_key(machine));
+        let connected = timeout(CALL_TIMEOUT, connected).await;
+
+        match connected {
+            Ok(Ok(_)) => Ok(()),
+            _ => Err(OpenError::NotConnected),
+        }
+    }
+
+    /// Tells the connections that this machine may have moved to another
+    /// network. Only Android needs it, because programs cannot see that there.
+    pub async fn network_changed(&self) {
+        self.shared.transport.network_changed().await;
     }
 
     /// Fails at once if the machine is not connected.
@@ -291,10 +323,53 @@ struct Held {
     route: Route,
 }
 
+/// Which machines are dialled only when they are called, and which are being
+/// called now, each as often as it is.
+#[derive(Default)]
+struct Dialling {
+    called: BTreeSet<MachineId>,
+    calls: BTreeMap<MachineId, usize>,
+}
+
+impl Dialling {
+    fn is_wanted(&self, machine: &MachineId) -> bool {
+        !self.called.contains(machine) || self.calls.contains_key(machine)
+    }
+}
+
+/// Ends when it is dropped.
+struct Call<'a> {
+    shared: &'a Shared,
+    machine: &'a MachineId,
+}
+
+impl<'a> Call<'a> {
+    fn begin(shared: &'a Shared, machine: &'a MachineId) -> Self {
+        shared.dialling.send_modify(|dialling| {
+            *dialling.calls.entry(machine.clone()).or_default() += 1;
+        });
+
+        Self { shared, machine }
+    }
+}
+
+impl Drop for Call<'_> {
+    fn drop(&mut self) {
+        self.shared.dialling.send_modify(|dialling| {
+            if let Some(calls) = dialling.calls.get_mut(self.machine) {
+                *calls -= 1;
+            }
+
+            dialling.calls.retain(|_, calls| *calls > 0);
+        });
+    }
+}
+
 struct Shared {
     machine: MachineId,
     transport: Transport,
     machines: Mutex<BTreeMap<MachineId, Machine>>,
+    dialling: watch::Sender<Dialling>,
     links: watch::Sender<Links>,
     invitation: Mutex<Option<OpenInvitation>>,
     incoming: mpsc::Sender<Incoming>,
@@ -314,6 +389,8 @@ impl Shared {
     }
 
     fn set_network(self: &Arc<Self>, network: Network) {
+        self.dialling
+            .send_modify(|dialling| dialling.called = network.called);
         let mut machines = lock(&self.machines);
 
         machines.retain(|machine, state| {
@@ -374,11 +451,21 @@ impl Shared {
 
     async fn stay_connected(self: Arc<Self>, machine: MachineId) {
         let mut links = self.links.subscribe();
+        let mut dialling = self.dialling.subscribe();
         let mut retry = FIRST_RETRY;
 
         loop {
             let stopped = links
                 .wait_for(|links| !links.contains_key(&machine))
+                .await
+                .is_err();
+
+            if stopped {
+                return;
+            }
+
+            let stopped = dialling
+                .wait_for(|dialling| dialling.is_wanted(&machine))
                 .await
                 .is_err();
 

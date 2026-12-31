@@ -599,6 +599,7 @@ fn machine(name: &str, is_this_machine: bool) -> MachineSummary {
         name: name.to_owned(),
         is_this_machine,
         is_online: true,
+        is_resting: false,
         version: None,
         joined_at: None,
         offline_since: None,
