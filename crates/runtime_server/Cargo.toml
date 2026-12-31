@@ -31,6 +31,7 @@ runtime_proxy = { path = "../runtime_proxy" }
 runtime_router.workspace = true
 runtime_update.workspace = true
 runtime_worker_vnc = { path = "../runtime_worker_vnc" }
+rusqlite.workspace = true
 rustix = { version = "1.1.7", features = ["fs", "process", "system", "time"] }
 serde.workspace = true
 serde_json.workspace = true
@@ -42,9 +43,16 @@ uuid.workspace = true
 
 [dev-dependencies]
 acp_mock.workspace = true
+bytes = "1.12.2"
+http-body-util = "0.1.5"
+hyper = { version = "1.13.1", features = ["http1", "server"] }
+hyper-util = { version = "0.1.22", features = ["tokio"] }
 iroh-relay = { version = "1.7.0", features = ["server"] }
+rcgen = "0.14.12"
 runtime_arbiter = { path = "../runtime_arbiter" }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 tokio = { workspace = true, features = ["test-util"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
 zbus = { version = "6.9.0", default-features = false, features = ["service"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

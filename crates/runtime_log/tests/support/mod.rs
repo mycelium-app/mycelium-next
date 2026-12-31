@@ -297,6 +297,7 @@ pub fn paused() -> Event {
     ChatPaused {
         until: Some(Timestamp(9_000)),
         detail: "No usage is left until 12:00 UTC.".to_owned(),
+        clone_failed: false,
     }
     .into()
 }

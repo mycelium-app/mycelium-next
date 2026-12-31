@@ -4,11 +4,15 @@ use std::collections::BTreeSet;
 
 use runtime_log::Error;
 use runtime_protocol::{
-    id::{AppId, ChatId, MachineId, McpServerId, Position, PromptId, RouteId, Term, Timestamp},
+    git::Repository,
+    id::{
+        AppId, ChatId, GitToolId, MachineId, McpServerId, Position, PromptId, RouteId, Term,
+        Timestamp,
+    },
     log::{
         AppNoted, ArchiveChanged, ChatCreated, ChatFolder, Event, ExitCause, LimitsChanged,
-        PlaceChanged, PromptQueued, PromptWithdrawn, Status, ToolAllowed, TurnOutcome, TurnStarted,
-        WithdrawnBy,
+        PlaceChanged, PromptQueued, PromptWithdrawn, RepositoryChosen, Status, ToolAllowed,
+        TurnOutcome, TurnStarted, WithdrawnBy,
     },
     settings::{GroupPolicy, LimitChoices, PlaceChoice},
 };
@@ -869,4 +873,18 @@ fn a_chat_moves_up_with_a_prompt_or_the_end_of_a_turn_and_not_while_its_agent_wr
     assert_eq!(first_after(other, 3_000, text_chunk("Hi")), chat);
     let end = ended(TurnOutcome::Finished);
     assert_eq!(first_after(other, 4_000, end), other);
+}
+
+#[test]
+fn a_chat_is_no_longer_paused_once_its_repository_is_cloned_again() {
+    let test = TestLog::new();
+    let chat = test.new_chat();
+    let harbour = Event::from(RepositoryChosen {
+        repository: Repository {
+            tool: GitToolId::generate(),
+            address: "https://git.example.com/studio/harbour".to_owned(),
+        },
+    });
+    assert_eq!(status_after(&test, chat, &[paused()]), Status::Paused);
+    assert_eq!(status_after(&test, chat, &[harbour]), Status::Idle);
 }

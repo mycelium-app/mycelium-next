@@ -224,7 +224,8 @@ pub(crate) fn set_environment(spec: &Spec, environment: &mut BTreeMap<OsString, 
     }
 }
 
-/// Adds the variables of an app, and refuses one that Runtime or the login decides.
+/// Adds the variables of an app and those of Git. Refuses one of the app that Runtime or the
+/// login decides.
 pub(crate) fn give_environment(
     spec: &Spec,
     environment: &mut BTreeMap<OsString, OsString>,
@@ -243,7 +244,9 @@ pub(crate) fn give_environment(
         if is_key || is_refused_for(&harness, name) {
             return Err(VariableError::Reserved(name.clone()));
         }
+    }
 
+    for (name, value) in spec.environment.iter().chain(&spec.git) {
         let name = if spec.wrapper.is_empty() {
             name.clone()
         } else {
@@ -988,6 +991,7 @@ mod tests {
             options: Vec::new(),
             instructions: None,
             environment: Default::default(),
+            git: Default::default(),
             shared_settings: Default::default(),
             settings: Default::default(),
             folder: "/work".to_owned(),

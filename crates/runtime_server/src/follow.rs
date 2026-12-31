@@ -8,7 +8,7 @@ use runtime_protocol::{
 };
 use tokio::sync::{mpsc, watch};
 
-use crate::{blocking::blocking, news::Known, reader::Reader};
+use crate::{blocking::blocking, list::shown_status, news::Known, reader::Reader};
 
 const LARGEST_PAGE: usize = 500;
 
@@ -48,7 +48,7 @@ impl Following {
             Result::Ok((changes, reading.state(chat)?))
         })
         .await?;
-        let status = state.status();
+        let status = shown_status(&state);
         let news = reader.network().news().follow();
         let progress = news_of(&news.borrow(), chat, &state).1;
         let reply = Reply::Following {
@@ -88,7 +88,7 @@ impl Following {
             };
             let end = page.end();
             let is_up_to_date = end == Some(page.newest);
-            let status = state.status();
+            let status = shown_status(&state);
             let has_awaited = page.after == self.awaited
                 || page
                     .entries

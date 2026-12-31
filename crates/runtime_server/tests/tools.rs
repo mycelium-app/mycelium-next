@@ -20,7 +20,6 @@ use runtime_protocol::{
         self, CallFilter, CallPages, CallPosition, McpSecrets, MissingCalls, MissingReason,
         Outcome, RecordedCall, Request, Secret, ServerState, ServerStatus,
     },
-    raw::RawJson,
     settings::{
         GroupPolicy, Internet, LimitChoices, McpServer, McpServerKind, Role, Rule, SettingId,
     },
@@ -31,9 +30,9 @@ use crate::server::{
     Client, Folders, Server, Transcript,
     agent::{CALLS_A_TOOL, agent},
     network::{
-        WITHIN, change, create_network, finished_turns, found, join, machine_settings, mcp_servers,
-        moved, no_group, prompt, reason, route, settings, start_in, start_in_group, wait_for_news,
-        wait_until,
+        WITHIN, answer, change, create_network, finished_turns, found, join, machine_settings,
+        mcp_servers, moved, no_group, prompt, reason, route, settings, start_in, start_in_group,
+        wait_for_news, wait_until,
     },
     policy::{free_throwaway_chats, isolated, limit_throwaway_chats},
 };
@@ -210,17 +209,6 @@ fn asked(transcript: &Transcript) -> Vec<(Mark, Value)> {
         _ => None,
     });
     messages.collect()
-}
-
-fn answer(client: &mut Client, chat: ChatId, request: Mark, option: &str) {
-    let result = json!({ "outcome": { "outcome": "selected", "optionId": option } });
-    let result = RawJson::of(&result).unwrap();
-    let answer = Command::AnswerAgent {
-        chat,
-        request,
-        result,
-    };
-    client.ask(answer).unwrap();
 }
 
 /// The question whose title has these words.

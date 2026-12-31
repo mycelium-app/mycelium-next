@@ -137,6 +137,7 @@ impl World {
             status: Status::Idle,
             last_active: Timestamp(START),
             archived: false,
+            repository: None,
         }
     }
 
@@ -389,6 +390,7 @@ fn answer(
                 status: Status::Idle,
                 last_active: now,
                 archived: false,
+                repository: None,
             };
             chats.summaries.insert(start.chat, summary.clone());
             drop(chats);

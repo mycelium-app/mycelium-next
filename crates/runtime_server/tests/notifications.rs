@@ -78,6 +78,7 @@ fn start_chat(client: &mut Client) -> ChatId {
         place: Default::default(),
         inputs: Default::default(),
         agent: Some(mock_agent()),
+        repository: None,
     }));
     started.unwrap();
     chat

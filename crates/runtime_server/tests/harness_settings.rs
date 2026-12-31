@@ -66,6 +66,7 @@ fn chat_with_codex(client: &mut Client) -> ChatId {
         limits: Default::default(),
         place: Default::default(),
         inputs: Default::default(),
+        repository: None,
     };
     client.ask(Command::StartChat(start)).unwrap();
     chat

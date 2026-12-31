@@ -15,6 +15,7 @@ pub mod desk;
 pub mod desktop;
 pub mod editors;
 pub mod files;
+pub mod folder_menu;
 pub mod git;
 pub mod git_panel;
 pub mod goal;

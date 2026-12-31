@@ -37,6 +37,7 @@ impl Lines {
             options: Vec::new(),
             instructions: None,
             environment: Default::default(),
+            git: Default::default(),
             shared_settings: Default::default(),
             settings: Default::default(),
             provider: None,

@@ -2,10 +2,11 @@
 
 use runtime_protocol::{
     command::ChatSummary,
+    git::Repository,
     id::{ChatId, GroupId, HarnessId, MachineId, Timestamp},
     log::{ChatFolder, Status},
 };
-use ui_chat::{chats::Chats, view::chat_title};
+use ui_chat::{chats::Chats, repository, view::chat_title};
 use workspaces_protocol::ASSISTANT_TAG;
 
 use crate::{records::Records, widgets::folder_name};
@@ -46,8 +47,13 @@ pub struct Entry {
     pub chat: ChatId,
     pub name: String,
     pub group: Option<GroupId>,
-    /// Only its name. `None` for a folder of the chat's own.
+    /// The name of its folder or repository. `None` for an empty folder of the chat's
+    /// own.
     pub folder: Option<String>,
+    /// Whether the chat's folder stays when it is deleted.
+    pub keeps_folder: bool,
+    /// Whether the chat's folder was cloned from a repository.
+    pub repository: bool,
     pub machine: Option<MachineId>,
     /// `None` until an agent is chosen.
     pub harness: Option<HarnessId>,
@@ -80,15 +86,19 @@ pub fn entry(summary: &ChatSummary, chats: &Chats, records: &Records) -> Entry {
     let at = chats.last_active(summary);
     let kept = records.workspace(summary.group, chat);
     let seen_at = kept.and_then(|kept| kept.seen_at);
-    let folder = match &summary.folder {
-        ChatFolder::Chosen(path) => Some(folder_name(path).to_owned()),
-        ChatFolder::Throwaway => None,
+    let folder = match (summary.repository.as_ref(), &summary.folder) {
+        (Some(repository), _) => Some(folder_of(repository, chats)),
+        (None, ChatFolder::Chosen(path)) => Some(folder_name(path).to_owned()),
+        (None, ChatFolder::Throwaway) => None,
     };
+    let keeps_folder = matches!(summary.folder, ChatFolder::Chosen(_));
     Entry {
         chat,
         name: name(summary, records),
         group: summary.group,
         folder,
+        keeps_folder,
+        repository: summary.repository.is_some(),
         machine: summary.machine.clone(),
         harness: summary.agent.clone(),
         stage: stage(
@@ -99,6 +109,23 @@ pub fn entry(summary: &ChatSummary, chats: &Chats, records: &Records) -> Entry {
         ),
         at,
         archived: chats.archived(summary),
+    }
+}
+
+/// The name of its folder, which is the name of its repository unless another chat has
+/// a repository of that name.
+fn folder_of(cloned: &Repository, chats: &Chats) -> String {
+    let name = repository::name(cloned);
+    let mut known = chats.list().into_iter().flatten();
+    let clashes = known.any(|summary| {
+        summary
+            .repository
+            .as_ref()
+            .is_some_and(|other| repository::name(other) == name && other.address != cloned.address)
+    });
+    match clashes {
+        true => repository::full_name(cloned).to_owned(),
+        false => name.to_owned(),
     }
 }
 

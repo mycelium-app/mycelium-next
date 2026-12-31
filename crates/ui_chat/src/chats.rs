@@ -19,6 +19,7 @@ use runtime_protocol::{
         ChatProgress, ChatSummary, Command, ErrorReason, FollowFrom, FromServer, HarnessSummary,
         MachineSummary, Reply, RunningTurn, StartChat,
     },
+    git::Repository,
     id::{
         AccountId, ChatId, GroupId, HarnessId, MachineId, Mark, ModelId, PromptId, RouteId, Tag,
         Timestamp,
@@ -71,6 +72,8 @@ pub struct NewPlace {
     pub machine: Option<MachineId>,
     /// In addition to the tag that every chat of the app has.
     pub tags: BTreeSet<Tag>,
+    /// Cloned into the chat's own folder before its first turn.
+    pub repository: Option<Repository>,
 }
 
 pub struct Chat {
@@ -82,6 +85,8 @@ pub struct Chat {
     stopping: Option<RunningTurn>,
     /// The newest entry when the person asked for the agent to be tried again.
     retried_at: Option<Mark>,
+    /// The newest entry when the person asked for the repository to be cloned again.
+    cloned_again_at: Option<Mark>,
     /// The route it was started with or changed to, until its log says the same.
     new_route: Option<RouteChanged>,
     /// As for the route.
@@ -106,6 +111,7 @@ impl Chat {
             progress: None,
             stopping: None,
             retried_at: None,
+            cloned_again_at: None,
             new_route: None,
             new_place: None,
             new_limits: None,
@@ -143,7 +149,21 @@ impl Chat {
 
     /// Stop was asked for, and the turn has not ended yet.
     pub fn stopping(&self) -> bool {
-        self.stopping.is_some() && self.stopping == self.transcript.running()
+        self.stopping.is_some() && self.stopping == self.to_stop()
+    }
+
+    /// What a person may stop: the turn that runs, or else the clone that waits for
+    /// the first prompt.
+    pub fn to_stop(&self) -> Option<RunningTurn> {
+        if let Some(running) = self.transcript.running() {
+            return Some(running);
+        }
+
+        let is_early = matches!(self.status, Status::Starting | Status::Working);
+        self.transcript.to_clone().filter(|_| is_early)?;
+        let mut waiting = self.transcript.waiting().iter();
+        let first = waiting.find(|prompt| prompt.delivery == Delivery::Queued)?;
+        Some(RunningTurn::Prompt(first.id))
     }
 
     /// How its next turn runs. `None` until Runtime has said.
@@ -177,6 +197,19 @@ impl Chat {
         self.transcript.agent_unusable()
             && (self.retried_at.is_none() || self.retried_at != self.transcript.newest())
     }
+
+    /// The repository was asked to be cloned again, and nothing newer has come.
+    pub fn clones_again(&self) -> bool {
+        self.cloned_again_at.is_some() && self.cloned_again_at == self.transcript.newest()
+    }
+
+    /// The repository and why, if its folder could not be cloned.
+    pub fn failed_clone(&self) -> Option<(&Repository, &str)> {
+        let paused = self.transcript.paused()?;
+        let is_failed = paused.clone_failed;
+        let repository = is_failed.then(|| self.transcript.to_clone()).flatten()?;
+        (!self.clones_again()).then_some((repository, paused.detail.as_str()))
+    }
 }
 
 /// Something a person did that Runtime can refuse.
@@ -186,6 +219,8 @@ pub enum Action {
     Stop(ChatId, RunningTurn),
     /// Sends a prompt that Runtime still has again, which starts the agent.
     Retry(ChatId, PromptId, RawJson),
+    /// Clones the repository of the chat again after that failed.
+    CloneAgain(ChatId),
     /// Takes back a queued message, which is then written again.
     Withdraw(ChatId, PromptId, Message),
     /// Answers a question with the result the agent waits for.
@@ -629,6 +664,7 @@ impl Chats {
                 prompt: *prompt,
                 content: content.clone(),
             },
+            Action::CloneAgain(chat) => Command::CloneAgain { chat: *chat },
             Action::Withdraw(chat, prompt, _) => Command::WithdrawPrompt {
                 chat: *chat,
                 prompt: *prompt,
@@ -704,11 +740,19 @@ impl Chats {
             Action::Open(_) => true,
             Action::Stop(chat, turn) => self.opened.get_mut(chat).is_some_and(|chat| {
                 chat.stopping = done.then_some(*turn);
-                chat.transcript.running() == Some(*turn)
+                chat.to_stop() == Some(*turn)
             }),
             Action::Retry(chat, ..) => self.opened.get_mut(chat).is_some_and(|chat| {
                 chat.retried_at = chat.transcript.newest().filter(|_| done);
                 chat.transcript.agent_unusable()
+            }),
+            Action::CloneAgain(chat) => self.opened.get_mut(chat).is_some_and(|chat| {
+                chat.cloned_again_at = chat.transcript.newest().filter(|_| done);
+                if done {
+                    chat.stopping = None;
+                }
+
+                chat.failed_clone().is_some()
             }),
             Action::Withdraw(chat, prompt, _) => self
                 .opened
@@ -829,6 +873,7 @@ impl Chats {
             },
             inputs: Default::default(),
             agent: new.agent,
+            repository: new.place.repository,
         };
         let chat = start.chat;
         self.add_not_started(start, &message.text);
@@ -852,6 +897,7 @@ impl Chats {
             status: Status::Starting,
             last_active: now(),
             archived: false,
+            repository: start.repository.clone(),
         });
         let opened = Chat {
             new_route: Some(route_of(&start)),

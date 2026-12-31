@@ -26,7 +26,7 @@ reaches the agent. Start it only for a chat with a policy.
       "approvals": "/runtimes/sockets/chat-1.sock",
       "display": "/runtimes/sockets/chat-1.wl",
       "harness": { "read": [], "change": [], "environment": [], "sites": [], "ports": [],
-                   "logins": [] },
+                   "logins": [], "git_certificates": [] },
       "policy": { ... }
     }
 
@@ -52,6 +52,10 @@ reaches the agent. Start it only for a chat with a policy.
   command. The agent gets a placeholder in `variable`, and only the site in `address`
   gets the login, in the header it names. That site is open whatever the policy says.
   A program that prints the login gets 60 seconds, and is asked again after 10.
+- `harness.git_certificates` are files with authorities for the agent's Git, such as the
+  one of `runtime_proxy`. They count beside those in `GIT_SSL_CAINFO`, which Git would
+  otherwise take alone. Where that is not set, the agent's Git settings have to name them.
+  A command with a rule does not get them. A missing file stops the start.
 - A secret variable for the agent alone, such as one of an app, goes into the environment
   of `runtime_sandbox` as `MYCELIUM_RUNTIME_GIVEN_` and its name, and changes nothing
   outside the sandbox. The agent gets it under its own name, whatever the policy says. A

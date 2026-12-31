@@ -8,6 +8,7 @@ pub mod backup;
 pub mod client;
 pub mod command;
 pub mod desktop;
+pub mod git;
 pub mod harness;
 pub mod id;
 pub mod import;

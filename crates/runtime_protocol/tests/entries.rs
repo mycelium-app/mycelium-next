@@ -183,6 +183,7 @@ fn the_progress_of_a_chat_reaches_a_client() {
         progress: Some(ChatProgress {
             text: "Moving to orion".to_owned(),
             amount: Some(amount),
+            percent: None,
         }),
     };
 

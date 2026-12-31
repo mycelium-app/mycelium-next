@@ -172,6 +172,7 @@ pub fn plain(harness: Harness, folder: &Path) -> Spec {
         options: Vec::new(),
         instructions: None,
         environment: Default::default(),
+        git: Default::default(),
         shared_settings: Default::default(),
         settings: Default::default(),
         folder: folder.to_str().unwrap().to_owned(),

@@ -6,12 +6,14 @@ use std::{fs, path::Path, str::FromStr};
 
 use runtime_protocol::{
     app::{Address, AgentInputs, Scope},
-    id::{AppId, ChatId, GroupId, MachineId, McpServerId, PromptId, RouteId, Term},
+    git::Repository,
+    id::{AppId, ChatId, GitToolId, GroupId, MachineId, McpServerId, PromptId, RouteId, Term},
     log::{
         AppNoted, ArchiveChanged, ChatCreated, ChatFolder, ChatLeaving, ChatNotShortened, Event,
         ExitCause, GitOutOfReach, ImagesLeftOut, InputsGiven, LimitsChanged, MoveReason,
-        NotEnforced, PlaceChanged, PromptWithdrawn, RouteChanged, StopRequested, SummaryWritten,
-        TagsChanged, ToolAllowed, TurnOutcome, TurnStarted, WithdrawnBy,
+        NotEnforced, PlaceChanged, PromptWithdrawn, RepositoryChosen, RepositoryCloned,
+        RouteChanged, StopRequested, SummaryWritten, TagsChanged, ToolAllowed, TurnOutcome,
+        TurnStarted, WithdrawnBy,
     },
     settings::{GroupPolicy, LimitChoices, PlaceChoice},
 };
@@ -134,6 +136,14 @@ fn later() -> Vec<Event> {
             },
         }
         .into(),
+        RepositoryChosen {
+            repository: Repository {
+                tool: id::<GitToolId>(6),
+                address: "https://git.example.com/studio/harbour.git".to_owned(),
+            },
+        }
+        .into(),
+        RepositoryCloned {}.into(),
         AppNoted {
             app: AppId::new("memories"),
             text: "Used 2 memories about harbour".to_owned(),
@@ -171,6 +181,8 @@ fn is_listed(event: &Event) -> bool {
         | Event::ArchiveChanged(_)
         | Event::RouteChanged(_)
         | Event::PlaceChanged(_)
+        | Event::RepositoryChosen(_)
+        | Event::RepositoryCloned(_)
         | Event::LimitsChanged(_)
         | Event::ToolAllowed(_)
         | Event::AppNoted(_)

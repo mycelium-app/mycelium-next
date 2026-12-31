@@ -48,6 +48,7 @@ fn start_at(client: &mut Client, place: PlaceChoice) -> Result<ChatId, CommandEr
         limits: Default::default(),
         place,
         inputs: Default::default(),
+        repository: None,
     };
     client.ask(Command::StartChat(start)).map(|_| chat)
 }
@@ -519,6 +520,7 @@ fn a_client_cannot_give_a_chat_the_inputs_of_an_app() {
             instructions: Some(address),
             environment: None,
         },
+        repository: None,
     };
 
     let refused = client.ask(Command::StartChat(start));

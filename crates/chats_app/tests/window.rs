@@ -31,9 +31,10 @@ use runtime_protocol::{
         ChatProgress, ChatSummary, Command, CommandError, ErrorReason, FollowFrom, FromServer,
         HarnessState, HarnessSummary, MachineSummary, ProgressAmount, Reply, StartChat,
     },
+    git::{Forge, GIT_TOOLS, GitRules, GitTool, GitTools, PushRule},
     id::{
-        AccountId, ChatId, GroupId, HarnessId, MachineId, Mark, ModelId, PolicyId, Position,
-        PromptId, RouteId, Tag, Term, Timestamp,
+        AccountId, ChatId, GitToolId, GroupId, HarnessId, MachineId, Mark, ModelId, PolicyId,
+        Position, PromptId, RouteId, Tag, Term, Timestamp,
     },
     log::{
         AcpMessage, AcpSide, AgentChoice, AgentExited, AgentStarting, ChatCreated, ChatFolder,
@@ -46,7 +47,7 @@ use runtime_protocol::{
     search::{Extract, Found, Source},
     settings::{
         Group, GroupPolicy, Internet, Limit, LimitChoices, Limits, Machine, PlaceChoice, Policy,
-        Role as MachineRole, Route, RouteChoice, RouteStep, SettingId,
+        Role as MachineRole, Route, RouteChoice, RouteStep, Rule, SettingId,
     },
     updates::{Installed, UpdateState, UpdateStatus},
 };
@@ -186,6 +187,11 @@ impl Screen {
         cx.write_to_clipboard(ClipboardItem {
             entries: vec![ClipboardEntry::Image(image)],
         });
+        self.act(cx, |window, cx| window.press("secondary-v", cx));
+    }
+
+    fn paste_text(&self, text: &str, cx: &mut TestAppContext) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
         self.act(cx, |window, cx| window.press("secondary-v", cx));
     }
 
@@ -714,6 +720,7 @@ fn a_paused_chat_says_why_and_when_it_goes_on(cx: &mut TestAppContext) {
         let paused = ChatPaused {
             until: Some(until),
             detail: "Every account has reached its limit".to_owned(),
+            clone_failed: false,
         };
         vec![paused.into()]
     };
@@ -840,6 +847,7 @@ fn moving(amount: Option<(u64, u64)>) -> Option<ChatProgress> {
     Some(ChatProgress {
         text: "Moving to orion".to_owned(),
         amount: amount.map(|(done, total)| ProgressAmount { done, total }),
+        percent: None,
     })
 }
 
@@ -901,6 +909,7 @@ fn a_paused_chat_that_moves_shows_only_its_progress(cx: &mut TestAppContext) {
     let paused = ChatPaused {
         until: None,
         detail: detail.to_owned(),
+        clone_failed: false,
     };
     screen.receive(entries(chat, 1, vec![paused.into()]));
     let changed = |progress| FromServer::StatusChanged {
@@ -1000,6 +1009,27 @@ fn the_bar_of_a_moving_chat_is_as_wide_as_a_phone(cx: &mut TestAppContext) {
 
     cx.simulate_window_resize(screen.window, size(px(1120.), px(720.)));
     assert_eq!(line(&screen, cx).size.width, px(340.));
+}
+
+#[gpui_kit::test]
+fn a_clone_shows_how_far_it_is_in_percent(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(px(1120.), cx);
+    let chat = open_older(&mut screen, false, cx).chat;
+
+    screen.receive(FromServer::StatusChanged {
+        chat,
+        status: Status::Working,
+        waits_for: None,
+        progress: Some(ChatProgress {
+            text: "Cloning studio/harbour".to_owned(),
+            amount: None,
+            percent: Some(45),
+        }),
+    });
+
+    assert!(screen.sees("Cloning studio/harbour", cx));
+    assert!(screen.sees("45%", cx));
+    assert_eq!(heard_of_bar(&screen, cx)["numeric_value"], 45.);
 }
 
 #[gpui_kit::test]
@@ -1425,6 +1455,24 @@ fn routes() -> (RouteId, RouteId) {
     (id(2), id(3))
 }
 
+/// The one Git server that chats of No Group may clone from.
+fn git_tools() -> (SettingId, RawJson) {
+    let tool = GitTool {
+        forge: Forge::GitHub,
+        address: "https://github.com".to_owned(),
+        ssh_addresses: BTreeSet::new(),
+        rules: BTreeMap::new(),
+        no_group_rules: GitRules {
+            fetch: Rule::Allow,
+            push: PushRule::Deny,
+            delete: Rule::Deny,
+        },
+    };
+    let tools = GitTools(BTreeMap::from([(GitToolId::generate(), tool)]));
+    let setting = RawJson::of(&tools).unwrap();
+    (SettingId::Named(GIT_TOOLS.to_owned()), setting)
+}
+
 /// Sends a message, and returns how the app starts the chat.
 fn start(screen: &mut Screen, cx: &mut TestAppContext) -> StartChat {
     screen.act(cx, |window, cx| {
@@ -1749,6 +1797,7 @@ fn a_refused_route_says_why_and_leaves_the_old_one(cx: &mut TestAppContext) {
     let paused = ChatPaused {
         until: None,
         detail: "Every account has reached its limit".to_owned(),
+        clone_failed: false,
     };
     screen.receive(entries(chat, 3, vec![paused.into()]));
     let status = |status| FromServer::StatusChanged {
@@ -2793,6 +2842,7 @@ fn send_and_choose_another(screen: &mut Screen, chat: ChatId, cx: &mut TestAppCo
     let paused = ChatPaused {
         until: None,
         detail: ROUTE_DELETED.to_owned(),
+        clone_failed: false,
     };
     let held = vec![PromptQueued { prompt, content }.into(), paused.into()];
     screen.receive(entries(chat, 10, held));
@@ -2939,6 +2989,30 @@ fn pasted_images_go_out_before_the_text(cx: &mut TestAppContext) {
         assert_eq!(image.role(), Some(Role::Image));
         assert!(image.path().starts_with(group.path()));
     });
+}
+
+#[gpui_kit::test]
+fn a_pasted_link_stays_text_where_the_app_has_no_repositories(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(px(1120.), cx);
+    screen.offer(vec![claude(None, HarnessState::Ready)], cx);
+    describe_network(&mut screen, &[routes().0]);
+    screen.runtime.settings.push(git_tools());
+    change_network(&mut screen, cx);
+
+    let link = "https://github.com/studio/harbour";
+    screen.act(cx, |window, cx| window.input("Look at ", cx));
+    screen.paste_text(link, cx);
+    assert!(!screen.sees("Remove studio/harbour", cx), "no chip");
+
+    screen.act(cx, |window, cx| window.press("enter", cx));
+    let (Command::StartChat(start), _start_answer) = screen.runtime.asked() else {
+        panic!("not a new chat");
+    };
+    assert!(start.repository.is_none());
+    let (Command::SendPrompt { content, .. }, _prompt_answer) = screen.runtime.asked() else {
+        panic!("not a prompt");
+    };
+    assert_eq!(Message::read(&content).text, format!("Look at {link}"));
 }
 
 #[gpui_kit::test]

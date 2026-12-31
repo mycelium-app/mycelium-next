@@ -168,6 +168,7 @@ pub fn write(chats: &mut Chats, text: &str, cx: &mut Context<Chats>) {
                     folder: ChatFolder::Throwaway,
                     machine: None,
                     tags: BTreeSet::new(),
+                    repository: None,
                 },
                 policy: None,
                 limits: Default::default(),
@@ -198,6 +199,7 @@ pub fn summary(title: &str) -> ChatSummary {
         status: Status::Idle,
         last_active: Timestamp(1),
         archived: false,
+        repository: None,
     }
 }
 

@@ -2,7 +2,9 @@
 
 Owns: passing an agent's model requests to a provider without giving the agent
 or its machine the key, reading a provider's list of models, checking a key, and
-counting what each account spends.
+counting what each account spends. The same for Git: passing the requests of an
+agent's Git to a Git server without giving it the login, checking a token and listing
+repositories.
 
 Refuses: choosing a provider, translating between API formats, deciding who may
 use what, and logging what passes through.
@@ -26,6 +28,30 @@ Depends on: `runtime_protocol`.
    checked, and copies the bytes there. That proxy asks its server too.
 
 A pass is only as good as the server's check: it can be made up.
+
+## How a request of Git travels
+
+The way is the same, with these differences:
+
+- Git gets the proxy only for the addresses of the network's Git servers, and opens a
+  tunnel with `CONNECT`. The proxy answers in it as the Git server, with a certificate
+  of its own, and reads the requests. Any other `CONNECT` is refused.
+- One Git command keeps one tunnel. So a tunnel is a session, and once the server
+  has let it fetch from a repository, nobody is asked again. A push is asked each time.
+- Git LFS opens a connection for each file. Its session is the chat, the repository and
+  the direction, until a minute after the last file.
+- The commands and options at the start of a push are read before the server is asked,
+  and the pack is streamed after that. The proxy on the control plane node reads them
+  again, so another machine cannot name other branches than it pushes. What Git and this
+  program could read in two ways is refused or written anew.
+- A server that waits for a person can take any time. If Git stops meanwhile, the proxy
+  closes the question.
+- `Ended` tells the server how each call ended. For a push it is read from the report
+  that passes by.
+
+The certificate comes from an authority that this machine makes. Name constraints limit
+it to the hosts of Git servers, and to nothing for any other kind of address. The key is
+in `<its own socket>.git`, and never leaves the machine.
 
 ## Use it
 
@@ -82,6 +108,20 @@ A provider's own words are never passed on: OpenAI's repeat the key.
 - Requests are read whole, up to 64 MB, because the model has to be known before
   the key is used.
 
+For Git:
+
+- A Git server is asked over HTTPS only, and its certificate is checked. A redirect to
+  another host or without encryption is an error. One on the same host goes back to Git,
+  which then asks for the new repository.
+- Only the requests in `src/git/target.rs` are passed on. The login of a request that
+  an agent makes is left out.
+- Without a login, 401, 403 and 404 give one and the same 404. So a private repository
+  looks like one that does not exist.
+- Git never gets a 401. It would ask a person for a login, or remove the one it has saved.
+- An answer of LFS repeats the login of GitLab. It is taken out, and an answer or an error
+  that has it anywhere else is not passed on.
+- A refused push gets Git's own report, with the reason for each branch.
+
 ## Limits
 
 - An account's `address` includes its version: `https://api.example.com/v1`. One with
@@ -100,3 +140,17 @@ A provider's own words are never passed on: OpenAI's repeat the key.
   own address.
 - A provider could let a request choose a model in a field we do not know. The
   known ones are in `src/models.rs`.
+- The certificate also counts for the hosts below one of a Git server, such as
+  `a.git.example.com`.
+- Most harnesses stop Git with all it started. If one stops only `git` itself, its helper
+  keeps the connection, so the question stays until it is answered.
+- Without `/proc/net/tcp`, as on macOS, the question of a large push stays as well.
+- After SIGTERM, a push that stops in the middle of its pack keeps the old program running,
+  as a slow reader of a reply does.
+- A signed push is refused, because its commands are in another form.
+- Git LFS lists the branches of the server before it sends files. Where fetching asks, a
+  push with such files asks about that too.
+- LFS works if the server keeps the files itself, or if the agent can reach where it
+  keeps them. Locks are not passed on.
+- GitHub cannot search in what one token reaches, so up to 500 repositories are read for
+  each page of a search. GitLab needs three letters to find a part of a name.

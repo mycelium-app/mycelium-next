@@ -1,6 +1,6 @@
 //! The MCP servers, and which groups may use their tools.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 use gpui_kit::{
     component::{
@@ -14,10 +14,10 @@ use gpui_kit::{
 };
 use runtime_protocol::{
     command::{Command, Reply},
-    id::{GroupId, McpServerId, Timestamp},
+    id::{McpServerId, Timestamp},
     mcp::{
         self, AccountState, AccountStatus, CallFilter, CallPages, McpSecrets, PersonState,
-        RouterStatus, Secret, ServerState, ServerStatus,
+        RecordedCall, RouterStatus, Secret, ServerState, ServerStatus,
     },
     settings::{McpServer, McpServerKind, Role as MachineRole, Rule, SettingId},
 };
@@ -30,17 +30,15 @@ use ui_appearance::{
 
 use crate::{
     accounts::{NameForm, Renamed},
-    groups,
     icons::{self, from_paths, icon},
-    mcp_calls::CallsPage,
     mcp_person::{can_open, matches_lost, signed_in, where_to_remove},
     mcp_sign_in::{McpSignIn, Wanted, client_of},
     network::{Network, NewMcpServer, without_mcp_server},
-    tool_rules::{access_row, rule_select, title_of},
+    records::RecordsPage,
+    tool_rules::{RulesOfNew, access_of_groups, access_row, title_of},
     widgets::{
         self, DialogTitle, after_menu, all_of, badge, banner, banner_button, confirm_delete,
-        header, header_with, is_closing, list_entry, list_of, list_title, more, now, row, section,
-        switch, whole,
+        header, header_with, is_closing, list_entry, list_of, list_title, more, now, switch, whole,
     },
 };
 
@@ -60,7 +58,7 @@ pub enum Shown {
 
 pub struct McpPage {
     network: Entity<Network>,
-    calls: Entity<CallsPage>,
+    calls: Entity<RecordsPage<RecordedCall>>,
     shown: Shown,
     /// Shown as soon as it is known, unless something else is chosen first.
     wanted: Option<McpServerId>,
@@ -78,7 +76,7 @@ impl McpPage {
     pub fn new(network: Entity<Network>, cx: &mut Context<Self>) -> Self {
         cx.observe(&network, |_, _, cx| cx.notify()).detach();
         Self {
-            calls: cx.new(|cx| CallsPage::new(network.clone(), cx)),
+            calls: cx.new(|cx| RecordsPage::new(network.clone(), cx)),
             network,
             shown: Shown::First,
             wanted: None,
@@ -99,7 +97,7 @@ impl McpPage {
         self.offered = None;
         match shown {
             Shown::Server(server) => drop(self.last_calls.remove(&server)),
-            Shown::Calls => self.calls.update(cx, CallsPage::read),
+            Shown::Calls => self.calls.update(cx, RecordsPage::read),
             Shown::First => {}
         }
 
@@ -791,38 +789,18 @@ impl McpPage {
         can_change: bool,
         cx: &App,
     ) -> impl IntoElement + use<> {
-        let colours = *palette(cx);
-        let groups = self.network.read(cx).groups();
-        let rows: Vec<Div> = groups
-            .iter()
-            .map(|(group, details)| {
-                let title = div()
-                    .h_flex()
-                    .gap(px(7.))
-                    .child(groups::picture(*group, details, px(20.), cx))
-                    .child(div().min_w_0().child(details.name.clone()));
-                let whose = format!(" for {}", details.name);
-                let group = (*group, details);
-                access_row(
-                    &self.network,
-                    title,
-                    group,
-                    (id, name),
-                    &whose,
-                    can_change,
-                    cx,
-                )
-            })
-            .collect();
-        div()
-            .id("access")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .pb(px(20.))
-            .child(section("Access", cx).pt_3())
-            .children(rows)
-            .child(div().border_b_1().border_color(colours.line))
+        access_of_groups(&self.network, cx, |group, details, title| {
+            let whose = format!(" for {}", details.name);
+            access_row(
+                &self.network,
+                title,
+                (group, details),
+                (id, name),
+                &whose,
+                can_change,
+                cx,
+            )
+        })
     }
 
     fn menu(
@@ -1140,14 +1118,14 @@ pub fn account_name(account: &AccountStatus) -> String {
     name.unwrap_or_else(|| "Account".to_owned())
 }
 
-fn list_state(
+pub fn list_state(
     (picture, colour, text): (&'static [u8], Hsla, SharedString),
 ) -> impl IntoElement + use<> {
     let shown = div().child(icon(picture).size_4().flex_none().text_color(colour));
     spoken(shown, "state", Role::Image, text)
 }
 
-fn shown_state(
+pub fn shown_state(
     (picture, colour, text): (&'static [u8], Hsla, SharedString),
 ) -> impl IntoElement + use<> {
     let shown = div()
@@ -1178,13 +1156,13 @@ fn sign_in_again(page: Entity<McpPage>, id: McpServerId) -> PopupMenuItem {
     }))
 }
 
-fn facts_row() -> Div {
+pub fn facts_row() -> Div {
     let row = div().flex().flex_wrap().flex_none().gap_4();
     row.px(px(20.)).pt_1().pb(px(6.))
 }
 
 /// A fact that goes on in the next line, and is never cut off.
-fn fact(label: &'static str, value: String, cx: &App) -> impl IntoElement + use<> {
+pub fn fact(label: &'static str, value: String, cx: &App) -> impl IntoElement + use<> {
     let name = SharedString::from(format!("{label}: {value}"));
     field(label, div().child(value), cx)
         .id(label)
@@ -1196,7 +1174,7 @@ fn fact(label: &'static str, value: String, cx: &App) -> impl IntoElement + use<
         .min_w(px(100.))
 }
 
-fn without_scheme(address: String) -> String {
+pub fn without_scheme(address: String) -> String {
     let short = address.strip_prefix("https://");
     short.map(ToOwned::to_owned).unwrap_or(address)
 }
@@ -1460,11 +1438,12 @@ struct ServerForm {
     address: Entity<InputState>,
     name_error: Option<SharedString>,
     address_error: Option<SharedString>,
-    rules: BTreeMap<Option<GroupId>, Rule>,
+    rules: Entity<RulesOfNew>,
 }
 
 impl ServerForm {
     fn open(page: Entity<McpPage>, network: Entity<Network>, window: &mut Window, cx: &mut App) {
+        let rules = RulesOfNew::new(network.clone(), "Every tool for ", cx);
         let view = cx.new(|cx| Self {
             page,
             network,
@@ -1472,7 +1451,7 @@ impl ServerForm {
             address: cx.new(|cx| InputState::new(window, cx)),
             name_error: None,
             address_error: None,
-            rules: BTreeMap::new(),
+            rules,
         });
         Self::show(view, window, cx);
     }
@@ -1521,7 +1500,7 @@ impl ServerForm {
                 address: Some(Secret::new(address)),
                 ..McpSecrets::default()
             },
-            rules: self.rules.clone(),
+            rules: self.rules.read(cx).chosen().clone(),
         };
         self.network
             .update(cx, |network, cx| network.add_mcp_server(new, cx));
@@ -1536,49 +1515,6 @@ impl ServerForm {
 
 impl Render for ServerForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let colours = *palette(cx);
-        let groups = self.network.read(cx).groups();
-        let rows: Vec<Div> = groups
-            .iter()
-            .map(|(id, group)| {
-                let id = *id;
-                let rule = self.rules.get(&id).copied().unwrap_or(Rule::Deny);
-                let form = cx.entity();
-                let key = id.map_or_else(|| "none".to_owned(), |id| id.to_string());
-                let choose = move |rule: Rule, _: &mut Window, cx: &mut App| {
-                    form.update(cx, |form, cx| {
-                        form.rules.insert(id, rule);
-                        cx.notify();
-                    });
-                };
-                let label = format!("Every tool for {}", group.name);
-                let select = rule_select(format!("all-{key}"), label, rule, true, cx, choose);
-                row(cx)
-                    .child(
-                        div()
-                            .h_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(7.))
-                            .child(groups::picture(id, group, px(20.), cx))
-                            .child(div().truncate().child(group.name.clone())),
-                    )
-                    .child(
-                        div()
-                            .w(ui_appearance::text(px(160.), cx))
-                            .flex_none()
-                            .py(px(5.))
-                            .child(select),
-                    )
-            })
-            .collect();
-        let rules = div()
-            .id("rules")
-            .mx(px(-20.))
-            .max_h(px(260.))
-            .overflow_y_scroll()
-            .children(rows)
-            .child(div().border_b_1().border_color(colours.line));
         let onward = main_button("continue", "Continue", cx)
             .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)));
         div()
@@ -1591,7 +1527,7 @@ impl Render for ServerForm {
                 self.address_error.as_ref(),
                 cx,
             ))
-            .child(field("Every tool, for each group", rules, cx))
+            .child(field("Every tool, for each group", self.rules.clone(), cx))
             .child(dialog_footer(onward, cx))
     }
 }

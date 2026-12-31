@@ -62,6 +62,8 @@ uuid_id! {
     AccountId,
     ChatId,
     CommandSetId,
+    /// A Git server with one login for the network.
+    GitToolId,
     GroupId,
     /// Something that only Mycelium knows, such as an assistant.
     ImportedId,

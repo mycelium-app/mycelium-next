@@ -1487,7 +1487,8 @@ fn hide_private(spec: &Spec, mut text: String) -> String {
         &spec.shared_settings.extra_instructions,
     ];
     let whole = whole.into_iter().flatten().map(String::as_str);
-    let values = spec.environment.values().map(String::as_str);
+    let values = spec.environment.values().chain(spec.git.values());
+    let values = values.map(String::as_str);
     let values = values.filter(|value| value.len() >= SHORTEST_HIDDEN_VALUE);
     let lines = instructions.lines().map(str::trim);
     let lines = lines.filter(|line| line.len() >= SHORTEST_QUOTED_LINE);

@@ -159,6 +159,7 @@ fn start_in_group(client: &mut Client, group: GroupId) -> ChatId {
         place: Default::default(),
         inputs: Default::default(),
         agent: None,
+        repository: None,
     };
     client.ask(Command::StartChat(start)).unwrap();
     chat

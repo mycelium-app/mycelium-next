@@ -39,6 +39,7 @@ pub const SHARE: &[u8] = include_bytes!("../icons/share.svg");
 pub const SOUND: &[u8] = include_bytes!("../icons/sound.svg");
 pub const SPEECH: &[u8] = include_bytes!("../icons/speech.svg");
 pub const TERMINAL: &[u8] = include_bytes!("../icons/terminal.svg");
+pub const TOOLS: &[u8] = include_bytes!("../icons/tools.svg");
 pub const UP: &[u8] = include_bytes!("../icons/up.svg");
 pub const WARNING: &[u8] = include_bytes!("../icons/warning.svg");
 

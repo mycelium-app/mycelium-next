@@ -417,6 +417,7 @@ fn chat_with(harness: &str) -> StartChat {
         limits: Default::default(),
         place: Default::default(),
         inputs: Default::default(),
+        repository: None,
     }
 }
 
@@ -1517,6 +1518,7 @@ fn a_chat_uses_only_the_routes_of_its_group() {
         limits: Default::default(),
         place: Default::default(),
         inputs: Default::default(),
+        repository: None,
     };
 
     let elsewhere = client.ask(Command::StartChat(start(Some(RouteId::generate()))));

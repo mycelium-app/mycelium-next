@@ -121,6 +121,7 @@ mod tests {
             progress: Some(ChatProgress {
                 text: text.to_owned(),
                 amount: None,
+                percent: None,
             }),
         }
     }

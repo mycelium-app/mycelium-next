@@ -30,8 +30,9 @@ use runtime_protocol::{
         AcpMessage, AcpSide, AgentChoice, AgentExited, AgentStarting, ArchiveChanged, ChatFolder,
         ChatLeaving, ChatMoved, ChatNotShortened, ChatPaused, Entry, Event, ExitCause,
         GitOutOfReach, ImagesLeftOut, LimitsChanged, MoveReason, NotEnforced, PlaceChanged,
-        PromptQueued, PromptWithdrawn, RouteChanged, SessionOrigin, Status, StopRequested,
-        SummaryWritten, TagsChanged, TurnEnded, TurnOutcome, WithdrawnBy,
+        PromptQueued, PromptWithdrawn, RepositoryChosen, RepositoryCloned, RouteChanged,
+        SessionOrigin, Status, StopRequested, SummaryWritten, TagsChanged, TurnEnded, TurnOutcome,
+        WithdrawnBy,
     },
     raw::RawJson,
     settings::{LimitChoices, PlaceChoice, RouteChoice, SummaryBy},
@@ -56,6 +57,7 @@ use crate::{
     chat_tools::{ChatTools, ToolsPort},
     chats::login_spec,
     clock::now,
+    cloning::{Cloning, STOPPED, Stage, Wanted as WantedClone},
     copying::{Copied, keep_copies, send_session},
     copying_folders::{FolderCopying, may_be_filled},
     desktop::{DesktopAccess, RunningDesktop, Viewer},
@@ -123,6 +125,7 @@ pub enum Change {
     SendPrompt(PromptQueued),
     WithdrawPrompt(PromptId),
     StopTurn(PromptId),
+    CloneAgain,
     StopOwnTurn(Mark),
     SetOption {
         option: String,
@@ -171,6 +174,8 @@ impl Change {
 }
 
 pub enum Request {
+    /// What Git needs a person for, with or without an agent.
+    OfGit(FromAgent),
     Desktop {
         by: OpenedBy,
         reply: oneshot::Sender<Result<Viewer, CommandError>>,
@@ -286,6 +291,7 @@ pub async fn run(
         waits_for_check: false,
         waiting: None,
         moving: None,
+        cloning: None,
         has_just_arrived: false,
         notifications,
         told: Told::new(state.newest),
@@ -358,6 +364,10 @@ pub async fn run(
             request = requests.recv() => {
                 let (change, from, answer) = match request {
                     Some(Request::Change { change, from, answer }) => (change, from, answer),
+                    Some(Request::OfGit(news)) => {
+                        chat.hear_question(Asker::Command, news).await;
+                        continue;
+                    }
                     Some(Request::Desktop { by, reply }) => {
                         let result = chat.open_desktop(by);
                         let _ = reply.send(result);
@@ -436,6 +446,11 @@ pub async fn run(
                     chat.end_move(copied).await;
                 }
             }
+            cloned = next_of_clone(&mut chat.cloning) => {
+                if let Some(cloned) = cloned {
+                    chat.end_clone(cloned).await;
+                }
+            }
             recorded = is_recorded(&mut chat.recording) => {
                 chat.recording = None;
                 chat.take_recorded(recorded);
@@ -461,7 +476,20 @@ pub async fn run(
 }
 
 fn progress(text: String, amount: Option<ProgressAmount>) -> ChatProgress {
-    ChatProgress { text, amount }
+    ChatProgress {
+        text,
+        amount,
+        percent: None,
+    }
+}
+
+/// Returns now and then during a clone, and with what came of it at the end. Never returns
+/// without one.
+async fn next_of_clone(cloning: &mut Option<Cloning>) -> Option<Result<(), String>> {
+    match cloning {
+        Some(cloning) => timeout(2 * LOOKED_AT_EVERY, cloning.ended()).await.ok(),
+        None => future::pending().await,
+    }
 }
 
 /// Never returns without a moment.
@@ -564,6 +592,7 @@ struct Chat {
     waits_for_check: bool,
     waiting: Option<Waiting>,
     moving: Option<Moving>,
+    cloning: Option<Cloning>,
     /// Whether no turn has started since the chat came from another machine.
     has_just_arrived: bool,
     /// Commands to answer once the log has what they sent.
@@ -936,6 +965,14 @@ impl Chat {
                     .map_err(refused)?;
             }
             Change::StopTurn(prompt) => self.stop_turn(RunningTurn::Prompt(prompt)).await?,
+            Change::CloneAgain => {
+                let has_failed = self.state.paused.as_ref().is_some_and(|it| it.clone_failed);
+                if let Some(repository) = self.state.repository.clone().filter(|_| has_failed) {
+                    self.append(vec![RepositoryChosen { repository }.into()], None)
+                        .await
+                        .map_err(refused)?;
+                }
+            }
             Change::StopOwnTurn(started) => self.stop_turn(RunningTurn::Own(started)).await?,
             Change::SetOption { option, value } => {
                 self.connect().await;
@@ -1029,6 +1066,19 @@ impl Chat {
     }
 
     async fn stop_turn(&mut self, turn: RunningTurn) -> Result<(), CommandError> {
+        let first = self
+            .state
+            .queue
+            .first()
+            .map(|it| RunningTurn::Prompt(it.prompt));
+        if first == Some(turn) && self.cloning.is_some() {
+            self.stop_clone().await?;
+            return self
+                .pause_clone(STOPPED.to_owned())
+                .await
+                .map_err(|error| refusal(ErrorReason::Internal, format!("{error:#}")));
+        }
+
         self.reach_agent().await?;
         let state = &self.state;
         let (is_with_agent, is_interrupted) = match turn {
@@ -1063,6 +1113,36 @@ impl Chat {
         }
 
         Ok(())
+    }
+
+    /// Removes what is there of a clone that is being made.
+    async fn stop_clone(&mut self) -> Result<(), CommandError> {
+        let Some(cloning) = self.cloning.take() else {
+            return Ok(());
+        };
+        let stopped = cloning.stop().await;
+        stopped.map_err(|error| {
+            let problem = format!("What was cloned could not be removed: {error}");
+            refusal(ErrorReason::Internal, problem)
+        })
+    }
+
+    async fn end_clone(&mut self, cloned: Result<(), String>) {
+        self.cloning = None;
+        if !self.may_write(self.network.right(self.id)) {
+            return;
+        }
+
+        let ended = match cloned {
+            Ok(()) => {
+                let cloned = self.append(vec![RepositoryCloned {}.into()], None);
+                cloned.await.map_err(anyhow::Error::from)
+            }
+            Err(reason) => self.pause_clone(reason).await,
+        };
+        if let Err(error) = ended {
+            self.lose_contact(error).await;
+        }
     }
 
     fn is_summing_up(&self) -> bool {
@@ -1545,6 +1625,7 @@ impl Chat {
     async fn leave(&mut self, to: MachineId, reason: MoveReason) -> Result<(), CommandError> {
         self.may_leave_for(&to)?;
         self.tell(None, Some(progress("Saving the chat".to_owned(), None)));
+        self.stop_clone().await?;
         let term = self.state.newest.term;
         self.desktop = None;
         let started = self.last_start().await.map_err(refused)?;
@@ -1586,6 +1667,10 @@ impl Chat {
 
     fn may_leave_for(&self, to: &MachineId) -> Result<(), CommandError> {
         self.network.may_move(self.state.group, to)?;
+        if self.state.repository.is_some() {
+            self.network.knows_repositories(to)?;
+        }
+
         let only = self.network.chosen_place(self.id, &self.state)?.machine;
         if only.is_some_and(|only| only != *to) {
             return Err(refusal(
@@ -2000,6 +2085,7 @@ impl Chat {
     }
 
     async fn delete(&mut self) -> Result<(), CommandError> {
+        self.stop_clone().await?;
         self.end_agent_here(Turn::Ends).await?;
         self.network.out_of_reach().set(self.id, false);
         self.copying.shutdown().await;
@@ -2009,6 +2095,8 @@ impl Chat {
         let copies = self.setup.copies(id);
         let folders = [
             self.setup.throwaway_folder(id),
+            self.setup.clone_folder(id),
+            self.setup.git_folder(id),
             self.setup.moved_folders(id),
             self.setup.agent_folder(id),
             self.setup.harness_folders(id),
@@ -2462,6 +2550,10 @@ impl Chat {
     /// one, or giving it a prompt.
     async fn advance(&mut self) {
         self.waits_for_check = false;
+        if self.is_elsewhere() || self.network.right(self.id) == Right::Left {
+            self.cloning = None;
+        }
+
         if self.state.turn.is_some() {
             self.tries = 0;
             self.has_just_arrived = false;
@@ -2553,7 +2645,8 @@ impl Chat {
     }
 
     async fn begin_work(&mut self) -> Result<()> {
-        if self.state.is_starting() || self.pending_prompt().is_some() {
+        let is_cloning = self.cloning.is_some();
+        if self.state.is_starting() || self.pending_prompt().is_some() || is_cloning {
             return Ok(());
         }
 
@@ -2642,6 +2735,30 @@ impl Chat {
             if let Some(detail) = unusable.await {
                 return self.pause(None, detail).await;
             }
+        }
+
+        let repository = self.state.repository.clone();
+        if let Some(repository) = repository.filter(|_| !self.state.is_cloned) {
+            return match self.network.may_clone(self.state.group, &repository) {
+                Ok(name) => match self.setup.git_for_clone(&self.network, self.id).await {
+                    Ok((git, pass)) => {
+                        self.cloning = Some(Cloning::begin(WantedClone {
+                            name,
+                            address: repository.address,
+                            environment: git.environment,
+                            pass,
+                            folder: self.setup.throwaway_folder(self.id),
+                            workshop: self.setup.clone_folder(self.id),
+                        }));
+                        Ok(())
+                    }
+                    Err(error) => {
+                        let detail = format!("Git could not clone {name}. {error:#}.");
+                        self.pause_clone(detail).await
+                    }
+                },
+                Err(error) => self.pause_clone(error.message).await,
+            };
         }
 
         if let ChatFolder::Chosen(folder) = self.state.folder.clone() {
@@ -2815,11 +2932,26 @@ impl Chat {
 
     /// Says why waiting work cannot run, unless the log says so already.
     async fn pause(&mut self, until: Option<Timestamp>, detail: String) -> Result<()> {
-        let paused = ChatPaused { until, detail };
+        let paused = ChatPaused {
+            until,
+            detail,
+            clone_failed: false,
+        };
         if self.state.paused.as_ref() != Some(&paused) {
             self.append(vec![paused.into()], None).await?;
         }
 
+        Ok(())
+    }
+
+    /// Has the messages wait until a person has the repository cloned again.
+    async fn pause_clone(&mut self, detail: String) -> Result<()> {
+        let paused = ChatPaused {
+            until: None,
+            detail,
+            clone_failed: true,
+        };
+        self.append(vec![paused.into()], None).await?;
         Ok(())
     }
 
@@ -2894,6 +3026,17 @@ impl Chat {
         if let Some(moving) = &self.moving {
             let text = format!("Moving to {}", self.network.name_of(&moving.to));
             return Some(progress(text, moving.meter.amount()));
+        }
+
+        if let Some(cloning) = &self.cloning {
+            let (does, percent) = match cloning.stage() {
+                Stage::Receiving(percent) => ("Cloning", percent),
+                Stage::Unpacking => ("Unpacking", None),
+            };
+            return Some(ChatProgress {
+                percent,
+                ..progress(format!("{does} {}", cloning.name()), None)
+            });
         }
 
         let summing_up_for = self.agent.as_ref().and_then(Agent::summing_up_for);
@@ -3082,9 +3225,11 @@ impl Chat {
             && self.unconfirmed.is_empty()
     }
 
+    /// Messages that wait for a person to have the repository cloned again are no work yet.
     fn has_work(&self) -> bool {
         let has_next = self.state.interrupted.is_some() || !self.state.queue.is_empty();
-        self.state.turn.is_none() && has_next
+        let has_no_clone = self.state.paused.as_ref().is_some_and(|it| it.clone_failed);
+        self.state.turn.is_none() && has_next && !has_no_clone
     }
 
     /// Fails while the log says an agent is running that cannot be reached: what
@@ -3150,16 +3295,16 @@ impl Chat {
                 given.instructions,
             )
             .await?;
-        if let Some(inputs) = &self.state.inputs {
-            spec.environment = match self.setup.sandbox.environment_in_use(self.id).await {
-                Some(environment) => environment,
-                None => {
-                    let term = self.state.newest.term;
-                    let inputs = self.network.app_inputs(self.id, term, inputs).await;
-                    inputs.unwrap_or_default().environment
-                }
-            };
-        }
+        let environment = self.setup.sandbox.environment_in_use(self.id).await;
+        spec.environment = match (environment, &self.state.inputs) {
+            (Some(environment), _) => environment,
+            (None, Some(inputs)) => {
+                let term = self.state.newest.term;
+                let inputs = self.network.app_inputs(self.id, term, inputs).await;
+                inputs.unwrap_or_default().environment
+            }
+            (None, None) => BTreeMap::new(),
+        };
 
         spec.provider = self.setup.provider(self.id).await?;
         spec.only_free_models = account.is_some_and(|it| self.network.is_free(it));
@@ -3471,26 +3616,31 @@ impl Chat {
             }
         }
 
+        let git = self
+            .setup
+            .git_for_agent(&self.network, id, policy.is_none());
+        let git = git.await?;
+        spec.git = git.environment;
         let tools = self.listen_for_tools(&spec).await?;
         let sandboxed = policy.is_some();
         if let Some(policy) = policy {
-            let proxy = match spec.provider {
-                Some(_) => Some(self.setup.proxy.port().await?),
-                None => None,
+            let needs_proxy = spec.provider.is_some() || !self.network.git_servers().is_empty();
+            let proxy = match needs_proxy {
+                true => Some(self.setup.proxy.port().await?),
+                false => None,
             };
             let sandbox = &self.setup.sandbox;
             let opened = tools.as_ref().map(|it| (self.setup.attach(id), it.number));
-            let prepared = sandbox.prepare(id, &mut spec, &policy, proxy, opened);
+            let prepared = sandbox.prepare(id, &mut spec, &policy, proxy, opened, git.folder);
             prepared.await?;
             prepare_placeholders(&self.setup, &spec).await?;
         } else {
             self.setup.sandbox.clean(id).await;
         }
 
-        if !spec.environment.is_empty() {
-            let sandbox = &self.setup.sandbox;
-            sandbox.keep_environment(id, &spec.environment).await?;
-        }
+        let mut hidden = spec.environment.clone();
+        hidden.extend(spec.git.clone());
+        self.setup.sandbox.keep_environment(id, &hidden).await?;
 
         self.listen_to_agent(&spec, sandboxed, tools, entries)
             .await?;
@@ -3635,6 +3785,7 @@ impl Chat {
             settings: usable.settings,
             instructions,
             environment: BTreeMap::new(),
+            git: BTreeMap::new(),
             options: changed_options(entries),
             folder,
             start,

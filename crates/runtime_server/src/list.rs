@@ -7,6 +7,7 @@ use runtime_log::{ChatState, Error, Log, Result};
 use runtime_protocol::{
     command::{ChatSummary, FromServer, Reply},
     id::{ChatId, Tag},
+    log::Status,
 };
 use tokio::sync::{
     broadcast::{Receiver, error::RecvError},
@@ -28,7 +29,7 @@ pub async fn list(log: Arc<Log>, reader: &Reader, tags: BTreeSet<Tag>) -> Result
 fn summarise(network: &Network, chat: ChatId, state: ChatState) -> ChatSummary {
     let place = network.chosen_place(chat, &state);
     let title = state.title().map(str::to_owned);
-    let status = state.status();
+    let status = shown_status(&state);
     let started = state.agent.map(|agent| agent.harness);
     ChatSummary {
         chat,
@@ -43,6 +44,17 @@ fn summarise(network: &Network, chat: ChatId, state: ChatState) -> ChatSummary {
         tags: state.tags,
         last_active: state.last_turn,
         archived: state.archived,
+        repository: state.repository,
+    }
+}
+
+/// The status that apps are sent. A chat whose repository could not be cloned has failed for
+/// them, while its log says that it is paused.
+pub fn shown_status(state: &ChatState) -> Status {
+    let has_no_clone = state.paused.as_ref().is_some_and(|it| it.clone_failed);
+    match state.status() {
+        Status::Paused if has_no_clone => Status::Failed,
+        status => status,
     }
 }
 

@@ -22,6 +22,9 @@ Depends on: no other runtime crate.
   has its default.
 - Ledger types arrive with `runtime_ledger`.
 - Log entries and commands ignore fields they do not know.
+- `git` holds the Git servers of the network with their rules, as the setting `git_tools`. A
+  group that a tool does not list is denied everything. The repository of a chat is a log
+  entry of its own, so that an older machine does not start the chat without it.
 - `variables` is the one list of names that an app may not give an agent. A new
   agent or a new variable that Runtime sets goes there.
 - `providers` is the one table of what is fixed about a provider of models: its hosts,

@@ -47,7 +47,7 @@ impl Place {
 
     fn spec(&self, start: Start) -> Spec {
         let command = format!(
-            "printf '%s' \"$FROM_APP\" > agent_saw; exec '{}' --script script.json --sessions sessions",
+            "printf '%s' \"$FROM_APP$GIT_CONFIG_COUNT\" > agent_saw; exec '{}' --script script.json --sessions sessions",
             acp_mock::binary().display(),
         );
         Spec {
@@ -64,6 +64,7 @@ impl Place {
             options: Vec::new(),
             instructions: None,
             environment: Default::default(),
+            git: Default::default(),
             shared_settings: Default::default(),
             settings: Default::default(),
             provider: None,
@@ -247,15 +248,17 @@ async fn a_wrapper_starts_the_agent() {
 }
 
 #[tokio::test]
-async fn an_app_gives_its_variables_to_the_agent_and_not_to_a_wrapper() {
+async fn the_variables_of_an_app_and_of_git_go_to_the_agent_and_not_to_a_wrapper() {
     let script = "printf '%s' \"$FROM_APP\" > wrapper_saw; \
-        FROM_APP=\"$MYCELIUM_RUNTIME_GIVEN_FROM_APP\" exec \"$@\"";
+        FROM_APP=\"$MYCELIUM_RUNTIME_GIVEN_FROM_APP\" \
+        GIT_CONFIG_COUNT=\"$MYCELIUM_RUNTIME_GIVEN_GIT_CONFIG_COUNT\" exec \"$@\"";
     let wrapper = ["/bin/sh", "-c", script, "sh"].map(Into::into).to_vec();
     for (wrapper, wrapper_saw) in [(Vec::new(), None), (wrapper, Some(""))] {
         let place = Place::new(&json!({}));
         let spec = Spec {
             wrapper,
             environment: [("FROM_APP".to_owned(), "harbour".to_owned())].into(),
+            git: [("GIT_CONFIG_COUNT".to_owned(), "7".to_owned())].into(),
             ..place.spec(Start::New)
         };
         let mut log = Log::default();
@@ -264,7 +267,7 @@ async fn an_app_gives_its_variables_to_the_agent_and_not_to_a_wrapper() {
         close(agent, &mut log).await;
 
         let saw = |file: &str| fs::read_to_string(place.root.path().join(file)).ok();
-        assert_eq!(saw("agent_saw").as_deref(), Some("harbour"));
+        assert_eq!(saw("agent_saw").as_deref(), Some("harbour7"));
         assert_eq!(saw("wrapper_saw").as_deref(), wrapper_saw);
     }
 }

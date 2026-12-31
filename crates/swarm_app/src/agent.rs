@@ -10,7 +10,7 @@ use gpui_kit::{
     *,
 };
 use runtime_protocol::{
-    id::{ChatId, PromptId, RouteId},
+    id::{ChatId, GroupId, PromptId, RouteId},
     log::Status,
 };
 use swarm_protocol::{
@@ -57,11 +57,16 @@ impl Host for AgentChat {
         name.map_or_else(|| "Message".into(), |name| format!("Message {name}").into())
     }
 
-    fn place(&self, _: &App) -> Option<NewPlace> {
+    fn place(&self, _: Option<GroupId>, _: &App) -> Option<NewPlace> {
         None
     }
 
-    fn choices(&self, _: &mut Window, _: &mut Context<ChatView>) -> Vec<AnyElement> {
+    fn choices(
+        &self,
+        _: Option<GroupId>,
+        _: &mut Window,
+        _: &mut Context<ChatView>,
+    ) -> Vec<AnyElement> {
         Vec::new()
     }
 

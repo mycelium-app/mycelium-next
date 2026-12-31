@@ -669,6 +669,7 @@ fn chat_of(id: AgentId, agent: &Agent, group: Option<GroupId>) -> StartChat {
             instructions: Some(instructions),
             environment: None,
         },
+        repository: None,
     }
 }
 

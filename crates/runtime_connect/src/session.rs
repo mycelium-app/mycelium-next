@@ -648,6 +648,8 @@ impl Session {
             | Event::NotEnforced(_)
             | Event::ChatMoved(_)
             | Event::PlaceChanged(_)
+            | Event::RepositoryChosen(_)
+            | Event::RepositoryCloned(_)
             | Event::AppNoted(_)
             | Event::InputsGiven(_)
             | Event::StopRequested(_) => {}
@@ -1107,6 +1109,7 @@ pub fn refusal(error: CommandError) -> Failure {
         ErrorReason::NotAllowed
         | ErrorReason::Changed
         | ErrorReason::Unavailable
+        | ErrorReason::SignInNeeded
         | ErrorReason::Internal
         | ErrorReason::Unknown => INTERNAL_ERROR,
     };

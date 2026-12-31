@@ -202,6 +202,7 @@ fn chat(chat: ChatId, title: &str) -> ChatSummary {
         status: Status::Idle,
         last_active: Timestamp(1),
         archived: false,
+        repository: None,
     }
 }
 

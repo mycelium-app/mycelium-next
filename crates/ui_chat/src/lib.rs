@@ -12,6 +12,7 @@ pub mod network;
 pub mod outbox;
 pub mod picture;
 pub mod place;
+pub mod repository;
 pub mod rows;
 pub mod steps;
 pub mod touch;

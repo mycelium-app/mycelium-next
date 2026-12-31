@@ -1,5 +1,6 @@
 //! Runs beside the agents of one machine, and outlives the server.
 
+mod git;
 mod models;
 mod offered;
 mod provider;
@@ -9,6 +10,7 @@ mod usage;
 
 use std::{
     convert::Infallible,
+    fmt::Display,
     fs::{self, File},
     io,
     net::Ipv4Addr,
@@ -28,13 +30,23 @@ use runtime_protocol::release_version;
 use runtime_proxy::messages::{self, Caller, Command, Reply};
 use tokio::{
     io::{AsyncRead, AsyncWrite, BufReader},
-    net::{TcpListener, UnixListener, UnixStream},
+    net::{TcpListener, TcpStream, UnixListener, UnixStream},
     signal::unix::{SignalKind, signal},
     time::timeout,
 };
 use tokio_io_timeout::TimeoutStream;
 
-use crate::{provider::CallError, request::Proxy, spending::Book};
+use crate::{
+    git::{
+        authority::Authority,
+        forge::{self, ForgeError},
+        request::Source,
+        tunnel,
+    },
+    provider::CallError,
+    request::Proxy,
+    spending::Book,
+};
 
 const VERSION: &str = release_version!();
 
@@ -79,6 +91,9 @@ async fn main() -> anyhow::Result<()> {
         server: arguments.server,
         client: provider::client()?,
         book: Arc::new(book),
+        git: provider::client_of_git()?,
+        authority: Authority::open(arguments.listen.with_added_extension("git")),
+        transfers: Arc::default(),
     });
     let running = GracefulShutdown::new();
     println!("{port}");
@@ -88,7 +103,7 @@ async fn main() -> anyhow::Result<()> {
             _ = stop.recv() => break,
             agent = agents.accept() => {
                 if let Ok((stream, _)) = agent {
-                    tokio::spawn(serve(proxy.clone(), None, stream, running.watcher()));
+                    tokio::spawn(serve_agent(proxy.clone(), stream, running.watcher()));
                 }
             }
             command = commands.accept() => {
@@ -124,6 +139,16 @@ fn listen(socket: &Path) -> anyhow::Result<(UnixListener, File)> {
     Ok((listener, lock))
 }
 
+async fn serve_agent(proxy: Arc<Proxy>, stream: TcpStream, running: Watcher) {
+    match tunnel::is_wanted(&stream).await {
+        Some(true) => {
+            let _ = tunnel::open(proxy, stream, running).await;
+        }
+        Some(false) => serve(proxy, None, stream, running).await,
+        None => {}
+    }
+}
+
 /// A connection that breaks concerns only its caller, who sees it break too.
 async fn serve(
     proxy: Arc<Proxy>,
@@ -157,6 +182,25 @@ async fn obey(
             serve(proxy, Some(caller), stream, running).await;
 
             return Ok(());
+        }
+        Command::ServeGit(serve) => {
+            tunnel::serve(&proxy, Source::Machine(serve), stream, running).await;
+
+            return Ok(());
+        }
+        Command::UseGitServers(servers) => match proxy.authority.use_servers(&servers.0) {
+            Ok(pem) => Reply::Certificate { pem },
+            Err(error) => failed(error),
+        },
+        Command::CheckToken(login) => {
+            forge_reply(forge::check(&proxy.git, &login), Reply::TokenChecked).await
+        }
+        Command::ListRepositories(list) => {
+            forge_reply(
+                forge::list(&proxy.git, &list.login, &list.search),
+                |(found, next)| Reply::Repositories { found, next },
+            )
+            .await
         }
         Command::Status => Reply::Status {
             port,
@@ -203,6 +247,24 @@ async fn in_time<T>(
     }
 }
 
+async fn forge_reply<T>(
+    call: impl Future<Output = Result<T, ForgeError>>,
+    reply: impl FnOnce(T) -> Reply,
+) -> Reply {
+    match timeout(LIST_TIME, call).await {
+        Ok(Ok(found)) => reply(found),
+        Ok(Err(ForgeError::LoginRefused)) => Reply::LoginRefused,
+        Ok(Err(error)) => failed(error),
+        Err(_) => failed(ForgeError::Unreachable),
+    }
+}
+
+fn failed(error: impl Display) -> Reply {
+    Reply::Failed {
+        reason: error.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -218,6 +280,9 @@ mod tests {
             server: PathBuf::from("/nowhere/server"),
             client: provider::client().unwrap(),
             book: Arc::new(Book::open(folder.path().to_owned()).unwrap()),
+            git: provider::client_of_git().unwrap(),
+            authority: Authority::open(folder.path().join("git")),
+            transfers: Arc::default(),
         });
         let (mut agent, stream) = duplex(64);
         let running = GracefulShutdown::new();

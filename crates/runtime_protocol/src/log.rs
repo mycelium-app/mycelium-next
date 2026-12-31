@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     app::AgentInputs,
+    git::Repository,
     id::{
         AccountId, AppId, GroupId, HarnessId, MachineId, Mark, McpServerId, ModelId, Position,
         PromptId, RouteId, SessionId, Tag, Term, Timestamp,
@@ -87,6 +88,11 @@ entry_kinds! {
     "route_changed" => RouteChanged,
     /// A person chose where the chat runs and in which sandbox, from its next turn.
     "place_changed" => PlaceChanged,
+    /// A person started the chat with a repository, or had it cloned again. It is cloned into the chat's folder before
+    /// the first turn.
+    "repository_chosen" => RepositoryChosen,
+    /// The repository is in the chat's folder, and is never cloned again.
+    "repository_cloned" => RepositoryCloned,
     /// A person put the chat away or took it back. A new prompt or a question of its
     /// agent takes it back too, without an entry of its own.
     "archive_changed" => ArchiveChanged,
@@ -189,6 +195,16 @@ pub struct PlaceChanged {
     pub place: PlaceChoice,
 }
 
+/// An entry of its own, so that a version that does not know it leaves the chat alone
+/// instead of starting it in an empty folder.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepositoryChosen {
+    pub repository: Repository,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepositoryCloned {}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArchiveChanged {
     pub archived: bool,
@@ -257,6 +273,10 @@ pub struct ChatPaused {
     pub until: Option<Timestamp>,
     /// Why, and what to do about it, for a person to read.
     pub detail: String,
+    /// The chat's repository could not be cloned, or a person stopped it. Its messages wait
+    /// for [`Command::CloneAgain`](crate::command::Command::CloneAgain).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clone_failed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

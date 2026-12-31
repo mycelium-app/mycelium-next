@@ -53,6 +53,7 @@ impl Server {
                     instructions: Some(Key::Instructions(id).address(group)),
                     environment: Some(Key::Environment(id).address(group)),
                 },
+                repository: None,
             }));
             match started.await {
                 Ok(_) => {

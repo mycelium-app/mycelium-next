@@ -30,7 +30,7 @@ use crate::server::{
     agent::{FINISHES, agent},
     app::{App, answers, passes_on, received, send},
     mock_agent,
-    network::{WITHIN, create_network, finished_turns, join, prompt, start_in, wait_until},
+    network::{WITHIN, answer, create_network, finished_turns, join, prompt, start_in, wait_until},
     policy::{free_throwaway_chats, isolated, limit_all_chats},
 };
 
@@ -167,17 +167,6 @@ fn asked(transcript: &Transcript) -> Vec<(Mark, Value)> {
     questions.collect()
 }
 
-fn answer(window: &mut Client, chat: ChatId, request: Mark, option: &str) {
-    let result = json!({ "outcome": { "outcome": "selected", "optionId": option } });
-    let result = RawJson::of(&result).unwrap();
-    let answer = Command::AnswerAgent {
-        chat,
-        request,
-        result,
-    };
-    window.ask(answer).unwrap();
-}
-
 fn agents_started(transcript: &Transcript) -> usize {
     let is_start = |event| matches!(event, LogEvent::AgentStarting(_)).then_some(());
     transcript.pick(is_start).len()
@@ -229,6 +218,7 @@ fn new_chat() -> StartChat {
         limits: Default::default(),
         place: Default::default(),
         inputs: Default::default(),
+        repository: None,
     }
 }
 

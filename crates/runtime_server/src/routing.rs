@@ -164,6 +164,7 @@ impl Report {
                 sandbox_gaps: list_of(&mut about, "sandbox_gaps", out),
                 harness_versions: map_of(&mut about, "harness_versions", out),
                 updates: value_of(&mut about, "updates", out),
+                knows_repositories: value_of(&mut about, "knows_repositories", out),
             },
         };
         if left_out.contains("no_policies") {
@@ -197,6 +198,8 @@ pub struct About {
     pub sandbox_gaps: Vec<String>,
     pub harness_versions: BTreeMap<HarnessId, String>,
     pub updates: Option<UpdateStatus>,
+    /// Whether it knows chats with a repository.
+    pub knows_repositories: bool,
 }
 
 /// An agent of this machine.
@@ -1037,6 +1040,7 @@ impl Known {
             sandbox_gaps: self.sandbox_gaps.clone(),
             harness_versions: self.harness_versions.clone(),
             updates: self.updates.clone(),
+            knows_repositories: true,
         }
     }
 
@@ -2021,6 +2025,7 @@ mod tests {
 
         let about = About {
             version: Some(VERSION.to_owned()),
+            knows_repositories: true,
             ..About::default()
         };
         let knows_nothing = Report {
@@ -2218,6 +2223,28 @@ mod tests {
         assert_eq!(read.about.version.as_deref(), Some("9.0.0"));
         assert_eq!(read.about.updates, None);
         assert_eq!(left_out, BTreeSet::from(["updates"]));
+    }
+
+    #[test]
+    fn a_machine_that_says_nothing_of_repositories_does_not_know_them() {
+        let about = About {
+            knows_repositories: true,
+            ..About::default()
+        };
+        let report = Report {
+            about,
+            ..Report::default()
+        };
+        let newer = serde_json::to_value(report).unwrap();
+        let mut older = newer.clone();
+        older["about"]
+            .as_object_mut()
+            .unwrap()
+            .remove("knows_repositories");
+
+        assert!(Report::read(newer).0.about.knows_repositories);
+        let (older, left_out) = Report::read(older);
+        assert!(!older.about.knows_repositories && left_out.is_empty());
     }
 
     #[test]

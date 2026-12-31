@@ -37,6 +37,7 @@ fn on_login(harness: Harness, program: &Path, login: &Path) -> Spec {
         options: Vec::new(),
         instructions: None,
         environment: Default::default(),
+        git: Default::default(),
         shared_settings: Default::default(),
         settings: Default::default(),
         folder: "/work".to_owned(),

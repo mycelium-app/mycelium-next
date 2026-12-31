@@ -14,6 +14,7 @@ use gpui_kit::{
     *,
 };
 use runtime_protocol::{
+    git::GitTools,
     id::{GroupId, McpServerId, PolicyId, RouteId},
     settings::{Group, GroupPolicy, Policy, Route, SettingId},
 };
@@ -23,8 +24,9 @@ use ui_appearance::{
 };
 
 use crate::{
+    git_rules,
     icons::{self, icon},
-    network::{Network, changing, set, without_group},
+    network::{Network, changing, git_tools_id, set, without_group},
     origin::Origin,
     tool_rules::tools_of_group,
     widgets::{
@@ -214,6 +216,7 @@ impl GroupsPage {
         };
         let has_internal = !self.network.read(cx).internal_servers().is_empty();
         let tools = tools_of_group(&self.network, id, group, can_change, open_server, cx);
+        let git_tools = git_rules::tools_of_group(&self.network, id, group, can_change, cx);
         let menu = id.filter(|_| can_change).map(|id| self.menu(id, group, cx));
         let line = || div().mt_4().border_b_1().border_color(colours.line);
         div()
@@ -263,6 +266,8 @@ impl GroupsPage {
                     .child(line().when(has_routes, |line| line.mt_0()))
                     .child(section("MCP tools", cx).when(has_internal, |title| title.pb_0()))
                     .child(tools)
+                    .child(section("Tools", cx))
+                    .child(git_tools)
                     .child(section("Who can read its chats", cx))
                     .child(checks().children(readers)),
             )
@@ -565,9 +570,27 @@ impl GroupForm {
             readers: [Some(id)].into(),
             ..base
         };
+        let copied = self.copied;
         self.network.update(cx, |network, cx| {
             let group = set(SettingId::Group(Some(id)), &group);
-            network.save(move |_| Some(vec![group.clone()]), cx);
+            let add = move |network: &Network| {
+                let mut changes = vec![group.clone()];
+                let tools = network.setting::<GitTools>(&git_tools_id());
+                if let (Some(copied), Some(mut tools)) = (copied, tools) {
+                    let before = tools.clone();
+                    for tool in tools.0.values_mut() {
+                        let rules = tool.rules_of(copied);
+                        git_rules::set_rules(tool, Some(id), rules);
+                    }
+
+                    if tools != before {
+                        changes.push(set(git_tools_id(), &tools));
+                    }
+                }
+
+                Some(changes)
+            };
+            network.save(add, cx);
         });
         if let Some(page) = &self.page {
             page.update(cx, |page, _| page.chosen = Some(Some(id)));

@@ -9,6 +9,8 @@ use runtime_protocol::{
 };
 use serde_json::Value;
 
+use crate::cloning::STOPPED;
+
 const ASKS: &str = "Mycelium Runtime asks: ";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -128,7 +130,8 @@ impl Told {
                 Event::PromptQueued(_)
                 | Event::PromptAccepted(_)
                 | Event::TurnStarted(_)
-                | Event::AgentStarting(_) => {
+                | Event::AgentStarting(_)
+                | Event::RepositoryChosen(_) => {
                     self.was_pause = false;
                 }
                 Event::AcpMessage(acp) if acp.from == AcpSide::Agent => {
@@ -197,7 +200,8 @@ impl End {
                     None => "Out of usage".to_owned(),
                 })
             }
-            Self::Paused(ChatPaused { until, detail }) => {
+            Self::Paused(ChatPaused { detail, .. }) if detail == STOPPED => None,
+            Self::Paused(ChatPaused { until, detail, .. }) => {
                 let time = until.and_then(|time| Time::of(time, now));
                 Some(match time {
                     Some(time) if time.is_today => {
@@ -383,6 +387,7 @@ mod tests {
         ChatPaused {
             until: until.map(Timestamp),
             detail: detail.to_owned(),
+            clone_failed: false,
         }
         .into()
     }

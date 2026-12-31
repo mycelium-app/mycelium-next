@@ -1328,6 +1328,7 @@ fn pause(runtime: &Runtime, chat: ChatId, detail: &str) {
         ChatPaused {
             until: None,
             detail,
+            clone_failed: false,
         },
     );
 }

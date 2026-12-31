@@ -3,6 +3,7 @@
 mod support;
 
 use std::{
+    collections::BTreeSet,
     pin::pin,
     task::{Context, Waker},
 };
@@ -12,12 +13,13 @@ use runtime_client::Update;
 use runtime_protocol::{
     client::RequestError,
     command::{ChatSummary, Command, CommandError, ErrorReason, FromServer, Reply},
-    id::{ChatId, Position, PromptId, RouteId, Tag, Term, Timestamp},
-    log::{ChatCreated, Entry, Event, PromptQueued, RouteChanged, Status},
+    git::Repository,
+    id::{ChatId, GitToolId, Position, PromptId, RouteId, Tag, Term, Timestamp},
+    log::{ChatCreated, ChatFolder, Entry, Event, PromptQueued, RouteChanged, Status},
 };
 use support::{Runtime, red_image, refused, summary, write};
 use ui_chat::{
-    chats::{Action, Chats, Problem, Refused},
+    chats::{Action, ChatSetup, Chats, NewPlace, Problem, Refused},
     images::{Message, Picture},
     outbox::Outbox,
     transcript::Delivery,
@@ -50,6 +52,37 @@ fn a_new_chat_shows_before_runtime_has_answered(cx: &mut TestAppContext) {
     let (send, _send_answer) = runtime.asked();
     assert!(matches!(start, Command::StartChat(start) if start.tags.len() == 1));
     assert!(matches!(send, Command::SendPrompt { .. }));
+}
+
+#[gpui_kit::test]
+fn a_new_chat_carries_the_repository_of_its_place(cx: &mut TestAppContext) {
+    let (mut runtime, chats) = Runtime::new(cx);
+    runtime.connect(Vec::new(), cx);
+    let repository = Repository {
+        tool: GitToolId::generate(),
+        address: "https://git.example.com/sam/harvest".to_owned(),
+    };
+    let new = ChatSetup {
+        group: None,
+        route: RouteId::generate(),
+        agent: None,
+        place: NewPlace {
+            folder: ChatFolder::Throwaway,
+            machine: None,
+            tags: BTreeSet::new(),
+            repository: Some(repository.clone()),
+        },
+        policy: None,
+        limits: Default::default(),
+    };
+
+    chats.update(cx, |chats, cx| chats.send_first("Clone it".into(), new, cx));
+
+    let (command, _answer) = runtime.asked();
+    let Command::StartChat(start) = command else {
+        panic!("not a new chat");
+    };
+    assert_eq!(start.repository, Some(repository));
 }
 
 #[gpui_kit::test]

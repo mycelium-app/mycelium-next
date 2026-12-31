@@ -16,17 +16,23 @@ use hyper::{
 use hyper_util::rt::TokioIo;
 use runtime_protocol::{providers::KeyForm, settings::ApiFormat};
 use runtime_proxy::messages::{self, Answer, Caller, Question};
+use serde::{Serialize, de::DeserializeOwned};
 use tokio::{io::BufReader, net::UnixStream, time::timeout};
 
-use crate::{models, provider, spending::Book, usage::Reader};
+use crate::{
+    git::{authority::Authority, files::Transfers},
+    models, provider,
+    spending::Book,
+    usage::Reader,
+};
 
-type BoxError = Box<dyn std::error::Error + Send + Sync>;
+pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 pub type Body = UnsyncBoxBody<Bytes, BoxError>;
 
 const LARGEST_REQUEST: usize = 64 * 1024 * 1024;
 
 /// An agent that never finishes a request must not keep this program running.
-const REQUEST_TIME: Duration = Duration::from_secs(10 * 60);
+pub const REQUEST_TIME: Duration = Duration::from_secs(10 * 60);
 
 /// Every request that may use a key. Others, such as managing keys, are refused.
 const ENDPOINTS: [(&str, ApiFormat); 5] = [
@@ -77,6 +83,10 @@ pub struct Proxy {
     pub server: PathBuf,
     pub client: reqwest::Client,
     pub book: Arc<Book>,
+    /// Only for addresses that start with https://.
+    pub git: reqwest::Client,
+    pub authority: Authority,
+    pub transfers: Arc<Transfers>,
 }
 
 /// Why a request got no reply from a provider. The agent is told.
@@ -230,7 +240,10 @@ impl Proxy {
         }
     }
 
-    async fn ask(&self, question: &Question) -> std::io::Result<(Answer, BufReader<UnixStream>)> {
+    pub async fn ask<A: DeserializeOwned>(
+        &self,
+        question: &impl Serialize,
+    ) -> std::io::Result<(A, BufReader<UnixStream>)> {
         let stream = UnixStream::connect(&self.server).await?;
         let mut server = BufReader::new(stream);
         messages::write(&mut server, question).await?;

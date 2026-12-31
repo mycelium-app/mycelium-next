@@ -70,7 +70,7 @@ const MESSAGES_WAITING: usize = 256;
 const LOCAL_BUFFER: usize = 64 * 1024;
 /// `runtime_mcp` takes up to ten seconds for programs that do not want to stop.
 const TOOLS_STOP_WITHIN: Duration = Duration::from_secs(15);
-const NODE_LISTS_CALLS_WITHIN: Duration = Duration::from_secs(3);
+pub(super) const NODE_LISTS_CALLS_WITHIN: Duration = Duration::from_secs(3);
 const NODE_TRIES_AGAIN_WITHIN: Duration = Duration::from_secs(3);
 /// What a router is told about the machines that reach it.
 const MOST_MACHINES_NAMED: usize = 20;
@@ -1399,19 +1399,8 @@ impl Place {
     ) -> mcp::Reply {
         let limit = filter.limit.min(MOST_CALLS_AT_ONCE);
         let asked = self.control_plane().into_iter().map(|node| async move {
-            let (at, id) = match before {
-                None => (Timestamp(u64::MAX), u64::MAX),
-                Some(before) => {
-                    let id = match node.cmp(&before.node) {
-                        Ordering::Less => 0,
-                        Ordering::Equal => before.id,
-                        Ordering::Greater => u64::MAX,
-                    };
-                    (before.at, id)
-                }
-            };
             let request = mcp::Request::ListCalls(CallFilter {
-                pages: Some(CallPages::Node { at, id }),
+                pages: Some(older_on_node(before, &node)),
                 limit,
                 ..filter.clone()
             });
@@ -1726,6 +1715,22 @@ impl Place {
         state.chats.insert(opened.connection, connected);
         Ok((opened, process, messages))
     }
+}
+
+/// Asks one node for what comes after `before` in the list of all control plane nodes.
+pub(super) fn older_on_node(before: Option<&CallPosition>, node: &MachineId) -> CallPages {
+    let (at, id) = match before {
+        None => (Timestamp(u64::MAX), u64::MAX),
+        Some(before) => {
+            let id = match node.cmp(&before.node) {
+                Ordering::Less => 0,
+                Ordering::Equal => before.id,
+                Ordering::Greater => u64::MAX,
+            };
+            (before.at, id)
+        }
+    };
+    CallPages::Node { at, id }
 }
 
 fn is_for_one_node(request: &mcp::Request) -> bool {

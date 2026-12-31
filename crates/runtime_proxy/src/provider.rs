@@ -70,6 +70,15 @@ pub fn client() -> reqwest::Result<Client> {
         .build()
 }
 
+/// The same for Git servers, which are never asked without encryption.
+pub fn client_of_git() -> reqwest::Result<Client> {
+    Client::builder()
+        .redirect(Policy::none())
+        .https_only(true)
+        .connect_timeout(Duration::from_secs(15))
+        .build()
+}
+
 /// A login, a query or a fragment in an address could hold a key.
 fn address_of(provider: &Provider) -> Result<Url, CallError> {
     let address = Url::parse(&provider.address).map_err(|_| CallError::Address)?;

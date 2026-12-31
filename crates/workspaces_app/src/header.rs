@@ -131,7 +131,14 @@ impl WorkspacesWindow {
                 .child(one_line(text_))
         };
         let branch = self.branches.read(cx).of(entry.chat).map(str::to_owned);
-        let branch = branch.map(|branch| detail("branch", icon(icons::BRANCH), branch));
+        let branch = match branch {
+            Some(branch) => Some(detail("branch", icon(icons::BRANCH), branch)),
+            None if entry.repository => {
+                let name = entry.folder.clone().unwrap_or_default();
+                Some(detail("repository", icon(icons::BRANCH), name))
+            }
+            None => None,
+        };
         let machine = self.machine(entry, cx).map(|(picture, name)| {
             let picture = icon(picture).text_color(machine_colour(&name));
             detail("machine", picture, name)

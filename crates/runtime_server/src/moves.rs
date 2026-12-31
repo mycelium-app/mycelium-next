@@ -25,7 +25,7 @@ use crate::{
     chat::{Change, read_entries},
     chats::{Chats, CopyOf},
     copies::{Copies, CopyError, Description},
-    copying_folders::{CopySender, measured},
+    copying_folders::{CopySender, measured, needs_its_folder},
     meter::{LOOKED_AT_EVERY, Meter},
     news::News,
     refusal::{refusal, refused},
@@ -65,12 +65,11 @@ impl Chats {
                 state => state.map_err(refused)?,
             };
             let folder = newest_folder(&copies)?.map(|(at, _)| at);
-            let needs_no_folder = state.folder == ChatFolder::Throwaway && state.agent.is_none();
             Ok(Holding {
                 log: held,
                 folder,
                 is_enough: state.first_unreadable.is_none()
-                    && (folder.is_some() || needs_no_folder),
+                    && (folder.is_some() || !needs_its_folder(&state)),
             })
         })
         .await
@@ -140,6 +139,7 @@ impl Chats {
         let progress = got.map(|amount| ChatProgress {
             text: format!("Moving to {name}"),
             amount,
+            percent: None,
         });
         let waits_for = progress.as_ref().err().map(|error| {
             format!(
@@ -347,7 +347,7 @@ impl Chats {
 
         let is_throwaway = state.folder == ChatFolder::Throwaway;
         let Some((at, _)) = newest else {
-            return if is_throwaway && state.agent.is_none() {
+            return if !needs_its_folder(state) {
                 Ok((path_text(&throwaway)?, Vec::new()))
             } else {
                 Err(refusal(

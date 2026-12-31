@@ -6,15 +6,16 @@ use std::time::Duration;
 
 use gpui_kit::{Pixels, TestAppContext, component::WindowExt, px, test::TestQueryExt};
 use runtime_protocol::{
-    command::{ChatSummary, Command, FromServer, StartChat},
-    id::{AccountId, ChatId, HarnessId, MachineId, ModelId, RouteId, Timestamp},
-    log::{ChatFolder, Status},
+    command::{ChatProgress, ChatSummary, Command, FromServer},
+    git::Repository,
+    id::{ChatId, GitToolId, HarnessId, MachineId, PromptId, Timestamp},
+    log::{ChatFolder, ChatPaused, Event, PromptQueued, RepositoryChosen, Status},
     notifications::Request as Notification,
     raw::RawJson,
-    settings::{Group, GroupPolicy, Role, Route, RouteChoice, RouteStep, SettingId},
+    settings::Role,
 };
-use serde_json::Value;
-use support::{NOW, World, machine, workspace};
+use serde_json::{Value, json};
+use support::{NOW, World, machine, ready_to_start, started, workspace};
 use workspaces_protocol::{
     message::{Request, What},
     record::{Flag, Goal, GoalLimits, GoalState, Item, Key, Todo, TodoState, Workspace},
@@ -305,52 +306,6 @@ fn a_chosen_folder_has_to_exist(cx: &mut TestAppContext) {
 
     world.click("Choose this folder", cx);
     assert!(world.sees("Folder: code", cx));
-}
-
-/// A window on atlas that can start chats in No Group.
-fn ready_to_start(list: Vec<ChatSummary>) -> World {
-    let route = RouteId::generate();
-    let everyday = Route {
-        name: "Everyday".to_owned(),
-        steps: vec![RouteStep {
-            choices: vec![RouteChoice {
-                harness: HarnessId::new("claude"),
-                model: ModelId::new("large"),
-                account: AccountId::generate(),
-                effort: None,
-            }],
-        }],
-    };
-    let (atlas, setting) = machine("atlas", true, Role::ControlPlane);
-    let group = Group {
-        name: "No Group".to_owned(),
-        icon: String::new(),
-        colour: String::new(),
-        machines: [atlas.machine.clone()].into(),
-        move_when_offline: false,
-        folder_policy: GroupPolicy::None,
-        throwaway_policy: GroupPolicy::Isolated,
-        routes: [route].into(),
-        default_route: Some(route),
-        tools: Default::default(),
-        server_rules: Default::default(),
-        readers: Default::default(),
-    };
-    let mut world = World::new(list);
-    world.add_machine((atlas, setting));
-    world.settings.extend([
-        (SettingId::Route(route), RawJson::of(&everyday).unwrap()),
-        (SettingId::Group(None), RawJson::of(&group).unwrap()),
-    ]);
-    world
-}
-
-fn started(world: &World) -> &StartChat {
-    let mut starts = world.commands.iter().filter_map(|command| match command {
-        Command::StartChat(start) => Some(start),
-        _ => None,
-    });
-    starts.next().unwrap()
 }
 
 #[gpui_kit::test]
@@ -657,4 +612,234 @@ fn a_workspace_shows_its_agent_before_it_is_opened(cx: &mut TestAppContext) {
     world.open(WIDE, cx);
 
     assert!(world.sees("codex", cx));
+}
+
+/// A workspace whose folder is cloned from a repository.
+fn from_repository(title: &str, address: &str, status: Status, minutes: u64) -> ChatSummary {
+    let repository = Repository {
+        tool: GitToolId::generate(),
+        address: address.to_owned(),
+    };
+    ChatSummary {
+        folder: ChatFolder::Throwaway,
+        path: None,
+        repository: Some(repository),
+        ..workspace(title, "", status, minutes)
+    }
+}
+
+fn harbour(status: Status) -> ChatSummary {
+    let title = "Releasing harbour";
+    let address = "https://git.example.com/studio/harbour";
+    from_repository(title, address, status, 1)
+}
+
+/// Fails the clone of the open workspace, with a message that waits for it. Returns why
+/// it failed.
+fn fail_the_clone(
+    world: &mut World,
+    chat: ChatId,
+    repository: &Repository,
+    cx: &mut TestAppContext,
+) -> ChatPaused {
+    let prompt = PromptId::generate();
+    let content = RawJson::of(&json!([{ "type": "text", "text": "Clone it" }])).unwrap();
+    let chosen = RepositoryChosen {
+        repository: repository.clone(),
+    };
+    let entries = vec![
+        Event::from(PromptQueued { prompt, content }),
+        Event::from(chosen),
+    ];
+    world.log(chat, 1, entries);
+    let paused = ChatPaused {
+        until: None,
+        detail: "git.example.com did not answer".to_owned(),
+        clone_failed: true,
+    };
+    world.log(chat, 3, vec![Event::from(paused.clone())]);
+    let status = Status::Paused;
+    let changed = FromServer::StatusChanged {
+        chat,
+        status,
+        waits_for: None,
+        progress: None,
+    };
+    world.receive(changed);
+    world.settle(cx);
+    paused
+}
+
+#[gpui_kit::test]
+fn a_repository_names_its_workspace_and_its_owner_only_if_two_share_the_name(
+    cx: &mut TestAppContext,
+) {
+    let studio = from_repository(
+        "Releasing harbour",
+        "https://git.example.com/studio/harbour",
+        Status::Idle,
+        1,
+    );
+    let sam = from_repository(
+        "Fixing harbour",
+        "https://git.example.com/sam/harbour",
+        Status::Idle,
+        2,
+    );
+    let harvest = from_repository(
+        "Picking fruit",
+        "https://git.example.com/sam/harvest",
+        Status::Idle,
+        3,
+    );
+    let mut world = World::new(vec![studio, sam, harvest]);
+    world.open(WIDE, cx);
+
+    assert!(
+        world.sees("Releasing harbour, studio/harbour, 1m", cx),
+        "two of a name are told apart by their owner"
+    );
+    assert!(world.sees("Fixing harbour, sam/harbour, 2m", cx));
+    assert!(
+        world.sees("Picking fruit, harvest, 3m", cx),
+        "a name of its own needs no owner"
+    );
+}
+
+#[gpui_kit::test]
+fn deleting_a_workspace_with_a_repository_says_that_its_files_go_too(cx: &mut TestAppContext) {
+    let harbour = harbour(Status::Idle);
+    let chat = harbour.chat;
+    let mut world = World::new(vec![harbour]);
+    world.open(WIDE, cx);
+    world.open_workspace(chat, cx);
+
+    world.click("More for this workspace", cx);
+    world.click("Delete", cx);
+    let heard = Value::Object(world.heard(cx)).to_string();
+    let says = "The chat and the files in its folder are deleted";
+    assert!(heard.contains(says), "{says}");
+    assert!(!heard.contains("Its folder stays"), "the folder goes too");
+}
+
+#[gpui_kit::test]
+fn a_clone_can_be_stopped_before_the_first_turn(cx: &mut TestAppContext) {
+    let harbour = harbour(Status::Starting);
+    let (chat, repository) = (harbour.chat, harbour.repository.clone().unwrap());
+    let prompt = PromptId::generate();
+    let content = RawJson::of(&json!([{ "type": "text", "text": "Clone it" }])).unwrap();
+    let mut world = World::new(vec![harbour]);
+    world.open(WIDE, cx);
+    world.open_workspace(chat, cx);
+    let entries = vec![
+        Event::from(PromptQueued { prompt, content }),
+        Event::from(RepositoryChosen { repository }),
+    ];
+    world.log(chat, 1, entries);
+    let text = "Cloning studio/harbour".to_owned();
+    let progress = ChatProgress {
+        text,
+        amount: None,
+        percent: Some(45),
+    };
+    let status = Status::Starting;
+    let changed = FromServer::StatusChanged {
+        chat,
+        status,
+        waits_for: None,
+        progress: Some(progress),
+    };
+    world.receive(changed);
+    world.settle(cx);
+
+    assert!(world.sees("Cloning studio/harbour", cx));
+    assert!(world.sees("45%", cx));
+
+    world.click("Stop", cx);
+    let is_stopped = |command: &Command| {
+        matches!(command, Command::StopTurn { chat: to, prompt: asked }
+            if *to == chat && *asked == prompt)
+    };
+    assert!(
+        world.commands.iter().any(is_stopped),
+        "the first message stops the clone"
+    );
+}
+
+#[gpui_kit::test]
+fn a_failed_clone_says_why_and_can_be_tried_again(cx: &mut TestAppContext) {
+    let harbour = harbour(Status::Paused);
+    let (chat, repository) = (harbour.chat, harbour.repository.clone().unwrap());
+    let mut world = World::new(vec![harbour]);
+    world.open(WIDE, cx);
+    world.open_workspace(chat, cx);
+    let paused = fail_the_clone(&mut world, chat, &repository, cx);
+
+    let says = "studio/harbour could not be cloned. git.example.com did not answer";
+    assert!(world.sees(says, cx), "why it did not work");
+    assert!(world.sees("You: Clone it", cx), "the message waits");
+
+    world.click("Try again", cx);
+    let is_asked =
+        |command: &Command| matches!(command, Command::CloneAgain { chat: to } if *to == chat);
+    assert!(world.commands.iter().any(is_asked));
+    assert!(!world.sees(says, cx), "the panel goes at once");
+
+    world.log(chat, 4, vec![Event::from(RepositoryChosen { repository })]);
+    world.settle(cx);
+    assert!(!world.sees(says, cx), "it is cloned again");
+
+    world.log(chat, 5, vec![Event::from(paused)]);
+    world.settle(cx);
+    assert!(world.sees(says, cx), "it failed again");
+
+    world.receive(FromServer::StatusChanged {
+        chat,
+        status: Status::Failed,
+        waits_for: None,
+        progress: None,
+    });
+    world.settle(cx);
+    assert!(
+        world.sees(says, cx),
+        "also if Runtime calls the chat failed"
+    );
+    assert!(world.sees("Try again", cx));
+}
+
+#[gpui_kit::test]
+fn a_refused_new_clone_shows_the_failure_again(cx: &mut TestAppContext) {
+    let harbour = harbour(Status::Paused);
+    let (chat, repository) = (harbour.chat, harbour.repository.clone().unwrap());
+    let mut world = World::new(vec![harbour]);
+    world.open(WIDE, cx);
+    world.open_workspace(chat, cx);
+    fail_the_clone(&mut world, chat, &repository, cx);
+
+    world.click("Try again", cx);
+    world.refuse_last("The repository is not reachable");
+    world.settle(cx);
+    cx.executor().advance_clock(Duration::from_secs(1));
+    assert!(
+        world.sees("The repository was not cloned", cx),
+        "it says why it was not cloned"
+    );
+    let says = "studio/harbour could not be cloned. git.example.com did not answer";
+    assert!(world.sees(says, cx), "the panel is back");
+}
+
+#[gpui_kit::test]
+fn the_failed_clone_fits_a_narrow_window(cx: &mut TestAppContext) {
+    const NARROW: Pixels = px(360.);
+    let address = "https://git.example.com/studio/web/platform/services/harbour-master-timetable";
+    let harbour = from_repository("Releasing harbour", address, Status::Paused, 1);
+    let (chat, repository) = (harbour.chat, harbour.repository.clone().unwrap());
+    let mut world = World::new(vec![harbour]);
+    world.open(NARROW, cx);
+    world.click("Show sidebar", cx);
+    world.open_workspace(chat, cx);
+    fail_the_clone(&mut world, chat, &repository, cx);
+
+    assert!(world.sees("Try again", cx), "the panel is there");
+    assert_eq!(world.cut_off(&["Try again"], NARROW, cx), [""; 0]);
 }

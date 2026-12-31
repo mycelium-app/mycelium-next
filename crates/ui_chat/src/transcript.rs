@@ -18,6 +18,7 @@ use agent_client_protocol::{
 };
 use runtime_protocol::{
     command::RunningTurn,
+    git::Repository,
     id::{HarnessId, MachineId, Mark, Position, PromptId, Timestamp},
     log::{
         AcpMessage, AcpSide, AgentStarting, ChatPaused, Entry, Event, ExitCause, MoveReason,
@@ -175,6 +176,10 @@ pub struct Transcript {
     limits: LimitChoices,
     agent: Option<AgentStarting>,
     running: Option<RunningTurn>,
+    /// What its folder is cloned from.
+    repository: Option<Repository>,
+    /// Whether the repository is in the folder already.
+    is_cloned: bool,
     /// Set if the agent cannot start until a person helps.
     unusable: Option<ExitCause>,
     paused: Option<ChatPaused>,
@@ -333,6 +338,11 @@ impl Transcript {
     /// The turn that has not ended.
     pub fn running(&self) -> Option<RunningTurn> {
         self.running
+    }
+
+    /// Its repository, as long as it is not in the folder yet.
+    pub fn to_clone(&self) -> Option<&Repository> {
+        self.repository.as_ref().filter(|_| !self.is_cloned)
     }
 
     /// Whether the agent is signed out or not installed, since it was last
@@ -547,6 +557,12 @@ impl Transcript {
             }
             Event::PlaceChanged(changed) => self.place = changed.place,
             Event::LimitsChanged(changed) => self.limits = changed.limits,
+            Event::RepositoryChosen(chosen) => {
+                self.repository = Some(chosen.repository);
+                self.paused = None;
+                self.is_cloned = false;
+            }
+            Event::RepositoryCloned(_) => self.is_cloned = true,
             Event::InputsGiven(_)
             | Event::ToolAllowed(_)
             | Event::TagsChanged(_)

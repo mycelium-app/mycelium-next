@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 
 use runtime_protocol::{
+    git::Repository,
     id::{
         GroupId, HarnessId, Mark, McpServerId, ModelId, Position, PromptId, RouteId, SessionId,
         Tag, Timestamp,
@@ -22,7 +23,7 @@ use crate::{
 /// Goes up whenever the same entries would give a different [`ChatState`], or
 /// it is stored differently. Stored copies of another version are worked out
 /// again when the log is opened.
-pub const STATE_VERSION: i64 = 8;
+pub const STATE_VERSION: i64 = 9;
 
 /// Everything the log says about a chat as of its newest entry.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,6 +45,10 @@ pub struct ChatState {
     /// The machine and sandbox a person chose. What it leaves out Runtime and the
     /// group decide.
     pub place: PlaceChoice,
+    /// A person chose it when the chat started.
+    pub repository: Option<Repository>,
+    /// Whether the repository is in the chat's folder already.
+    pub is_cloned: bool,
     /// The records an app named last, to read whenever an agent starts.
     pub inputs: Option<InputsGiven>,
     /// The MCP tools a person allowed for the rest of this chat.
@@ -163,6 +168,8 @@ impl ChatState {
             route: created.route,
             limits: created.limits,
             place: PlaceChoice::default(),
+            repository: None,
+            is_cloned: false,
             inputs: None,
             allowed_tools: BTreeSet::new(),
             chosen_agent: created.agent,
@@ -270,6 +277,11 @@ impl ChatState {
                 self.chosen_agent = changed.agent;
             }
             Event::PlaceChanged(changed) => self.place = changed.place,
+            Event::RepositoryChosen(chosen) => {
+                self.repository = Some(chosen.repository);
+                self.paused = None;
+            }
+            Event::RepositoryCloned(_) => self.is_cloned = true,
             Event::InputsGiven(given) => self.inputs = Some(given),
             Event::ToolAllowed(allowed) => {
                 self.allowed_tools.insert((allowed.server, allowed.tool));

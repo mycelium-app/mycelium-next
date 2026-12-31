@@ -32,7 +32,11 @@ use runtime_mesh::{
 use runtime_protocol::{
     account::{Login, ModelList, OfferedModel},
     command::{CommandError, ErrorReason, MachineSummary, RelayStatus, SecretChange},
-    id::{AccountId, AppId, ChatId, GroupId, MachineId, McpServerId, RouteId, Term, Timestamp},
+    git::{self as protocol_git, GitTools},
+    id::{
+        AccountId, AppId, ChatId, GitToolId, GroupId, MachineId, McpServerId, RouteId, Term,
+        Timestamp,
+    },
     log::{AgentChoice, ChatFolder},
     mcp::{McpSecrets, Secret},
     notifications::{NoticeQuestion, Notifications},
@@ -49,14 +53,15 @@ use serde_json::Value;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::{
-        Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, Semaphore, mpsc, oneshot,
-        watch,
+        Mutex, MutexGuard, OnceCell, RwLock, RwLockReadGuard, RwLockWriteGuard, Semaphore, mpsc,
+        oneshot, watch,
     },
     task::JoinSet,
     time::{Instant, interval, sleep, timeout},
 };
 use tokio_util::io::SyncIoBridge;
 
+use self::git::{KnownLogin, activity::Activity};
 use crate::{
     blocking::blocking,
     chat::Change,
@@ -84,6 +89,7 @@ mod accounts;
 mod apps;
 mod backup;
 mod channels;
+pub mod git;
 mod instructions;
 mod mentions;
 mod role;
@@ -129,6 +135,8 @@ const FOLDER_SIZE: &str = "folder_size";
 const NEWS: &str = "news";
 const LOOK_FOR_CHATS: &str = "look_for_chats";
 const MODEL_REQUEST: &str = "model_request";
+const GIT_REQUEST: &str = "git_request";
+const GIT_REFUSED: &str = "git_refused";
 /// The setting that holds the network's own relays.
 const RELAYS: &str = "relays";
 const SIGN_IN: &str = "sign_in";
@@ -223,6 +231,12 @@ struct Place {
     /// Only on a control plane node.
     ledger: Option<Ledger>,
     tools: Tools,
+    /// Opened once a chat uses a Git server.
+    git_activity: OnceCell<Activity>,
+    /// What this control plane node knows of the logins of Git servers.
+    git_logins: StdMutex<BTreeMap<GitToolId, KnownLogin>>,
+    /// Tokens without a tool, and since when this machine knows of each.
+    unused_git_tokens: StdMutex<BTreeMap<String, Instant>>,
     /// Held while a mention is stored, so that no account gets more than it may.
     storing_mentions: Mutex<()>,
     told: watch::Sender<Told>,
@@ -333,6 +347,8 @@ pub enum Arriving {
     Holding(ChatId, CopyReply),
     Desktop(ChatId, bool, Stream),
     ModelRequest(ModelRequest, ModelStream),
+    GitRequest(git::GitRequest, ModelStream),
+    Git(protocol_git::Request, CopyReply),
     Backup(BackupQuestion, CopyReply),
     Notice(NoticeQuestion, CopyReply),
     Phone(Stream),
@@ -830,13 +846,21 @@ impl Network {
     /// Finds a control plane node that takes the request. The request itself
     /// follows on the stream.
     pub async fn open_model_request(&self, request: ModelRequest) -> Answer<ModelStream> {
+        self.open_on_control_plane(MODEL_REQUEST, &request).await
+    }
+
+    async fn open_on_control_plane(
+        &self,
+        name: &str,
+        request: &impl Serialize,
+    ) -> Answer<ModelStream> {
         let place = self.place()?;
         let mut result = Err(out_of_contact());
         for node in self.other_control_plane_nodes() {
             let opened = async {
-                let opened = place.mesh.open(&node, MODEL_REQUEST, Priority::Normal);
+                let opened = place.mesh.open(&node, name, Priority::Normal);
                 let mut stream = opened.await?;
-                write_message(&mut stream.send, &serde_json::to_vec(&request)?).await?;
+                write_message(&mut stream.send, &serde_json::to_vec(request)?).await?;
                 let allowed = read_message(&mut stream.recv).await?;
                 let allowed: Answer<()> = serde_json::from_slice(&allowed)?;
                 anyhow::Ok(allowed.map(|()| ModelStream(stream)))
@@ -2060,6 +2084,9 @@ impl Network {
             saved,
             ledger,
             tools: Tools::new(self.0.mcp.clone()),
+            git_activity: OnceCell::new(),
+            git_logins: StdMutex::default(),
+            unused_git_tokens: StdMutex::default(),
         });
         place.save().await?;
         self.0.routing.keep().await;
@@ -2282,6 +2309,13 @@ impl Place {
                 );
             }
 
+            if !git::keep_their_servers(before, after) {
+                return Err(
+                    "A tool keeps the address that its token is for. Remove the tool and add another one"
+                        .into(),
+                );
+            }
+
             Ok(())
         };
         let mut named = changes.iter().chain(based_on).map(|(id, _)| id);
@@ -2312,6 +2346,7 @@ impl Place {
         for (id, value) in &changes {
             match (id, value) {
                 (SettingId::Named(name), Some(value)) if name == RELAYS => check_relays(value)?,
+                (id, Some(value)) if *id == git::setting_id() => git::check(value)?,
                 (id, Some(value)) if *id == Notifications::setting_id() => {
                     check_readable::<Notifications>("The notification settings", value)?;
                 }
@@ -2337,11 +2372,12 @@ impl Place {
         let gone_too: Vec<_> = gone_too.collect();
         changes.extend(gone_too);
         let mut attempts = 0;
-        let changes = loop {
+        let (changes, git_tools) = loop {
             let mut next = changes.clone();
             let mut seen = based_on.to_vec();
             let facts = self.facts()?;
-            let has_added = accounts::remove_with_routers(&facts, &mut next, &mut seen);
+            let mut has_added = accounts::remove_with_routers(&facts, &mut next, &mut seen);
+            has_added |= git::remove_with_groups(&facts, &mut next, &mut seen);
             let changed = ledger.change_settings(&next, &seen, &allowed).await;
             let came_second = matches!(changed, Err(LedgerError::Refused(Refusal::SettingChanged)));
             if came_second && has_added && attempts < CHANGE_AGAIN {
@@ -2350,12 +2386,18 @@ impl Place {
             }
 
             changed.map_err(not_changed)?;
-            break next;
+            break (next, git::tools_in(&facts).0);
         };
         for change in &changes {
             let secrets = match change {
                 (SettingId::Account(account), None) => vec![key_name(*account)],
                 (SettingId::McpServer(server), None) => tools::secret_names(*server).to_vec(),
+                (id, value) if *id == git::setting_id() => {
+                    let left = value.as_ref().and_then(|it| it.read::<GitTools>().ok());
+                    let left = left.unwrap_or_default().0;
+                    let gone = git_tools.keys().filter(|tool| !left.contains_key(tool));
+                    gone.map(|tool| git::token_name(*tool)).collect()
+                }
                 _ => Vec::new(),
             };
             for name in secrets {
@@ -2439,6 +2481,9 @@ impl Place {
             SecretChange::McpToken { server, token } => {
                 let change = |entered: &mut McpSecrets| entered.token = token;
                 return self.change_mcp_secrets(server, true, change).await;
+            }
+            SecretChange::GitTool { tool, token } => {
+                return self.set_git_token(tool, token).await;
             }
         };
         let provider = match key {
@@ -2783,6 +2828,26 @@ impl Place {
                 Ok(addresses) => encode(&self.find_addresses(&addresses)),
                 Err(_) => None,
             },
+            git::GIT => {
+                if let Ok(request) = serde_json::from_slice(&question) {
+                    let copy = Arriving::Git(request, CopyReply(stream));
+                    let _ = self.copies.send(CopyArriving { from, copy }).await;
+                }
+
+                return;
+            }
+            GIT_REFUSED => match serde_json::from_slice(&question) {
+                Ok(refused) => encode(&self.keep_refused_git(&from, &refused).await),
+                Err(_) => None,
+            },
+            GIT_REQUEST => {
+                if let Ok(request) = serde_json::from_slice(&question) {
+                    let copy = Arriving::GitRequest(request, ModelStream(stream));
+                    let _ = self.copies.send(CopyArriving { from, copy }).await;
+                }
+
+                return;
+            }
             MCP => match serde_json::from_slice(&question) {
                 Ok(request) => encode(&self.mcp(&from, request).await),
                 Err(_) => None,
@@ -3632,7 +3697,7 @@ fn not_joined(error: JoinError) -> CommandError {
 }
 
 /// Whether the fault may lie with the control plane node that answered.
-fn is_worth_asking_another(error: &CommandError) -> bool {
+pub fn is_worth_asking_another(error: &CommandError) -> bool {
     matches!(
         error.reason,
         ErrorReason::Unavailable | ErrorReason::Internal

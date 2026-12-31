@@ -14,7 +14,7 @@ use runtime_ledger::{Ledger, LedgerKey};
 use runtime_mesh::{JoinCode, Mesh, SecretKey, Settings};
 use runtime_protocol::{
     command::{Command, CommandError, ErrorReason, FromServer, MachineSummary, Reply, StartChat},
-    id::{AccountId, ChatId, GroupId, HarnessId, MachineId, ModelId, PromptId, RouteId, Tag},
+    id::{AccountId, ChatId, GroupId, HarnessId, MachineId, Mark, ModelId, PromptId, RouteId, Tag},
     log::{ChatFolder, Event, MoveReason},
     mcp::ServerStatus,
     raw::RawJson,
@@ -24,7 +24,7 @@ use runtime_protocol::{
     },
 };
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::{runtime::Runtime, task, time::timeout};
 
 use crate::server::{Client, Folders, Server, Transcript, mock_agent};
@@ -231,6 +231,17 @@ pub fn prompt_is_taken(client: &mut Client, prompt: &Command) {
     .unwrap();
 }
 
+/// Gives this answer to a question of Runtime.
+pub fn answer(client: &mut Client, chat: ChatId, request: Mark, option: &str) {
+    let result = json!({ "outcome": { "outcome": "selected", "optionId": option } });
+    let answer = Command::AnswerAgent {
+        chat,
+        request,
+        result: RawJson::of(&result).unwrap(),
+    };
+    client.ask(answer).unwrap();
+}
+
 pub fn finished_turns(client: &mut Client, chat: ChatId, count: usize) -> Transcript {
     client.follow_until(chat, |transcript| {
         let ended = transcript.pick(|event| matches!(event, Event::TurnEnded(_)).then_some(()));
@@ -369,6 +380,7 @@ pub fn start_in(folder: &Path) -> StartChat {
         place: Default::default(),
         inputs: Default::default(),
         agent: Some(mock_agent()),
+        repository: None,
     }
 }
 

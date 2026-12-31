@@ -19,6 +19,7 @@ use crate::{
     blocking::blocking,
     chat_tools::Attach,
     copies::{Copies, open_at_once},
+    git_requests::ClonePasses,
     logins::Renewals,
     proxy::Proxy,
     sandbox::Sandbox,
@@ -132,6 +133,7 @@ pub struct Setup {
     pub data_folder: PathBuf,
     pub agents: Agents,
     pub proxy: Proxy,
+    pub clone_passes: ClonePasses,
     pub sandbox: Sandbox,
     pub renewals: Renewals,
     /// The `runtime_mcp` program.
@@ -157,6 +159,7 @@ impl Setup {
         Self {
             agents: Agents::new(keeper, agents_folder(&data_folder)),
             proxy,
+            clone_passes: ClonePasses::default(),
             sandbox,
             renewals: Renewals::default(),
             mcp,
@@ -276,6 +279,11 @@ impl Setup {
 
     pub fn throwaway_folder(&self, chat: ChatId) -> PathBuf {
         self.data_folder.join("folders").join(chat.to_string())
+    }
+
+    /// Where the chat's repository is put together.
+    pub fn clone_folder(&self, chat: ChatId) -> PathBuf {
+        self.data_folder.join("clones").join(chat.to_string())
     }
 
     pub fn folder(&self, chat: ChatId, folder: &ChatFolder) -> PathBuf {
@@ -415,6 +423,15 @@ impl Setup {
     /// Exists on a machine that ran an agent of the chat or gave the chat away.
     pub fn agent_folder(&self, chat: ChatId) -> PathBuf {
         agents_folder(&self.data_folder).join(chat.to_string())
+    }
+
+    /// What the Git of each chat needs for the Git servers of the network.
+    pub fn git_folders(&self) -> PathBuf {
+        self.data_folder.join("git")
+    }
+
+    pub fn git_folder(&self, chat: ChatId) -> PathBuf {
+        self.git_folders().join(chat.to_string())
     }
 
     /// Where a backup is put together, and where one is taken apart.

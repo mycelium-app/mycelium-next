@@ -316,6 +316,7 @@ fn a_mention_starts_a_chat_in_a_group_without_a_route_where_a_person_cannot() {
         limits: Default::default(),
         place: Default::default(),
         inputs: Default::default(),
+        repository: None,
     };
     let refused = client.ask(Command::StartChat(by_person));
     assert_eq!(refused.unwrap_err().reason, ErrorReason::NotAllowed);

@@ -1,10 +1,13 @@
 //! What the server and `runtime_proxy` say to each other: one JSON line each
 //! way at the start of a connection to a Unix socket.
 
+pub mod git;
+
 use std::{collections::BTreeSet, fmt, io};
 
 use runtime_protocol::{
     account::{OfferedModel, Spending},
+    git::{CheckedToken, FoundRepository},
     id::{AccountId, ChatId, MachineId, ModelId, Timestamp},
     settings::ApiFormat,
 };
@@ -13,7 +16,15 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWr
 
 const LONGEST_LINE: u64 = 16 * 1024 * 1024;
 
-/// Sent to the server's socket for each request an agent makes.
+/// Every line that the server gets on its socket. The answer to each kind is its own.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Asked {
+    Model(Question),
+    Git(git::Question),
+}
+
+/// Sent to the server's socket for each request an agent makes to a provider.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Question {
     pub caller: Caller,
@@ -89,6 +100,15 @@ pub enum Command {
     /// Has no reply line. The rest of the connection is HTTP/1.1 from this
     /// chat's agent, which the server has already checked.
     Serve { machine: MachineId, chat: ChatId },
+    /// The same for one request of Git.
+    ServeGit(git::Serve),
+    /// Answered with [`Reply::Certificate`] or [`Reply::Failed`].
+    UseGitServers(git::Servers),
+    /// Whether a token works, and whose it is. Answered with [`Reply::TokenChecked`],
+    /// [`Reply::LoginRefused`] or [`Reply::Failed`].
+    CheckToken(git::Login),
+    /// Answered with [`Reply::Repositories`], [`Reply::LoginRefused`] or [`Reply::Failed`].
+    ListRepositories(git::ListRepositories),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,6 +122,18 @@ pub enum Reply {
     Models(Vec<OfferedModel>),
     KeyChecked(KeyCheck),
     Key(KeyState),
+    /// What Git has to trust, as PEM, for the addresses of Git servers only. It stays the
+    /// same for the same hosts, also after a restart.
+    Certificate {
+        pem: String,
+    },
+    TokenChecked(CheckedToken),
+    Repositories {
+        found: Vec<FoundRepository>,
+        next: Option<String>,
+    },
+    /// The Git server refuses the token.
+    LoginRefused,
     Failed {
         reason: String,
     },

@@ -41,6 +41,7 @@ use crate::{
     changes::{Changes, Leave},
     desk::Desk,
     desktop::Desktop,
+    folder_menu::{FolderMenu, OpenGitTool},
     git::Open,
     header::{show_artefacts_failure, show_failure},
     listing::{self, Entry, Stage},
@@ -184,6 +185,8 @@ impl WorkspacesWindow {
     ) -> Self {
         let servers = cx.new(|cx| Servers::new(chats.clone(), cx));
         let place = cx.new(|cx| Place::new(chats.clone(), servers.clone(), cx));
+        let folder_menu =
+            cx.new(|cx| FolderMenu::new(place.clone(), chats.clone(), servers.clone(), window, cx));
         let branches = cx.new(|cx| Branches::new(chats.clone(), servers.clone(), cx));
         let shelf = cx.new(|cx| Shelf::new(chats.clone(), servers.clone(), cx));
         let open_todos = cx.new(|_| HashSet::new());
@@ -193,6 +196,7 @@ impl WorkspacesWindow {
             servers: servers.clone(),
             shelf: shelf.clone(),
             place: place.clone(),
+            folder_menu: folder_menu.clone(),
             open_todos: open_todos.clone(),
             cards: cards.clone(),
             window: cx.weak_entity(),
@@ -211,7 +215,14 @@ impl WorkspacesWindow {
         })
         .detach();
         cx.observe(&place, |this, _, cx| {
-            this.view.update(cx, |_, cx| cx.notify())
+            this.view.update(cx, |view, cx| {
+                view.follow_place(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.observe(&folder_menu, |this, _, cx| {
+            this.view.update(cx, |_, cx| cx.notify());
         })
         .detach();
         cx.observe(&open_todos, |this, _, cx| {
@@ -244,6 +255,16 @@ impl WorkspacesWindow {
                 let server = open.0;
                 this.view
                     .update(cx, |view, cx| view.open_mcp_server(server, window, cx));
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &folder_menu,
+            window,
+            |this, _, open: &OpenGitTool, window, cx| {
+                let tool = open.0;
+                this.view
+                    .update(cx, |view, cx| view.open_git_tool(tool, window, cx));
             },
         )
         .detach();
@@ -662,13 +683,10 @@ impl WorkspacesWindow {
             return;
         };
         let this = cx.entity();
-        let consequence = match entry.folder {
-            Some(_) => {
-                "The chat is deleted from all your machines. Its folder stays. This cannot be undone."
-            }
-            None => {
-                "The chat and the files in its folder are deleted from all your machines. This cannot be undone."
-            }
+        let consequence = if entry.keeps_folder {
+            "The chat is deleted from all your machines. Its folder stays. This cannot be undone."
+        } else {
+            "The chat and the files in its folder are deleted from all your machines. This cannot be undone."
         };
         confirm(
             format!("Delete “{}”?", entry.name),

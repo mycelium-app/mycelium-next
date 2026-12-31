@@ -28,8 +28,9 @@ use runtime_protocol::{
         Command, CommandError, ErrorReason, FromServer, HarnessSummary, MachineSummary,
         RelayStatus, Reply,
     },
+    git::{self, ActionFilter, RecordedAction, ToolStatus},
     harness::HarnessSettingList,
-    id::{AccountId, HarnessId, MachineId, ModelId, Timestamp},
+    id::{AccountId, GroupId, HarnessId, MachineId, ModelId, Timestamp},
     import,
     mcp::{
         self, CallFilter, CallPages, GroupFilter, MissingCalls, RecordedCall, Secret, ServerStatus,
@@ -63,6 +64,9 @@ pub struct Runtime {
     pub harness_settings: Vec<HarnessSettingList>,
     pub mcp_servers: Vec<ServerStatus>,
     pub calls: Vec<RecordedCall>,
+    pub git_tools: Vec<ToolStatus>,
+    /// What chats did on Git servers.
+    pub actions: Vec<RecordedAction>,
     /// The nodes that a list of all nodes says it has no calls of.
     pub missing: Vec<MissingCalls>,
     /// Leaves questions for calls to the test.
@@ -89,11 +93,7 @@ impl Runtime {
             found.map_or(self.calls.len(), |place| place + 1)
         });
         let calls = self.calls.iter().skip(start).filter(|call| {
-            let of_group = match filter.group {
-                GroupFilter::Any => true,
-                GroupFilter::NoGroup => call.group.is_none(),
-                GroupFilter::Group(group) => call.group == Some(group),
-            };
+            let of_group = is_of(filter.group, call.group);
             let of_worker = filter.worker.as_ref().is_none_or(|it| *it == call.worker);
             let of_server = filter.server.is_none_or(|it| it == call.tool.server);
             of_group && of_worker && of_server
@@ -110,6 +110,17 @@ impl Runtime {
         }
 
         mcp::Reply::Calls(calls)
+    }
+
+    fn list_actions(&self, filter: &ActionFilter) -> git::Reply {
+        let actions = self.actions.iter().filter(|action| {
+            let of_worker = filter.worker.as_ref().is_none_or(|it| *it == action.worker);
+            is_of(filter.group, action.group) && of_worker
+        });
+        git::Reply::Actions {
+            actions: actions.cloned().collect(),
+            missing: self.missing.clone(),
+        }
     }
 
     /// What the settings in a change are now.
@@ -147,10 +158,24 @@ impl Runtime {
             Command::Mcp(mcp::Request::ListCalls(filter)) if !self.holds_calls => {
                 Reply::Mcp(self.list_calls(filter))
             }
+            Command::Git(git::Request::ListTools) => {
+                Reply::Git(git::Reply::Tools(self.git_tools.clone()))
+            }
+            Command::Git(git::Request::ListActions(filter)) => {
+                Reply::Git(self.list_actions(filter))
+            }
             Command::Backup(backup::Request::Read) => Reply::Backup(self.backup.clone()),
             Command::ImportChats(import::Request::Read) => Reply::ChatImport(self.import.clone()),
             _ => return None,
         })
+    }
+}
+
+fn is_of(filter: GroupFilter, group: Option<GroupId>) -> bool {
+    match filter {
+        GroupFilter::Any => true,
+        GroupFilter::NoGroup => group.is_none(),
+        GroupFilter::Group(wanted) => group == Some(wanted),
     }
 }
 
@@ -214,6 +239,8 @@ impl Screen {
                 harness_settings: Vec::new(),
                 mcp_servers: Vec::new(),
                 calls: Vec::new(),
+                git_tools: Vec::new(),
+                actions: Vec::new(),
                 missing: Vec::new(),
                 holds_calls: false,
                 backup: backup::Status::default(),

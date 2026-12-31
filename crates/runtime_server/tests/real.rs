@@ -43,6 +43,7 @@ fn remembers_a_word_after_the_server_restarted(harness: &str) {
             harness: HarnessId::new(harness),
             model: None,
         }),
+        repository: None,
     };
     client.ask(Command::StartChat(start)).unwrap();
     let first = "Remember the word heron. Answer only: ok";

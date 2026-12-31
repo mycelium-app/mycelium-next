@@ -13,7 +13,7 @@ use gpui_kit::{
     component::{
         ActiveTheme, Icon, IconName, Sizable, Size, StyledExt, WindowExt,
         button::{Button, ButtonVariants},
-        input::{InputEvent, Textarea, TextareaState},
+        input::{InlineToken, InputContent, InputEvent, Textarea, TextareaState},
         live_region::LiveRegion,
         menu::{DropdownMenu, PopupMenu, PopupMenuItem},
         message_scroller::{MessageScroller, MessageScrollerState},
@@ -28,7 +28,8 @@ use runtime_client::{Lost, Remedy};
 use runtime_protocol::{
     account::Login,
     command::{ChatProgress, ChatSummary, HarnessState, ProgressAmount},
-    id::{ChatId, GroupId, Mark, McpServerId, PolicyId, PromptId, RouteId},
+    git::Repository,
+    id::{ChatId, GitToolId, GroupId, Mark, McpServerId, PolicyId, PromptId, RouteId},
     log::{AgentChoice, AgentStarting, ChatFolder, RouteChanged, Status},
     notifications::Request,
     raw::RawJson,
@@ -51,6 +52,7 @@ use crate::{
     menus,
     network::{self, Network},
     place::Setup,
+    repository,
     rows::{self, Place},
     steps::{self, Summary},
     touch::{self, Entry, Sheet},
@@ -76,10 +78,21 @@ pub trait Host: 'static {
     fn placeholder(&self, chat: Option<ChatId>, cx: &App) -> SharedString;
 
     /// Where a new chat works. `None` if the app starts no chats here.
-    fn place(&self, cx: &App) -> Option<NewPlace>;
+    fn place(&self, group: Option<GroupId>, cx: &App) -> Option<NewPlace>;
+
+    /// The person put the link of a repository in a new message, or took it away.
+    /// `false` if the app cannot use one.
+    fn link_repository(&self, _: Option<Repository>, _: &mut App) -> bool {
+        false
+    }
 
     /// What else the person chooses for a new chat, before its group and route.
-    fn choices(&self, window: &mut Window, cx: &mut Context<ChatView>) -> Vec<AnyElement>;
+    fn choices(
+        &self,
+        group: Option<GroupId>,
+        window: &mut Window,
+        cx: &mut Context<ChatView>,
+    ) -> Vec<AnyElement>;
 
     /// What stands between the messages and the message box.
     fn above_message_box(
@@ -153,7 +166,9 @@ pub struct ChatView {
     told: Option<(bool, bool, Option<ChatId>)>,
     /// The turn that the shown messages were last limited to.
     only_turn: Option<PromptId>,
-    drafts: HashMap<Option<ChatId>, (SharedString, Entity<Attached>)>,
+    drafts: HashMap<Option<ChatId>, (InputContent, Entity<Attached>)>,
+    /// The repository whose chip stands in the text of the new message.
+    linked: Option<Repository>,
     /// The group of new chats.
     group: Option<GroupId>,
     /// The chosen route of new chats, and the part of it they are limited to.
@@ -199,6 +214,7 @@ impl ChatView {
                 InputEvent::PressEnter { shift: false, .. } => this.send(window, cx),
                 InputEvent::Change => {
                     this.held = false;
+                    this.follow_link(cx);
                     cx.notify();
                 }
                 _ => {}
@@ -256,6 +272,7 @@ impl ChatView {
             told: None,
             only_turn: None,
             drafts: HashMap::new(),
+            linked: None,
             group: None,
             route: None,
             new_place: PlaceChoice::default(),
@@ -411,7 +428,7 @@ impl ChatView {
             self.chats
                 .update(cx, |chats, cx| chats.send_first(message, new, cx));
             self.follow_group();
-        } else if current.is_none() && self.host.place(cx).is_none() {
+        } else if current.is_none() && self.host.place(self.group(cx), cx).is_none() {
             return;
         } else {
             let has_route = self.has_route(cx);
@@ -427,7 +444,7 @@ impl ChatView {
         self.held = false;
         self.sought = None;
         let none = cx.new(|_| Attached::default());
-        self.set_draft(("".into(), none), window, cx);
+        self.set_draft((InputContent::new(""), none), window, cx);
         self.scroller
             .update(cx, |scroller, cx| scroller.scroll_to_end(cx));
     }
@@ -456,17 +473,104 @@ impl ChatView {
         }
     }
 
-    /// Takes the images of a paste. Its text is left to the text field.
-    fn paste(&mut self, clipboard: &ClipboardItem, cx: &mut Context<Self>) -> bool {
+    /// Takes the images of a paste, or the link of a repository as a chip in the
+    /// text. Anything else is left to the text field.
+    fn paste(
+        &mut self,
+        clipboard: &ClipboardItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let images = pasted(clipboard);
         let is_taken = !images.is_empty();
         if is_taken {
             self.held = false;
             self.attached
                 .update(cx, |attached, cx| attached.add(images, cx));
+            return true;
         }
 
-        is_taken
+        if self.shown.is_some() || self.linked.is_some() {
+            return false;
+        }
+
+        let text = clipboard.text();
+        let network = self.network(cx);
+        let group = self.group(cx);
+        let repository = text
+            .as_deref()
+            .zip(network)
+            .and_then(|(text, network)| network.repository_at(group, text));
+        let Some(repository) = repository else {
+            return false;
+        };
+        let Ok(id) = RawJson::of(&repository) else {
+            return false;
+        };
+        if !self.host.link_repository(Some(repository.clone()), cx) {
+            return false;
+        }
+
+        let text = text.unwrap_or_default();
+        let label = repository::full_name(&repository);
+        let token = InlineToken::new(id.as_str().to_owned(), text.trim()).with_label(label);
+        let inserted = self
+            .input
+            .update(cx, |input, cx| input.replace_with_token(token, window, cx));
+        if inserted.is_err() {
+            self.host.link_repository(None, cx);
+            return false;
+        }
+
+        self.linked = Some(repository);
+        true
+    }
+
+    /// Reads the repository that the chip in the new message stands for, and tells the
+    /// host when it is gone or another one.
+    fn follow_link(&mut self, cx: &mut Context<Self>) {
+        if self.shown.is_some() {
+            return;
+        }
+
+        let linked = self.input.read(cx).tokens().first().and_then(|span| {
+            let id = span.token().id();
+            serde_json::from_str::<Repository>(id.as_ref()).ok()
+        });
+        if linked == self.linked {
+            return;
+        }
+
+        self.linked = linked.clone();
+        self.host.link_repository(linked, cx);
+    }
+
+    /// Leaves the chip in the new message as plain text when the person chose to work
+    /// in something else than its repository.
+    pub fn follow_place(&mut self, cx: &mut Context<Self>) {
+        let Some(linked) = self.linked.clone() else {
+            return;
+        };
+
+        if self.shown.is_some() || self.network(cx).is_none() {
+            return;
+        }
+
+        let Some(place) = self.host.place(self.group(cx), cx) else {
+            return;
+        };
+
+        if place.repository.as_ref() == Some(&linked) {
+            return;
+        }
+
+        let text = self.input.read(cx).value();
+        let is_plain = self.input.update(cx, |input, cx| {
+            input.set_tokens(InputContent::new(text), cx)
+        });
+        if is_plain.is_ok() {
+            self.linked = None;
+        }
     }
 
     /// Lets the person choose images from their files. They go to the message that
@@ -549,13 +653,14 @@ impl ChatView {
 
     fn set_draft(
         &mut self,
-        (text, attached): (SharedString, Entity<Attached>),
+        (text, attached): (InputContent, Entity<Attached>),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.attached = Self::watched(attached, window, cx);
         self.input
             .update(cx, |input, cx| input.set_value(text, window, cx));
+        self.follow_link(cx);
     }
 
     /// Puts a message back where those of the chat are written, or new chats, above
@@ -570,28 +675,30 @@ impl ChatView {
         let is_shown = self.shown == chat;
         let (draft, attached) = if is_shown {
             self.held = false;
-            (self.input.read(cx).value(), self.attached.clone())
+            (self.input.read(cx).content(), self.attached.clone())
         } else {
             let draft = self.drafts.remove(&chat);
-            draft.unwrap_or_else(|| ("".into(), cx.new(|_| Attached::default())))
+            draft.unwrap_or_else(|| (InputContent::new(""), cx.new(|_| Attached::default())))
         };
         attached.update(cx, |attached, cx| attached.add(message.images.clone(), cx));
-        let text = [message.text.as_str(), draft.trim()];
+        let text = [message.text.as_str(), draft.text().trim()];
         let text = text.into_iter().filter(|text| !text.is_empty());
         let text = text.collect::<Vec<_>>().join("\n\n");
         if is_shown {
             self.input
                 .update(cx, |input, cx| input.set_value(text, window, cx));
+            self.follow_link(cx);
         } else {
-            self.drafts.insert(chat, (text.into(), attached));
+            self.drafts
+                .insert(chat, (InputContent::new(text), attached));
         }
     }
 
     /// How a new chat would start now. `None` if it has to wait.
     fn new_chat(&self, cx: &App) -> Option<ChatSetup> {
         let (route, agent) = self.route(cx)?;
-        let mut place = self.host.place(cx)?;
         let group = self.group(cx);
+        let mut place = self.host.place(group, cx)?;
         let network = self.network(cx)?;
         let sandbox = network.sandbox(group, &place.folder, &self.new_place, &self.new_limits)?;
         place.machine = place.machine.or_else(|| self.new_place.machine.clone());
@@ -744,6 +851,12 @@ impl ChatView {
         self.start_settings(&arguments, window, cx);
     }
 
+    /// Shows a Git server there.
+    pub fn open_git_tool(&mut self, tool: GitToolId, window: &mut Window, cx: &mut Context<Self>) {
+        let tool = tool.to_string();
+        self.start_settings(&["tools", &tool], window, cx);
+    }
+
     fn policy_of(&self, chat: ChatId, cx: &App) -> Option<PolicyId> {
         let summary = self.chats.read(cx).summary(chat)?;
         let of_group = || {
@@ -790,13 +903,14 @@ impl ChatView {
         let changed =
             current.map(|chat| self.chats.update(cx, |chats, _| chats.take_changed(chat)));
         if current != self.shown {
-            let draft = self.input.read(cx).value();
+            let draft = self.input.read(cx).content();
             let draft = (draft, self.attached.clone());
             self.drafts.insert(self.shown, draft);
             self.shown = current;
             self.held = false;
             let draft = self.drafts.remove(&current);
-            let draft = draft.unwrap_or_else(|| ("".into(), cx.new(|_| Attached::default())));
+            let draft =
+                draft.unwrap_or_else(|| (InputContent::new(""), cx.new(|_| Attached::default())));
             self.set_draft(draft, window, cx);
             let placeholder = self.host.placeholder(current, cx);
             self.input.update(cx, |input, cx| {
@@ -833,6 +947,7 @@ impl ChatView {
         }
 
         self.send_held(window, cx);
+        self.follow_place(cx);
         self.tell_in_front(cx);
         cx.notify();
     }
@@ -1039,6 +1154,7 @@ impl ChatView {
             Action::Open(_) => "The chat could not be opened",
             Action::Stop(..) => "The agent was not stopped",
             Action::Retry(..) => "The message was not sent again",
+            Action::CloneAgain(..) => "The repository was not cloned",
             Action::Withdraw(..) => "The message was not taken back",
             Action::Answer(..) => "The answer was not sent",
             Action::ChangeRoute(..) => "The route was not changed",
@@ -1149,6 +1265,7 @@ impl ChatView {
             return under_way_line(progress, cx).into_any_element();
         }
 
+        let clones_again = chat.is_some_and(Chat::clones_again);
         let text = match chat.map(|chat| (chat.status, chat.stopping())) {
             _ if *chats.link() == Link::Connecting => "Connecting to Mycelium Runtime",
             _ if self.held && self.attached.read(cx).is_preparing() => "Getting the images ready",
@@ -1158,6 +1275,7 @@ impl ChatView {
             },
             _ if *chats.link() != Link::Connected => "",
             Some((_, true)) => "Stopping",
+            _ if clones_again => "Starting",
             Some((Status::Starting, _)) => "Starting",
             Some((Status::Working, _)) => "Working",
             Some((Status::Waiting, _)) => "Waiting for your answer",
@@ -1185,8 +1303,9 @@ impl ChatView {
         let chat = current.and_then(|chat| chats.chat(chat));
         let status = chat.map(|chat| chat.status);
         let stopping = chat.is_some_and(Chat::stopping);
-        let working = matches!(status, Some(Status::Working | Status::Waiting));
-        let stoppable = current.zip(chat.and_then(|chat| chat.transcript.running()));
+        let stoppable = current.zip(chat.and_then(Chat::to_stop));
+        let working =
+            matches!(status, Some(Status::Working | Status::Waiting)) || stoppable.is_some();
         let has_images = !self.attached.read(cx).is_empty();
         let empty = self.input.read(cx).value().trim().is_empty() && !has_images;
         let problem = self.image_problem(cx).map(|problem| {
@@ -1203,6 +1322,7 @@ impl ChatView {
                 .child(div().min_w_0().child(problem))
         });
         let view = cx.entity();
+        let chip = view.clone();
         let choices = match current {
             Some(chat) => self.chat_choices(chat, cx),
             None => self.new_chat_choices(window, cx),
@@ -1258,8 +1378,59 @@ impl ChatView {
             .children(problem)
             .child(
                 Textarea::new(&self.input)
-                    .on_paste(move |clipboard, _, cx| {
-                        view.update(cx, |this, cx| this.paste(clipboard, cx))
+                    .on_paste(move |clipboard, window, cx| {
+                        view.update(cx, |this, cx| this.paste(clipboard, window, cx))
+                    })
+                    .token(move |context, _, cx| {
+                        let label = context.token().label().clone();
+                        let id = context.token().id().clone();
+                        let (height, width) = (context.line_height(), context.available_width());
+                        let background = match context.is_selected() {
+                            true => cx.theme().selection,
+                            false => palette(cx).chip,
+                        };
+                        let remove = format!("Remove {label}");
+                        let view = chip.clone();
+                        let button = Button::new(ElementId::Name(format!("remove-{label}").into()))
+                            .ghost()
+                            .border_0()
+                            .size(px(24.))
+                            .rounded(px(6.))
+                            .icon(rows::icon(rows::CLOSE).size(px(14.)))
+                            .accessibility_label(remove.clone())
+                            .tooltip(remove)
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                let id = id.clone();
+                                view.update(cx, |this, cx| {
+                                    let range =
+                                        this.input.read(cx).tokens().iter().find_map(|span| {
+                                            (span.token().id() == &id).then(|| span.range())
+                                        });
+                                    if let Some(range) = range {
+                                        this.input.update(cx, |input, cx| {
+                                            input.set_selected_range(range, cx);
+                                        });
+                                        this.input
+                                            .update(cx, |input, cx| input.replace("", window, cx));
+                                    }
+
+                                    this.write(window, cx);
+                                    cx.notify();
+                                });
+                            });
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap(px(7.))
+                            .pl(px(8.))
+                            .h(height)
+                            .max_w(width)
+                            .rounded(px(6.))
+                            .bg(background)
+                            .child(rows::icon(rows::BRANCH).size(px(16.)).flex_none())
+                            .child(div().flex_1().min_w_0().truncate().child(label))
+                            .child(button)
                     })
                     .appearance(false)
                     .mx(-Size::Medium.input_px())
@@ -1333,7 +1504,7 @@ impl ChatView {
     /// What the person can choose for a new chat.
     fn new_chat_choices(&self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let host = self.host.clone();
-        let mut choices = host.choices(window, cx);
+        let mut choices = host.choices(self.group(cx), window, cx);
         let Some(network) = self.network(cx) else {
             return choices;
         };
@@ -1424,6 +1595,7 @@ impl ChatView {
         self.route = None;
         self.follow_group();
         self.held = false;
+        self.follow_place(cx);
         cx.notify();
     }
 
@@ -1452,7 +1624,7 @@ impl ChatView {
         let network = self.network(cx)?;
         let new = match chat {
             Some(_) => None,
-            None => self.host.place(cx),
+            None => self.host.place(group, cx),
         };
         let is_machine_named = new.as_ref().is_some_and(|new| new.machine.is_some());
         let (place, limits, folder) = match chat {
@@ -1743,32 +1915,75 @@ impl ChatView {
     }
 
     /// Why the open chat has work and does not do it.
-    fn paused(&self, cx: &App) -> Option<impl IntoElement + use<>> {
-        let chats = self.chats.read(cx);
-        let chat = chats.current().and_then(|chat| chats.chat(chat));
-        let chat = chat.filter(|chat| chat.progress.is_none())?;
-        let pinned = chat.next_place().machine.as_ref();
-        let pinned = pinned.filter(|_| chat.has_started());
-        let mut machines = chats.machines().iter();
-        let waits_for = machines.find(|known| !known.is_online && Some(&known.machine) == pinned);
-        let text = if let Some(machine) = waits_for {
-            format!("This chat waits for {}, which is offline", machine.name)
-        } else if let Some(waits_for) = &chat.waits_for {
-            waits_for.clone()
-        } else {
-            let paused = chat.transcript.paused();
-            let paused = paused.filter(|_| chat.status == Status::Paused)?;
-            let now = (self.now)();
-            let until = paused.until.filter(|until| !has_passed(until.0, &now));
-            match until {
-                Some(until) => format!(
-                    "{}. Runtime tries again {}",
-                    paused.detail.trim_end_matches('.'),
-                    rows::when(until, &now, cx)
-                ),
-                None => paused.detail.clone(),
+    fn paused(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (id, text, failed) = {
+            let chats = self.chats.read(cx);
+            let id = chats.current()?;
+            let chat = chats.chat(id).filter(|chat| chat.progress.is_none())?;
+            let pinned = chat.next_place().machine.as_ref();
+            let pinned = pinned.filter(|_| chat.has_started());
+            let mut machines = chats.machines().iter();
+            let offline = machines.find(|known| !known.is_online && Some(&known.machine) == pinned);
+            if let Some(machine) = offline {
+                let text = format!("This chat waits for {}, which is offline", machine.name);
+                (id, text, None)
+            } else if let Some((repository, detail)) = chat.failed_clone() {
+                let name = repository::full_name(repository).to_owned();
+                let detail = detail.to_owned();
+                (id, String::new(), Some((name, detail)))
+            } else if let Some(waits_for) = &chat.waits_for {
+                (id, waits_for.clone(), None)
+            } else {
+                let paused = chat.transcript.paused();
+                let paused = paused.filter(|_| chat.status == Status::Paused)?;
+                let now = (self.now)();
+                let until = paused.until.filter(|until| !has_passed(until.0, &now));
+                let text = match until {
+                    Some(until) => format!(
+                        "{}. Runtime tries again {}",
+                        paused.detail.trim_end_matches('.'),
+                        rows::when(until, &now, cx)
+                    ),
+                    None => paused.detail.clone(),
+                };
+                (id, text, None)
             }
         };
+        if let Some((name, detail)) = failed {
+            let again = Action::CloneAgain(id);
+            let title = format!("{name} could not be cloned");
+            let label = format!("{title}. {detail}");
+            let panel = div()
+                .id("clone-failed")
+                .test_support()
+                .role(Role::Alert)
+                .aria_label(SharedString::from(label))
+                .max_w(px(680.))
+                .v_flex()
+                .gap(px(11.))
+                .px(px(14.))
+                .py(px(13.))
+                .rounded(px(14.))
+                .bg(palette(cx).raised)
+                .child(
+                    div()
+                        .h_flex()
+                        .gap_2()
+                        .text_color(cx.theme().danger)
+                        .child(Icon::new(IconName::TriangleAlert).small().flex_none())
+                        .child(div().flex_1().min_w_0().font_semibold().child(title)),
+                )
+                .child(div().min_w_0().child(detail))
+                .child(div().flex().justify_end().child(
+                    main_button("clone-again", "Try again", cx).on_click(cx.listener(
+                        move |this, _, window, cx| {
+                            this.act(again.clone(), window, cx);
+                        },
+                    )),
+                ));
+            return Some(panel.into_any_element());
+        }
+
         let panel = div()
             .id("paused")
             .test_support()
@@ -1781,7 +1996,7 @@ impl ChatView {
             .bg(cx.theme().muted)
             .child(Icon::new(IconName::Pause))
             .child(div().flex_1().min_w_0().child(text));
-        Some(panel)
+        Some(panel.into_any_element())
     }
 
     fn lost(&self, lost: Lost, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -1819,9 +2034,11 @@ impl ChatView {
 fn under_way_line(progress: &ChatProgress, cx: &App) -> impl IntoElement + use<> {
     let name = SharedString::from(progress.text.clone());
     let amount = progress.amount.filter(|amount| amount.total > 0);
-    let percent = amount.map(|amount| amount.done as f32 * 100. / amount.total as f32);
-    let amount = amount.map(|amount| {
-        let shown = in_one_unit(amount);
+    let of_amount = amount.map(|amount| amount.done as f32 * 100. / amount.total as f32);
+    let percent = of_amount.or(progress.percent.map(f32::from));
+    let shown = amount.map(in_one_unit);
+    let shown = shown.or(progress.percent.map(|percent| format!("{percent}%")));
+    let amount = shown.map(|shown| {
         spoken(
             div().flex_none().child(shown.clone()),
             "progress-amount",

@@ -57,6 +57,7 @@ impl Place {
 
 pub const ARCHIVE: &[u8] = include_bytes!("../icons/archive.svg");
 pub const ATTACH: &[u8] = include_bytes!("../icons/attach.svg");
+pub const BRANCH: &[u8] = include_bytes!("../icons/branch.svg");
 pub const CLOSE: &[u8] = include_bytes!("../icons/close.svg");
 pub const DELETE: &[u8] = include_bytes!("../icons/delete.svg");
 pub const FOLDER: &[u8] = include_bytes!("../icons/folder.svg");

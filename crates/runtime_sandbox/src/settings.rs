@@ -48,6 +48,8 @@ pub struct HarnessNeeds {
     pub ports: BTreeSet<u16>,
     /// Its accounts, which stay outside the sandbox.
     pub logins: Vec<TokenLogin>,
+    /// Authorities that Git trusts as well as those that it is told of.
+    pub git_certificates: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug, Deserialize)]

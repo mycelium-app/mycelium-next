@@ -161,6 +161,7 @@ fn told_to_new_agent(client: &mut Client, folders: &Folders) -> String {
         limits: Default::default(),
         place: Default::default(),
         inputs: Default::default(),
+        repository: None,
     };
     client.ask(Command::StartChat(start)).unwrap();
     prompt(client, chat, "work");

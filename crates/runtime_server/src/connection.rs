@@ -530,6 +530,11 @@ impl<R: AsyncBufRead + Unpin> Connection<R> {
                     async move { network.mcp(request).await.map(Reply::Mcp) },
                 );
             }
+            Command::Git(request) => {
+                let chats = self.chats.clone();
+                return self
+                    .answer_later(id, async move { chats.git(request).await.map(Reply::Git) });
+            }
             Command::App(command) => return self.answer_app(id, command).await,
             Command::Backup(request) => {
                 let chats = self.chats.clone();
@@ -580,6 +585,9 @@ impl<R: AsyncBufRead + Unpin> Connection<R> {
             }
             Command::WithdrawPrompt { chat, prompt } => {
                 return self.change(id, chat, Change::WithdrawPrompt(prompt)).await;
+            }
+            Command::CloneAgain { chat } => {
+                return self.change(id, chat, Change::CloneAgain).await;
             }
             Command::StopTurn { chat, prompt } => {
                 return self.change(id, chat, Change::StopTurn(prompt)).await;
@@ -1021,7 +1029,9 @@ async fn follow_store(
 fn may_app_ask(command: &Command) -> bool {
     match command {
         Command::StartChat(start) => {
-            start.place == PlaceChoice::default() && start.limits == LimitChoices::default()
+            start.place == PlaceChoice::default()
+                && start.limits == LimitChoices::default()
+                && start.repository.is_none()
         }
         Command::ListChats { .. }
         | Command::SearchChats { .. }
@@ -1066,11 +1076,13 @@ fn may_app_ask(command: &Command) -> bool {
         | Command::ListHarnessSettings { .. }
         | Command::ListMcpServers
         | Command::Mcp(_)
+        | Command::Git(_)
         | Command::Backup(_)
         | Command::ImportChats(_)
         | Command::SetLimits { .. }
         | Command::SetPlace { .. }
         | Command::Notifications(_)
+        | Command::CloneAgain { .. }
         | Command::AnswerAgent { .. } => false,
     }
 }
@@ -1106,6 +1118,7 @@ fn may_phone_ask(command: &Command) -> PhoneMay<'_> {
         | Command::WithdrawPrompt { chat, .. }
         | Command::StopTurn { chat, .. }
         | Command::StopOwnTurn { chat, .. }
+        | Command::CloneAgain { chat }
         | Command::SetOption { chat, .. }
         | Command::SetRoute { chat, .. }
         | Command::SetArchived { chat, .. }
@@ -1141,6 +1154,7 @@ fn may_phone_ask(command: &Command) -> PhoneMay<'_> {
         | Command::ListHarnessSettings { .. }
         | Command::ListMcpServers
         | Command::Mcp(_)
+        | Command::Git(_)
         | Command::Backup(_)
         | Command::ImportChats(_) => PhoneMay::Never,
     }

@@ -325,6 +325,7 @@ fn handle(
                 place: Default::default(),
                 path: None,
                 agent: None,
+                repository: None,
             });
             Ok(Reply::Chats(summaries.collect()))
         }

@@ -341,6 +341,7 @@ impl Bridge {
             inputs: Default::default(),
             limits: Default::default(),
             agent: None,
+            repository: None,
         };
         let purpose = Purpose::StartChat {
             request: id.clone(),

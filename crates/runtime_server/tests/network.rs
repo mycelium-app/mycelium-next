@@ -728,6 +728,7 @@ fn the_id_of_a_deleted_chat_is_refused_while_another_machine_still_has_it() {
         limits: Default::default(),
         place: Default::default(),
         inputs: Default::default(),
+        repository: None,
     }));
 
     assert_eq!(reason(started), ErrorReason::ChatDeleted);
@@ -874,6 +875,7 @@ fn a_chat_that_another_machine_has_cannot_be_started_again() {
         limits: Default::default(),
         place: Default::default(),
         inputs: Default::default(),
+        repository: None,
     }));
 
     assert_eq!(reason(started), ErrorReason::Conflict);
@@ -1371,6 +1373,7 @@ fn a_chat_whose_move_failed_goes_on_in_the_folder_the_person_chose() {
         limits: LimitChoices::default(),
         place: Default::default(),
         inputs: Default::default(),
+        repository: None,
     };
     client.ask(Command::StartChat(start)).unwrap();
     prompt(&mut client, chat, "before the network");
@@ -1520,6 +1523,7 @@ fn a_chat_whose_folder_is_gone_does_not_move() {
         limits: LimitChoices::default(),
         place: Default::default(),
         inputs: Default::default(),
+        repository: None,
     };
     on_atlas.ask(Command::StartChat(start)).unwrap();
     prompt(&mut on_atlas, chat, "work");

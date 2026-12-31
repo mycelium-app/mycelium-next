@@ -3,6 +3,7 @@
 pub mod agent;
 pub mod app;
 pub mod artefacts;
+pub mod git;
 pub mod network;
 pub mod phone;
 pub mod policy;
@@ -146,6 +147,15 @@ impl Folders {
     /// Has a server that starts from now on use this program as `runtime_proxy`.
     pub fn set_proxy(&mut self, program: PathBuf) {
         self.proxy = Some(program);
+    }
+
+    /// Has a server that starts from now on inherit that this host is reached without a proxy.
+    pub fn go_past_proxies_to(&mut self, host: &str) {
+        let server = self.server.display();
+        let script =
+            format!("#!/bin/sh\nexport no_proxy={host} NO_PROXY={host}\nexec '{server}' \"$@\"\n");
+        self.install("runtime_server", &script);
+        self.server = self.root.path().join("bin/runtime_server");
     }
 
     /// Has a server of these folders really enforce policies.
@@ -660,6 +670,7 @@ impl Client {
             place: Default::default(),
             inputs: Default::default(),
             agent,
+            repository: None,
         }))
         .unwrap();
         chat

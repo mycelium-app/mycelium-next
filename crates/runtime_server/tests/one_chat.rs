@@ -111,6 +111,7 @@ async fn unread_agent() {
         options: Vec::new(),
         instructions: None,
         environment: Default::default(),
+        git: Default::default(),
         shared_settings: MainSettings::default(),
         settings: HarnessSettings::default(),
         folder: setup.data_folder.to_str().unwrap().to_owned(),
@@ -452,6 +453,7 @@ impl OneChat {
             place: Default::default(),
             inputs: Default::default(),
             agent: Some(mock_agent()),
+            repository: None,
         };
         chats.start(start, None, false).await.unwrap();
         Self { chats, chat }

@@ -11,7 +11,7 @@ use std::{
 };
 
 use runtime_protocol::{
-    id::{McpServerId, SessionId, Term},
+    id::{GitToolId, McpServerId, SessionId, Term},
     log::{AcpMessage, AcpSide, AppNoted, Entry, Event},
     raw::RawJson,
 };
@@ -28,6 +28,7 @@ use uuid::Uuid;
 
 use crate::{
     chat_tools::{ChatTools, ToolsPort},
+    git_questions::GitQuestion,
     socket::accept,
 };
 
@@ -50,6 +51,8 @@ pub enum Question {
     Tool { server: McpServerId, tool: String },
     /// The app behind a tool wants a person to allow this one call.
     AppAsks { server: McpServerId, tool: String },
+    /// Git wants to use the login of a server.
+    Git(GitQuestion),
     #[serde(untagged)]
     Sandbox(SandboxQuestion),
 }
@@ -217,7 +220,7 @@ impl SandboxQuestion {
 
 impl Question {
     fn can_be_allowed_for_chat(&self) -> bool {
-        !matches!(self, Self::AppAsks { .. })
+        !matches!(self, Self::AppAsks { .. } | Self::Git(_))
     }
 }
 
@@ -335,15 +338,21 @@ impl Decision {
 pub struct Allowed {
     questions: BTreeSet<Question>,
     servers: BTreeSet<McpServerId>,
+    /// The branches that Git may push to, each with its repository.
+    branches: BTreeSet<(GitToolId, String, String)>,
 }
 
 impl Allowed {
     pub fn covers(&self, question: &Question) -> bool {
-        let is_server_allowed = match question {
+        let is_covered = match question {
             Question::Tool { server, .. } => self.servers.contains(server),
+            Question::Git(git) => {
+                let mut branches = branches_of(git);
+                !git.is_asked_each_time && branches.all(|it| self.branches.contains(&it))
+            }
             Question::AppAsks { .. } | Question::Sandbox(_) => false,
         };
-        is_server_allowed || self.questions.contains(question)
+        is_covered || self.questions.contains(question)
     }
 
     pub fn remember(&mut self, question: Question, decision: Decision) {
@@ -354,9 +363,19 @@ impl Allowed {
             Decision::ServerForChat(server) => {
                 self.servers.insert(server);
             }
-            Decision::Once | Decision::No => {}
+            Decision::Once => {
+                if let Question::Git(git) = &question {
+                    self.branches.extend(branches_of(git));
+                }
+            }
+            Decision::No => {}
         }
     }
+}
+
+fn branches_of(git: &GitQuestion) -> impl Iterator<Item = (GitToolId, String, String)> {
+    let branches = git.once_for.iter();
+    branches.map(|branch| (git.tool, git.repository.clone(), branch.clone()))
 }
 
 /// What the log says was allowed since this term, on whichever machine it was. `None` is
@@ -433,5 +452,30 @@ mod tests {
             "outcome": { "outcome": "selected", "optionId": ALLOW_SERVER_FOR_CHAT },
         });
         assert_eq!(Decision::read(&answer, &site), Decision::No);
+    }
+
+    #[test]
+    fn a_branch_that_a_person_allowed_is_asked_again_only_beside_something_that_always_is() {
+        let tool = GitToolId::generate();
+        let push = |repository: &str, branches: &[&str], is_asked_each_time| {
+            Question::Git(GitQuestion {
+                tool,
+                repository: repository.to_owned(),
+                once_for: branches.iter().map(|it| (*it).to_owned()).collect(),
+                is_asked_each_time,
+            })
+        };
+        let answer =
+            |option: &str| json!({ "outcome": { "outcome": "selected", "optionId": option } });
+        let main = push("sam/harvest", &["main"], false);
+        let mut allowed = Allowed::default();
+        assert_eq!(Decision::read(&answer(ALLOW_FOR_CHAT), &main), Decision::No);
+        let decision = Decision::read(&answer(ALLOW_ONCE), &main);
+        allowed.remember(main.clone(), decision);
+
+        assert!(allowed.covers(&main));
+        assert!(!allowed.covers(&push("sam/harvest", &["main", "trial"], false)));
+        assert!(!allowed.covers(&push("sam/harvest", &["main"], true)));
+        assert!(!allowed.covers(&push("studio/harbour", &["main"], false)));
     }
 }

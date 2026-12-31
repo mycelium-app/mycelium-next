@@ -462,6 +462,7 @@ fn a_repeated_command_happens_once() {
         place: Default::default(),
         inputs: Default::default(),
         agent: Some(mock_agent()),
+        repository: None,
     };
     let chat = start.chat;
     let prompt = PromptId::generate();
@@ -496,6 +497,7 @@ fn starting_a_chat_again_is_safe_after_its_folder_is_gone() {
             place: Default::default(),
             inputs: Default::default(),
             agent: Some(mock_agent()),
+            repository: None,
         })
     };
     let chat = ChatId::generate();
@@ -703,6 +705,7 @@ fn a_chat_in_a_group_is_refused_because_there_are_none() {
             place: Default::default(),
             inputs: Default::default(),
             agent: Some(mock_agent()),
+            repository: None,
         }))
         .unwrap_err();
 

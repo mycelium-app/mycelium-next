@@ -113,7 +113,7 @@ A command under a policy asks as an agent does. If the policy asks about other s
 - One sign-in serves every import: chats, rules, assistants and duties. It ends half an hour after it was last used, when a person gives it up, when Mycelium refuses it, and when Runtime stops. A running import is never cut off.
 - `SignedOut` and `MyceliumIsTooOld` are answers, not errors: lead the person to the import page, or say that Mycelium has to be updated.
 
-**Opening a chat.** `chats_app --chat <ChatId>` opens that chat in a window. Use it for a link to a chat. `runtime_app policies <PolicyId>` opens one policy in the settings, and `runtime_app policies` all of them. `runtime_app mcp <McpServerId>` and `runtime_app mcp` do the same for MCP servers.
+**Opening a chat.** `chats_app --chat <ChatId>` opens that chat in a window. Use it for a link to a chat. `runtime_app policies <PolicyId>` opens one policy in the settings, and `runtime_app policies` all of them. `runtime_app mcp <McpServerId>` and `runtime_app mcp` do the same for MCP servers, and `runtime_app tools <GitToolId>` and `runtime_app tools` for Git servers.
 
 ## Store
 

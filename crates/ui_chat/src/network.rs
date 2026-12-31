@@ -4,16 +4,40 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use runtime_protocol::{
     account::AccountModels,
-    id::{AccountId, GroupId, MachineId, McpServerId, ModelId, PolicyId, RouteId},
+    git::{Forge, GIT_TOOLS, GitTool, GitTools, Repository},
+    id::{AccountId, GitToolId, GroupId, MachineId, McpServerId, ModelId, PolicyId, RouteId},
     log::{AgentChoice, ChatFolder},
     raw::RawJson,
     settings::{
         Group, GroupPolicy, Limit, LimitChoices, Limits, Machine, McpServer, PlaceChoice, Policy,
-        Role, Route, RouteChoice, SettingId,
+        Role, Route, RouteChoice, Rule, SettingId,
     },
 };
 
 use crate::limits;
+
+/// Parts of the address of a server that are a page of it, not its owner.
+const PAGES: [&str; 19] = [
+    "about",
+    "admin",
+    "apps",
+    "collections",
+    "dashboard",
+    "explore",
+    "features",
+    "groups",
+    "help",
+    "login",
+    "marketplace",
+    "notifications",
+    "orgs",
+    "projects",
+    "search",
+    "settings",
+    "sponsors",
+    "topics",
+    "users",
+];
 
 /// The sandbox of a chat.
 #[derive(Clone)]
@@ -34,6 +58,7 @@ pub struct Network {
     policies: BTreeMap<PolicyId, Policy>,
     machines: BTreeMap<MachineId, Machine>,
     mcp_servers: BTreeMap<McpServerId, McpServer>,
+    git_tools: GitTools,
 }
 
 impl Network {
@@ -65,6 +90,9 @@ impl Network {
                     network
                         .mcp_servers
                         .extend(value.read().ok().map(|server| (id, server)));
+                }
+                SettingId::Named(name) if name == GIT_TOOLS => {
+                    network.git_tools = value.read().unwrap_or_default();
                 }
                 _ => {}
             }
@@ -140,6 +168,66 @@ impl Network {
             .collect();
         routes.sort_by_key(|(_, route)| route.name.to_lowercase());
         routes
+    }
+
+    /// The Git servers that chats of the group may clone from, by address.
+    pub fn git_tools_of(&self, group: Option<GroupId>) -> Vec<(GitToolId, &GitTool)> {
+        let mut tools: Vec<(GitToolId, &GitTool)> = self
+            .git_tools
+            .0
+            .iter()
+            .filter(|(_, tool)| tool.rules_of(group).fetch != Rule::Deny)
+            .map(|(id, tool)| (*id, tool))
+            .collect();
+        tools.sort_by_key(|(_, tool)| tool.address.to_lowercase());
+        tools
+    }
+
+    /// The repository whose link the whole of `text` is, if chats of the group may
+    /// clone from its server.
+    pub fn repository_at(&self, group: Option<GroupId>, text: &str) -> Option<Repository> {
+        let text = text.trim();
+        let after_scheme = text.split_once("://").map_or(text, |(_, rest)| rest);
+        let has_login = after_scheme
+            .split_once('@')
+            .is_some_and(|(before, _)| before.contains(':'));
+        let is_plain = !text.contains(['?', '#']) && !text.contains(char::is_whitespace);
+        if !is_plain || has_login {
+            return None;
+        }
+
+        let mut tools = self.git_tools_of(group).into_iter();
+        tools.find_map(|(tool, known)| {
+            let after = |prefix: &str| {
+                let (start, rest) = text.split_at_checked(prefix.len())?;
+                start.eq_ignore_ascii_case(prefix).then_some(rest)
+            };
+            let address = known.address.trim_end_matches('/');
+            let web = after(address).and_then(|rest| rest.strip_prefix('/'));
+            let mut ssh = known.ssh_addresses.iter();
+            let path = web.or_else(|| ssh.find_map(|ssh| after(ssh.as_str())))?;
+            let path = path.strip_suffix('/').unwrap_or(path);
+            let path = path.strip_suffix(".git").unwrap_or(path);
+            let parts: Vec<&str> = path.split('/').collect();
+            let is_named = parts.iter().all(|part| {
+                let is_letter =
+                    |letter: char| letter.is_ascii_alphanumeric() || "._-".contains(letter);
+                !part.is_empty() && *part != "." && *part != ".." && part.chars().all(is_letter)
+            });
+            let has_enough = match known.forge {
+                Forge::GitHub => parts.len() == 2,
+                Forge::GitLab => parts.len() >= 2 && !parts.contains(&"-"),
+            };
+            let first = parts.first()?.to_lowercase();
+            if !is_named || !has_enough || PAGES.contains(&first.as_str()) {
+                return None;
+            }
+
+            Some(Repository {
+                tool,
+                address: format!("{address}/{path}"),
+            })
+        })
     }
 
     pub fn default_route(&self, group: Option<GroupId>) -> Option<RouteId> {
@@ -249,5 +337,156 @@ impl ModelNames {
 
     pub fn get(&self, account: AccountId, model: &ModelId) -> Option<&str> {
         self.0.get(&(account, model.clone())).map(String::as_str)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use runtime_protocol::{git::GIT_TOOLS, id::GroupId, raw::RawJson, settings::SettingId};
+    use serde_json::json;
+
+    use super::Network;
+
+    fn network() -> Network {
+        let tools = json!({
+            "0198a000-0000-7000-8000-000000000001": {
+                "forge": "gitlab",
+                "address": "https://git.example.com",
+                "ssh_addresses": [],
+                "rules": {
+                    "0198a000-0000-7000-8000-000000000002": {
+                        "fetch": "ask",
+                        "push": "ask",
+                        "delete": "deny"
+                    }
+                },
+                "no_group_rules": { "fetch": "deny", "push": "deny", "delete": "deny" }
+            },
+            "0198a000-0000-7000-8000-000000000004": {
+                "forge": "github",
+                "address": "https://git.test",
+                "ssh_addresses": ["git@git.test:", "ssh://git@git.test/"],
+                "rules": {
+                    "0198a000-0000-7000-8000-000000000002": {
+                        "fetch": "allow",
+                        "push": "allow",
+                        "delete": "allow"
+                    }
+                },
+                "no_group_rules": { "fetch": "allow", "push": "deny", "delete": "deny" }
+            },
+            "0198a000-0000-7000-8000-000000000005": {
+                "forge": "gitlab",
+                "address": "https://git2.example.com",
+                "ssh_addresses": [],
+                "rules": {
+                    "0198a000-0000-7000-8000-000000000002": {
+                        "fetch": "deny",
+                        "push": "deny",
+                        "delete": "deny"
+                    }
+                },
+                "no_group_rules": { "fetch": "deny", "push": "deny", "delete": "deny" }
+            }
+        });
+        let setting = RawJson::of(&tools).unwrap();
+        Network::new(vec![(SettingId::Named(GIT_TOOLS.to_owned()), setting)])
+    }
+
+    fn addresses(network: &Network, group: Option<&str>) -> Vec<String> {
+        let group = group.map(|group| group.parse::<GroupId>().unwrap());
+        let tools = network.git_tools_of(group);
+        tools.iter().map(|(_, tool)| tool.address.clone()).collect()
+    }
+
+    #[test]
+    fn a_git_server_is_offered_only_to_a_group_that_may_fetch_from_it() {
+        let network = network();
+        let work = Some("0198a000-0000-7000-8000-000000000002");
+        assert_eq!(
+            addresses(&network, work),
+            ["https://git.example.com", "https://git.test"],
+            "Ask and Allow, by address"
+        );
+
+        let home = Some("0198a000-0000-7000-8000-000000000003");
+        assert_eq!(addresses(&network, home), [""; 0], "a group without rules");
+        let no_group = addresses(&network, None);
+        assert_eq!(no_group, ["https://git.test"], "No Group");
+    }
+
+    fn link(network: &Network, group: Option<&str>, text: &str) -> Option<String> {
+        let group = group.map(|group| group.parse::<GroupId>().unwrap());
+        network
+            .repository_at(group, text)
+            .map(|repository| repository.address)
+    }
+
+    #[test]
+    fn only_a_whole_link_to_a_repository_of_the_group_is_one() {
+        let network = network();
+        let work = Some("0198a000-0000-7000-8000-000000000002");
+        let accepted = [
+            (
+                "https://git.example.com/studio/harbour",
+                "https://git.example.com/studio/harbour",
+            ),
+            (
+                "https://git.example.com/studio/web/harbour",
+                "https://git.example.com/studio/web/harbour",
+            ),
+            (
+                "https://GIT.Example.com/studio/harbour.git",
+                "https://git.example.com/studio/harbour",
+            ),
+            (
+                "  https://git.example.com/studio/harbour/  ",
+                "https://git.example.com/studio/harbour",
+            ),
+            (
+                "https://git.test/sam/harvest",
+                "https://git.test/sam/harvest",
+            ),
+            ("git@git.test:sam/harvest", "https://git.test/sam/harvest"),
+            (
+                "ssh://git@git.test/sam/harvest.git",
+                "https://git.test/sam/harvest",
+            ),
+        ];
+        for (text, address) in accepted {
+            assert_eq!(
+                link(&network, work, text).as_deref(),
+                Some(address),
+                "{text:?}"
+            );
+        }
+
+        let refused = [
+            "https://git.example.com/studio",
+            "https://git.example.com/studio/-/harbour",
+            "https://git.example.com/settings/profile",
+            "https://git.example.com/studio/harbour?tab=readme",
+            "https://git.example.com/studio/harbour#readme",
+            "https://sam:token@git.example.com/studio/harbour",
+            "Look at https://git.example.com/studio/harbour",
+            "https://git.test/studio/web/harbour",
+            "https://git.example.com/studio/har bour",
+            "https://git.example.com/studio/../harbour",
+            "harbour",
+        ];
+        for text in refused {
+            assert_eq!(link(&network, work, text), None, "{text:?}");
+        }
+
+        assert_eq!(
+            link(&network, work, "https://git2.example.com/studio/harbour"),
+            None,
+            "a server that the group may not clone from"
+        );
+        assert_eq!(
+            link(&network, None, "https://git.example.com/studio/harbour"),
+            None,
+            "No Group may not clone from it"
+        );
     }
 }

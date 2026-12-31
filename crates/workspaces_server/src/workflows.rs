@@ -382,6 +382,7 @@ impl Server {
             limits: Default::default(),
             place: Default::default(),
             inputs: Default::default(),
+            repository: None,
         }))
         .await?;
         let key = Key::Workspace(start.chat);

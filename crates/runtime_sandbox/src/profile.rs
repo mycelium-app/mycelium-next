@@ -20,7 +20,7 @@ use crate::{
     },
     filter::{self, Ports},
     git, given,
-    guard::Guard,
+    guard::{GitCertificates, Guard},
     login::{self, key_agent},
     settings::{
         CommandRule, Environment, Files, FolderUse, Internet, Login, LoginSource, OtherSites, Rule,
@@ -309,7 +309,21 @@ impl<'a> Translator<'a> {
             open_files: self.open_files,
             started: self.started().map(Path::to_owned),
             display: self.settings.display.clone(),
+            git_certificates: self.git_certificates()?,
         })
+    }
+
+    fn git_certificates(&self) -> std::io::Result<Option<GitCertificates>> {
+        let files = &self.settings.harness.git_certificates;
+        let texts: Vec<String> = files
+            .iter()
+            .map(fs::read_to_string)
+            .collect::<Result<_, _>>()?;
+
+        Ok((!texts.is_empty()).then(|| GitCertificates {
+            more: texts.join("\n"),
+            all: self.private.tmp.join("git-certificates.pem"),
+        }))
     }
 
     /// Where the guard says that it runs, if anybody waits for that.
@@ -509,6 +523,7 @@ impl<'a> Translator<'a> {
                 open_files: self.open_files,
                 started: None,
                 display: None,
+                git_certificates: None,
             };
             fs::write(folder.join(GUARD), serde_json::to_vec(&guard)?)?;
             let profile = self.command_profile(command, &open, ports);

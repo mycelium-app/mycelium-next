@@ -196,7 +196,16 @@ impl CopySender {
 /// An imported chat has no agent either, but its turns are over.
 pub fn may_be_filled(state: &ChatState) -> bool {
     let waits_for_agent = state.title().is_none() || !state.queue.is_empty();
-    state.folder == ChatFolder::Throwaway && state.agent.is_none() && waits_for_agent
+    let waits_for_clone = state.repository.is_some() && !state.is_cloned;
+    state.folder == ChatFolder::Throwaway
+        && state.agent.is_none()
+        && waits_for_agent
+        && !waits_for_clone
+}
+
+/// Whether the chat cannot go on elsewhere without a copy of its folder.
+pub fn needs_its_folder(state: &ChatState) -> bool {
+    state.folder != ChatFolder::Throwaway || state.agent.is_some() || state.is_cloned
 }
 
 /// Enough to see that files were added, changed or removed.
@@ -382,9 +391,7 @@ impl FolderCopying {
     async fn take_for_move(&self, state: &ChatState) -> Result<Option<String>, CommandError> {
         let taken = self.take(state).await;
         let problem = match taken {
-            Ok(None) if state.folder != ChatFolder::Throwaway || state.agent.is_some() => {
-                "it is not there any more".to_owned()
-            }
+            Ok(None) if needs_its_folder(state) => "it is not there any more".to_owned(),
             Ok(taken) => return Ok(taken),
             Err(problem) => problem,
         };

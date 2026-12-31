@@ -73,15 +73,21 @@ impl Host for Throwaway {
         "Message".into()
     }
 
-    fn place(&self, _: &App) -> Option<NewPlace> {
+    fn place(&self, _: Option<GroupId>, _: &App) -> Option<NewPlace> {
         Some(NewPlace {
             folder: ChatFolder::Throwaway,
             machine: None,
             tags: [].into(),
+            repository: None,
         })
     }
 
-    fn choices(&self, _: &mut Window, _: &mut Context<ChatView>) -> Vec<AnyElement> {
+    fn choices(
+        &self,
+        _: Option<GroupId>,
+        _: &mut Window,
+        _: &mut Context<ChatView>,
+    ) -> Vec<AnyElement> {
         Vec::new()
     }
 

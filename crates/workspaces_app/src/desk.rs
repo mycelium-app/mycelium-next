@@ -3,7 +3,10 @@
 use std::{collections::HashSet, rc::Rc};
 
 use gpui_kit::{component::StyledExt, *};
-use runtime_protocol::id::ChatId;
+use runtime_protocol::{
+    git::Repository,
+    id::{ChatId, GroupId},
+};
 use ui_appearance::{filled_button, list_entry, palette, row, text};
 use ui_artefacts::{
     draw::{kind_icon, kind_name},
@@ -19,10 +22,11 @@ use workspaces_protocol::{STARTED, record::AssistantId};
 use crate::{
     assistant_panel::started_row,
     cards::{Cards, access_card, refused_secrets},
+    folder_menu::FolderMenu,
     goal::{goal_card, todo_card},
     icons::{self, icon},
     listing,
-    place::{self, Place},
+    place::{self, Place, WorksIn},
     servers::Servers,
     shelf::Shelf,
     widgets::one_line,
@@ -34,6 +38,7 @@ pub struct Desk {
     pub servers: Entity<Servers>,
     pub shelf: Entity<Shelf>,
     pub place: Entity<Place>,
+    pub folder_menu: Entity<FolderMenu>,
     /// The chats whose to-do list is open.
     pub open_todos: Entity<HashSet<ChatId>>,
     pub cards: Rc<Cards>,
@@ -130,12 +135,27 @@ impl Host for Desk {
         }
     }
 
-    fn place(&self, cx: &App) -> Option<NewPlace> {
-        Some(self.place.read(cx).chosen(cx))
+    fn place(&self, group: Option<GroupId>, cx: &App) -> Option<NewPlace> {
+        Some(self.place.read(cx).chosen(group, cx))
     }
 
-    fn choices(&self, _: &mut Window, cx: &mut Context<ChatView>) -> Vec<AnyElement> {
-        place::choices(&self.place, cx)
+    fn link_repository(&self, repository: Option<Repository>, cx: &mut App) -> bool {
+        let works_in = match repository {
+            Some(repository) => WorksIn::Repository(repository),
+            None => WorksIn::OwnFolder,
+        };
+        self.place
+            .update(cx, |place, cx| place.choose(works_in, cx));
+        true
+    }
+
+    fn choices(
+        &self,
+        group: Option<GroupId>,
+        window: &mut Window,
+        cx: &mut Context<ChatView>,
+    ) -> Vec<AnyElement> {
+        place::choices(&self.place, &self.folder_menu, group, window, cx)
     }
 
     fn above_message_box(

@@ -40,6 +40,7 @@ use crate::{
     copies::{Copies, SETTINGS_FOLDER, git_program, make_home_for_git},
     files::{find_on_path, write_private},
     folders::make_private,
+    git_requests::CERTIFICATE,
     logins::token_command,
 };
 
@@ -127,6 +128,16 @@ pub fn run_for_app(mut arguments: impl Iterator<Item = OsString>) -> Result<()> 
     Err(error).with_context(|| format!("{} could not be started", program.display()))
 }
 
+/// What the server itself opens to an agent.
+#[derive(Default)]
+struct Opened {
+    /// The port of `runtime_proxy`.
+    proxy: Option<u16>,
+    tools: Option<(Attach, u16)>,
+    /// The folder with the settings of Git.
+    git: Option<PathBuf>,
+}
+
 /// What a sandbox opens to the program in it, beside what the policy does.
 struct Inside {
     folder: PathBuf,
@@ -135,6 +146,8 @@ struct Inside {
     approvals: PathBuf,
     /// How requests get the logins in `needs`.
     logins: Vec<Value>,
+    /// Those that Git trusts beside the ones of the sandbox.
+    git_certificates: Vec<PathBuf>,
     environment: Vec<String>,
     /// The desktop that the sandbox connects the program to.
     display: Option<PathBuf>,
@@ -424,8 +437,14 @@ impl Sandbox {
         policy: &ChatPolicy,
         proxy: Option<u16>,
         tools: Option<(Attach, u16)>,
+        git: PathBuf,
     ) -> Result<()> {
-        self.prepare_in(self.folder(chat), spec, policy, proxy, tools)
+        let opened = Opened {
+            proxy,
+            tools,
+            git: Some(git),
+        };
+        self.prepare_in(self.folder(chat), spec, policy, opened)
             .await
     }
 
@@ -458,7 +477,7 @@ impl Sandbox {
         let folder = empty.clone().into_os_string().into_string();
         spec.folder = folder.map_err(|_| anyhow!("the runtime folder's path is not valid text"))?;
         blocking(move || make_private(&empty)).await?;
-        self.prepare_in(sandbox, spec, &ChatPolicy::isolated(), None, None)
+        self.prepare_in(sandbox, spec, &ChatPolicy::isolated(), Opened::default())
             .await
     }
 
@@ -470,7 +489,8 @@ impl Sandbox {
             ..ChatPolicy::isolated()
         };
         let sandbox = self.session_files_folder(chat);
-        self.prepare_in(sandbox, spec, &policy, None, None).await
+        self.prepare_in(sandbox, spec, &policy, Opened::default())
+            .await
     }
 
     /// Copies a folder as [`Copies::take`] does, in a sandbox that opens to it only
@@ -576,6 +596,7 @@ impl Sandbox {
             needs,
             approvals: sandbox.join(APPROVALS),
             logins: Vec::new(),
+            git_certificates: Vec::new(),
             environment: vec!["XDG_CONFIG_HOME".to_owned()],
             display: None,
         };
@@ -617,6 +638,7 @@ impl Sandbox {
             },
             approvals: self.approvals_of_commands(chat),
             logins: Vec::new(),
+            git_certificates: Vec::new(),
             environment: Vec::new(),
             display,
         };
@@ -676,15 +698,18 @@ impl Sandbox {
         sandbox: PathBuf,
         spec: &mut Spec,
         policy: &ChatPolicy,
-        proxy: Option<u16>,
-        tools: Option<(Attach, u16)>,
+        opened: Opened,
     ) -> Result<()> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         spec.port = Some(listener.local_addr()?.port());
         drop(listener);
         let mut needs = spec.needs();
-        needs.ports.extend(proxy);
-        if let Some((tools, port)) = tools {
+        needs.ports.extend(opened.proxy);
+        let certificate = opened.git.as_ref().map(|folder| folder.join(CERTIFICATE));
+        let is_written = |file: &PathBuf| fs::metadata(file).is_ok_and(|it| it.len() > 0);
+        let git_certificates = certificate.into_iter().filter(is_written).collect();
+        needs.read.extend(opened.git);
+        if let Some((tools, port)) = opened.tools {
             needs.read.push(tools.program);
             needs.read.extend(tools.file.parent().map(Path::to_owned));
             needs.ports.insert(port);
@@ -711,6 +736,7 @@ impl Sandbox {
             needs,
             approvals: sandbox.join(APPROVALS),
             logins,
+            git_certificates,
             environment: spec.variables(),
             display: None,
         };
@@ -759,6 +785,7 @@ impl Sandbox {
                     "sites": inside.needs.sites,
                     "ports": inside.needs.ports,
                     "logins": inside.logins,
+                    "git_certificates": inside.git_certificates,
                 },
                 "policy": policy,
             });

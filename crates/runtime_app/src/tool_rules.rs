@@ -23,14 +23,16 @@ use ui_appearance::{
 };
 
 use crate::{
+    groups,
     icons::{self, icon},
     mcp::{CONNECTED, is_connected, state_of, state_of_account},
     network::{Edit, Network, set},
     origin::Origin,
-    widgets::{DialogTitle, is_closing, list_title, now, row},
+    widgets::{DialogTitle, is_closing, list_title, now, row, section},
 };
 
 const RULES: [Rule; 3] = [Rule::Allow, Rule::Ask, Rule::Deny];
+const FOR_EACH_TOOL: &str = "Chosen for each tool";
 
 pub fn rule_name(rule: Rule) -> &'static str {
     match rule {
@@ -206,6 +208,35 @@ pub fn tools_of_group<F: Fn(McpServerId, &mut App) + Clone + 'static>(
         })
 }
 
+/// The part of a page that says what each group may do. `row` gets the group with its
+/// picture and name.
+pub fn access_of_groups(
+    network: &Entity<Network>,
+    cx: &App,
+    row: impl Fn(Option<GroupId>, &Group, Div) -> Div,
+) -> Stateful<Div> {
+    let colours = *palette(cx);
+    let groups = network.read(cx).groups();
+    let rows = groups.iter().map(|(id, group)| {
+        let title = div()
+            .h_flex()
+            .gap(px(7.))
+            .child(groups::picture(*id, group, px(20.), cx))
+            .child(div().min_w_0().child(group.name.clone()));
+        row(*id, group, title)
+    });
+    let rows: Vec<Div> = rows.collect();
+    div()
+        .id("access")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .pb(px(20.))
+        .child(section("Access", cx).pt_3())
+        .children(rows)
+        .child(div().border_b_1().border_color(colours.line))
+}
+
 /// What a group may do with the tools of a server: one rule for all of them, or
 /// the way to a rule for each. `whose` ends the names of its controls.
 pub fn access_row(
@@ -233,7 +264,14 @@ pub fn access_row(
         });
     };
     let label = format!("{name}{whose}");
-    let select = shared_select(key("tools"), label, shared, can_change, cx, choose);
+    let select = shared_select(
+        key("tools"),
+        label,
+        (shared, FOR_EACH_TOOL),
+        can_change,
+        cx,
+        choose,
+    );
     let each = (network.clone(), group.clone(), name.to_owned());
     let choose_tools = (can_change && has_tools).then(|| {
         let label = format!("Choose {name} tools{whose}");
@@ -245,6 +283,11 @@ pub fn access_row(
             },
         )
     });
+    rule_row(title, select, choose_tools, cx)
+}
+
+/// What a rule is about, the rule, and the way to a rule for each part of it.
+pub fn rule_row(title: Div, select: AnyElement, each: Option<Button>, cx: &App) -> Div {
     row(cx)
         .flex_wrap()
         .child(title.flex_1().min_w_0())
@@ -256,19 +299,19 @@ pub fn access_row(
                 .py(px(5.))
                 .child(select),
         )
-        .child(div().w(px(24.)).flex_none().children(choose_tools))
+        .child(div().w(px(24.)).flex_none().children(each))
 }
 
-/// Shows the rule that several tools have, if they have the same one.
-fn shared_select(
+/// Shows the rule that several things have, or `mixed` if they have different ones.
+pub fn shared_select(
     id: ElementId,
     label: String,
-    shared: Option<Rule>,
+    (shared, mixed): (Option<Rule>, &'static str),
     can_change: bool,
     cx: &App,
     choose: impl Fn(Rule, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    let shown = shared.map_or("Chosen for each tool", rule_name);
+    let shown = shared.map_or(mixed, rule_name);
     let button = select(id, label, None, shown, cx);
     let button = unavailable(button, !can_change);
     pick(button, options(shared), choose).into_any_element()
@@ -423,7 +466,7 @@ impl Render for ToolsForm {
         let all = shared_select(
             "all-tools".into(),
             "All tools".to_owned(),
-            shared,
+            (shared, FOR_EACH_TOOL),
             true,
             cx,
             choose_all,
@@ -505,5 +548,75 @@ impl Render for ToolsForm {
             )
             .children(self.origin.read(cx).problem(cx))
             .child(dialog_footer(self.origin.read(cx).button(save, cx), cx))
+    }
+}
+
+/// What each group may do with something that is added. All are denied it at first.
+pub struct RulesOfNew {
+    network: Entity<Network>,
+    /// Stands before the name of the group in what a screen reader says.
+    said_before: &'static str,
+    chosen: BTreeMap<Option<GroupId>, Rule>,
+}
+
+impl RulesOfNew {
+    pub fn new(network: Entity<Network>, said_before: &'static str, cx: &mut App) -> Entity<Self> {
+        cx.new(|_| Self {
+            network,
+            said_before,
+            chosen: BTreeMap::new(),
+        })
+    }
+
+    pub fn chosen(&self) -> &BTreeMap<Option<GroupId>, Rule> {
+        &self.chosen
+    }
+}
+
+impl Render for RulesOfNew {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colours = *palette(cx);
+        let groups = self.network.read(cx).groups();
+        let rows: Vec<Div> = groups
+            .iter()
+            .map(|(id, group)| {
+                let id = *id;
+                let rule = self.chosen.get(&id).copied().unwrap_or(Rule::Deny);
+                let form = cx.entity();
+                let key = id.map_or_else(|| "none".to_owned(), |id| id.to_string());
+                let choose = move |rule: Rule, _: &mut Window, cx: &mut App| {
+                    form.update(cx, |form, cx| {
+                        form.chosen.insert(id, rule);
+                        cx.notify();
+                    });
+                };
+                let label = format!("{}{}", self.said_before, group.name);
+                let select = rule_select(format!("all-{key}"), label, rule, true, cx, choose);
+                row(cx)
+                    .child(
+                        div()
+                            .h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(7.))
+                            .child(groups::picture(id, group, px(20.), cx))
+                            .child(div().truncate().child(group.name.clone())),
+                    )
+                    .child(
+                        div()
+                            .w(ui_appearance::text(px(160.), cx))
+                            .flex_none()
+                            .py(px(5.))
+                            .child(select),
+                    )
+            })
+            .collect();
+        div()
+            .id("rules")
+            .mx(px(-20.))
+            .max_h(px(260.))
+            .overflow_y_scroll()
+            .children(rows)
+            .child(div().border_b_1().border_color(colours.line))
     }
 }

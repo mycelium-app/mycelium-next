@@ -336,6 +336,7 @@ fn answer(
                 status: Status::Idle,
                 last_active: Timestamp(0),
                 archived: false,
+                repository: None,
             };
             chats.summaries.insert(start.chat, summary.clone());
             summary

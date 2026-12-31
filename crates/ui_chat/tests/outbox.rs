@@ -45,6 +45,7 @@ fn new_chat() -> StartChat {
         limits: Default::default(),
         place: Default::default(),
         inputs: Default::default(),
+        repository: None,
     }
 }
 

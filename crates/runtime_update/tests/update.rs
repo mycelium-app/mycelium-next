@@ -27,10 +27,10 @@ const ARBITER: &str = "runtime_arbiter";
 /// How a stand-in program behaves when the service starts it.
 #[derive(Clone, Copy, PartialEq)]
 enum Starts {
-    AndSaysSo,
-    AndIsSilent,
-    /// And makes sure that nothing can be saved about it.
-    AndIsSilentOnAFullDisk,
+    SaysSo,
+    Silent,
+    /// Makes sure that nothing can be saved about it.
+    SilentOnAFullDisk,
 }
 
 /// An installation with version 1.0.0, a server of releases, and a stand-in for
@@ -49,7 +49,7 @@ impl Machine {
             releases: serve(released),
             folder,
         };
-        machine.write_version(&machine.version("1.0.0"), "1.0.0", Starts::AndSaysSo);
+        machine.write_version(&machine.version("1.0.0"), "1.0.0", Starts::SaysSo);
         symlink("versions/1.0.0", machine.root().join("current")).unwrap();
         let systemctl = format!(
             "#!/bin/sh\necho \"$@\" >> '{log}'\n[ \"$3\" != restart ] || '{root}/current/bin/{PROGRAM}'\n",
@@ -78,12 +78,12 @@ impl Machine {
     fn write_version(&self, folder: &Path, version: &str, starts: Starts) {
         let tests = env::current_exe().unwrap();
         let start = match starts {
-            Starts::AndSaysSo => format!(
+            Starts::SaysSo => format!(
                 "STAND_IN_PROGRAM=\"$0\" exec '{}' --ignored --exact a_version_that_starts",
                 tests.display()
             ),
-            Starts::AndIsSilent => "exit 0".to_owned(),
-            Starts::AndIsSilentOnAFullDisk => format!(
+            Starts::Silent => "exit 0".to_owned(),
+            Starts::SilentOnAFullDisk => format!(
                 "rm '{last}' && mkdir -p '{last}/in_the_way'",
                 last = self.root().join("update.json").display()
             ),
@@ -279,7 +279,7 @@ fn a_version_that_starts() {
 #[tokio::test]
 async fn a_newer_version_replaces_the_old_one_which_stays_beside_it() {
     let machine = Machine::new();
-    machine.publish("1.1.0", Starts::AndSaysSo);
+    machine.publish("1.1.0", Starts::SaysSo);
     let installation = machine.installation();
     assert_eq!(installation.installed(), Installed::Download);
     assert_eq!(installation.newest().await.unwrap(), "1.1.0");
@@ -296,7 +296,7 @@ async fn a_newer_version_replaces_the_old_one_which_stays_beside_it() {
 #[tokio::test]
 async fn a_wrong_checksum_is_refused_and_changes_nothing() {
     let machine = Machine::new();
-    machine.publish("1.1.0", Starts::AndSaysSo);
+    machine.publish("1.1.0", Starts::SaysSo);
     let mut archive = fs::OpenOptions::new()
         .append(true)
         .open(machine.archive("1.1.0"))
@@ -317,7 +317,7 @@ async fn a_wrong_checksum_is_refused_and_changes_nothing() {
 #[tokio::test]
 async fn a_version_that_does_not_run_here_is_refused_before_the_restart() {
     let machine = Machine::new();
-    machine.publish("1.2.0", Starts::AndSaysSo);
+    machine.publish("1.2.0", Starts::SaysSo);
     let other = machine.archive("1.1.0");
     fs::create_dir_all(other.parent().unwrap()).unwrap();
     for ending in ["", ".sha256"] {
@@ -346,7 +346,7 @@ async fn a_version_that_does_not_run_here_is_refused_before_the_restart() {
 #[tokio::test]
 async fn a_version_that_does_not_answer_goes_back_and_works_when_asked_again() {
     let machine = Machine::new();
-    machine.publish("1.1.0", Starts::AndIsSilent);
+    machine.publish("1.1.0", Starts::Silent);
     let nobody_answers = machine.root().join("nobody_answers");
     fs::write(&nobody_answers, "").unwrap();
 
@@ -360,7 +360,7 @@ async fn a_version_that_does_not_answer_goes_back_and_works_when_asked_again() {
     assert_eq!(started.unwrap(), "1.0.0");
 
     fs::remove_file(nobody_answers).unwrap();
-    machine.publish("1.1.0", Starts::AndSaysSo);
+    machine.publish("1.1.0", Starts::SaysSo);
     assert_eq!(machine.update("1.1.0").await, UpdateState::Idle);
     assert_eq!(machine.current(), "1.1.0");
 }
@@ -368,8 +368,8 @@ async fn a_version_that_does_not_answer_goes_back_and_works_when_asked_again() {
 #[tokio::test]
 async fn two_updates_at_once_do_not_mix() {
     let machine = Machine::new();
-    machine.publish("1.1.0", Starts::AndSaysSo);
-    machine.publish("1.2.0", Starts::AndSaysSo);
+    machine.publish("1.1.0", Starts::SaysSo);
+    machine.publish("1.2.0", Starts::SaysSo);
     let installation = machine.installation();
 
     let first = installation.prepare("1.1.0");
@@ -391,7 +391,7 @@ async fn two_updates_at_once_do_not_mix() {
 #[tokio::test]
 async fn an_installation_through_nix_never_changes_itself() {
     let machine = Machine::new();
-    machine.publish("1.1.0", Starts::AndSaysSo);
+    machine.publish("1.1.0", Starts::SaysSo);
     let marker = machine
         .version("1.0.0")
         .join("share/mycelium-runtime/portable");
@@ -416,7 +416,7 @@ async fn an_installation_through_nix_never_changes_itself() {
 #[tokio::test]
 async fn a_development_build_does_not_update() {
     let machine = Machine::new();
-    machine.publish("1.1.0", Starts::AndSaysSo);
+    machine.publish("1.1.0", Starts::SaysSo);
     let program = machine.root().join("current/bin").join(PROGRAM);
     let installation = Installation::of(&program, &machine.releases, DEVELOPMENT);
 
@@ -467,7 +467,7 @@ async fn an_old_version_goes_once_nothing_uses_it() {
     let mut output = BufReader::new(agent.stdout.take().unwrap());
     output.read_line(&mut said).unwrap();
     for version in ["1.1.0", "1.2.0"] {
-        machine.publish(version, Starts::AndSaysSo);
+        machine.publish(version, Starts::SaysSo);
         machine.update(version).await;
     }
 
@@ -475,7 +475,7 @@ async fn an_old_version_goes_once_nothing_uses_it() {
 
     drop(agent.stdin.take());
     agent.wait().unwrap();
-    machine.publish("1.3.0", Starts::AndSaysSo);
+    machine.publish("1.3.0", Starts::SaysSo);
     machine.update("1.3.0").await;
 
     assert_eq!(machine.versions(), ["1.2.0", "1.3.0"]);
@@ -486,7 +486,7 @@ async fn a_failed_version_that_still_runs_an_agent_is_tried_again_as_it_is() {
     let machine = Machine::new();
     let nobody_answers = machine.root().join("nobody_answers");
     fs::write(&nobody_answers, "").unwrap();
-    machine.publish("1.1.0", Starts::AndIsSilent);
+    machine.publish("1.1.0", Starts::Silent);
     failure(machine.update("1.1.0").await);
     let agent = machine.version("1.1.0").join("tools/agent");
     write_program(&agent, "#!/bin/sh\necho on\nread stop\n");
@@ -511,7 +511,7 @@ async fn a_failed_version_that_still_runs_an_agent_is_tried_again_as_it_is() {
 async fn a_failure_that_cannot_be_saved_still_goes_back() {
     let machine = Machine::new();
     fs::write(machine.root().join("nobody_answers"), "").unwrap();
-    machine.publish("1.1.0", Starts::AndIsSilentOnAFullDisk);
+    machine.publish("1.1.0", Starts::SilentOnAFullDisk);
 
     machine.update("1.1.0").await;
 
@@ -560,7 +560,7 @@ async fn tools_are_checked_unpacked_and_shared_with_the_next_version() {
             download(&tar, serde_json::json!({ "form": "tar", "to": "deep/er", "strip": 1 })),
         ] },
     ]);
-    machine.publish_with("1.1.0", Starts::AndSaysSo, &tools.to_string());
+    machine.publish_with("1.1.0", Starts::SaysSo, &tools.to_string());
     machine.update("1.1.0").await;
 
     let tool = |version: &str, path: &str| machine.version(version).join("tools").join(path);
@@ -578,7 +578,7 @@ async fn tools_are_checked_unpacked_and_shared_with_the_next_version() {
 
     fs::remove_dir_all(machine.folder.path().join("releases/tools")).unwrap();
     for version in ["1.2.0", "1.3.0"] {
-        machine.publish_with(version, Starts::AndSaysSo, &tools.to_string());
+        machine.publish_with(version, Starts::SaysSo, &tools.to_string());
         machine.update(version).await;
     }
 
@@ -602,7 +602,7 @@ async fn an_arbiter_updates_without_the_tools_that_only_agents_need() {
         "form": "file",
         "to": "plain",
     }] }]);
-    machine.publish_with("1.1.0", Starts::AndSaysSo, &tools.to_string());
+    machine.publish_with("1.1.0", Starts::SaysSo, &tools.to_string());
     let arbiter = machine.root().join("current/bin").join(ARBITER);
     let arbiter = Installation::of(&arbiter, &machine.releases, "1.0.0");
 
@@ -629,10 +629,10 @@ async fn a_damaged_tool_is_downloaded_again() {
     }] }]);
     let installed = |version: &str| machine.version(version).join("tools/one/plain");
     let read = |version: &str| fs::read_to_string(installed(version)).unwrap();
-    machine.publish_with("1.1.0", Starts::AndSaysSo, &tools.to_string());
+    machine.publish_with("1.1.0", Starts::SaysSo, &tools.to_string());
     machine.update("1.1.0").await;
     fs::write(installed("1.1.0"), "damaged").unwrap();
-    machine.publish_with("1.2.0", Starts::AndSaysSo, &tools.to_string());
+    machine.publish_with("1.2.0", Starts::SaysSo, &tools.to_string());
 
     machine.update("1.2.0").await;
 
@@ -648,7 +648,7 @@ async fn a_damaged_tool_is_downloaded_again() {
 async fn a_lost_download_leaves_an_earlier_failure_as_it_was() {
     let machine = Machine::new();
     fs::write(machine.root().join("nobody_answers"), "").unwrap();
-    machine.publish("1.1.0", Starts::AndIsSilent);
+    machine.publish("1.1.0", Starts::Silent);
     let failed = machine.update("1.1.0").await;
     fs::remove_file(machine.archive("1.1.0")).unwrap();
 
@@ -665,7 +665,7 @@ async fn a_lost_download_leaves_an_earlier_failure_as_it_was() {
 #[tokio::test]
 async fn an_installer_that_holds_the_lock_is_not_taken_for_an_update() {
     let machine = Machine::new();
-    machine.publish("1.1.0", Starts::AndSaysSo);
+    machine.publish("1.1.0", Starts::SaysSo);
     let installer = fs::File::create(machine.root().join("update.lock")).unwrap();
     installer.lock().unwrap();
 
@@ -685,7 +685,7 @@ async fn a_tool_with_a_wrong_checksum_is_refused() {
         "form": "file",
         "to": "plain",
     }] }]);
-    machine.publish_with("1.1.0", Starts::AndSaysSo, &tools.to_string());
+    machine.publish_with("1.1.0", Starts::SaysSo, &tools.to_string());
 
     let refused = machine.installation().prepare("1.1.0").await;
 

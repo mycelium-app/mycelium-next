@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, dead_code)]
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     path::PathBuf,
     rc::Rc,
 };
@@ -24,16 +24,26 @@ use runtime_protocol::{
     client::RequestError,
     command::{
         ChatSummary, Command, CommandError, ErrorReason, FromServer, MachineSummary,
-        Reply as RuntimeReply,
+        Reply as RuntimeReply, StartChat,
     },
-    id::{ChatId, GroupId, MachineId, McpServerId, Tag, Timestamp},
+    git::{
+        Forge, FoundRepository, GIT_TOOLS, GitRules, GitTool, GitTools, PushRule,
+        Reply as NetworkReply, Repository as GitRepository, Request as NetworkRequest,
+    },
+    id::{
+        AccountId, ChatId, GitToolId, GroupId, HarnessId, MachineId, McpServerId, ModelId,
+        Position, RouteId, Tag, Term, Timestamp,
+    },
     import::{SignIn, Status as ImportStatus},
-    log::{ChatFolder, Status},
+    log::{ChatFolder, Entry, Event, Status},
     mcp::{PersonAccess, PersonState, ServerState, ServerStatus},
     notifications::Request as Notification,
     person::{self, Part, RequestId},
     raw::RawJson,
-    settings::{Machine, McpServer, McpServerKind, PlaceChoice, Role, SettingId},
+    settings::{
+        Group, GroupPolicy, Machine, McpServer, McpServerKind, PlaceChoice, Role, Route,
+        RouteChoice, RouteStep, Rule, SettingId,
+    },
 };
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -205,6 +215,15 @@ impl Artefacts {
     }
 }
 
+/// What a Git server answers about the repositories that it holds.
+#[derive(Clone, Debug)]
+pub enum Repositories {
+    /// These addresses, held until the test lets them go.
+    Held(Vec<&'static str>),
+    Found(Vec<&'static str>),
+    Refused(ErrorReason),
+}
+
 /// The window, with a Runtime and the servers of Workspaces that the test plays.
 pub struct World {
     pub list: Vec<ChatSummary>,
@@ -215,6 +234,10 @@ pub struct World {
     pub branches: Vec<(ChatId, String)>,
     pub folders: HashMap<String, Vec<String>>,
     pub git: Repository,
+    /// What each Git server answers about its repositories.
+    pub repositories: HashMap<GitToolId, Repositories>,
+    /// The search that was asked of each Git server, in the order it was asked.
+    pub searches: Vec<(GitToolId, String)>,
     pub artefacts: Artefacts,
     /// What is in each folder of a workspace, and the text of each file.
     pub tree: HashMap<String, Vec<files::Entry>>,
@@ -243,6 +266,8 @@ pub struct World {
     pub desktops: Vec<Served>,
     /// Kept, because a dropped one looks like a lost connection.
     unanswered: Vec<oneshot::Sender<Answer>>,
+    /// The answers to Git servers that wait for [`World::answer_repositories`].
+    held_repositories: Vec<(GitToolId, String, oneshot::Sender<Answer>)>,
     channels: Vec<Option<MachineId>>,
     requests: mpsc::UnboundedReceiver<ToRuntime>,
     updates: mpsc::UnboundedSender<Update>,
@@ -262,6 +287,8 @@ impl World {
             branches: Vec::new(),
             folders: HashMap::new(),
             git: Repository::default(),
+            repositories: HashMap::new(),
+            searches: Vec::new(),
             artefacts: Artefacts::default(),
             tree: HashMap::from([(String::new(), Vec::new())]),
             texts: HashMap::new(),
@@ -277,6 +304,7 @@ impl World {
             commands: Vec::new(),
             desktops: Vec::new(),
             unanswered: Vec::new(),
+            held_repositories: Vec::new(),
             channels: Vec::new(),
             requests,
             updates,
@@ -308,6 +336,79 @@ impl World {
         self.window = Some(window.into());
         self.updates.send(Update::Connected).unwrap();
         self.settle(cx);
+    }
+
+    /// Adds the Git servers that chats may clone from, each with the address that it is
+    /// known by and what the group may fetch from it. Returns their IDs in that order.
+    pub fn git_tools(&mut self, tools: &[(&str, Rule)]) -> Vec<GitToolId> {
+        let mut servers = BTreeMap::new();
+        let mut ids = Vec::new();
+        for (address, fetch) in tools {
+            let rules = GitRules {
+                fetch: *fetch,
+                push: PushRule::Deny,
+                delete: Rule::Deny,
+            };
+            let tool = GitTool {
+                forge: Forge::GitHub,
+                address: (*address).to_owned(),
+                ssh_addresses: BTreeSet::new(),
+                rules: BTreeMap::new(),
+                no_group_rules: rules,
+            };
+            let id = GitToolId::generate();
+            servers.insert(id, tool);
+            ids.push(id);
+        }
+
+        let setting = RawJson::of(&GitTools(servers)).unwrap();
+        self.settings
+            .push((SettingId::Named(GIT_TOOLS.to_owned()), setting));
+        ids
+    }
+
+    /// Answers the Git servers that were held, and only that one if it is given.
+    pub fn answer_repositories(&mut self, tool: Option<GitToolId>, cx: &mut TestAppContext) {
+        let held = std::mem::take(&mut self.held_repositories);
+        for (held_tool, search, answer) in held {
+            let is_answered = tool.is_none_or(|tool| tool == held_tool);
+            if !is_answered {
+                self.held_repositories.push((held_tool, search, answer));
+                continue;
+            }
+
+            let reply = self.repositories_reply(held_tool, &search);
+            let _ = answer.send(reply);
+        }
+
+        self.settle(cx);
+    }
+
+    fn repositories_reply(
+        &self,
+        tool: GitToolId,
+        search: &str,
+    ) -> Result<RuntimeReply, RequestError> {
+        let served = self.repositories.get(&tool).cloned();
+        let found = match served {
+            Some(Repositories::Refused(reason)) => {
+                let message = "The server refused the repositories".to_owned();
+                return Err(RequestError::Refused(CommandError { reason, message }));
+            }
+            Some(Repositories::Found(found) | Repositories::Held(found)) => found,
+            None => Vec::new(),
+        };
+        let wanted = search.to_lowercase();
+        let found: Vec<FoundRepository> = found
+            .into_iter()
+            .map(|address| found_repository(tool, address))
+            .filter(|found| found.name.to_lowercase().contains(&wanted))
+            .collect();
+        let next = None;
+        Ok(RuntimeReply::Git(NetworkReply::Repositories {
+            found,
+            next,
+        }))
     }
 
     /// What the window told the server about what it has in front.
@@ -380,6 +481,22 @@ impl World {
                 })
             }
             Command::ListMcpServers => RuntimeReply::McpServers(self.artefacts.servers.clone()),
+            Command::Git(NetworkRequest::ListRepositories(search)) => {
+                self.searches.push((search.tool, search.search.clone()));
+                let held = matches!(
+                    self.repositories.get(&search.tool),
+                    Some(Repositories::Held(_))
+                );
+                if held {
+                    self.held_repositories
+                        .push((search.tool, search.search, answer));
+                    return;
+                }
+
+                let reply = self.repositories_reply(search.tool, &search.search);
+                let _ = answer.send(reply);
+                return;
+            }
             Command::App(app::Command::OpenPersonChannel { server }) => {
                 self.channels.push(None);
                 let channel = ChannelId(self.channels.len().try_into().unwrap());
@@ -596,6 +713,34 @@ impl World {
         self.updates.send(Update::Message(message)).unwrap();
     }
 
+    /// Adds these entries to the log of a chat, from this position.
+    pub fn log(&self, chat: ChatId, first: u64, events: Vec<Event>) {
+        let entries = (first..).zip(events).map(|(position, event)| Entry {
+            position: Position(position),
+            term: Term::FIRST,
+            at: Timestamp(NOW),
+            kind: event.kind().to_owned(),
+            data: event.data().unwrap(),
+        });
+        self.receive(FromServer::Entries {
+            chat,
+            entries: entries.collect(),
+        });
+    }
+
+    /// Refuses the last command that the window asked and nobody has answered.
+    pub fn refuse_last(&mut self, message: &str) {
+        let Some(answer) = self.unanswered.pop() else {
+            return;
+        };
+
+        let error = CommandError {
+            reason: ErrorReason::Unavailable,
+            message: message.to_owned(),
+        };
+        let _ = answer.send(Err(RequestError::Refused(error)));
+    }
+
     /// Every channel to a server of Workspaces closes.
     pub fn close_servers(&mut self, cx: &mut TestAppContext) {
         let channels = (1..=self.channels.len()).map(|id| ChannelId(id.try_into().unwrap()));
@@ -762,6 +907,85 @@ impl World {
     }
 }
 
+/// A window on atlas that can start chats in No Group.
+pub fn ready_to_start(list: Vec<ChatSummary>) -> World {
+    let route = RouteId::generate();
+    let everyday = Route {
+        name: "Everyday".to_owned(),
+        steps: vec![RouteStep {
+            choices: vec![RouteChoice {
+                harness: HarnessId::new("claude"),
+                model: ModelId::new("large"),
+                account: AccountId::generate(),
+                effort: None,
+            }],
+        }],
+    };
+    let (atlas, setting) = machine("atlas", true, Role::ControlPlane);
+    let group = Group {
+        name: "No Group".to_owned(),
+        icon: String::new(),
+        colour: String::new(),
+        machines: [atlas.machine.clone()].into(),
+        move_when_offline: false,
+        folder_policy: GroupPolicy::None,
+        throwaway_policy: GroupPolicy::Isolated,
+        routes: [route].into(),
+        default_route: Some(route),
+        tools: Default::default(),
+        server_rules: Default::default(),
+        readers: Default::default(),
+    };
+    let mut world = World::new(list);
+    world.add_machine((atlas, setting));
+    world.settings.extend([
+        (SettingId::Route(route), RawJson::of(&everyday).unwrap()),
+        (SettingId::Group(None), RawJson::of(&group).unwrap()),
+    ]);
+    world
+}
+
+/// The chat that the window started first.
+pub fn started(world: &World) -> &StartChat {
+    let mut starts = world.commands.iter().filter_map(|command| match command {
+        Command::StartChat(start) => Some(start),
+        _ => None,
+    });
+    starts.next().unwrap()
+}
+
+/// Has the app that changes settings write down what it was started with.
+pub fn record_settings(world: &mut World) -> (TempDir, PathBuf) {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let folder = tempfile::tempdir().unwrap();
+    let (said, app) = (folder.path().join("said"), folder.path().join("settings"));
+    let made = std::process::Command::new("mkfifo")
+        .arg(&said)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let script = format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n", said.display());
+    fs::write(&app, script).unwrap();
+    fs::set_permissions(&app, fs::Permissions::from_mode(0o755)).unwrap();
+    world.settings_program = app;
+    (folder, said)
+}
+
+/// A repository of a Git server, with its name as the server gives it.
+pub fn found_repository(tool: GitToolId, address: &str) -> FoundRepository {
+    let repository = GitRepository {
+        tool,
+        address: address.to_owned(),
+    };
+    let path = address.split_once("://").map_or(address, |(_, rest)| rest);
+    let name = path.split_once('/').map_or("", |(_, name)| name);
+    FoundRepository {
+        repository,
+        name: name.to_owned(),
+    }
+}
+
 /// A workspace that was last active some minutes ago.
 pub fn workspace(title: &str, folder: &str, status: Status, minutes: u64) -> ChatSummary {
     ChatSummary {
@@ -777,6 +1001,7 @@ pub fn workspace(title: &str, folder: &str, status: Status, minutes: u64) -> Cha
         status,
         last_active: Timestamp(NOW - minutes * 60_000),
         archived: false,
+        repository: None,
     }
 }
 

@@ -572,6 +572,7 @@ pub fn chat(chat: ChatId, group: Option<GroupId>) -> ChatSummary {
         status: Status::Idle,
         last_active: Timestamp(1),
         archived: false,
+        repository: None,
     }
 }
 

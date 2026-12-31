@@ -22,7 +22,7 @@ use runtime_protocol::{
     mcp::Secret,
     settings::{AccountKind, ApiFormat},
 };
-use runtime_proxy::messages::{self, Answer, Caller, Command, KeyCheck, Question, Reply};
+use runtime_proxy::messages::{self, Answer, Asked, Caller, Command, KeyCheck, Question, Reply};
 use serde::{Deserialize, Serialize};
 use tokio::{
     io::{BufReader, copy_bidirectional, join},
@@ -143,7 +143,7 @@ impl Chats {
             let chats = self.clone();
             tokio::spawn(async move {
                 if let Err(error) = chats.answer_question(stream).await {
-                    eprintln!("A model request was cut off: {error:#}");
+                    eprintln!("A request of an agent was cut off: {error:#}");
                 }
             });
         }
@@ -209,7 +209,10 @@ impl Chats {
 
     async fn answer_question(&self, stream: UnixStream) -> Result<()> {
         let mut stream = BufReader::new(stream);
-        let question: Question = messages::read(&mut stream).await?;
+        let question = match messages::read(&mut stream).await? {
+            Asked::Model(question) => question,
+            Asked::Git(question) => return self.answer_git_question(stream, question).await,
+        };
         let (answer, passed_on) = match self.route_question(&question).await {
             Ok(Way::Here(call)) => (call, None),
             Ok(Way::Through(node)) => (Answer::PassOn, Some(node)),
@@ -296,7 +299,10 @@ enum Way {
 
 /// Both directions, until both have ended. A connection that breaks breaks for
 /// the other side too.
-async fn carry(mut proxy: BufReader<UnixStream>, ModelStream(stream): ModelStream) -> Result<()> {
+pub async fn carry(
+    mut proxy: BufReader<UnixStream>,
+    ModelStream(stream): ModelStream,
+) -> Result<()> {
     let mut stream = join(stream.recv, stream.send);
     copy_bidirectional(&mut proxy, &mut stream).await?;
     Ok(())

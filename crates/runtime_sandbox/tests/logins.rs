@@ -33,6 +33,39 @@ fn an_agent_gets_a_placeholder_for_its_login() {
 }
 
 #[test]
+fn git_trusts_more_authorities_beside_those_for_a_login() {
+    let mut chat = Chat::new(&isolated());
+    let certificate = chat.path("server/git.pem");
+    fs::write(&certificate, "made-up authority\n").unwrap();
+    let login = token_login(json!({ "command": ["/bin/echo", TOKEN] }));
+    chat.settings["harness"]["logins"] = json!([login["token"]]);
+    let script = r#"cat "$GIT_SSL_CAINFO"; echo; cat "$SSL_CERT_FILE""#;
+    let before = chat.shell(r#"cat "$GIT_SSL_CAINFO""#);
+    chat.settings["harness"]["git_certificates"] = json!([certificate]);
+
+    let seen = chat.shell(script);
+
+    let count = |text: &str| text.matches("BEGIN CERTIFICATE").count();
+    let (git, others) = seen.split_once("made-up authority").unwrap();
+    assert!(count(&before) > 0, "{before}");
+    assert_eq!(count(git), count(&before));
+    assert_eq!(count(others), count(&before));
+    assert!(!others.contains("made-up authority"));
+}
+
+#[test]
+fn git_uses_its_own_settings_where_nothing_names_its_authorities() {
+    let mut chat = Chat::new(&isolated());
+    let certificate = chat.path("server/git.pem");
+    fs::write(&certificate, "made-up authority\n").unwrap();
+    chat.settings["harness"]["git_certificates"] = json!([certificate]);
+
+    let seen = chat.shell("echo is=${GIT_SSL_CAINFO:-unset}");
+
+    assert_eq!(seen, "is=unset\n");
+}
+
+#[test]
 fn a_login_is_not_read_before_the_agent_needs_it() {
     let mut chat = Chat::new(&isolated());
     let read = chat.path("outside/read");

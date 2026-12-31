@@ -104,6 +104,16 @@ Depends on: all libraries.
   `agents/<chat>/pass`, and sends its requests to the `runtime_proxy` of its machine.
   For each request a control plane node checks who runs the chat and which models its
   group's routes name. The steps are in `runtime_proxy/AGENTS.md`.
+- The token of a Git server is the secret `git_tool/<id>`, and only its control plane node
+  gives it to `runtime_proxy`, for one request at a time. `git_requests.rs` carries the
+  requests: a chat's machine asks the person, and a control plane node checks the rules
+  again and records what was done in `network/git-actions-<machine>.db`.
+- A chat's Git reads `git/<chat>/agent/settings`, which the agent's environment names in
+  `include.path`. It has the way to the proxy and a pass that is good for Git only, and is
+  written again when the tools change. A clone has a pass of its own, kept in memory,
+  because the person who started it has answered what would be asked.
+- `cloning.rs` clones a chat's repository into `clones/<chat>` before the first turn and
+  then moves it to the chat's folder. A clone that did not end is made again from the start.
 - `runtime_proxy` outlives the server, which finds it again on `proxy.sock` in the
   sockets' folder, replaces it if it runs from another program file, and starts a new one
   on the port in `proxy.port`.

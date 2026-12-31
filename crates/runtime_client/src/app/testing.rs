@@ -962,12 +962,16 @@ fn only_for_people(command: &Command) -> bool {
         | Command::SignOut(_)
         | Command::Backup(_)
         | Command::ImportChats(_)
+        | Command::Git(_)
+        | Command::CloneAgain { .. }
         | Command::AnswerAgent { .. }
         | Command::SetPlace { .. }
         | Command::SetLimits { .. } => true,
         Command::Mcp(request) => !matches!(request, mcp::Request::ListCalls(_)),
         Command::StartChat(start) => {
-            start.place != PlaceChoice::default() || start.limits != LimitChoices::default()
+            start.place != PlaceChoice::default()
+                || start.limits != LimitChoices::default()
+                || start.repository.is_some()
         }
         _ => false,
     }

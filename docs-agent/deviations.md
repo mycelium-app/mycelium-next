@@ -51,6 +51,8 @@ Where the build differs from the design, and problems that cost time. Kept by th
 | Relays | Not mentioned: how to run one | The page to add a relay asks only for its address. The README says how to run one | The steps have no board yet |
 | Voting has stopped | A banner on the network page | A banner on every page | Until enough nodes that vote are back, no page can save a change |
 | Owners | One owner for each crate | Three owners have two crates each: ledger and arbiter, access and router, sandbox and proxy | Each pair is small or rests on the same library |
+| Certificate for Git | `http.<address>/.sslCAInfo` names the certificate of `runtime_proxy` | `http.<address>/.sslCAPath` also names a folder with it, and the sandbox gets the file as `harness.git_certificates` | The sandbox can set `GIT_SSL_CAINFO`, which wins over `sslCAInfo`. For Git a folder counts beside it, but Git LFS does not look there. OpenSSL finds the file by a number made from the name of the authority, so that name never changes |
+| Git's settings for the network's servers | Each is in the environment of the agent | They are in a file that the environment names with `include.path` | A changed tool counts without a new agent, and the pass is not in the environment |
 
 ## Odd problems
 
@@ -461,3 +463,23 @@ Where the build differs from the design, and problems that cost time. Kept by th
 - **A chat without a first message** moves to its chosen machine with that message, not when the machine is chosen, because an app may still be filling the chat.
 - **A login that gives no answer in 30 seconds** (90 for Vibe, which can take half a minute to say its first word) counts as not checked. If an earlier check said how it is, that stays. Otherwise the route goes on with its next choice, and Runtime looks again every minute.
 - **A program on a folder that hangs** keeps one thread of `runtime_server` for each check until the folder answers. The check itself ends in time.
+- **The first Git server of a network** can be used by agents under a policy that already run only after they start again, because their sandbox does not open the port of `runtime_proxy`. Later servers, and changed rules, count from the next Git command.
+- **An agent without a policy whose environment lists a Git server in `no_proxy`** goes past Runtime if that server was added after the agent started, so it has no login there until it starts again.
+- **An agent under a policy that allows the whole internet, the local network, open ports and all variables** goes past Runtime if the machine's `NO_PROXY` names the Git server, so it has no login there. The sandbox filters nothing then, passes `NO_PROXY` on and refuses another one from the server. The repair belongs in `runtime_sandbox`.
+- **A chat whose repository could not be cloned** is Failed for apps, and paused in its log, because the server starts the clone again only from a pause.
+- **When a Git server was last used** counts only the requests that the control plane node which answers has passed on.
+- **A clone has no amount in bytes.** Git says only which part of the objects has arrived, so the progress is a percentage.
+- **A machine with a version before the Tools page for Git** never gets a chat with a repository. A move to it, or a start on it, names the machine and the version it needs.
+- **An access token for a Git server that is entered without saving its tool** stays in the ledger for an hour, or longer if another node starts to lead meanwhile.
+- **The certificate of the Git proxy** also counts for the subdomains of a tool's host, because a name constraint cannot leave them out. Its key stays outside the sandbox.
+- **Git through a tool:** a signed push is refused with a reason, and Git LFS locks are not passed on. Branch names and push options with invisible letters are refused, also an emoji with a variation selector.
+- **A push with LFS files** also asks about fetching where that asks, because `git-lfs` lists the branches first.
+- **`git-lfs`** never reads `http.<url>.sslCAPath`, and trusts only the file in `GIT_SSL_CAINFO` where that is set. So the sandbox gives an agent one file with all authorities.
+- **The search for a repository on GitHub** reads at most 500 repositories for each page.
+- **A Git command that is stopped while a person is asked:** if only `git` ends, its helper keeps the question open until it ends too. A large push that stops is noticed through `/proc/net/tcp`, so not on macOS.
+- **A Git server has an address of its own.** Tools takes `https://git.example.com`, but not a GitLab under a path, such as `https://example.com/gitlab`.
+- **The folder menu of a new workspace** lists the first page of repositories from each Git server. The search finds the rest.
+- **A link to a GitLab group with two or more parts** looks like a repository, so it becomes a chip in a new workspace. The clone then says that there is no such repository.
+- **The cross on a repository's chip** cannot be reached with Tab from the message box. Backspace removes the chip.
+- **A message put back into the box of a new workspace** keeps its repository link as text.
+- **A new workspace clones only with the server's access token,** also a public repository. Without one, the clone fails and names the Tools page. An agent can clone a public repository itself where fetching is denied, because that goes without a login.

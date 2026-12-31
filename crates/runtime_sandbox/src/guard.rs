@@ -48,6 +48,8 @@ const OTHER_ROOTS: [&str; 14] = [
     "/var/lib/ca-certificates",
 ];
 
+const GIT_AUTHORITIES: &str = "GIT_SSL_CAINFO";
+
 #[derive(Serialize, Deserialize)]
 pub struct Guard {
     /// Where the program starts. Without one, its caller says where.
@@ -66,6 +68,15 @@ pub struct Guard {
     pub started: Option<PathBuf>,
     /// The chat's desktop. The program gets a connection, because it cannot make one.
     pub display: Option<PathBuf>,
+    pub git_certificates: Option<GitCertificates>,
+}
+
+/// Git looks only at `GIT_SSL_CAINFO` where that is set, whatever its settings say.
+#[derive(Serialize, Deserialize)]
+pub struct GitCertificates {
+    pub more: String,
+    /// Gets those that `GIT_SSL_CAINFO` names, and `more`.
+    pub all: PathBuf,
 }
 
 impl Guard {
@@ -116,6 +127,15 @@ impl Guard {
         let given = given::variables();
         given::keep_from(&mut command);
         command.envs(&given);
+        if let Some(certificates) = &self.git_certificates
+            && let Some(told) = env::var_os(GIT_AUTHORITIES)
+        {
+            let told = fs::read_to_string(&told)
+                .with_context(|| format!("cannot read {}", Path::new(&told).display()))?;
+            fs::write(&certificates.all, format!("{told}\n{}", certificates.more))?;
+            command.env(GIT_AUTHORITIES, &certificates.all);
+        }
+
         if let (Some(display), Some(screen)) = (&self.display, &screen) {
             fcntl_setfd(screen, FdFlags::empty())?;
             command

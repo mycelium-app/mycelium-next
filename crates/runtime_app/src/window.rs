@@ -13,7 +13,7 @@ use gpui_kit::{
 use runtime_client::{Lost, Remedy, instance::Instance};
 use runtime_protocol::{
     account::Login,
-    id::{McpServerId, PolicyId},
+    id::{GitToolId, McpServerId, PolicyId},
 };
 use ui_appearance::{
     AppearanceForm, failure_notice, focus_line_inside, main_button, palette, quiet_button,
@@ -34,6 +34,7 @@ use crate::{
     routes::RoutesPage,
     sign_in::SignIn,
     theme,
+    tools::ToolsPage,
     widgets::{banner, header, is_narrow},
 };
 
@@ -52,13 +53,14 @@ pub enum Page {
     Routes,
     Harnesses,
     Mcp,
+    Tools,
     Backup,
     Notifications,
     Appearance,
 }
 
 impl Page {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 11] = [
         Self::Network,
         Self::Accounts,
         Self::Groups,
@@ -66,6 +68,7 @@ impl Page {
         Self::Routes,
         Self::Harnesses,
         Self::Mcp,
+        Self::Tools,
         Self::Backup,
         Self::Notifications,
         Self::Appearance,
@@ -80,6 +83,7 @@ impl Page {
             Self::Routes => "Routes",
             Self::Harnesses => "Harnesses",
             Self::Mcp => "MCP",
+            Self::Tools => "Tools",
             Self::Backup => "Backup",
             Self::Notifications => "Notifications",
             Self::Appearance => "Appearance",
@@ -95,6 +99,7 @@ impl Page {
             Self::Routes => icons::ROUTES,
             Self::Harnesses => icons::HARNESSES,
             Self::Mcp => icons::MCP,
+            Self::Tools => icons::TOOLS,
             Self::Backup => icons::BACKUP,
             Self::Notifications => icons::NOTIFICATIONS,
             Self::Appearance => icons::APPEARANCE,
@@ -110,13 +115,15 @@ pub enum Start {
     Policy(PolicyId),
     /// One MCP server, on the page of all of them.
     McpServer(McpServerId),
+    /// One tool, on the page of all of them.
+    Tool(GitToolId),
     /// The sign-in to one login, over the accounts.
     SignIn(Login),
 }
 
 impl Start {
-    /// The arguments are the name of a page, `policies` or `mcp` and the ID of one, or
-    /// `sign-in` and a login as JSON.
+    /// The arguments are the name of a page, `policies`, `mcp` or `tools` and the ID of
+    /// one, or `sign-in` and a login as JSON.
     pub fn from_arguments(arguments: &[String]) -> anyhow::Result<Self> {
         match arguments {
             [] => Ok(Self::Page(Page::default())),
@@ -133,12 +140,18 @@ impl Start {
                 })?;
                 Ok(Self::McpServer(server))
             }
+            [page, tool] if page == "tools" => {
+                let tool = tool.parse::<GitToolId>().with_context(|| {
+                    format!("{tool} is not the ID of a tool. Give an ID after tools, or nothing to see all of them")
+                })?;
+                Ok(Self::Tool(tool))
+            }
             [action, login] if action == "sign-in" => {
                 let login = serde_json::from_str(login).context("This is not a login")?;
                 Ok(Self::SignIn(login))
             }
             _ => anyhow::bail!(
-                "Give the name of a page, policies or mcp and the ID of one, or sign-in and a login"
+                "Give the name of a page, policies, mcp or tools and the ID of one, or sign-in and a login"
             ),
         }
     }
@@ -171,6 +184,7 @@ pub struct SettingsWindow {
     routes: Entity<RoutesPage>,
     harnesses: Entity<HarnessesPage>,
     mcp: Entity<McpPage>,
+    tools: Entity<ToolsPage>,
     backup: Entity<BackupPage>,
     notifications: Entity<NotificationsPage>,
 }
@@ -232,14 +246,15 @@ impl SettingsWindow {
             routes: cx.new(|cx| RoutesPage::new(network.clone(), cx)),
             harnesses: cx.new(|cx| HarnessesPage::new(network.clone(), window, cx)),
             mcp: cx.new(|cx| McpPage::new(network.clone(), cx)),
+            tools: cx.new(|cx| ToolsPage::new(network.clone(), cx)),
             backup: cx.new(|cx| BackupPage::new(network.clone(), cx)),
             notifications: cx.new(|cx| NotificationsPage::new(network.clone(), cx)),
             network,
         }
     }
 
-    /// Goes to a page, or to a policy, an MCP server or a sign-in as soon as Runtime has
-    /// said what it knows. These three take the place of a dialog that is open.
+    /// Goes to a page, or to a policy, an MCP server, a tool or a sign-in as soon as Runtime
+    /// has said what it knows. These four take the place of a dialog that is open.
     pub fn show(&mut self, start: Start, window: &mut Window, cx: &mut Context<Self>) {
         match start {
             Start::Page(page) => {
@@ -247,6 +262,7 @@ impl SettingsWindow {
                 self.policies
                     .update(cx, |policies, cx| policies.show(None, cx));
                 self.mcp.update(cx, |mcp, cx| mcp.go_to(None, cx));
+                self.tools.update(cx, |tools, cx| tools.go_to(None, cx));
             }
             Start::Policy(policy) => {
                 self.page = Page::Policies;
@@ -257,6 +273,12 @@ impl SettingsWindow {
             Start::McpServer(server) => {
                 self.page = Page::Mcp;
                 self.mcp.update(cx, |mcp, cx| mcp.go_to(Some(server), cx));
+                window.defer(cx, |window, cx| window.close_all_dialogs(cx));
+            }
+            Start::Tool(tool) => {
+                self.page = Page::Tools;
+                self.tools
+                    .update(cx, |tools, cx| tools.go_to(Some(tool), cx));
                 window.defer(cx, |window, cx| window.close_all_dialogs(cx));
             }
             Start::SignIn(login) => {
@@ -422,6 +444,7 @@ impl SettingsWindow {
             Page::Routes => self.routes.clone().into_any_element(),
             Page::Harnesses => self.harnesses.clone().into_any_element(),
             Page::Mcp => self.mcp.clone().into_any_element(),
+            Page::Tools => self.tools.clone().into_any_element(),
             Page::Backup => self.backup.clone().into_any_element(),
             Page::Notifications => self.notifications.clone().into_any_element(),
             Page::Appearance => appearance(cx),

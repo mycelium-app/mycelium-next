@@ -80,6 +80,9 @@ pub struct Spec {
     /// outside it, and has to give them their names inside. To reconnect, give the same
     /// again: errors must not show them.
     pub environment: BTreeMap<String, String>,
+    /// What Git needs to reach the Git servers of the network. It goes the same way as
+    /// `environment`. Runtime makes it, so nothing in it is refused.
+    pub git: BTreeMap<String, String>,
     /// What a person set for all agents together.
     pub shared_settings: MainSettings,
     /// What a person set for this agent. It wins over the shared settings. Over both win

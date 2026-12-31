@@ -203,6 +203,7 @@ impl Chats {
             limits: Default::default(),
             place: Default::default(),
             inputs: Default::default(),
+            repository: None,
         };
         self.start(start, None, true).await?;
         let queued = Change::SendPrompt(PromptQueued { prompt, content });

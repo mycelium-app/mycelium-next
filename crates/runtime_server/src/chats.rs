@@ -31,15 +31,17 @@ use runtime_protocol::{
         CommandError, ErrorReason, FollowFrom, FromServer, HarnessState, HarnessSummary, Reply,
         StartChat,
     },
+    git::Repository,
     harness::{HarnessSettings, MainSettings},
     id::{AccountId, AppId, ChatId, GroupId, HarnessId, MachineId, Position, Tag, Term},
-    log::{ChatCreated, ChatFolder, Entry, Event, InputsGiven, PlaceChanged},
+    log::{ChatCreated, ChatFolder, Entry, Event, InputsGiven, PlaceChanged, RepositoryChosen},
     settings::{self, PlaceChoice},
     usage::UsageReading,
 };
 use runtime_proxy::messages::Provider;
 use tokio::{
     io::AsyncWriteExt,
+    select,
     sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
     task::JoinHandle,
     time::{Instant, interval, sleep, timeout, timeout_at},
@@ -57,6 +59,7 @@ use crate::{
     desktop::{Tickets, Viewer},
     folders::{make_private, make_private_again},
     follow::Following,
+    git_requests::ServedGit,
     held::change_on_arrival,
     import::Imports,
     list::{FollowingList, list},
@@ -83,6 +86,7 @@ const INSPECT_EVERY: Duration = Duration::from_secs(10 * 60);
 /// After a check that did not say how a login is.
 const INSPECT_AGAIN_AFTER: Duration = Duration::from_secs(60);
 const LOOK_AT_KEYS_EVERY: Duration = Duration::from_secs(5);
+const LOOK_AFTER_GIT_EVERY: Duration = Duration::from_secs(60);
 
 type Answer<T> = Result<T, CommandError>;
 type CopyLock = Arc<tokio::sync::Mutex<()>>;
@@ -105,6 +109,7 @@ struct Shared {
     /// Held while an agent of this name is asked about its logins.
     inspecting: Mutex<HashMap<&'static str, Arc<tokio::sync::Mutex<()>>>>,
     served: Served,
+    served_git: ServedGit,
     backups: Backups,
     imports: Imports,
     used_keys: UsedKeys,
@@ -170,6 +175,7 @@ impl Chats {
             copies: Mutex::default(),
             inspecting: Mutex::default(),
             served: Served::default(),
+            served_git: ServedGit::default(),
             backups: Backups::default(),
             imports,
             used_keys: UsedKeys::default(),
@@ -210,6 +216,7 @@ impl Chats {
             Arc::downgrade(&chats.0),
             chats.0.network.clone(),
         ));
+        tokio::spawn(keep_looking_after_git(Arc::downgrade(&chats.0)));
         tokio::spawn(move_stranded_chats(Arc::downgrade(&chats.0)));
         tokio::spawn(keep_backing_up(Arc::downgrade(&chats.0)));
         tokio::spawn(keep_working_off_mentions(Arc::downgrade(&chats.0)));
@@ -232,6 +239,10 @@ impl Chats {
 
     pub fn served(&self) -> &Served {
         &self.0.served
+    }
+
+    pub fn served_git(&self) -> &ServedGit {
+        &self.0.served_git
     }
 
     pub fn backups(&self) -> &Backups {
@@ -689,6 +700,7 @@ impl Chats {
             ));
         }
 
+        let is_from_window = app.is_none() && !is_of_mention;
         let inputs = match (app, start.inputs.clone()) {
             (_, inputs) if inputs == AgentInputs::default() => None,
             (Some(app), inputs) => Some(InputsGiven { app, inputs }),
@@ -699,6 +711,10 @@ impl Chats {
                 ));
             }
         };
+        if let Some(repository) = &start.repository {
+            self.may_start_with(repository, &start, is_from_window)?;
+        }
+
         let _gaining = self.network().gain_chat().await;
         let is_known = self.may_start(&start, is_of_mention).await?;
         let folder = match start.folder {
@@ -730,7 +746,9 @@ impl Chats {
             agent: start.agent,
             limits: start.limits,
         };
-        let mut chosen: Vec<Event> = Vec::new();
+        let chosen = start.repository;
+        let chosen = chosen.map(|repository| RepositoryChosen { repository }.into());
+        let mut chosen: Vec<Event> = chosen.into_iter().collect();
         if start.place != PlaceChoice::default() {
             let place = start.place;
             chosen.push(PlaceChanged { place }.into());
@@ -888,6 +906,31 @@ impl Chats {
             .network
             .may_choose(start.group, &start.folder, policy, &start.limits)?;
         Ok(false)
+    }
+
+    fn may_start_with(
+        &self,
+        repository: &Repository,
+        start: &StartChat,
+        is_from_window: bool,
+    ) -> Result<(), CommandError> {
+        if !is_from_window {
+            return Err(refusal(
+                ErrorReason::NotAllowed,
+                "Only a person can start a chat with a repository",
+            ));
+        }
+
+        if start.folder != ChatFolder::Throwaway {
+            return Err(refusal(
+                ErrorReason::InvalidRequest,
+                "A chat with a repository gets a folder of its own. Start it without one",
+            ));
+        }
+
+        self.network().may_clone(start.group, repository)?;
+        let chosen = start.place.machine.as_ref();
+        chosen.map_or(Ok(()), |machine| self.network().knows_repositories(machine))
     }
 
     /// Refuses a chat that `reader` may not open. This machine need not have its log yet.
@@ -1070,6 +1113,13 @@ impl Chats {
                     "This chat is not on this machine",
                 ));
             }
+        }
+
+        if state.repository.is_some() && !state.is_cloned {
+            return Err(refusal(
+                ErrorReason::Unavailable,
+                "The chat's repository is not cloned yet",
+            ));
         }
 
         let only = self.network().chosen_place(chat, &state)?.machine;
@@ -1281,7 +1331,7 @@ impl Chats {
         })
     }
 
-    fn task(&self, chat: ChatId) -> mpsc::Sender<Request> {
+    pub fn task(&self, chat: ChatId) -> mpsc::Sender<Request> {
         let mut tasks = self.lock();
         if let Some(task) = tasks.get(&chat)
             && !task.is_closed()
@@ -1419,6 +1469,24 @@ async fn keep_asking_versions(chats: Weak<Shared>, network: Network) {
         });
         join_all(asked).await;
         sleep(INSPECT_EVERY).await;
+    }
+}
+
+async fn keep_looking_after_git(chats: Weak<Shared>) {
+    let mut due = interval(LOOK_AFTER_GIT_EVERY);
+    let Some(mut settings) = chats.upgrade().map(|it| it.network.follow_settings()) else {
+        return;
+    };
+    loop {
+        select! {
+            _ = due.tick() => {}
+            _ = settings.changed() => {}
+        }
+
+        let Some(chats) = chats.upgrade().map(Chats) else {
+            return;
+        };
+        chats.look_after_git().await;
     }
 }
 
@@ -1586,6 +1654,15 @@ async fn receive_copies(chats: Weak<Shared>, mut arriving: mpsc::Receiver<CopyAr
                         viewer.serve_elsewhere(stream).await;
                     }
                 }
+                Arriving::Git(request, reply) => {
+                    reply.answer(chats.answer_git(&from, request).await).await;
+                }
+                Arriving::GitRequest(request, stream) => {
+                    let served = chats.serve_git_request(from, request, stream).await;
+                    if let Err(error) = served {
+                        eprintln!("A Git request was cut off: {error:#}");
+                    }
+                }
                 Arriving::ModelRequest(request, stream) => {
                     let served = chats.serve_model_request(from, request, stream).await;
                     if let Err(error) = served {
@@ -1724,6 +1801,7 @@ pub(crate) fn login_spec(harness: Harness, login: Option<PathBuf>, folder: Strin
         settings: HarnessSettings::default(),
         instructions: None,
         environment: BTreeMap::new(),
+        git: BTreeMap::new(),
         folder,
         start: Start::New,
         moved: None,

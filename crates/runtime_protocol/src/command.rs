@@ -10,10 +10,11 @@ use serde::{Deserialize, Serialize};
 use crate::{
     account::{AccountModels, AccountStatus, Login, RouteStatus, SignInEvent},
     app, backup,
+    git::{self, Repository},
     harness::HarnessSettingList,
     id::{
-        AccountId, ChatId, GroupId, HarnessId, MachineId, Mark, McpServerId, ModelId, Position,
-        PromptId, RouteId, Tag, Timestamp,
+        AccountId, ChatId, GitToolId, GroupId, HarnessId, MachineId, Mark, McpServerId, ModelId,
+        Position, PromptId, RouteId, Tag, Timestamp,
     },
     import,
     log::{AgentChoice, ChatFolder, Entry, Status},
@@ -99,6 +100,9 @@ pub struct ChatProgress {
     pub text: String,
     /// `None` while nobody knows how much there is to do.
     pub amount: Option<ProgressAmount>,
+    /// How far it is, where only that is known. At most 100. Left out where `amount` is there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub percent: Option<u8>,
 }
 
 /// In bytes.
@@ -267,6 +271,8 @@ pub enum Command {
     ListMcpServers,
     /// Signs in to an MCP server, or lists the calls made to its tools.
     Mcp(mcp::Request),
+    /// The Git servers of the network, their repositories, and what chats did there.
+    Git(git::Request),
     /// Sets up backup, or restores from one.
     Backup(backup::Request),
     /// Imports chats and rules from Mycelium, or chats from the agents on this machine.
@@ -338,9 +344,17 @@ pub enum Command {
     },
     /// Stops the turn that works on `prompt`. Does nothing once that turn is
     /// over, so a repeat cannot stop a later one. Queued prompts stay queued.
+    /// While the chat's repository is cloned, the first prompt stops the clone.
     StopTurn {
         chat: ChatId,
         prompt: PromptId,
+    },
+    /// Clones the chat's repository from the start after [`ChatPaused::clone_failed`]. Does
+    /// nothing while it is being cloned or once it is there.
+    ///
+    /// [`ChatPaused::clone_failed`]: crate::log::ChatPaused::clone_failed
+    CloneAgain {
+        chat: ChatId,
     },
     /// Stops a turn that the agent started by itself. Does nothing once that turn is over.
     StopOwnTurn {
@@ -387,6 +401,11 @@ pub struct StartChat {
     /// Only an app's server can give any.
     #[serde(default)]
     pub inputs: app::AgentInputs,
+    /// Cloned into the chat's folder before its first turn. Only with
+    /// [`ChatFolder::Throwaway`], and refused for an app's server, because only a person may
+    /// choose.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<Repository>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -411,6 +430,11 @@ pub enum SecretChange {
     /// Replaces only a server's token. The rest stays.
     McpToken {
         server: McpServerId,
+        token: Option<Secret>,
+    },
+    /// The access token of a Git server.
+    GitTool {
+        tool: GitToolId,
         token: Option<Secret>,
     },
 }
@@ -462,6 +486,8 @@ pub enum Reply {
     McpServers(Vec<ServerStatus>),
     /// Answers `mcp`.
     Mcp(mcp::Reply),
+    /// Answers `git`.
+    Git(git::Reply),
     Backup(backup::Status),
     Snapshots(Vec<backup::Snapshot>),
     ChatImport(import::Status),
@@ -602,6 +628,9 @@ pub struct ChatSummary {
     /// When a person last sent a message or a turn last ended.
     pub last_active: Timestamp,
     pub archived: bool,
+    /// The repository that its folder was cloned from, or will be.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<Repository>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -627,6 +656,8 @@ pub enum ErrorReason {
     TooLarge,
     /// Nothing can do this at the moment. The same command may work later.
     Unavailable,
+    /// A login is missing or has expired. A person has to sign in first.
+    SignInNeeded,
     Internal,
     #[serde(other)]
     Unknown,

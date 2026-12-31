@@ -14,20 +14,19 @@ use runtime_protocol::{
     command::{Command, ErrorReason, Reply, StartChat},
     id::{ChatId, HarnessId, MachineId, Mark},
     log::{AcpSide, AgentChoice, ChatFolder, Event, SessionOrigin, Status},
-    raw::RawJson,
     settings::{
         Files, FolderUse, GroupPolicy, Internet, LimitChoices, Login, LoginSource, Role, Rule,
         SettingId, TokenLogin,
     },
 };
 use runtime_server::copies::Copies;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::server::{
     Client, ENFORCES_NOTHING, Folders, OPEN_SANDBOX, Server, Transcript,
     agent::{FINISHES, agent},
     network::{
-        WITHIN, a_deleted_worktree_comes_back, a_missing_folder_pauses_its_chat, change,
+        WITHIN, a_deleted_worktree_comes_back, a_missing_folder_pauses_its_chat, answer, change,
         create_network, finished_turns, git, join, moved, no_group, paused, prompt, start_in,
         wait_until,
     },
@@ -87,16 +86,6 @@ fn asked_by_runtime(transcript: &Transcript) -> Vec<(Mark, Value)> {
         _ => None,
     });
     messages.collect()
-}
-
-fn answer(client: &mut Client, chat: ChatId, request: Mark, option: &str) {
-    let result = json!({ "outcome": { "outcome": "selected", "optionId": option } });
-    let answer = Command::AnswerAgent {
-        chat,
-        request,
-        result: RawJson::of(&result).unwrap(),
-    };
-    client.ask(answer).unwrap();
 }
 
 /// A chat whose agent waits for a person, and what it was asked.
@@ -976,6 +965,7 @@ fn the_session_of_a_chat_with_a_policy_is_copied_in_a_sandbox_too() {
         limits: Default::default(),
         place: Default::default(),
         inputs: Default::default(),
+        repository: None,
     };
     atlas.ask(Command::StartChat(start)).unwrap();
     prompt(&mut atlas, chat, "work");
