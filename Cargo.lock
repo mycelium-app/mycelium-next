@@ -8557,6 +8557,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.26",
  "tokio",
+ "vt100",
 ]
 
 [[package]]

@@ -662,9 +662,17 @@ impl WorkspacesWindow {
             return;
         };
         let this = cx.entity();
+        let consequence = match entry.folder {
+            Some(_) => {
+                "The chat is deleted from all your machines. Its folder stays. This cannot be undone."
+            }
+            None => {
+                "The chat and the files in its folder are deleted from all your machines. This cannot be undone."
+            }
+        };
         confirm(
             format!("Delete “{}”?", entry.name),
-            "The chat is deleted from all your machines. Its folder stays. This cannot be undone.",
+            consequence,
             "Delete",
             window,
             cx,

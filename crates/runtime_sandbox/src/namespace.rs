@@ -36,7 +36,7 @@ use crate::{
     control_group::ControlGroup,
     files::{Mount, mounts},
     guard::open_itself,
-    profile::{Open, PrivateFolders},
+    profile::{Open, PrivateFolders, RUNTIME_FOLDER_VARIABLE},
     settings::{Files, Settings},
 };
 
@@ -48,6 +48,9 @@ pub const NOT_IN_PLACE: i32 = 75;
 /// How long a request to end waits for an agent that ignores it, once `nono` runs it.
 const TIME_TO_LISTEN: Duration = Duration::from_secs(2);
 const TIME_BETWEEN_LOOKS: Duration = Duration::from_millis(5);
+/// Where `nono` leaves a link to the socket of an agent's terminal. It stays open to
+/// changes in the namespace, and is short enough for the address of a socket.
+const FOLDER_FOR_TERMINALS: &str = "/dev/shm";
 
 pub struct Around {
     command: StdCommand,
@@ -140,6 +143,7 @@ pub fn around(
         };
     }
 
+    around.env(RUNTIME_FOLDER_VARIABLE, FOLDER_FOR_TERMINALS);
     Ok(Around {
         command: around,
         places,

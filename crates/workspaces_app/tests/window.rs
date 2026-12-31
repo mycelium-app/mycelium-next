@@ -6,12 +6,14 @@ use std::time::Duration;
 
 use gpui_kit::{Pixels, TestAppContext, component::WindowExt, px, test::TestQueryExt};
 use runtime_protocol::{
-    command::{Command, FromServer},
-    id::{HarnessId, Timestamp},
-    log::Status,
+    command::{ChatSummary, Command, FromServer, StartChat},
+    id::{AccountId, ChatId, HarnessId, MachineId, ModelId, RouteId, Timestamp},
+    log::{ChatFolder, Status},
     notifications::Request as Notification,
-    settings::Role,
+    raw::RawJson,
+    settings::{Group, GroupPolicy, Role, Route, RouteChoice, RouteStep, SettingId},
 };
+use serde_json::Value;
 use support::{NOW, World, machine, workspace};
 use workspaces_protocol::{
     message::{Request, What},
@@ -284,7 +286,7 @@ fn a_server_that_was_away_brings_the_records_again_and_takes_changes(cx: &mut Te
 }
 
 #[gpui_kit::test]
-fn a_new_workspace_needs_a_folder_that_exists(cx: &mut TestAppContext) {
+fn a_chosen_folder_has_to_exist(cx: &mut TestAppContext) {
     let mut world = World::new(Vec::new());
     world
         .folders
@@ -294,7 +296,8 @@ fn a_new_workspace_needs_a_folder_that_exists(cx: &mut TestAppContext) {
         .insert("/home/sam/code".to_owned(), vec!["harbour".to_owned()]);
     world.open(WIDE, cx);
 
-    world.click("Folder: Choose a folder", cx);
+    world.click("Folder: No folder", cx);
+    world.click("Choose another folder", cx);
     world.click("code", cx);
     assert!(world.sees("harbour", cx));
     world.click("harbour", cx);
@@ -302,6 +305,140 @@ fn a_new_workspace_needs_a_folder_that_exists(cx: &mut TestAppContext) {
 
     world.click("Choose this folder", cx);
     assert!(world.sees("Folder: code", cx));
+}
+
+/// A window on atlas that can start chats in No Group.
+fn ready_to_start(list: Vec<ChatSummary>) -> World {
+    let route = RouteId::generate();
+    let everyday = Route {
+        name: "Everyday".to_owned(),
+        steps: vec![RouteStep {
+            choices: vec![RouteChoice {
+                harness: HarnessId::new("claude"),
+                model: ModelId::new("large"),
+                account: AccountId::generate(),
+                effort: None,
+            }],
+        }],
+    };
+    let (atlas, setting) = machine("atlas", true, Role::ControlPlane);
+    let group = Group {
+        name: "No Group".to_owned(),
+        icon: String::new(),
+        colour: String::new(),
+        machines: [atlas.machine.clone()].into(),
+        move_when_offline: false,
+        folder_policy: GroupPolicy::None,
+        throwaway_policy: GroupPolicy::Isolated,
+        routes: [route].into(),
+        default_route: Some(route),
+        tools: Default::default(),
+        server_rules: Default::default(),
+        readers: Default::default(),
+    };
+    let mut world = World::new(list);
+    world.add_machine((atlas, setting));
+    world.settings.extend([
+        (SettingId::Route(route), RawJson::of(&everyday).unwrap()),
+        (SettingId::Group(None), RawJson::of(&group).unwrap()),
+    ]);
+    world
+}
+
+fn started(world: &World) -> &StartChat {
+    let mut starts = world.commands.iter().filter_map(|command| match command {
+        Command::StartChat(start) => Some(start),
+        _ => None,
+    });
+    starts.next().unwrap()
+}
+
+#[gpui_kit::test]
+fn a_workspace_starts_without_a_folder_and_has_files_and_terminals(cx: &mut TestAppContext) {
+    let mut world = ready_to_start(Vec::new());
+    world.open(WIDE, cx);
+    world.click("Message", cx);
+    world.type_text("Compare three tablets", cx);
+    world.click("Send", cx);
+
+    let start = started(&world).clone();
+    assert_eq!(start.folder, ChatFolder::Throwaway);
+    assert_eq!(start.place.machine, Some(MachineId::new("atlas-id")));
+    let summary = ChatSummary {
+        chat: start.chat,
+        machine: start.place.machine,
+        folder: ChatFolder::Throwaway,
+        path: Some("/srv/runtime/folders/tablets".to_owned()),
+        ..workspace("Compare three tablets", "", Status::Working, 0)
+    };
+    world.receive(FromServer::ChatChanged(summary));
+    assert!(
+        world.sees("Compare three tablets, now", cx),
+        "without the name of a folder"
+    );
+
+    world.click("Files", cx);
+    world.click("Terminal", cx);
+    let chat = start.chat;
+    let asked = |is_wanted: fn(&Request) -> Option<ChatId>| {
+        let mut asked = world.asked.iter().map(|(_, request)| is_wanted(request));
+        asked.any(|asked| asked == Some(chat))
+    };
+    assert!(asked(|request| match request {
+        Request::Files { chat, .. } => Some(*chat),
+        _ => None,
+    }));
+    assert!(asked(|request| match request {
+        Request::OpenTerminal { chat, .. } => Some(*chat),
+        _ => None,
+    }));
+
+    world.click("More for this workspace", cx);
+    assert!(world.sees("Open folder", cx));
+}
+
+#[gpui_kit::test]
+fn a_chosen_folder_can_be_left_out_again(cx: &mut TestAppContext) {
+    let (atlas, _) = machine("atlas", true, Role::ControlPlane);
+    let known = ChatSummary {
+        machine: Some(atlas.machine),
+        ..workspace("Retry failed webhooks", "/code/harbour", Status::Idle, 5)
+    };
+    let mut world = ready_to_start(vec![known]);
+    world.open(WIDE, cx);
+    world.click("Folder: No folder", cx);
+    world.click("harbour, /code/harbour", cx);
+    world.click("Folder: harbour", cx);
+    world.click("No folder", cx);
+    assert!(world.sees("Folder: No folder", cx));
+
+    world.click("Message", cx);
+    world.type_text("Compare three tablets", cx);
+    world.click("Send", cx);
+    assert_eq!(started(&world).folder, ChatFolder::Throwaway);
+}
+
+#[gpui_kit::test]
+fn deleting_says_what_becomes_of_the_folder(cx: &mut TestAppContext) {
+    let kept = workspace("Rename the tables", "/code/ledger", Status::Idle, 1);
+    let own = ChatSummary {
+        folder: ChatFolder::Throwaway,
+        ..workspace("Compare three tablets", "/srv/tablets", Status::Idle, 2)
+    };
+    let chats = [
+        (kept.chat, "Its folder stays."),
+        (own.chat, "The chat and the files in its folder are deleted"),
+    ];
+    let mut world = World::new(vec![kept, own]);
+    world.open(WIDE, cx);
+    for (chat, says) in chats {
+        world.open_workspace(chat, cx);
+        world.click("More for this workspace", cx);
+        world.click("Delete", cx);
+        let heard = Value::Object(world.heard(cx)).to_string();
+        assert!(heard.contains(says), "{says}");
+        world.press("escape", cx);
+    }
 }
 
 #[gpui_kit::test]

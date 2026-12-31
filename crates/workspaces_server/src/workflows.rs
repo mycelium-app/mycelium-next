@@ -18,7 +18,7 @@ use crate::{
     answers::Talk,
     problem::Problem,
     server::{LONGEST_WAIT, Server, wait},
-    window::folder_of,
+    window::{folder_of, starts_only_own_folders},
 };
 
 /// How much of one step's answer goes to the steps after it.
@@ -173,10 +173,19 @@ impl Server {
         else {
             return Ok(());
         };
-        let own = folder_of(&running.proposed_by).ok_or(Problem::NoFolder)?;
         let folder = match folder {
-            Some(folder) => Place::find(&own, folder)?.whole_path(),
-            None => own,
+            Some(_) if starts_only_own_folders(&running.proposed_by) => {
+                return Err(Problem::OnlyOwnFolders);
+            }
+            None if starts_only_own_folders(&running.proposed_by) => None,
+            named => {
+                let own = folder_of(&running.proposed_by).ok_or(Problem::NoFolder)?;
+                let folder = match named {
+                    Some(folder) => Place::find(&own, folder)?.whole_path(),
+                    None => own,
+                };
+                Some(folder.to_string_lossy().into_owned())
+            }
         };
         let agent = harness.clone().map(|harness| AgentChoice {
             harness,
@@ -186,7 +195,7 @@ impl Server {
             chat,
             group: running.group,
             by: running.workflow.proposed_by,
-            folder: folder.to_string_lossy().into_owned(),
+            folder,
             name: Some(step.title.clone()),
             message: String::new(),
         };
@@ -327,9 +336,12 @@ impl Server {
         .await
     }
 
-    /// Starts a chat in a folder of this machine and gives it its first message.
+    /// Starts a chat on this machine and gives it its first message.
     pub async fn start_workspace(&self, mut start: StartWorkspace) -> Result<(), Problem> {
-        start.folder = self.shared_folder(start.group, &start.folder)?;
+        if let Some(folder) = &start.folder {
+            start.folder = Some(self.shared_folder(start.group, folder)?);
+        }
+
         let (chat, text) = (start.chat, start.message.clone());
         self.start_chat(start, None).await?;
         self.send_text(chat, only_prompt_of(chat)?, &text).await
@@ -361,7 +373,9 @@ impl Server {
         self.command(Command::StartChat(StartChat {
             chat: start.chat,
             group: start.group,
-            folder: ChatFolder::Chosen(start.folder),
+            folder: start
+                .folder
+                .map_or(ChatFolder::Throwaway, ChatFolder::Chosen),
             tags: BTreeSet::from([Tag::new(TAG)]),
             route: None,
             agent,

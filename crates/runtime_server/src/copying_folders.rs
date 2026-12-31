@@ -18,7 +18,8 @@ use runtime_protocol::{
 use serde::{Deserialize, Serialize};
 use tokio::{
     fs::File,
-    io::{AsyncSeekExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncSeekExt, AsyncWrite, AsyncWriteExt, sink},
+    pin, select,
     time::{Instant, sleep, timeout},
 };
 use tokio_util::io::SyncIoBridge;
@@ -26,6 +27,7 @@ use tokio_util::io::SyncIoBridge;
 use crate::{
     blocking::blocking,
     copies::{Copies, CopyError},
+    meter::Meter,
     network::Network,
     refusal::{refusal, refused},
     setup::Setup,
@@ -155,6 +157,13 @@ impl CopySender {
         .await
     }
 
+    /// How many bytes [`CopySender::send`] writes.
+    pub async fn size(&self, copy: String, held: Option<String>) -> anyhow::Result<u64> {
+        let meter = Meter::default();
+        self.send(copy, held, meter.count(sink())).await?;
+        Ok(meter.done())
+    }
+
     /// Has the newest copy need nothing of the folder's repository any more. If that
     /// fails, the copy stays as it is.
     pub async fn make_whole(&self) -> anyhow::Result<()> {
@@ -277,7 +286,10 @@ impl FolderCopying {
 
             let pause = LOOK_AGAIN.max(started.elapsed() * SHARE_OF_TIME);
             let is_everywhere = match &newest_copy {
-                Some(copy) => self.send(copy, &state, &targets, &mut held).await,
+                Some(copy) => {
+                    let meter = Meter::default();
+                    self.send(copy, &state, &targets, &mut held, &meter).await
+                }
                 None => true,
             };
             let is_settled =
@@ -314,26 +326,26 @@ impl FolderCopying {
 
     /// Copies the folder as it is now, and returns once every control plane node
     /// that is online and may have it does, and at least one. For a chat that is
-    /// about to leave, so nothing works in it.
-    pub async fn hand_over(&self) -> Result<(), CommandError> {
+    /// about to leave.
+    pub async fn hand_over(&self, meter: &Meter) -> Result<(), CommandError> {
         let state = self.state().await?;
         let Some(copy) = self.take_for_move(&state).await? else {
             return Ok(());
         };
         let mut held = BTreeMap::new();
         let targets = self.network.copy_targets(self.group);
-        self.send(&copy, &state, &targets, &mut held).await;
+        self.send(&copy, &state, &targets, &mut held, meter).await;
         let mut online = targets.iter().filter(|it| self.network.is_online(it));
         let has_copy = online.all(|machine| held.contains_key(machine));
+        if held.is_empty() || !has_copy {
+            self.try_to_send(&state, copy).await?;
+        }
+
         if !has_copy || (held.is_empty() && !self.network.is_control_plane()) {
             return Err(refusal(
                 ErrorReason::Unavailable,
                 "The chat cannot move, because a control plane node did not get a copy of its folder. Try again",
             ));
-        }
-
-        if held.is_empty() {
-            self.try_to_send(&state, copy).await?;
         }
 
         Ok(())
@@ -358,7 +370,7 @@ impl FolderCopying {
     async fn try_to_send(&self, state: &ChatState, copy: String) -> Result<(), CommandError> {
         let sent = async {
             let sender = CopySender::new(&self.network, &self.setup, self.chat, state).await?;
-            let sent = sender.send(copy, None, tokio::io::sink()).await;
+            let sent = sender.send(copy, None, sink()).await;
             sent.map_err(|error| format!("{error:#}"))
         };
         sent.await
@@ -435,13 +447,14 @@ impl FolderCopying {
         state: &ChatState,
         targets: &BTreeSet<MachineId>,
         held: &mut BTreeMap<MachineId, String>,
+        meter: &Meter,
     ) -> bool {
         held.retain(|machine, _| targets.contains(machine));
         let lacking = targets.iter().filter(|machine| {
             self.network.is_online(machine) && held.get(*machine).is_none_or(|held| held != copy)
         });
         let sent = lacking.map(|machine| async move {
-            let sent = self.send_to(machine, copy, state).await;
+            let sent = self.send_to(machine, copy, state, meter).await;
             (machine.clone(), sent)
         });
         for (machine, sent) in join_all(sent).await {
@@ -463,6 +476,7 @@ impl FolderCopying {
         machine: &MachineId,
         copy: &str,
         state: &ChatState,
+        meter: &Meter,
     ) -> Result<(), CommandError> {
         let mut question = FolderCopy {
             chat: self.chat,
@@ -473,18 +487,38 @@ impl FolderCopying {
         let sender = sender.map_err(|problem| refusal(ErrorReason::Unavailable, problem))?;
         let network = &self.network;
         let held = network
-            .send_folder(machine, &question, &sender, None)
+            .send_folder(machine, &question, &sender, None, meter)
             .await?;
         if held.as_deref() == Some(copy) {
             return Ok(());
         }
 
         question.copy = Some(copy.to_owned());
-        network
-            .send_folder(machine, &question, &sender, held)
-            .await?;
+        meter.begin();
+        let sending = network.send_folder(machine, &question, &sender, held.clone(), meter);
+        let measuring = sender.size(copy.to_owned(), held);
+        measured(sending, async { measuring.await.ok() }, meter).await?;
         Ok(())
     }
+}
+
+/// Lets the meter know how long a transfer is as soon as that is measured. The transfer does
+/// not wait for it.
+pub async fn measured<T>(
+    transfer: impl Future<Output = T>,
+    measuring: impl Future<Output = Option<u64>>,
+    meter: &Meter,
+) -> T {
+    pin!(transfer, measuring);
+    select! {
+        biased;
+        done = &mut transfer => return done,
+        size = &mut measuring => if let Some(size) = size {
+            meter.expect(size);
+        }
+    }
+
+    transfer.await
 }
 
 fn cannot_move(problem: &str) -> CommandError {

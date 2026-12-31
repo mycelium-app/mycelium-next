@@ -50,6 +50,7 @@ const APPROVALS: &str = "ask.sock";
 const NONO_VERSION: &str = "nono 0.84.0";
 
 const CHECK_TIME: Duration = Duration::from_secs(3 * 60);
+const NAMES_VERSION_WITHIN: Duration = Duration::from_secs(20);
 
 /// The argument that has the server's own program take a copy inside a sandbox. It
 /// reads a [`WantedCopy`] and writes what came of it.
@@ -248,7 +249,13 @@ impl Sandbox {
                 "The program nono, which enforces policies, is missing. Install nono 0.84.0 in a folder of Mycelium Runtime's PATH, then start Mycelium Runtime again",
             );
         };
-        let told = Command::new(nono).arg("--version").output().await;
+        let mut asked = Command::new(nono);
+        asked.arg("--version").kill_on_drop(true);
+        let Ok(told) = timeout(NAMES_VERSION_WITHIN, asked.output()).await else {
+            return Some(
+                "The program nono, which enforces policies, does not answer. Mycelium Runtime asks it again within 10 minutes",
+            );
+        };
         let is_right = told.is_ok_and(|told| told.stdout.trim_ascii() == NONO_VERSION.as_bytes());
         (!is_right).then_some(
             "The program nono, which enforces policies, has another version than Mycelium Runtime needs. Install nono 0.84.0 in a folder of Mycelium Runtime's PATH, then start Mycelium Runtime again",

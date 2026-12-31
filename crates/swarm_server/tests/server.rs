@@ -301,7 +301,11 @@ fn answer(
                 runtime.send(&swarm(), machine, entries);
             }
 
-            return Ok(Reply::Following { newest, status });
+            return Ok(Reply::Following {
+                newest,
+                status,
+                progress: None,
+            });
         }
         Command::StartChat(start) => {
             let is_elsewhere = chats

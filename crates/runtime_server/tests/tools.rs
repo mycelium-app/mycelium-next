@@ -365,11 +365,14 @@ fn an_agent_uses_the_tools_of_an_app_and_the_app_can_have_a_person_asked() {
     answer(&mut client, chat, request, "allow_once");
     let transcript = finished_turns(&mut client, chat, 2);
     assert!(transcript.spoken().ends_with("tidied;"));
-    let noted = transcript.pick(|event| match event {
-        Event::AppNoted(noted) => Some(noted.text),
-        _ => None,
-    });
-    assert_eq!(noted, ["Tidied 2 notes"]);
+    let noted = |transcript: &Transcript| {
+        transcript.pick(|event| match event {
+            Event::AppNoted(noted) => Some(noted.text),
+            _ => None,
+        })
+    };
+    let transcript = client.follow_until(chat, |it| !noted(it).is_empty());
+    assert_eq!(noted(&transcript), ["Tidied 2 notes"]);
 
     let mut group = no_group(&mut client);
     let notes = McpServerId::of_app(&AppId::new("notes"));

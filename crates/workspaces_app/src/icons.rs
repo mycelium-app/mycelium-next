@@ -33,6 +33,7 @@ pub const LINK: &[u8] = include_bytes!("../icons/link.svg");
 pub const MORE: &[u8] = include_bytes!("../icons/more.svg");
 pub const MOVE: &[u8] = include_bytes!("../icons/move.svg");
 pub const NEEDS_INPUT: &[u8] = include_bytes!("../icons/needs_input.svg");
+pub const NO_FOLDER: &[u8] = include_bytes!("../icons/no_folder.svg");
 pub const OPEN_IN: &[u8] = include_bytes!("../icons/open_in.svg");
 pub const OPEN_STEP: &[u8] = include_bytes!("../icons/open_step.svg");
 pub const PERSON: &[u8] = include_bytes!("../icons/person.svg");

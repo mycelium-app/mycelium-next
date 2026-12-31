@@ -78,7 +78,7 @@ fn asks_for_desktops(chat: ChatId) -> String {
         "#!/bin/sh
 printf '%s\\n' '{hello}'
 /usr/bin/mkfifo ask
-while read -r _ < ask; do printf '%s\\n' '{request}'; done &
+while read -r _; do printf '%s\\n' '{request}'; done <> ask &
 asking=$!
 trap 'kill $asking; exit 0' TERM
 echo $$ > process

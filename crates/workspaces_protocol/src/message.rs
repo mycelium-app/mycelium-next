@@ -158,8 +158,8 @@ pub struct StartWorkspace {
     pub group: Option<GroupId>,
     /// The chat whose agent starts it.
     pub by: ChatId,
-    /// An absolute path.
-    pub folder: String,
+    /// An absolute path. `None` is a new folder for this chat alone.
+    pub folder: Option<String>,
     pub name: Option<String>,
     pub message: String,
 }

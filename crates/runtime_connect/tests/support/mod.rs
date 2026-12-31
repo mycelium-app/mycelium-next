@@ -358,7 +358,11 @@ fn handle(
                     entries,
                 });
                 chats.followers.push((*chat, sender.clone()));
-                Ok(Reply::Following { newest, status })
+                Ok(Reply::Following {
+                    newest,
+                    status,
+                    progress: None,
+                })
             }
         },
         Command::Unfollow { chat } => {

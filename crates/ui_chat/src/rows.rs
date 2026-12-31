@@ -25,7 +25,7 @@ use runtime_protocol::{
 };
 use ui_appearance::{
     Times, appearance, code_size, filled_button, focus_line_inside, main_button, palette,
-    quiet_button, row, split_button, text,
+    quiet_button, row, split_button, spoken, text,
     times::{absolute, has_passed, moment},
 };
 
@@ -212,6 +212,7 @@ pub fn waiting(
     waiting: &WaitingPrompt,
     has_started: bool,
     connected: bool,
+    is_under_way: bool,
     cx: &mut Context<ChatView>,
 ) -> AnyElement {
     let id = waiting.id;
@@ -235,13 +236,23 @@ pub fn waiting(
     let note = match &waiting.delivery {
         Delivery::Sending if !connected => note.child("Not sent yet").child(discard),
         Delivery::Sending | Delivery::Withdrawn => note.child("Sending"),
-        Delivery::Queued => note.child("Waiting for its turn").child(
-            quiet_button(place.id("withdraw"), "Take back", cx).on_click(cx.listener(
-                move |this, _, window, cx| {
-                    this.act(Action::Withdraw(chat, id, queued.clone()), window, cx);
-                },
-            )),
-        ),
+        Delivery::Queued => note
+            .when(!is_under_way, |this| {
+                let text = "Waiting for its turn";
+                this.child(spoken(
+                    div().child(text),
+                    place.id("queued"),
+                    Role::Label,
+                    text,
+                ))
+            })
+            .child(
+                quiet_button(place.id("withdraw"), "Take back", cx).on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        this.act(Action::Withdraw(chat, id, queued.clone()), window, cx);
+                    },
+                )),
+            ),
         Delivery::Refused(message) => note
             .text_color(cx.theme().danger)
             .child(Icon::new(IconName::CircleAlert).small())

@@ -8,11 +8,15 @@ use std::{
     time::Duration,
 };
 
-use futures_util::{StreamExt, future::join_all, stream::FuturesUnordered};
+use futures_util::{
+    StreamExt,
+    future::{BoxFuture, FutureExt, Shared as SharedFuture, join, join_all},
+    stream::FuturesUnordered,
+};
 use runtime_access::ChatPolicy;
 use runtime_harness::{
     harness::Harness,
-    inspect::{inspect, inspect_with_usage},
+    inspect::inspect_with_usage,
     settings::installed_version,
     spec::{Spec, Start},
 };
@@ -38,7 +42,7 @@ use tokio::{
     io::AsyncWriteExt,
     sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
     task::JoinHandle,
-    time::{Instant, interval, sleep, timeout},
+    time::{Instant, interval, sleep, timeout, timeout_at},
 };
 
 use crate::{
@@ -53,6 +57,7 @@ use crate::{
     desktop::{Tickets, Viewer},
     folders::{make_private, make_private_again},
     follow::Following,
+    held::change_on_arrival,
     import::Imports,
     list::{FollowingList, list},
     logins::{HeldLogin, IfNotMoved, LoginUse, PreparedLogin, place_login, turn},
@@ -75,6 +80,8 @@ const REQUESTS_WAITING_FOR_CHAT: usize = 16;
 /// Each costs this machine a compressed copy of every frame.
 const DESKTOPS_PER_MACHINE: usize = 16;
 const INSPECT_EVERY: Duration = Duration::from_secs(10 * 60);
+/// After a check that did not say how a login is.
+const INSPECT_AGAIN_AFTER: Duration = Duration::from_secs(60);
 const LOOK_AT_KEYS_EVERY: Duration = Duration::from_secs(5);
 
 type Answer<T> = Result<T, CommandError>;
@@ -178,6 +185,8 @@ impl Chats {
             Arc::downgrade(&chats.0),
             chats.0.network.clone(),
         ));
+        let network = chats.network().clone();
+        tokio::spawn(async move { network.spread_news().await });
         tokio::spawn(follow_owned_chats(
             Arc::downgrade(&chats.0),
             chats.0.network.clone(),
@@ -363,6 +372,21 @@ impl Chats {
         sent.map_err(|error| format!("{error:#}"))
     }
 
+    async fn folder_size(&self, chat: ChatId, held: Option<String>) -> Result<u64, String> {
+        let log = self.log();
+        let state = blocking(move || log.state(chat)).await;
+        let state = state.map_err(|error| error.to_string())?;
+        let sender = CopySender::new(self.network(), self.setup(), chat, &state).await?;
+        let copies = sender.copies();
+        let newest = blocking(move || copies.newest()).await;
+        let newest = newest.map_err(|error| error.to_string())?;
+        let Some(newest) = newest else {
+            return Ok(0);
+        };
+        let size = sender.size(newest, held).await;
+        size.map_err(|error| format!("{error:#}"))
+    }
+
     pub fn copy_lock(&self, chat: ChatId, of: CopyOf) -> CopyLock {
         let mut locks = self.0.copies.lock().unwrap_or_else(PoisonError::into_inner);
         locks.retain(|_, lock| Arc::strong_count(lock) > 1);
@@ -420,69 +444,126 @@ impl Chats {
     }
 
     /// Starts each agent program for a moment, so it can take a while. Only one
-    /// call at a time does so.
+    /// call at a time does so. What it finds counts for chats as soon as it is known.
     pub async fn inspect(&self, harnesses: &[Harness]) -> Vec<HarnessSummary> {
         let _turn = self.0.inspecting.lock().await;
         let subscriptions = self.network().subscriptions();
+        let obstacle = async {
+            let obstacle = self.0.setup.sandbox.obstacle().await;
+            self.network().routing().found_sandbox(obstacle).await;
+            obstacle
+        };
+        let obstacle = obstacle.boxed().shared();
         let inspections = harnesses.iter().map(|harness| {
             let accounts = subscriptions.get(&HarnessId::new(harness.id()));
-            self.inspect_logins(*harness, accounts.map_or(&[], Vec::as_slice))
+            let accounts = accounts.map_or(&[][..], Vec::as_slice);
+            self.inspect_logins(*harness, accounts, obstacle.clone())
         });
-        let found = join_all(inspections).await.concat();
-        let obstacle = self.0.setup.sandbox.obstacle().await;
-        self.network().routing().found(&found, obstacle).await;
-        found
+        let (found, _) = join(join_all(inspections), obstacle.clone()).await;
+        found.concat()
     }
 
     /// Asks one agent about its own login and about the login folders of each
     /// account, which are made if they are missing so that a person can sign in
     /// there. An installed one also gets an entry for chats with a policy but no
-    /// account, which says what is missing if there can be no such chat.
+    /// account, which says what is missing if there can be no such chat. A login
+    /// that gives no answer in time does not hold up the others.
     async fn inspect_logins(
         &self,
         harness: Harness,
         accounts: &[AccountId],
+        obstacle: SharedFuture<BoxFuture<'_, Option<&'static str>>>,
     ) -> Vec<HarnessSummary> {
-        let setup = &self.0.setup;
-        let folder = setup.data_folder.to_string_lossy().into_owned();
-        let own_login = inspect(&login_spec(harness, None, folder)).await;
-        let unusable = |state: HarnessState| HarnessSummary {
-            state,
-            models: Vec::new(),
-            ..own_login.clone()
-        };
-        if matches!(own_login.state, HarnessState::NotInstalled { .. }) {
-            return vec![own_login];
-        }
-
+        let by = Instant::now() + checked_within(harness);
+        let routing = self.network().routing();
         let id = HarnessId::new(harness.id());
-        let without_policy = accounts.iter().map(|account| (Some(*account), false));
-        let owners = [None].into_iter().chain(accounts.iter().copied().map(Some));
-        let with_policy = owners.map(|account| (account, true));
-        let obstacle = setup.sandbox.obstacle().await;
-        let logins = without_policy.chain(with_policy).map(async |login| {
-            let (account, sandboxed) = login;
+        let looking = blocking(move || harness.find_program(None));
+        let program = match timeout_at(by, looking).await {
+            Ok(Ok(program)) => Some(program),
+            Ok(Err(missing)) => {
+                routing.found_harness(&id, false, accounts).await;
+                let help = missing.to_string();
+                return vec![not_usable(harness, help)];
+            }
+            Err(_) => None,
+        };
+        routing.found_harness(&id, true, accounts).await;
+
+        let check = async |account, sandboxed| {
             let login = Login {
                 machine: None,
                 harness: id.clone(),
                 account,
                 sandboxed,
             };
-            let found = match obstacle {
-                Some(obstacle) if sandboxed => Err(obstacle.to_owned()),
-                _ => {
-                    let found = self.inspect_login(harness, &login).await;
-                    found.map_err(|error| format!("The login folder could not be used: {error:#}"))
+            let checking = async {
+                if sandboxed && let Some(obstacle) = obstacle.clone().await {
+                    return Ok(Err(obstacle.to_owned()));
+                }
+
+                let found = self.inspect_login(harness, &login, program.clone());
+                found.await.map(Ok)
+            };
+            let checked = timeout_at(by, checking).await;
+            let took = checked_within(harness).as_secs();
+            let checked = checked.unwrap_or_else(|_| {
+                let late = format!("{} gave no answer in {took} seconds", harness.name());
+                Err(io::Error::new(io::ErrorKind::TimedOut, late).into())
+            });
+            let (found, not_checked, is_late) = match checked {
+                Ok(Ok(found)) => (found, None, false),
+                Ok(Err(obstacle)) => (not_usable(harness, obstacle), None, false),
+                Err(error) => {
+                    let failure = error.downcast_ref::<io::Error>();
+                    let is_late = failure.is_some_and(|it| it.kind() == io::ErrorKind::TimedOut);
+                    let help = format!("The login folder could not be used: {error:#}");
+                    let help = if is_late { error.to_string() } else { help };
+                    (not_usable(harness, help.clone()), Some(help), is_late)
                 }
             };
-            let found = found.unwrap_or_else(|help| unusable(HarnessState::NotInstalled { help }));
-            HarnessSummary {
+            let found = HarnessSummary {
                 account,
                 sandboxed,
                 ..found
+            };
+            (login, found, not_checked, is_late)
+        };
+        let record = async |checked: &(Login, HarnessSummary, Option<String>, bool)| {
+            let (login, found, not_checked, is_late) = checked;
+            if *is_late && routing.knows_login(login) {
+                return;
             }
-        });
-        let mut found = join_all(logins).await;
+
+            let is_new = routing.found_login(found, not_checked.clone()).await;
+            if is_new && *is_late {
+                eprintln!(
+                    "A login of {} could not be checked, because it gave no answer in time",
+                    harness.name()
+                );
+            }
+        };
+        let own_login = async {
+            let checked = check(None, false).await;
+            record(&checked).await;
+            checked.1
+        };
+        let own_login = own_login.boxed().shared();
+        let without_policy = accounts.iter().map(|account| (Some(*account), false));
+        let owners = [None].into_iter().chain(accounts.iter().copied().map(Some));
+        let with_policy = owners.map(|account| (account, true));
+        let may_use_own_login = accounts.len() == 1;
+        let logins = without_policy
+            .chain(with_policy)
+            .map(async |(account, sandboxed)| {
+                let checked = check(account, sandboxed).await;
+                if may_use_own_login && !sandboxed {
+                    own_login.clone().await;
+                }
+
+                record(&checked).await;
+                checked.1
+            });
+        let (own_login, mut found) = join(own_login.clone(), join_all(logins)).await;
         found.insert(0, own_login);
         found
     }
@@ -491,9 +572,14 @@ impl Chats {
         &self,
         harness: Harness,
         login: &Login,
+        program: Option<PathBuf>,
     ) -> anyhow::Result<HarnessSummary> {
         let prepared = self.prepare_login(harness, login, LoginUse::Look);
-        let PreparedLogin { spec, held: _held } = prepared.await?;
+        let PreparedLogin {
+            mut spec,
+            held: _held,
+        } = prepared.await?;
+        spec.program = program;
         let (mut found, windows) = inspect_with_usage(&spec).await;
         if let Some((account, windows)) = login.account.zip(windows) {
             let reading = UsageReading {
@@ -1043,14 +1129,27 @@ impl Chats {
         chat: ChatId,
         change: Change,
     ) -> Result<(), CommandError> {
+        let network = self.network();
+        let is_owned = || network.owned().iter().any(|(owned, _)| *owned == chat);
+        if network.machine().is_some() && !is_owned() {
+            network.renew_right().await?;
+        }
+
         let log = self.log();
-        let state = blocking(move || log.state(chat)).await.map_err(refused)?;
-        self.network().may_open(state.group, &from)?;
+        let group = match blocking(move || log.state(chat)).await {
+            Ok(state) => state.group,
+            Err(error) => network.recorded_group(chat).ok_or_else(|| refused(error))?,
+        };
+        network.may_open(group, &from)?;
         if !change.needs_right() {
             return Err(refusal(
                 ErrorReason::NotAllowed,
                 "Another machine cannot ask for this",
             ));
+        }
+
+        if let Some(changed) = change_on_arrival(network, &self.0.log, chat, &change).await {
+            return changed;
         }
 
         let requested = self.request_for(chat, change, Some(from)).await;
@@ -1251,9 +1350,14 @@ async fn follow_owned_chats(chats: Weak<Shared>, network: Network) {
                 let log = chats.log();
                 let state = blocking(move || log.state(chat)).await;
                 let is_here = state.is_ok_and(|state| state.newest.term >= term);
-                if !is_here && let Err(error) = chats.arrive(chat, term).await {
-                    eprintln!("Chat {chat} has not arrived yet: {}", error.message);
-                    return;
+                if !is_here {
+                    chats.network().held().begin(chat);
+                    chats.tell_arriving(chat, term, Ok(None));
+                    if let Err(error) = chats.arrive(chat, term).await {
+                        eprintln!("Chat {chat} has not arrived yet: {}", error.message);
+                        chats.tell_arriving(chat, term, Err(&error));
+                        return;
+                    }
                 }
 
                 let mut arrived = arrived.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1288,7 +1392,11 @@ async fn keep_inspecting(chats: Weak<Shared>, network: Network) {
                 }
             }
         };
-        let _ = timeout(INSPECT_EVERY, has_new_agent).await;
+        let again = match network.routing().has_unchecked_logins() {
+            true => INSPECT_AGAIN_AFTER,
+            false => INSPECT_EVERY,
+        };
+        let _ = timeout(again, has_new_agent).await;
     }
 }
 
@@ -1551,8 +1659,37 @@ async fn receive_copies(chats: Weak<Shared>, mut arriving: mpsc::Receiver<CopyAr
                         eprintln!("The folder of chat {chat} was not sent: {problem}");
                     }
                 }
+                Arriving::FolderSize(Fetch { chat, term, held }, reply) => {
+                    let size = async {
+                        chats.network().may_fetch(chat, &from, term)?;
+                        let measured = chats.folder_size(chat, held).await;
+                        measured.map_err(|problem| refusal(ErrorReason::Unavailable, problem))
+                    };
+                    reply.answer(size.await).await;
+                }
             }
         });
+    }
+}
+
+/// How long the check of all logins of an agent may take. Vibe can take half a minute to
+/// say its first word on a busy machine.
+fn checked_within(harness: Harness) -> Duration {
+    match harness {
+        Harness::Vibe => Duration::from_secs(90),
+        _ => Duration::from_secs(30),
+    }
+}
+
+fn not_usable(harness: Harness, help: String) -> HarnessSummary {
+    HarnessSummary {
+        harness: HarnessId::new(harness.id()),
+        account: None,
+        sandboxed: false,
+        name: harness.name().to_owned(),
+        state: HarnessState::NotInstalled { help },
+        takes_images: true,
+        models: Vec::new(),
     }
 }
 

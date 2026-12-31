@@ -22,6 +22,11 @@ pub enum Problem {
     NotAllowed,
     #[error("This workspace has no folder on this machine")]
     NoFolder,
+    #[error(
+        "This workspace was started without a folder, so each one that you start gets a new folder \
+         of its own. Leave out the folder"
+    )]
+    OnlyOwnFolders,
     #[error("This was removed in the meantime")]
     Gone,
     #[error("Somebody else keeps changing this. Try again")]
@@ -64,7 +69,12 @@ impl Problem {
                     | ErrorReason::ChatNotFound
                     | ErrorReason::TooLarge
             ),
-            Self::Outside | Self::NoFolder | Self::File(_) | Self::Newer | Self::Other(_) => true,
+            Self::Outside
+            | Self::NoFolder
+            | Self::OnlyOwnFolders
+            | Self::File(_)
+            | Self::Newer
+            | Self::Other(_) => true,
             _ => false,
         }
     }

@@ -131,11 +131,7 @@ impl Host for Desk {
     }
 
     fn place(&self, cx: &App) -> Option<NewPlace> {
-        self.place.read(cx).chosen(cx)
-    }
-
-    fn choose_place(&self, window: &mut Window, cx: &mut App) {
-        place::open_folders(&self.place, window, cx);
+        Some(self.place.read(cx).chosen(cx))
     }
 
     fn choices(&self, _: &mut Window, cx: &mut Context<ChatView>) -> Vec<AnyElement> {

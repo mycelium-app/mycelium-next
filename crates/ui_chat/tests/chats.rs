@@ -155,6 +155,8 @@ fn a_status_that_overtakes_the_answer_to_following_is_kept(cx: &mut TestAppConte
     let working = FromServer::StatusChanged {
         chat,
         status: Status::Working,
+        waits_for: None,
+        progress: None,
     };
 
     runtime.updates.send(Update::Message(working)).unwrap();
@@ -162,6 +164,7 @@ fn a_status_that_overtakes_the_answer_to_following_is_kept(cx: &mut TestAppConte
     let earlier = Reply::Following {
         newest: None,
         status: Status::Idle,
+        progress: None,
     };
     answer.send(Ok(earlier)).unwrap();
     cx.run_until_parked();
@@ -593,7 +596,12 @@ fn a_chat_moves_up_with_a_message_and_a_finished_turn_only(cx: &mut TestAppConte
     let status = Status::Working;
     let working = ChatSummary { status, ..third };
     changed(working.clone(), cx);
-    let written = FromServer::StatusChanged { chat, status };
+    let written = FromServer::StatusChanged {
+        chat,
+        status,
+        waits_for: None,
+        progress: None,
+    };
     runtime.updates.send(Update::Message(written)).unwrap();
     cx.run_until_parked();
     assert_eq!(titles(&chats, cx), ["First", "Second", "Third"]);

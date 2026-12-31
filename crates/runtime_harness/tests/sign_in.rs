@@ -55,6 +55,7 @@ case "$*" in
         exit 0
         ;;
     --setup)
+        [ -e crashes ] && { printf '\033[2Jfirst\r\nOSError: Invalid cross-device link\r\n'; exit 1; }
         pressed() { read -r key; echo "$1" >>pressed; }
         [ -e strange ] && { printf '\033[2;47HAccept\033[2;54Hthe terms  Enter accept'; pressed strange; }
         printf '\033[24;49H     \033[1mEnter\033[22m\033[2m continue\033[22m     '
@@ -69,6 +70,15 @@ case "$*" in
         printf '\033[25;26H%s\033[25;28H│\033[25;30HUse an API key' "$key"
         printf '\033[30;30H/jk navigate  Enter select  Esc back'
         pressed device
+        other=' ' mistral='>'
+        [ -e elsewhere ] && { other='>' mistral=' '; }
+        printf '\033[14;28HSign in\033[K'
+        printf '\033[16;28HWhere do they sign in'
+        printf '\033[16;37Hyou\033[16;40H sign in?\033[K'
+        printf '\033[18;26H%s\033[18;28H│\033[18;30HMistral AI\033[K' "$mistral"
+        printf '\033[25;26H%s\033[25;28H│\033[25;30HOther\033[K' "$other"
+        printf '\033[31;30Hasked'
+        pressed place
         printf '\033]8;id=1;https://console.mistral.ai/verify?user_code=aBcD\033\\open\033]8;;\033\\'
         pressed page
         ;;
@@ -181,7 +191,7 @@ async fn vibe_gets_to_its_page_without_a_person() {
     };
     assert!(page == expected);
     let pressed = fs::read_to_string(folder.path().join("pressed")).unwrap();
-    assert_eq!(pressed, "welcome\ntheme\ndevice\n");
+    assert_eq!(pressed, "welcome\ntheme\ndevice\nplace\n");
 }
 
 #[tokio::test]
@@ -189,6 +199,7 @@ async fn a_screen_of_vibe_that_nobody_knows_is_not_answered() {
     for (screen, last_words, answered) in [
         ("strange", "Enter accept", ""),
         ("undecided", "Esc back", "welcome\ntheme\n"),
+        ("elsewhere", "asked", "welcome\ntheme\ndevice\n"),
     ] {
         let folder = TempDir::new().unwrap();
         fs::write(folder.path().join(screen), "").unwrap();
@@ -212,6 +223,23 @@ async fn a_screen_of_vibe_that_nobody_knows_is_not_answered() {
         let pressed = fs::read_to_string(folder.path().join("pressed"));
         assert_eq!(pressed.unwrap_or_default(), answered, "{screen}");
     }
+}
+
+#[tokio::test]
+async fn a_sign_in_that_crashes_says_its_last_line() {
+    let folder = TempDir::new().unwrap();
+    fs::write(folder.path().join("crashes"), "").unwrap();
+    let mut sign_in = SignIn::start(&vibe(folder.path())).await.unwrap();
+    let end = loop {
+        match next(&mut sign_in).await.unwrap() {
+            SignInEvent::Output(_) => {}
+            end => break end,
+        }
+    };
+
+    let reason = "Mistral Vibe ended the sign-in, without a login. Its last line was: \
+                  OSError: Invalid cross-device link. Try again.";
+    assert_eq!(end, SignInEvent::Failed(reason.to_owned()));
 }
 
 #[tokio::test]

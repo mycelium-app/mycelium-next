@@ -59,6 +59,10 @@ impl Default for Drawer {
     }
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "nearly every line is a chat, so a box would save nothing"
+)]
 enum Line {
     Heading(SharedString),
     Chat(ChatSummary),

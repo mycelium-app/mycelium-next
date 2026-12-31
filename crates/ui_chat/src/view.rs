@@ -17,6 +17,7 @@ use gpui_kit::{
         live_region::LiveRegion,
         menu::{DropdownMenu, PopupMenu, PopupMenuItem},
         message_scroller::{MessageScroller, MessageScrollerState},
+        progress::Progress,
         spinner::Spinner,
     },
     prelude::FluentBuilder,
@@ -26,7 +27,7 @@ use jiff::ZonedDateTime;
 use runtime_client::{Lost, Remedy};
 use runtime_protocol::{
     account::Login,
-    command::{ChatSummary, HarnessState},
+    command::{ChatProgress, ChatSummary, HarnessState, ProgressAmount},
     id::{ChatId, GroupId, Mark, McpServerId, PolicyId, PromptId, RouteId},
     log::{AgentChoice, AgentStarting, ChatFolder, RouteChanged, Status},
     notifications::Request,
@@ -36,7 +37,7 @@ use runtime_protocol::{
 use ui_appearance::{
     AppearanceForm, FormDialog, Sizes, appearance, confirm_or, failure_notice, filled_button,
     group_symbol, group_tile, main_button, no_group_symbol, no_group_tile, palette, quiet_button,
-    text, times::has_passed, typing_edge,
+    spoken, text, times::has_passed, typing_edge,
 };
 
 use crate::{
@@ -64,6 +65,7 @@ pub const SIZES: Sizes = Sizes {
 };
 pub const TEXT: Pixels = px(14.);
 const NEW_CHAT_WIDTH: Pixels = px(664.);
+const PROGRESS_WIDTH: Pixels = px(340.);
 
 /// What an app adds to the view of its chats.
 pub trait Host: 'static {
@@ -73,11 +75,8 @@ pub trait Host: 'static {
     /// What the empty message box says.
     fn placeholder(&self, chat: Option<ChatId>, cx: &App) -> SharedString;
 
-    /// Where a new chat works. `None` while the person still has to choose.
+    /// Where a new chat works. `None` if the app starts no chats here.
     fn place(&self, cx: &App) -> Option<NewPlace>;
-
-    /// Asks for the place, because a message waits for it.
-    fn choose_place(&self, _: &mut Window, _: &mut App) {}
 
     /// What else the person chooses for a new chat, before its group and route.
     fn choices(&self, window: &mut Window, cx: &mut Context<ChatView>) -> Vec<AnyElement>;
@@ -413,7 +412,6 @@ impl ChatView {
                 .update(cx, |chats, cx| chats.send_first(message, new, cx));
             self.follow_group();
         } else if current.is_none() && self.host.place(cx).is_none() {
-            self.host.choose_place(window, cx);
             return;
         } else {
             let has_route = self.has_route(cx);
@@ -957,6 +955,7 @@ impl ChatView {
 
         let connected = *chats.link() == Link::Connected;
         let has_started = !chats.chat(chat)?.starts_with_message();
+        let is_under_way = chats.chat(chat)?.progress.is_some();
         let mut waiting = transcript.waiting().iter();
         let waiting = waiting
             .by_ref()
@@ -964,7 +963,8 @@ impl ChatView {
             .nth(index - items.len())
             .filter(|prompt| only.is_none_or(|only| only == prompt.id))
             .cloned();
-        waiting.map(|waiting| rows::waiting(place, &waiting, has_started, connected, cx))
+        waiting
+            .map(|waiting| rows::waiting(place, &waiting, has_started, connected, is_under_way, cx))
     }
 
     fn steps_at(&self, place: Place, items: &[Item]) -> Steps {
@@ -1139,9 +1139,16 @@ impl ChatView {
     }
 
     /// What the agent is doing, said aloud by a screen reader when it changes.
-    fn progress(&self, cx: &App) -> impl IntoElement + use<> {
+    fn progress(&self, cx: &App) -> AnyElement {
         let chats = self.chats.read(cx);
         let chat = chats.current().and_then(|chat| chats.chat(chat));
+        let is_shown = *chats.link() == Link::Connected && !self.held;
+        let under_way =
+            chat.filter(|chat| is_shown && !chat.stopping() && chat.status != Status::Waiting);
+        if let Some(progress) = under_way.and_then(|chat| chat.progress.as_ref()) {
+            return under_way_line(progress, cx).into_any_element();
+        }
+
         let text = match chat.map(|chat| (chat.status, chat.stopping())) {
             _ if *chats.link() == Link::Connecting => "Connecting to Mycelium Runtime",
             _ if self.held && self.attached.read(cx).is_preparing() => "Getting the images ready",
@@ -1169,6 +1176,7 @@ impl ChatView {
             .text_color(cx.theme().muted_foreground)
             .when(busy, |this| this.child(Spinner::new().small()))
             .child(LiveRegion::new("progress", text))
+            .into_any_element()
     }
 
     fn message_box(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -1738,13 +1746,15 @@ impl ChatView {
     fn paused(&self, cx: &App) -> Option<impl IntoElement + use<>> {
         let chats = self.chats.read(cx);
         let chat = chats.current().and_then(|chat| chats.chat(chat));
-        let chat = chat?;
+        let chat = chat.filter(|chat| chat.progress.is_none())?;
         let pinned = chat.next_place().machine.as_ref();
         let pinned = pinned.filter(|_| chat.has_started());
         let mut machines = chats.machines().iter();
         let waits_for = machines.find(|known| !known.is_online && Some(&known.machine) == pinned);
         let text = if let Some(machine) = waits_for {
             format!("This chat waits for {}, which is offline", machine.name)
+        } else if let Some(waits_for) = &chat.waits_for {
+            waits_for.clone()
         } else {
             let paused = chat.transcript.paused();
             let paused = paused.filter(|_| chat.status == Status::Paused)?;
@@ -1803,6 +1813,74 @@ impl ChatView {
             .child(div().flex_1().min_w_0().child(lost.reason))
             .children(remedy)
     }
+}
+
+/// Takes the place of "Working" while a chat does something that can take long.
+fn under_way_line(progress: &ChatProgress, cx: &App) -> impl IntoElement + use<> {
+    let name = SharedString::from(progress.text.clone());
+    let amount = progress.amount.filter(|amount| amount.total > 0);
+    let percent = amount.map(|amount| amount.done as f32 * 100. / amount.total as f32);
+    let amount = amount.map(|amount| {
+        let shown = in_one_unit(amount);
+        spoken(
+            div().flex_none().child(shown.clone()),
+            "progress-amount",
+            Role::Label,
+            shown,
+        )
+    });
+    div()
+        .id("progress-line")
+        .test_support()
+        .aria_label(name.clone())
+        .v_flex()
+        .gap_2()
+        .w_full()
+        .max_w(text(PROGRESS_WIDTH, cx))
+        .text_sm()
+        .text_color(cx.theme().muted_foreground)
+        .child(
+            div()
+                .h_flex()
+                .gap_2()
+                .child(Spinner::new().small())
+                .child(LiveRegion::new("progress", name.clone()).flex_1().min_w_0())
+                .children(amount),
+        )
+        .child(
+            Progress::new("progress-bar")
+                .loading(percent.is_none())
+                .value(percent.unwrap_or_default())
+                .h(px(6.))
+                .color(palette(cx).accent)
+                .accessibility_label(name),
+        )
+}
+
+/// "340 of 1,200 MB".
+fn in_one_unit(amount: ProgressAmount) -> String {
+    let (unit, size) = match amount.total {
+        1_000_000.. => ("MB", 1_000_000),
+        _ => ("kB", 1_000),
+    };
+    let done = amount.done.min(amount.total) / size;
+    let total = amount.total.div_ceil(size);
+    format!("{} of {} {unit}", grouped(done), grouped(total))
+}
+
+/// "1,200".
+fn grouped(number: u64) -> String {
+    let digits = number.to_string();
+    let mut grouped = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            grouped.push(',');
+        }
+
+        grouped.push(digit);
+    }
+
+    grouped
 }
 
 impl Render for ChatView {

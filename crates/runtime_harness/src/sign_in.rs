@@ -1,7 +1,8 @@
 //! Signs an account in and out, without a terminal of the person's own.
 //!
 //! What an agent writes and reads here can hold a code that works once, so none of
-//! it is logged, and no error repeats it.
+//! it is logged. An error can repeat the agent's last line, without what looks like a
+//! code or an address, and only if the person typed nothing.
 
 use std::{
     collections::VecDeque,
@@ -9,6 +10,7 @@ use std::{
     ffi::OsString,
     future::{Future, pending},
     io,
+    num::NonZero,
     path::{Path, PathBuf},
     pin::Pin,
     process::Stdio,
@@ -41,6 +43,8 @@ use crate::{
 pub const COLUMNS: u16 = 120;
 /// Its height.
 pub const ROWS: u16 = 40;
+const TERMINAL_COLUMNS: NonZero<u16> = NonZero::new(COLUMNS).unwrap();
+const TERMINAL_ROWS: NonZero<u16> = NonZero::new(ROWS).unwrap();
 
 /// How long the last output can take after the program has ended.
 const LAST_OUTPUT: Duration = Duration::from_secs(2);
@@ -50,11 +54,12 @@ const WITHOUT_SERVICE: &str = "--standalone";
 /// Vibe's own choice depends on the machine, and can be a browser there.
 const VIBE_SHOWS_A_CODE: (&str, &str) = ("VIBE_CLI_OIDC_FLOW", "device");
 /// The screens of `vibe --setup` before its page, read from version 3.2.7. Each is
-/// known by these texts, written as [`drawn`] gives them. Enter is the answer to all.
-const VIBE_SCREENS: [&[&str]; 3] = [
+/// known by these texts, written without spaces. Enter is the answer to all.
+const VIBE_SCREENS: [&[&str]; 4] = [
     &["Entercontinue"],
     &["Selectyourpreferredtheme", "Enterselect"],
     &[">│Signinwithadevicecode", "Enterselect"],
+    &["Wheredoyousignin?", ">│MistralAI", "Enterselect"],
 ];
 /// How long Vibe can take to show the next of its screens, or its page.
 const NEXT_SCREEN: Duration = Duration::from_secs(60);
@@ -63,6 +68,11 @@ const MOST_PRINTED: u64 = 1024 * 1024;
 const LARGEST_READ: usize = 16 * 1024;
 /// How much of the output is searched for the page.
 const LONGEST_SEARCH: usize = 64 * 1024;
+const LONGEST_LAST_LINE: usize = 200;
+/// From this length on, a word with a digit can be a code.
+const SHORTEST_CODE: usize = 8;
+/// From this length on, a word that is no path can be a secret.
+const SHORTEST_SECRET: usize = 24;
 
 #[derive(Debug, Error)]
 pub enum SignInError {
@@ -93,6 +103,7 @@ pub struct SignIn {
     screen: Screen,
     /// What the program has not read yet.
     input: Vec<u8>,
+    has_person_typed: bool,
     events: VecDeque<SignInEvent>,
     spec: Spec,
 }
@@ -148,6 +159,7 @@ impl SignIn {
             page_by: has_screens.then(|| Instant::now() + NEXT_SCREEN),
             screen: Screen::new(spec.harness),
             input: Vec::new(),
+            has_person_typed: false,
             events: VecDeque::new(),
             spec: spec.clone(),
         })
@@ -197,6 +209,7 @@ impl SignIn {
     pub fn send(&mut self, input: &Secret) {
         self.page_by = None;
         self.screen.unanswered.clear();
+        self.has_person_typed = true;
         self.input.extend_from_slice(input.expose().as_bytes());
     }
 
@@ -246,7 +259,14 @@ impl SignIn {
 
     fn failure(&self, how: &str) -> SignInEvent {
         let name = self.spec.harness.name();
-        SignInEvent::Failed(format!("{name} ended the sign-in, {how}. Try again."))
+        let last_line = match self.has_person_typed {
+            true => None,
+            false => self.screen.last_line(),
+        };
+        let said = last_line.map_or_else(String::new, |line| {
+            format!(" Its last line was: {}.", line.trim_end_matches('.'))
+        });
+        SignInEvent::Failed(format!("{name} ended the sign-in, {how}.{said} Try again."))
     }
 
     fn end(&mut self, event: SignInEvent) {
@@ -430,6 +450,7 @@ struct Screen {
     /// The start of a character that the last read cut in two.
     rest: Vec<u8>,
     text: String,
+    terminal: vt100::Parser,
     page: Option<SignInPage>,
     /// The known screens that have not been answered yet.
     unanswered: Vec<&'static [&'static str]>,
@@ -441,6 +462,7 @@ impl Screen {
             harness,
             rest: Vec::new(),
             text: String::new(),
+            terminal: vt100::Parser::new(TERMINAL_ROWS, TERMINAL_COLUMNS, 0),
             page: None,
             unanswered: match harness {
                 Harness::Vibe => VIBE_SCREENS.to_vec(),
@@ -455,7 +477,8 @@ impl Screen {
             return false;
         }
 
-        let drawn = drawn(&self.text);
+        let drawn = self.terminal.screen().contents();
+        let drawn: String = drawn.split_whitespace().collect();
         let is_shown = |texts: &&[&str]| texts.iter().all(|text| drawn.contains(text));
         let Some(place) = self.unanswered.iter().position(is_shown) else {
             return false;
@@ -463,6 +486,21 @@ impl Screen {
         self.unanswered.remove(place);
         self.text.clear();
         true
+    }
+
+    /// The last line on the screen, without what could be a code, an address or a secret.
+    fn last_line(&self) -> Option<String> {
+        let drawn = self.terminal.screen().contents();
+        let line = drawn.lines().rfind(|line| !line.trim().is_empty())?;
+        let code = self.page.as_ref().and_then(|page| page.code.as_ref());
+        let is_secret = |word: &str| {
+            let has_code = code.is_some_and(|code| word.contains(code.expose()));
+            has_code || can_be_secret(word)
+        };
+        let words = line.split_whitespace();
+        let words = words.map(|word| if is_secret(word) { "…" } else { word });
+        let line = words.collect::<Vec<_>>().join(" ");
+        Some(line.chars().take(LONGEST_LAST_LINE).collect())
     }
 
     fn show(&mut self, bytes: &[u8]) -> Vec<SignInEvent> {
@@ -478,6 +516,7 @@ impl Screen {
             return Vec::new();
         }
 
+        self.terminal.process(output.as_bytes());
         self.text.push_str(&output);
         let too_long = self.text.len().saturating_sub(LONGEST_SEARCH);
         self.text.drain(..self.text.ceil_char_boundary(too_long));
@@ -493,34 +532,16 @@ impl Screen {
     }
 }
 
-/// The characters that the output draws, without control codes and spaces. A drawn screen
-/// can jump over a space instead of writing it.
-fn drawn(text: &str) -> String {
-    let mut drawn = String::new();
-    let mut rest = text.chars();
-    while let Some(it) = rest.next() {
-        if it != '\x1b' {
-            if !it.is_control() && !it.is_whitespace() {
-                drawn.push(it);
-            }
-
-            continue;
-        }
-
-        match rest.next() {
-            Some('[') => {
-                rest.find(|it| ('@'..='~').contains(it));
-            }
-            Some(']') => {
-                if rest.find(|it| matches!(it, '\x07' | '\x1b')) == Some('\x1b') {
-                    rest.next();
-                }
-            }
-            _ => {}
-        }
-    }
-
-    drawn
+fn can_be_secret(word: &str) -> bool {
+    let word = word.trim_matches(|it: char| !it.is_alphanumeric());
+    let is_code = |it: char| it.is_ascii_uppercase() || it.is_ascii_digit() || it == '-';
+    let has_digit = word.contains(|it: char| it.is_ascii_digit());
+    let has_parts = word.contains('-') && word.chars().all(is_code);
+    let is_long = word.len() >= SHORTEST_SECRET || (has_digit && word.len() >= SHORTEST_CODE);
+    word.contains("://")
+        || word.contains(['=', '@'])
+        || has_parts
+        || (is_long && !word.contains('/'))
 }
 
 /// The newest page in the output. Control codes end a word, as spaces do, and the
@@ -634,6 +655,28 @@ mod tests {
         };
         let ((first, one), (second, two)) = (link("aBcD"), link("eFgH"));
         assert!(pages(Harness::Vibe, &format!("{first}{first}{second}")) == [one, two]);
+    }
+
+    #[test]
+    fn the_last_line_is_told_without_codes_and_addresses() {
+        for (output, told) in [
+            (
+                "one\r\nOSError: [Errno 18] Invalid link: '/a/b'\r\n\r\n",
+                "OSError: [Errno 18] Invalid link: '/a/b'",
+            ),
+            (
+                "code AB12-CD345 or WXYZ-QRST expired",
+                "code … or … expired",
+            ),
+            ("open https://example.com/a?b=c now", "open … now"),
+            ("key sk_0123456789abcdef failed", "key … failed"),
+        ] {
+            let mut screen = Screen::new(Harness::Codex);
+            screen.show(output.as_bytes());
+            assert_eq!(screen.last_line().as_deref(), Some(told));
+        }
+
+        assert_eq!(Screen::new(Harness::Codex).last_line(), None);
     }
 
     #[test]

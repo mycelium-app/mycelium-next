@@ -1,9 +1,10 @@
 """ubuntu.py <cloud image of Ubuntu 22.04 or later> <folder that pack.sh wrote> <acp_mock program>
 
 Installs Mycelium Runtime with install.sh in a new virtual machine without Nix, runs a chat in a
-sandbox, joins a control plane node and an arbiter, runs a chat on that node too, and publishes
-three versions to them: a newer one, a broken one, and one with a wrong checksum. Needs /dev/kvm,
-the internet, and qemu and cloud-utils in PATH:
+sandbox, joins a control plane node and an arbiter, runs a chat on that node too, publishes
+three versions to them: a newer one, a broken one, and one with a wrong checksum, and starts a
+sign-in of each agent in the sandbox, up to its page. Needs /dev/kvm, the internet, and qemu and
+cloud-utils in PATH:
 
     nix shell nixpkgs#qemu_kvm nixpkgs#cloud-utils -c python3 -I nix/trials/ubuntu.py ...
 """
@@ -19,6 +20,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 import uuid
 from pathlib import Path
 
@@ -310,23 +312,27 @@ def can_check_connections(machine):
 def others_join(machine, address):
     server = Server(machine, "sam")
     server.ask({"create_network": {"name": "atlas"}})
-    for person, words, name, role in (("alex", "join", "orion", "control_plane"),
-                                      ("robin", "arbiter join", "willow", "arbiter")):
+    for person, words, name, role in (("alex", "", "orion", "control_plane"),
+                                      ("robin", "arbiter", "willow", "arbiter")):
         code = server.ask("invite")["invitation"]["code"]
-        command = f"curl -fsSL {address}/install.sh | MYCELIUM_RUNTIME_RELEASES={address} sh -s -- {words}"
-        terminal = subprocess.Popen([*machine.ssh(person, "-tt"), command], stdin=subprocess.PIPE,
+        terminal = subprocess.Popen(machine.ssh(person, "-tt"), stdin=subprocess.PIPE,
                                     stdout=subprocess.PIPE, text=True)
-        said = read_to(terminal, "Join code:")
-        terminal.stdin.write(code + "\n")
-        terminal.stdin.flush()
+        type_line(terminal, f"curl -fsSL {address}/install.sh | MYCELIUM_RUNTIME_RELEASES={address} sh -s -- {words}")
+        said = read_to(terminal, "type the code:") + read_to(terminal, "\n") + read_to(terminal, "\n")
+        printed = said.splitlines()[-1].strip()
+        assert printed.startswith("~/.local/bin/"), said
+        type_line(terminal, printed)
+        said += read_to(terminal, "Join code:")
+        type_line(terminal, code)
         joining = server.next("machine_joining")
         shown = read_to(terminal, "Type yes if they are the same:")
         for picture in joining["pictures"]:
             assert picture["name"] in shown, (joining, shown)
-        terminal.stdin.write("yes\n")
-        terminal.stdin.flush()
+        type_line(terminal, "yes")
         server.ask({"confirm_machine": {"machine": joining["machine"], "name": name, "role": role}})
-        rest = terminal.stdout.read()
+        joined = read_to(terminal, "Joined.")
+        type_line(terminal, "exit")
+        rest = joined + terminal.stdout.read()
         assert terminal.wait() == 0, said + shown + rest
         service = "mycelium-arbiter" if role == "arbiter" else "mycelium-runtime"
         machine.done(person, f"systemctl --user is-active {service}")
@@ -337,6 +343,22 @@ def others_join(machine, address):
     machines = wait_until("three machines online", lambda: all_online(machine), 60)
     own = next(it for it in machines if it["is_this_machine"])
     assert (own["sandbox_gaps"] == []) == can_check_connections(machine), own
+
+
+def every_agent_shows_its_page_to_sign_in(machine):
+    for harness in ("vibe", "claude", "codex"):
+        server, account = Server(machine, "sam"), str(uuid.uuid4())
+        kind = {"subscription": {"harness": harness}}
+        server.ask({"change_settings": {"changes": [[{"account": account}, {"name": harness, "kind": kind}]]}})
+        server.ask({"start_sign_in": {
+            "machine": None, "harness": harness, "account": account, "sandboxed": True,
+        }})
+        told = server.next("sign_in")
+        while "output" in told:
+            told = server.next("sign_in")
+        server.end()
+        assert "page" in told, f"{harness}: {told}"
+        print(f"{harness}: a page of {urllib.parse.urlsplit(told['page']['address']).hostname}")
 
 
 def list_machines(machine):
@@ -427,6 +449,11 @@ def assert_all_stayed(machine, machines, newer, refused):
         assert person_version(machine, person, program) == newer, person
 
 
+def type_line(terminal, line):
+    terminal.stdin.write(line + "\n")
+    terminal.stdin.flush()
+
+
 def read_to(terminal, text):
     said = ""
     timer = threading.Timer(600, terminal.kill)
@@ -471,6 +498,7 @@ def main():
                 lambda: every_machine_updates_and_the_agent_goes_on(machine, site, work, files, version),
                 lambda: a_broken_version_goes_back(machine, site, work, files, version),
                 lambda: a_wrong_checksum_changes_nothing(machine, address, site, work, files, version),
+                lambda: every_agent_shows_its_page_to_sign_in(machine),
             ):
                 started = time.monotonic()
                 name = part.__code__.co_names[0]

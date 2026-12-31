@@ -88,6 +88,9 @@ pub const FOLDER_VARIABLES: [&str; 4] = [
     "XDG_CACHE_HOME",
 ];
 
+/// With `bubblewrap`, `nono` gets another folder here than the agent.
+pub const RUNTIME_FOLDER_VARIABLE: &str = "XDG_RUNTIME_DIR";
+
 /// A name that never exists, for a list that must not be empty.
 const NO_SITE: &str = "nothing.invalid";
 
@@ -826,7 +829,8 @@ impl<'a> Translator<'a> {
         set.insert("TMPDIR".to_owned(), json!(self.private.tmp));
         let for_zsh = self.private.tmp.join("zsh");
         set.insert("TMPPREFIX".to_owned(), json!(for_zsh));
-        for name in FOLDER_VARIABLES.into_iter().chain(["HOME"]) {
+        let given_back = ["HOME", RUNTIME_FOLDER_VARIABLE];
+        for name in FOLDER_VARIABLES.into_iter().chain(given_back) {
             if let Ok(value) = env::var(name)
                 && (names.contains("*") || names.contains(name))
             {
@@ -940,7 +944,8 @@ impl<'a> Translator<'a> {
                 // those of coreutils go by the name of the link.
                 let this_program = self.this_program.display().to_string();
                 let mut arguments = vec![this_program, "read-login".to_owned()];
-                for name in FOLDER_VARIABLES.into_iter().chain(["HOME", "TMPDIR"]) {
+                let given_back = ["HOME", "TMPDIR", RUNTIME_FOLDER_VARIABLE];
+                for name in FOLDER_VARIABLES.into_iter().chain(given_back) {
                     if let Ok(value) = env::var(name) {
                         arguments.push(format!("--set={name}={value}"));
                     }

@@ -88,6 +88,8 @@ struct Shared {
 #[derive(Default)]
 struct Known {
     own: Report,
+    /// Whether `own` says if policies can be enforced.
+    has_looked_at_sandbox: bool,
     agents: BTreeMap<ChatId, RunningAgent>,
     joined_at: Option<Timestamp>,
     sandbox_gaps: Vec<String>,
@@ -271,6 +273,9 @@ struct FoundLogin {
     is_signed_in: bool,
     /// Empty if the agent did not name any.
     models: BTreeSet<ModelId>,
+    /// Why nobody knows whether it is signed in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    not_checked: Option<String>,
 }
 
 /// A report, and how long ago its machine made it.
@@ -291,6 +296,7 @@ impl Routing {
         let (own, _) = saved.map(Report::read).unwrap_or_default();
         let mut known = Known::default();
         known.count_news(&Report::default(), &own);
+        known.has_looked_at_sandbox = !own.harnesses.is_empty();
         known.own = own;
         Self(Arc::new(Shared {
             file,
@@ -449,43 +455,102 @@ impl Routing {
         }
     }
 
-    /// Takes in which agents this machine has. `logins` has every login of each
-    /// harness it names.
-    pub async fn found(&self, logins: &[HarnessSummary], no_policies: Option<&str>) {
-        let mut found: BTreeMap<HarnessId, FoundHarness> = BTreeMap::new();
-        for summary in logins {
-            let harness = found.entry(summary.harness.clone()).or_default();
-            let login = FoundLogin::from(summary);
-            match summary.account {
-                Some(account) if summary.sandboxed => {
-                    harness.sandboxed_accounts.insert(account, login);
-                }
-                Some(account) => {
-                    harness.accounts.insert(account, login);
-                }
-                None if summary.sandboxed => {}
-                None => {
-                    let is_missing = matches!(summary.state, HarnessState::NotInstalled { .. });
-                    harness.is_installed = !is_missing;
-                    harness.own_login = login;
-                }
-            }
-        }
-
+    /// Takes in whether this machine has an agent, whose logins with `accounts` are looked
+    /// at next.
+    pub async fn found_harness(
+        &self,
+        harness: &HarnessId,
+        is_installed: bool,
+        accounts: &[AccountId],
+    ) {
         self.change_own(|known| {
-            let before = &known.own.harnesses;
-            known.own.refused_models.retain(|refused| {
-                let of_login = |all: &BTreeMap<HarnessId, FoundHarness>| {
-                    let harness = all.get(&refused.harness)?;
-                    Some(harness.logins_for(refused.account, refused.sandboxed))
-                };
-                let now = of_login(&found);
-                now.is_none() || now == of_login(before)
-            });
-            known.own.harnesses.extend(found);
-            known.own.no_policies = no_policies.map(str::to_owned);
+            let found = known.own.harnesses.entry(harness.clone()).or_default();
+            found.is_installed = is_installed;
+            let is_kept = |account: &AccountId| is_installed && accounts.contains(account);
+            found.accounts.retain(|account, _| is_kept(account));
+            found
+                .sandboxed_accounts
+                .retain(|account, _| is_kept(account));
+            if !is_installed {
+                found.own_login = FoundLogin::default();
+            }
         })
         .await;
+    }
+
+    /// Takes in why this machine can enforce no policy.
+    pub async fn found_sandbox(&self, no_policies: Option<&str>) {
+        let mut is_first = false;
+        self.change_own(|known| {
+            known.own.no_policies = no_policies.map(str::to_owned);
+            is_first = !mem::replace(&mut known.has_looked_at_sandbox, true);
+        })
+        .await;
+        if is_first {
+            self.0.changed.send_replace(());
+        }
+    }
+
+    /// Takes in one login of an agent that [`Routing::found_harness`] has named.
+    /// `not_checked` says why nobody knows whether it is signed in. Returns whether the
+    /// login was found otherwise before.
+    pub async fn found_login(&self, summary: &HarnessSummary, not_checked: Option<String>) -> bool {
+        let mut is_new = false;
+        let login = FoundLogin {
+            not_checked,
+            ..FoundLogin::from(summary)
+        };
+        self.change_own(|known| {
+            let Some(harness) = known.own.harnesses.get_mut(&summary.harness) else {
+                return;
+            };
+            let before = match summary.account {
+                Some(account) if summary.sandboxed => {
+                    harness.sandboxed_accounts.insert(account, login.clone())
+                }
+                Some(account) => harness.accounts.insert(account, login.clone()),
+                None if summary.sandboxed => return,
+                None => Some(mem::replace(&mut harness.own_login, login.clone())),
+            };
+            is_new = before.as_ref() != Some(&login);
+            if !is_new {
+                return;
+            }
+
+            known.own.refused_models.retain(|refused| {
+                let is_of_login = refused.harness == summary.harness
+                    && refused.sandboxed == summary.sandboxed
+                    && summary.account.is_none_or(|it| it == refused.account);
+                !is_of_login
+            });
+        })
+        .await;
+        is_new
+    }
+
+    /// Whether an earlier check of the login said how it is.
+    pub fn knows_login(&self, login: &Login) -> bool {
+        let known = self.lock();
+        let Some(found) = known.own.harnesses.get(&login.harness) else {
+            return false;
+        };
+        let found = match login.account {
+            Some(account) if login.sandboxed => found.sandboxed_accounts.get(&account),
+            Some(account) => found.accounts.get(&account),
+            None => Some(&found.own_login).filter(|it| **it != FoundLogin::default()),
+        };
+        found.is_some_and(|found| found.not_checked.is_none())
+    }
+
+    /// Whether the newest check of a login did not say how it is.
+    pub fn has_unchecked_logins(&self) -> bool {
+        let known = self.lock();
+        let mut found = known.own.harnesses.values();
+        found.any(|found| {
+            let accounts = found.accounts.values();
+            let mut logins = accounts.chain(found.sandboxed_accounts.values());
+            logins.any(|login| login.not_checked.is_some())
+        })
     }
 
     /// Whether somebody signed in to the account's own folder on this machine.
@@ -729,6 +794,7 @@ impl From<&HarnessSummary> for FoundLogin {
         Self {
             is_signed_in: matches!(found.state, HarnessState::Ready),
             models: found.models.iter().map(|it| it.model.clone()).collect(),
+            not_checked: None,
         }
     }
 }
@@ -783,6 +849,10 @@ impl Report {
             LoginState::Unknown
         } else if found.login_of(account, is_only, sandboxed).is_some() {
             LoginState::HarnessLogin
+        } else if let [Some(login), _] = found.logins_for(account, sandboxed)
+            && login.not_checked.is_some()
+        {
+            LoginState::Unknown
         } else {
             LoginState::SignedOut
         })
@@ -1039,7 +1109,7 @@ pub enum Next {
         until: Option<Timestamp>,
         detail: String,
     },
-    /// This machine is still finding out which agents it has.
+    /// This machine is still finding out about an agent or login that the route prefers.
     NotKnown,
 }
 
@@ -1053,8 +1123,8 @@ struct Question {
     /// The machines the chat may use when it is out of usage.
     machines: Vec<MachineId>,
     cannot_enforce: BTreeMap<(MachineId, HarnessId), String>,
-    /// Whether this machine has looked for every agent of the route.
-    are_agents_known: bool,
+    /// The choices of the route whose agent or login this machine has not looked at.
+    not_known: Vec<RouteChoice>,
     /// The choice that the newest agent was started with.
     ran_as: Option<RouteChoice>,
     /// Why the chat would leave that choice.
@@ -1086,18 +1156,18 @@ impl Network {
                 ),
             });
         };
-        if !question.are_agents_known {
+        let request = question.request(&question.machines);
+        let chosen = question.router().choose(&request, Some(&question.current));
+        if question.waits_for_check(chosen.as_ref().ok()) {
             return Ok(Next::NotKnown);
         }
 
-        let request = question.request(&question.machines);
-        let chosen = question.router().choose(&request, Some(&question.current));
         let Placement { machine, choice } = match chosen {
             Ok(placement) => placement,
             Err(wait) => {
                 return Ok(Next::Nowhere {
                     until: wait.until,
-                    detail: self.describe(&wait),
+                    detail: self.describe(&wait, wanted.has_policy),
                 });
             }
         };
@@ -1162,7 +1232,10 @@ impl Network {
                 ErrorReason::Unavailable,
                 "No other machine may run the chats of this group",
             )),
-            Err(wait) => Err(refusal(ErrorReason::Unavailable, self.describe(&wait))),
+            Err(wait) => Err(refusal(
+                ErrorReason::Unavailable,
+                self.describe(&wait, wanted.has_policy),
+            )),
         }
     }
 
@@ -1504,7 +1577,11 @@ impl Network {
         let settings = self.settings()?;
         let accounts = accounts_in(&settings);
         let known = self.routing().lock();
-        let are_agents_known = choices().all(|choice| {
+        let is_known = |choice: &&RouteChoice| {
+            if wanted.has_policy && !known.has_looked_at_sandbox {
+                return false;
+            }
+
             let Some(found) = known.own.harnesses.get(&choice.harness) else {
                 return Harness::from_id(&choice.harness).is_none();
             };
@@ -1512,7 +1589,9 @@ impl Network {
             let has_login = kind.and_then(AccountKind::harness) == Some(&choice.harness);
             let is_unusable = wanted.has_policy && known.own.no_policies.is_some();
             !has_login || is_unusable || found.has_looked_for(&choice.account, wanted.has_policy)
-        });
+        };
+        let not_known = choices().filter(|choice| !is_known(choice)).cloned();
+        let not_known = not_known.collect();
         let network = known.network(
             &me,
             &settings,
@@ -1541,7 +1620,7 @@ impl Network {
             cannot_enforce,
             me,
             machines,
-            are_agents_known,
+            not_known,
             network,
             usage: known.usage_within_limits(&settings, spared),
             handover: handover_in(&settings),
@@ -1553,7 +1632,7 @@ impl Network {
     }
 
     /// Why nothing fits, for a person to read.
-    fn describe(&self, wait: &Wait) -> String {
+    fn describe(&self, wait: &Wait, has_policy: bool) -> String {
         let names: BTreeMap<_, _> = self
             .machines()
             .into_iter()
@@ -1561,6 +1640,18 @@ impl Network {
             .collect();
         let settings = self.settings().unwrap_or_default();
         let accounts = accounts_in(&settings);
+        let me = self.machine();
+        let known = self.routing().lock();
+        let not_checked = |machine: &MachineId, choice: &RouteChoice| {
+            let report = match known.others.get(machine) {
+                Some(heard) => &heard.report,
+                None if me.as_ref() == Some(machine) => &known.own,
+                None => return None,
+            };
+            let found = report.harnesses.get(&choice.harness)?;
+            let [login, _] = found.logins_for(choice.account, has_policy);
+            login?.not_checked
+        };
         let mut reasons = Vec::new();
         for (Placement { machine, choice }, obstacle) in &wait.obstacles {
             let account = accounts.get(&choice.account);
@@ -1577,6 +1668,12 @@ impl Network {
                 _ => place,
             };
             let place = place.map_or_else(String::new, |place| format!(" on {place}"));
+            let not_checked = not_checked(machine, choice);
+            let not_checked = not_checked.filter(|_| *obstacle == Obstacle::SignedOut);
+            let obstacle = not_checked.map_or_else(
+                || obstacle.to_string(),
+                |why| format!("The login could not be checked. {why}"),
+            );
             let reason = format!("{account}, {}{place}: {obstacle}.", choice.model);
             if !reasons.contains(&reason) {
                 reasons.push(reason);
@@ -1591,6 +1688,25 @@ impl Network {
 }
 
 impl Question {
+    /// Whether something that this machine has not looked at yet could be better than what
+    /// the router chose.
+    fn waits_for_check(&self, chosen: Option<&Placement>) -> bool {
+        let Some(chosen) = chosen else {
+            return !self.not_known.is_empty();
+        };
+        let step_of = |choice: &RouteChoice| {
+            let mut steps = self.steps.iter();
+            steps.position(|step| step.choices.contains(choice))
+        };
+        let of_chosen = step_of(&chosen.choice);
+        let is_here = chosen.machine == self.me;
+        self.not_known.iter().any(|choice| {
+            let step = step_of(choice);
+            let is_as_good = step == of_chosen && !is_here;
+            step < of_chosen || is_as_good || self.ran_as.as_ref() == Some(choice)
+        })
+    }
+
     fn router(&self) -> Router<'_> {
         Router {
             network: &self.network,

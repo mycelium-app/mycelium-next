@@ -22,6 +22,7 @@ similar = "3.3.0"
 tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+vt100.workspace = true
 
 [dev-dependencies]
 acp_mock.workspace = true

@@ -772,6 +772,30 @@ fn a_machine_that_is_cut_off_stops_its_agents_and_goes_on_when_it_is_back() {
 }
 
 #[test]
+fn a_message_to_a_machine_that_is_cut_off_says_so_and_starts_when_it_is_back() {
+    let (at_atlas, at_orion) = (Folders::new(), Folders::new());
+    let atlas = Server::start(&at_atlas);
+    let orion = Server::start(&at_orion);
+    let (mut on_atlas, mut on_orion) = (atlas.connect(), orion.connect());
+    on_orion.wait_at_most(WITHIN);
+    create_network(&mut on_atlas, "atlas");
+    join(&mut on_atlas, &mut on_orion, "orion", Role::Worker);
+    let chat = on_orion.start_chat();
+    prompt(&mut on_orion, chat, "work");
+    finished_turns(&mut on_orion, chat, 1);
+
+    atlas.kill();
+    wait_until(|| at_orion.agents(), Vec::is_empty);
+    prompt(&mut on_orion, chat, "go on");
+    let reason = on_orion.wait_for_reason(chat);
+
+    assert!(reason.contains("control plane"), "{reason}");
+    let _atlas = Server::start(&at_atlas);
+    on_orion.wait_until_nothing_waits();
+    finished_turns(&mut on_orion, chat, 2);
+}
+
+#[test]
 fn an_agent_from_before_the_network_stops_too_when_its_machine_is_cut_off() {
     let (at_atlas, at_orion) = (
         Folders::new(),

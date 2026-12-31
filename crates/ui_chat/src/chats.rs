@@ -16,8 +16,8 @@ use runtime_protocol::{
     app,
     client::RequestError,
     command::{
-        ChatSummary, Command, ErrorReason, FollowFrom, FromServer, HarnessSummary, MachineSummary,
-        Reply, RunningTurn, StartChat,
+        ChatProgress, ChatSummary, Command, ErrorReason, FollowFrom, FromServer, HarnessSummary,
+        MachineSummary, Reply, RunningTurn, StartChat,
     },
     id::{
         AccountId, ChatId, GroupId, HarnessId, MachineId, Mark, ModelId, PromptId, RouteId, Tag,
@@ -76,6 +76,8 @@ pub struct NewPlace {
 pub struct Chat {
     pub transcript: Transcript,
     pub status: Status,
+    /// What it is doing and how far it has got. Runtime says when that is over.
+    pub progress: Option<ChatProgress>,
     /// The turn that was asked to stop.
     stopping: Option<RunningTurn>,
     /// The newest entry when the person asked for the agent to be tried again.
@@ -91,6 +93,8 @@ pub struct Chat {
     is_awaited: bool,
     /// The answer to following it is due, and no newer status has overtaken it.
     status_due: bool,
+    /// Why its next message has not started, if its log does not say so.
+    pub waits_for: Option<String>,
     history_end: Option<Option<Mark>>,
 }
 
@@ -99,6 +103,7 @@ impl Chat {
         Self {
             transcript: Transcript::default(),
             status,
+            progress: None,
             stopping: None,
             retried_at: None,
             new_route: None,
@@ -107,6 +112,7 @@ impl Chat {
             start: None,
             is_awaited: false,
             status_due: false,
+            waits_for: None,
             history_end: None,
         }
     }
@@ -1042,7 +1048,11 @@ impl Chats {
         cx.spawn(async move |this, cx| {
             let answer = answer.await;
             let _ = this.update(cx, |this, cx| match answer {
-                Ok(Reply::Following { newest, status }) => {
+                Ok(Reply::Following {
+                    newest,
+                    status,
+                    progress,
+                }) => {
                     if let Some(chat) = this.opened.get_mut(&id) {
                         chat.history_end = Some(newest);
                         cx.notify();
@@ -1050,7 +1060,7 @@ impl Chats {
 
                     let due = this.opened.get(&id).is_some_and(|chat| chat.status_due);
                     if due {
-                        this.set_status(id, status, cx);
+                        this.set_status(id, status, None, progress, cx);
                     }
                 }
                 Err(error) if is_gone(&error) => {
@@ -1276,7 +1286,12 @@ impl Chats {
                     self.send_unconfirmed(chat, cx);
                 }
             }
-            FromServer::StatusChanged { chat, status } => self.set_status(chat, status, cx),
+            FromServer::StatusChanged {
+                chat,
+                status,
+                waits_for,
+                progress,
+            } => self.set_status(chat, status, waits_for, progress, cx),
             FromServer::ChatChanged(summary) => {
                 let chat = summary.chat;
                 self.put(summary);
@@ -1295,9 +1310,18 @@ impl Chats {
         }
     }
 
-    fn set_status(&mut self, id: ChatId, status: Status, cx: &mut Context<Self>) {
+    fn set_status(
+        &mut self,
+        id: ChatId,
+        status: Status,
+        waits_for: Option<String>,
+        progress: Option<ChatProgress>,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(chat) = self.opened.get_mut(&id) {
             chat.status = status;
+            chat.waits_for = waits_for;
+            chat.progress = progress;
             chat.status_due = false;
             cx.notify();
         }

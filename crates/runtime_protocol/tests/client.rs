@@ -147,6 +147,8 @@ async fn answers_reach_the_request_they_belong_to_in_any_order() {
             .send(FromServer::StatusChanged {
                 chat,
                 status: Status::Idle,
+                waits_for: None,
+                progress: None,
             })
             .await;
         server
@@ -279,4 +281,22 @@ async fn says_when_the_server_is_not_running() {
     let connected = Client::connect(&folder.path().join("socket")).await;
 
     assert!(matches!(connected, Err(ConnectError::NotRunning(_))));
+}
+
+#[test]
+fn a_status_says_what_a_message_waits_for_only_if_it_waits() {
+    let chat = ChatId::generate();
+    let status = Status::Idle;
+    let from_earlier = serde_json::json!({ "status_changed": { "chat": chat, "status": status } });
+    let without_a_wait = FromServer::StatusChanged {
+        chat,
+        status,
+        waits_for: None,
+        progress: None,
+    };
+
+    let read: FromServer = serde_json::from_value(from_earlier.clone()).unwrap();
+
+    assert_eq!(read, without_a_wait);
+    assert_eq!(serde_json::to_value(without_a_wait).unwrap(), from_earlier);
 }

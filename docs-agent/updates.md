@@ -25,6 +25,7 @@ Agreed: one download that needs no Nix, `install.sh`, updates by itself, and a b
 
 - `curl -fsSL https://raw.githubusercontent.com/mycelium-app/mycelium-next/main/install.sh | sh`, then `sh -s -- join` to join a network too, and `sh -s -- arbiter join` for an arbiter.
 - Everything typed is read from `/dev/tty`.
+- At the end it names joining as the next step, if the machine is in no network. The commands that it prints work in the same shell: with `~/.local/bin/` in front, if that folder is not in `PATH` yet, as for a new user on Ubuntu.
 - It needs no root. Lingering, and the AppArmor profile that bubblewrap needs on Ubuntu 24.04, do: it says why, prints the exact command and goes on. Sandboxed chats say what is missing until then.
 - Running it again repairs the installation or brings the newest version, and never joins twice.
 - A relay has no install command: Runtime has no relay program.

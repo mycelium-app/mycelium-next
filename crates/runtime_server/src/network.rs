@@ -66,10 +66,13 @@ use crate::{
     copying_folders::{CopySender, FolderCopy},
     files::write_private,
     harness_settings::check_harness_settings,
+    held::HeldChanges,
     left_chats::LeftChats,
     mentions::StartForMention,
+    meter::Meter,
     models::nobody_can_read_them,
     moves::{Fetch, Holding},
+    news::{AllNews, NewsOfChats},
     providers::ModelRequest,
     refusal::refusal,
     rights::{OutOfReach, Right, Rights},
@@ -120,6 +123,8 @@ const HOLDING: &str = "holding";
 const FETCH_LOG: &str = "fetch_log";
 const FETCH_SESSION: &str = "fetch_session";
 const FETCH_FOLDER: &str = "fetch_folder";
+const FOLDER_SIZE: &str = "folder_size";
+const NEWS: &str = "news";
 const LOOK_FOR_CHATS: &str = "look_for_chats";
 const MODEL_REQUEST: &str = "model_request";
 /// The setting that holds the network's own relays.
@@ -149,6 +154,12 @@ const TELL_ARBITERS_AGAIN_AFTER: Duration = Duration::from_secs(5);
 const QUICK_TELLINGS_AGAIN: u32 = 12;
 const TELL_ARBITER_WITHIN: Duration = Duration::from_secs(5);
 const COPIES_WAITING: usize = 16;
+/// Less than another machine lets the news count.
+const NEWS_AGAIN_AFTER: Duration = Duration::from_secs(5);
+const HEAR_NEWS_WITHIN: Duration = Duration::from_secs(2);
+/// How long a change is passed on again while its chat moves.
+const MOVED_WITHIN: Duration = Duration::from_secs(30 * 60);
+const PASS_ON_AGAIN: Duration = Duration::from_millis(200);
 const ASK_AGAIN: Duration = Duration::from_secs(1);
 const ANSWER_SETTINGS_WITHIN: Duration = Duration::from_secs(60);
 pub(crate) const PASSED_ON_WITHIN: Duration = Duration::from_secs(60);
@@ -189,6 +200,8 @@ struct Shared {
     routing: Routing,
     updates: OwnUpdates,
     servers: AppServers,
+    news: Arc<AllNews>,
+    held: HeldChanges,
 }
 
 /// When the connection to each machine that is not connected any more was lost.
@@ -223,6 +236,7 @@ struct Place {
     updates: OwnUpdates,
     orders: Orders,
     servers: AppServers,
+    news: Arc<AllNews>,
 }
 
 /// What a machine needs to be in its network again after a restart.
@@ -328,6 +342,7 @@ pub enum Arriving {
     FetchLog(Fetch<Held>, CopyReply),
     FetchSession(Fetch<HeldSession>, CopyReply),
     FetchFolder(Fetch<Option<String>>, FolderStream),
+    FolderSize(Fetch<Option<String>>, CopyReply),
 }
 
 pub struct CopyReply(Stream);
@@ -435,6 +450,8 @@ impl Network {
             updates: OwnUpdates::new(routing.clone()),
             routing,
             servers: AppServers::default(),
+            news: Arc::default(),
+            held: HeldChanges::default(),
         }));
         if network.0.left.is_leaving() {
             network.delete_place().await?;
@@ -1206,6 +1223,46 @@ impl Network {
         recorded.or_else(|| Some(place.rights.owned_chat(chat)?.kind?.group))
     }
 
+    pub fn news(&self) -> &AllNews {
+        &self.0.news
+    }
+
+    pub fn held(&self) -> &HeldChanges {
+        &self.0.held
+    }
+
+    /// Hears of a chat that this machine was given just now.
+    pub async fn renew_right(&self) -> Answer<()> {
+        self.place()?.renew_right().await
+    }
+
+    /// Tells every other machine the news of the chats that run here, and again and again as
+    /// long as there are some. Never returns.
+    pub async fn spread_news(&self) {
+        let mut known = self.news().follow();
+        let mut told = NewsOfChats::new();
+        let mut again_at = Instant::now();
+        loop {
+            self.news().forget_old();
+            let mut news = known.borrow_and_update().own.clone();
+            let owned: BTreeSet<_> = self.owned().into_iter().collect();
+            news.retain(|chat, news| owned.contains(&(*chat, news.term)));
+            let is_due = !news.is_empty() && again_at <= Instant::now();
+            if (news != told || is_due)
+                && let Ok(place) = self.place()
+            {
+                place.tell_news(&news).await;
+                told = news;
+                again_at = Instant::now() + NEWS_AGAIN_AFTER;
+            }
+
+            tokio::select! {
+                _ = known.changed() => {}
+                () = sleep(NEWS_AGAIN_AFTER) => {}
+            }
+        }
+    }
+
     pub fn out_of_reach(&self) -> &OutOfReach {
         &self.0.out_of_reach
     }
@@ -1281,6 +1338,7 @@ impl Network {
         question: &FolderCopy,
         copy: &CopySender,
         held: Option<String>,
+        meter: &Meter,
     ) -> Answer<Option<String>> {
         let place = self.place()?;
         let sent = async {
@@ -1288,7 +1346,8 @@ impl Network {
             let Stream { mut send, mut recv } = opened.await?;
             write_message(&mut send, &serde_json::to_vec(question)?).await?;
             if let Some(wanted) = question.copy.clone() {
-                send = copy.send(wanted, held, send).await?;
+                let sent = copy.send(wanted, held, meter.count(send)).await?;
+                send = sent.into_inner();
             }
 
             send.shutdown().await?;
@@ -1438,27 +1497,32 @@ impl Network {
     }
 
     /// Has the machine that runs the chat make a change, and returns its answer.
-    /// Nothing is kept here, so a change that was not made is refused.
+    /// Nothing is kept here, so a change that was not made is refused. Follows a chat that
+    /// moves meanwhile.
     pub async fn pass_on(&self, chat: ChatId, change: &Change) -> Answer<()> {
-        let place = self.place()?;
-        let owner = place.find_owner(chat).await?;
-        if owner == *place.mesh.machine() {
-            return Err(refusal(
-                ErrorReason::Unavailable,
-                "The chat is on its way to this machine. Try again in a moment",
-            ));
-        }
+        let until = Instant::now() + MOVED_WITHIN;
+        loop {
+            let place = self.place()?;
+            let owner = place.find_owner(chat).await?;
+            let answer = place.pass_on_to(&owner, chat, change).await;
+            let is_unavailable =
+                matches!(&answer, Err(error) if error.reason == ErrorReason::Unavailable);
+            if !is_unavailable || Instant::now() > until {
+                return answer;
+            }
 
-        let question = (chat, change);
-        let asked = ask::<_, Answer<()>>(&place.mesh, &owner, PASS_ON, &question);
-        let answer = timeout(PASSED_ON_WITHIN, asked).await;
-        answer.ok().flatten().unwrap_or_else(|| {
-            let name = place.name_of(&owner);
-            Err(refusal(
-                ErrorReason::Unavailable,
-                format!("{name} runs this chat and cannot be reached. Try again when it is online"),
-            ))
-        })
+            let news = self.news().follow();
+            let is_moving = news
+                .borrow()
+                .of(chat)
+                .is_some_and(|it| it.progress.is_some());
+            let has_moved = place.find_owner(chat).await.is_ok_and(|now| now != owner);
+            if !has_moved && !(is_moving && self.is_online(&owner)) {
+                return answer;
+            }
+
+            sleep(PASS_ON_AGAIN).await;
+        }
     }
 
     pub async fn holding(&self, node: &MachineId, chat: ChatId) -> Answer<Holding> {
@@ -1497,6 +1561,7 @@ impl Network {
         node: &MachineId,
         question: &Fetch<Option<String>>,
         copies: Copies,
+        meter: &Meter,
     ) -> Answer<()> {
         let place = self.place()?;
         let fetched = async {
@@ -1507,11 +1572,8 @@ impl Network {
             let newest: Answer<Option<String>> = serde_json::from_slice(&answer)?;
             if let Ok(Some(copy)) = &newest {
                 let copy = copy.clone();
-                let received = blocking(move || {
-                    let mut from = SyncIoBridge::new(recv);
-                    copies.receive(&copy, &mut from)
-                });
-                received.await?;
+                let mut from = meter.count(SyncIoBridge::new(recv));
+                blocking(move || copies.receive(&copy, &mut from)).await?;
             }
 
             anyhow::Ok(newest.map(drop))
@@ -1522,6 +1584,17 @@ impl Network {
                 format!("The copy of the folder did not arrive: {error:#}"),
             ))
         })
+    }
+
+    /// How many bytes [`Network::fetch_folder`] brings. `None` if the other machine cannot say.
+    pub async fn folder_size(
+        &self,
+        node: &MachineId,
+        question: &Fetch<Option<String>>,
+    ) -> Option<u64> {
+        let place = self.place().ok()?;
+        let size: Option<Answer<u64>> = ask(&place.mesh, node, FOLDER_SIZE, question).await;
+        size?.ok()
     }
 
     /// Whether `asker` owns the chat in the term it claims, so that it may have
@@ -1965,6 +2038,7 @@ impl Network {
             updates: self.0.updates.clone(),
             orders: Orders::default(),
             servers: self.0.servers.clone(),
+            news: self.0.news.clone(),
             saved,
             ledger,
             tools: Tools::new(self.0.mcp.clone()),
@@ -2508,6 +2582,22 @@ impl Place {
         }
     }
 
+    /// Leaves out what a machine may not have.
+    async fn tell_news(&self, news: &NewsOfChats) {
+        let online = self.mesh.links().borrow().clone();
+        let told = online.into_keys().map(|machine| async move {
+            let rules = self.rules();
+            let mut news = news.clone();
+            news.retain(|chat, _| {
+                let group = self.rights.owned_chat(*chat).and_then(|it| it.kind);
+                group.is_some_and(|it| rules.may_open(it.group, &machine).is_ok())
+            });
+            let asked = ask::<_, ()>(&self.mesh, &machine, NEWS, &news);
+            timeout(HEAR_NEWS_WITHIN, asked).await
+        });
+        join_all(told).await;
+    }
+
     fn name_of(&self, machine: &MachineId) -> String {
         let settings = self.settings_of(machine);
         settings.map_or_else(|| machine.to_string(), |machine| machine.name)
@@ -2533,6 +2623,26 @@ impl Place {
         let allowed = rules(&facts.settings).may_open(known.group, asker);
         allowed.map_err(not_allowed)?;
         Ok(known.owner.clone())
+    }
+
+    async fn pass_on_to(&self, owner: &MachineId, chat: ChatId, change: &Change) -> Answer<()> {
+        if owner == self.mesh.machine() {
+            return Err(refusal(
+                ErrorReason::Unavailable,
+                "The chat is on its way to this machine. Try again in a moment",
+            ));
+        }
+
+        let question = (chat, change);
+        let asked = ask::<_, Answer<()>>(&self.mesh, owner, PASS_ON, &question);
+        let answer = timeout(PASSED_ON_WITHIN, asked).await;
+        answer.ok().flatten().unwrap_or_else(|| {
+            let name = self.name_of(owner);
+            Err(refusal(
+                ErrorReason::Unavailable,
+                format!("{name} runs this chat and cannot be reached. Try again when it is online"),
+            ))
+        })
     }
 
     async fn find_owner(&self, chat: ChatId) -> Answer<MachineId> {
@@ -2835,6 +2945,21 @@ impl Place {
 
                 return;
             }
+            FOLDER_SIZE => {
+                if let Ok(fetch) = serde_json::from_slice(&question) {
+                    let copy = Arriving::FolderSize(fetch, CopyReply(stream));
+                    let _ = self.copies.send(CopyArriving { from, copy }).await;
+                }
+
+                return;
+            }
+            NEWS => match serde_json::from_slice(&question) {
+                Ok(news) if !self.viewers().contains(&from) => {
+                    self.news.hear(from, news);
+                    encode(&())
+                }
+                _ => None,
+            },
             COPY_FOLDER => {
                 if let Ok(copy) = serde_json::from_slice(&question) {
                     let stream = FolderStream {

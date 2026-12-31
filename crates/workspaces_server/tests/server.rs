@@ -14,7 +14,7 @@ use runtime_protocol::{
     id::{AccountId, AppId, ChatId, PromptId, Tag, Timestamp},
     log::{ChatFolder, Status, TurnOutcome},
     raw::RawJson,
-    settings::{Percent, Role},
+    settings::{Percent, PlaceChoice, Role},
     usage::UsageWindow,
 };
 use serde_json::json;
@@ -427,6 +427,41 @@ async fn a_terminal_runs_a_shell_in_the_folder_and_ends_with_it() {
     let output = String::from_utf8_lossy(&output);
     assert!(output.contains("found it"), "{output}");
     assert!(output.contains("30 100"), "{output}");
+}
+
+#[tokio::test]
+async fn a_chat_without_a_chosen_folder_has_files_git_and_terminals() {
+    let world = World::new();
+    let folder = Folder::empty();
+    folder.write("notes.txt", "three tablets");
+    let summary = ChatSummary {
+        folder: ChatFolder::Throwaway,
+        ..world.unheard_chat(folder.path())
+    };
+    let chat = summary.chat;
+    world.add(summary);
+    let mut window = world.window().await;
+
+    let request = files::Request::List {
+        path: String::new(),
+    };
+    let list = window.ask(Request::Files { chat, request }).await.unwrap();
+    let Reply::Files(files::Reply::Entries(entries)) = list else {
+        panic!("no entries: {list:?}");
+    };
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].name, "notes.txt");
+
+    let request = git::Request::Read;
+    let read = window.ask(Request::Git { chat, request }).await.unwrap();
+    assert_eq!(read, Reply::Git(git::Reply::State(State::NoRepository)));
+
+    let size = Size {
+        rows: 30,
+        columns: 100,
+    };
+    let opened = window.ask(Request::OpenTerminal { chat, size }).await;
+    assert!(matches!(opened, Ok(Reply::Terminal(_))), "{opened:?}");
 }
 
 #[tokio::test]
@@ -1169,6 +1204,105 @@ async fn an_agent_starts_workspaces_only_where_its_group_works() {
     let prompts = world.prompts_after(1).await;
     assert!(prompts[0].1.starts_with("Mycelium Workspaces: the agent"));
     assert_eq!(world.started()[0].group, world.group);
+}
+
+/// A workspace that a person started without a folder, and the one that Runtime made.
+fn without_folder(world: &World) -> (ChatId, Folder) {
+    let folder = Folder::empty();
+    let summary = ChatSummary {
+        folder: ChatFolder::Throwaway,
+        ..world.unheard_chat(folder.path())
+    };
+    let chat = summary.chat;
+    world.add(summary);
+    (chat, folder)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_workspace_without_a_folder_starts_others_without_one() {
+    let world = World::new();
+    let (chat, _folder) = without_folder(&world);
+
+    let start = json!({ "message": "Compare the prices" });
+    world.call(chat, "start_workspace", start).await.unwrap();
+    let started = world.started();
+    assert_eq!(started.len(), 1);
+    assert_eq!(started[0].folder, ChatFolder::Throwaway);
+    assert_eq!(started[0].place, PlaceChoice::default());
+    let prompts = world.prompts_after(1).await;
+    assert!(prompts[0].1.contains("Compare the prices"));
+
+    let again = json!({ "message": "Compare the weights" });
+    let next = started[0].chat;
+    world.call(next, "start_workspace", again).await.unwrap();
+    assert_eq!(world.started()[1].folder, ChatFolder::Throwaway);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_workspace_without_a_folder_cannot_name_one_for_looser_rules() {
+    let world = World::new();
+    let shared = Folder::empty();
+    shared.write("inner/one.txt", "one");
+    world.add_chat(shared.path());
+    let (chat, own) = without_folder(&world);
+    own.write("inner/one.txt", "one");
+
+    let named = [
+        shared.path().to_owned(),
+        shared.path().join("inner"),
+        own.path().to_owned(),
+        own.path().join("inner"),
+    ];
+    for folder in named {
+        let start = json!({ "message": "Fix the timer", "folder": folder });
+        let refused = world.call(chat, "start_workspace", start).await;
+        assert!(refused.unwrap_err().contains("Leave out the folder"));
+    }
+
+    let steps = json!({ "title": "Compare tablets", "steps": [
+        { "key": "prices", "title": "Prices", "prompt": "Compare them", "folder": "inner" },
+    ] });
+    let refused = world.call(chat, "propose_workflow", steps).await;
+    assert!(refused.unwrap_err().contains("Leave out the folder"));
+    assert!(world.started().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_steps_of_a_workspace_without_a_folder_have_none_either() {
+    let world = World::new();
+    let (chat, _folder) = without_folder(&world);
+    let mut window = world.window().await;
+    window.ask(Request::Follow).await.unwrap();
+    let steps = json!({ "title": "Compare tablets", "steps": [
+        { "key": "prices", "title": "Prices", "prompt": "Compare the prices" },
+    ] });
+    let proposed = world.call(chat, "propose_workflow", steps).await.unwrap();
+    let workflow: WorkflowId = proposed
+        .split_whitespace()
+        .find_map(|word| word.trim_end_matches('.').parse().ok())
+        .unwrap();
+    window.item(&Key::Workflow(workflow), |_| true).await;
+    let start = What::StartWorkflow { workflow };
+    window.change(start).await.unwrap();
+
+    world.prompts_after(1).await;
+    assert_eq!(world.started()[0].folder, ChatFolder::Throwaway);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_assistant_starts_a_workspace_in_a_folder_of_its_group() {
+    let world = World::new();
+    let shared = Folder::empty();
+    world.add_chat(shared.path());
+    let mut window = world.window().await;
+    window.ask(Request::Follow).await.unwrap();
+    let (_, chat) = assistant_with_chat(&world, &mut window).await;
+
+    let start = json!({ "message": "Fix the timer", "folder": shared.path() });
+    world.call(chat, "start_workspace", start).await.unwrap();
+    let started = world.started().pop().unwrap();
+    let wanted = ChatFolder::Chosen(shared.path().display().to_string());
+    assert_eq!(started.folder, wanted);
 }
 
 #[tokio::test(start_paused = true)]

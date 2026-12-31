@@ -1,12 +1,15 @@
 #![allow(clippy::unwrap_used)]
 
 use runtime_protocol::{
-    command::{Command, FromClient, FromServer, MachineSummary},
+    command::{
+        ChatProgress, Command, FromClient, FromServer, MachineSummary, ProgressAmount, Reply,
+    },
     id::{ChatId, Position, PromptId, Term, Timestamp},
-    log::{AcpMessage, AcpSide, Entry, Event, WithdrawnBy},
+    log::{AcpMessage, AcpSide, Entry, Event, Status, WithdrawnBy},
     raw::RawJson,
     settings::LimitChoices,
 };
+use serde_json::json;
 
 const ODDLY_FORMATTED_ACP: &str =
     r#"{"z": 1.10, "a" : 12345678901234567890123, "text":"\u00e9", "z": 2}"#;
@@ -137,4 +140,53 @@ fn a_machine_that_says_nothing_about_versions_is_still_read() {
 
     assert!(machine.harness_versions.is_empty());
     assert_eq!(machine.updates, None);
+}
+
+#[test]
+fn an_older_server_sends_a_status_without_progress() {
+    let chat = ChatId::generate();
+    let changed = json!({ "status_changed": { "chat": chat, "status": "working" } });
+    let following = json!({ "following": { "newest": null, "status": "working" } });
+
+    let read: FromServer = serde_json::from_value(changed.clone()).unwrap();
+    let answer: Reply = serde_json::from_value(following.clone()).unwrap();
+
+    let status = Status::Working;
+    let progress = None;
+    let expected = FromServer::StatusChanged {
+        chat,
+        status,
+        waits_for: None,
+        progress: progress.clone(),
+    };
+    assert_eq!(read, expected);
+    assert_eq!(serde_json::to_value(read).unwrap(), changed);
+    let expected = Reply::Following {
+        newest: None,
+        status,
+        progress,
+    };
+    assert_eq!(answer, expected);
+    assert_eq!(serde_json::to_value(answer).unwrap(), following);
+}
+
+#[test]
+fn the_progress_of_a_chat_reaches_a_client() {
+    let amount = ProgressAmount {
+        done: 340_000_000,
+        total: 1_200_000_000,
+    };
+    let sent = FromServer::StatusChanged {
+        chat: ChatId::generate(),
+        status: Status::Working,
+        waits_for: None,
+        progress: Some(ChatProgress {
+            text: "Moving to orion".to_owned(),
+            amount: Some(amount),
+        }),
+    };
+
+    let line = serde_json::to_string(&sent).unwrap();
+
+    assert_eq!(serde_json::from_str::<FromServer>(&line).unwrap(), sent);
 }

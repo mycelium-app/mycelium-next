@@ -128,6 +128,10 @@ has_systemd() {
   systemctl --user show-environment >/dev/null 2>&1
 }
 
+say_no_systemd() {
+  say "This session has no systemd for your user, so nothing was started. Sign in directly, for example with SSH, and run this again."
+}
+
 restart_service() {
   systemctl --user daemon-reload && systemctl --user enable "$service" 2>/dev/null &&
     systemctl --user restart "$service"
@@ -160,7 +164,7 @@ starts() {
 
 start_service() {
   if ! has_systemd; then
-    say "This session has no systemd for your user, so nothing was started. Sign in directly, for example with SSH, and run this again."
+    say_no_systemd
     joins=false
     return 0
   fi
@@ -215,6 +219,40 @@ say_what_needs_root() {
   fi
 }
 
+our_command() {
+  file="$root/current/bin/$program"
+  link="$programs/$program"
+  if [ "$(readlink "$link" 2>/dev/null || true)" != "$file" ]; then
+    echo "~${file#"$HOME"}"
+  elif [ "$(command -v "$program" 2>/dev/null || true)" != "$link" ]; then
+    echo "~${link#"$HOME"}"
+  else
+    echo "$program"
+  fi
+}
+
+say_how_to_go_on() {
+  command="$(our_command)"
+  case ":$PATH:$command" in
+    *":$programs:"* | *"/current/bin/$program") ;;
+    *) say "~${programs#"$HOME"} is not in the PATH of this shell, so use $command here. $program alone works after you sign in again." ;;
+  esac
+  ! is_joined || return 0
+
+  if ! has_systemd; then
+    [ "$role" = runtime ] || say_no_systemd
+    return 0
+  fi
+
+  if [ "$role" = arbiter ]; then
+    say "The arbiter starts once it is in a network. Choose to add a machine in Runtime settings on another machine, then run this and type the code:"
+    echo "  $command --folder ~${arbiter_folder#"$HOME"} join && systemctl --user enable --now $service"
+  else
+    say "To join a network, choose to add a machine in Runtime settings on another machine, then run this and type the code:"
+    echo "  $command join"
+  fi
+}
+
 main() {
   if [ -e "$units/mycelium-arbiter.service" ] && [ ! -e "$units/mycelium-runtime.service" ]; then
     role=arbiter
@@ -253,10 +291,9 @@ main() {
   elif $joins; then
     join_network
     [ "$role" = runtime ] || start_service
-  elif [ "$role" = arbiter ] && ! is_joined; then
-    say "The arbiter starts once it is in a network. Run this again with: arbiter join"
   fi
   say "Mycelium Runtime $version is installed."
+  say_how_to_go_on
 }
 
 main "$@"

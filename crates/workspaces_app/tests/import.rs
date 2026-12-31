@@ -229,7 +229,7 @@ fn a_new_workspace_can_start_in_the_folder_of_a_project(cx: &mut TestAppContext)
     let key = Key::Project(ProjectId::generate());
     world.records.push((None, key, Item::Project(project)));
     world.open(WIDE, cx);
-    world.click("Folder: Choose a folder", cx);
+    world.click("Folder: No folder", cx);
     world.click("harbour, /work/harbour", cx);
     assert!(world.sees("Folder: harbour", cx));
 }

@@ -155,9 +155,12 @@ fn a_prompt_sent_while_a_chat_is_shortened_runs_once_afterwards() {
     wait_until(|| asked.exists(), |exists| *exists);
 
     let second = send(&mut client, chat, "go on");
+    let is_said = |said: &[Option<String>]| said.last().is_some_and(Option::is_some);
+    let said = client.follow_progress(chat, |said, _| is_said(said));
     fs::write(folders.home().join("go"), "").unwrap();
     let transcript = finished_turns(&mut client, chat, 2);
 
+    assert_eq!(said.last().unwrap().as_deref(), Some("Shortening the chat"));
     assert_eq!(accepted(&transcript), [first, second]);
     assert_eq!(sessions(&transcript), SHORTENED_ONCE);
     assert!(prompts_sent(&transcript)[1].contains("We counted sheep."));

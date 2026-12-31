@@ -1,5 +1,9 @@
 # Mycelium
 
+> <picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/mycelium-app/mycelium-next/HEAD/docs/ai-x-dark.svg"><img align="left" width="72" height="72" alt="AI:X" src="docs/ai-x-light.svg"></picture>
+> **This software is [AI made](https://0rwx.com/).**<br>
+> This software is still quite heavy in development, most components are stable but may exhibit weird behaviour. My confidence level of this project is 3/5.
+
 Mycelium is an agent platform and runtime.
 
 This is early software. Settings, data and the sandbox can still change or fail, so keep a backup of anything you need.
@@ -41,7 +45,7 @@ To join a network too, choose to add a machine in Runtime settings on another ma
 curl -fsSL https://raw.githubusercontent.com/mycelium-app/mycelium-next/main/install.sh | sh -s -- join
 ```
 
-For an arbiter, end the line with `arbiter join` instead.
+For an arbiter, end the line with `arbiter join` instead. If Mycelium Runtime is installed already, `~/.local/bin/runtime_server join` does the same as the line above.
 
 It updates itself. Running the first command again repairs the installation, or brings the newest version. Everything is in `~/.local/share/mycelium-runtime`, together with your chats.
 

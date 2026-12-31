@@ -104,6 +104,7 @@ Agreed: a person can choose the machine and the sandbox of one chat, when it sta
 - **The ledger holds the choice and decides.** The chat's log only shows it, because a worker that was taken over can write the log. The ledger checks the chosen machine at each move.
 - **The same goes for the group and the kind of folder** that decide a chat's policy: they come from the ledger, never from the log.
 - **"Allow for this chat"** does not go along when a chat moves away from a machine that may not change settings. The next machine asks again.
+- A chat moves as soon as its machine is chosen, or when its turn ends. A message sent meanwhile starts on the chosen machine, and can be taken back until then.
 - A chat with a chosen machine waits while that machine is offline. Taking the choice back lets it move again.
 - A chosen folder alone does not tie a chat to its machine, because folders are copied. See [files](files.md).
 - **Who may choose another sandbox:** a person on a machine that can change settings, for any chat, and a person on any other machine only for a chat that runs on that machine and no other. Otherwise an agent on a worker could start a chat without a sandbox on a control plane node, and change the whole network.

@@ -28,8 +28,8 @@ use runtime_protocol::{
     account::{Login, OfferedModel},
     client::RequestError,
     command::{
-        ChatSummary, Command, CommandError, ErrorReason, FollowFrom, FromServer, HarnessState,
-        HarnessSummary, MachineSummary, Reply, StartChat,
+        ChatProgress, ChatSummary, Command, CommandError, ErrorReason, FollowFrom, FromServer,
+        HarnessState, HarnessSummary, MachineSummary, ProgressAmount, Reply, StartChat,
     },
     id::{
         AccountId, ChatId, GroupId, HarnessId, MachineId, Mark, ModelId, PolicyId, Position,
@@ -464,6 +464,8 @@ fn allowing_a_question_answers_the_agent(cx: &mut TestAppContext) {
     screen.receive(FromServer::StatusChanged {
         chat,
         status: Status::Waiting,
+        waits_for: None,
+        progress: None,
     });
     screen.receive(permission(chat));
 
@@ -491,7 +493,12 @@ fn asked_to_allow(options: &[(&str, &str, &str)], cx: &mut TestAppContext) -> Sc
     screen.click("Older", cx);
     screen.runtime.asked();
     let status = Status::Waiting;
-    screen.receive(FromServer::StatusChanged { chat, status });
+    screen.receive(FromServer::StatusChanged {
+        chat,
+        status,
+        waits_for: None,
+        progress: None,
+    });
     screen.receive(asks_to_allow(chat, options));
     screen
 }
@@ -716,7 +723,12 @@ fn a_paused_chat_says_why_and_when_it_goes_on(cx: &mut TestAppContext) {
     };
 
     screen.receive(entries(chat, 1, paused(in_2100)));
-    let status = |status| FromServer::StatusChanged { chat, status };
+    let status = |status| FromServer::StatusChanged {
+        chat,
+        status,
+        waits_for: None,
+        progress: None,
+    };
     screen.receive(status(Status::Paused));
     assert!(screen.sees(&goes_on(cx), cx));
     cx.update(|cx| ui_appearance::change(cx, |chosen| chosen.times = Times::Absolute));
@@ -727,6 +739,28 @@ fn a_paused_chat_says_why_and_when_it_goes_on(cx: &mut TestAppContext) {
 
     screen.receive(status(Status::Working));
     assert!(!screen.sees("Every account has reached its limit", cx));
+}
+
+#[gpui_kit::test]
+fn a_message_that_waits_says_what_for_until_it_starts(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(px(1120.), cx);
+    let older = summary("Older");
+    let chat = older.chat;
+    screen.runtime.connect(vec![older], cx);
+    screen.click("Older", cx);
+    let reason = "This machine cannot reach the network's control plane";
+    let status = |status, waits_for| FromServer::StatusChanged {
+        chat,
+        status,
+        waits_for,
+        progress: None,
+    };
+
+    screen.receive(status(Status::Idle, Some(reason.to_owned())));
+    assert!(screen.sees(reason, cx));
+
+    screen.receive(status(Status::Working, None));
+    assert!(!screen.sees(reason, cx));
 }
 
 #[gpui_kit::test]
@@ -800,6 +834,208 @@ fn a_moved_chat_names_its_machine_and_the_files_left_behind(cx: &mut TestAppCont
     screen.click("Moved to Orion without 2 files", cx);
 
     assert!(screen.sees("video.mp4\ntarget/", cx));
+}
+
+fn moving(amount: Option<(u64, u64)>) -> Option<ChatProgress> {
+    Some(ChatProgress {
+        text: "Moving to orion".to_owned(),
+        amount: amount.map(|(done, total)| ProgressAmount { done, total }),
+    })
+}
+
+/// What a screen reader is told about the only progress bar.
+fn heard_of_bar(screen: &Screen, cx: &mut TestAppContext) -> Value {
+    VisualTestContext::from_window(screen.window, cx).simulate_accessibility_activation();
+    let tree = screen.act(cx, |window, _| window.debug_a11y_tree_json());
+    let tree: Value = serde_json::from_str(&tree.unwrap()).unwrap();
+    let nodes = tree["nodes"].as_object().unwrap().values();
+    let mut bars = nodes.filter(|node| node["aria"]["role"] == "ProgressIndicator");
+    let bar = bars.next().unwrap()["aria"].clone();
+    assert!(bars.next().is_none());
+    bar
+}
+
+#[gpui_kit::test]
+fn a_moving_chat_shows_how_far_it_has_got_until_it_has_moved(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(px(1120.), cx);
+    let chat = open_older(&mut screen, false, cx).chat;
+    let changed = |status, progress| FromServer::StatusChanged {
+        chat,
+        status,
+        waits_for: None,
+        progress,
+    };
+    screen.receive(changed(Status::Working, None));
+    assert!(screen.sees("Working", cx));
+
+    let amount = (300_000_000, 1_200_000_000);
+    screen.receive(changed(Status::Working, moving(Some(amount))));
+    assert!(screen.sees("Moving to orion", cx));
+    assert!(screen.sees("300 of 1,200 MB", cx));
+    assert!(!screen.sees("Working", cx));
+    let bar = heard_of_bar(&screen, cx);
+    assert_eq!(bar["label"], "Moving to orion");
+    assert_eq!(bar["numeric_value"], 25.);
+
+    let small = (20_000, 340_500);
+    screen.receive(changed(Status::Starting, moving(Some(small))));
+    assert!(screen.sees("20 of 341 kB", cx));
+    assert!(!screen.sees("Starting", cx));
+
+    let moved = ChatMoved {
+        machine: MachineId::new("a-public-key"),
+        folder: "/work".to_owned(),
+        missing_files: Vec::new(),
+    };
+    screen.receive(entries(chat, 1, vec![moved.into()]));
+    screen.receive(changed(Status::Working, None));
+    assert!(!screen.sees("Moving to orion", cx));
+    assert!(screen.sees("Working", cx));
+}
+
+#[gpui_kit::test]
+fn a_paused_chat_that_moves_shows_only_its_progress(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(px(1120.), cx);
+    let chat = open_older(&mut screen, false, cx).chat;
+    let detail = "The machine went offline";
+    let paused = ChatPaused {
+        until: None,
+        detail: detail.to_owned(),
+    };
+    screen.receive(entries(chat, 1, vec![paused.into()]));
+    let changed = |progress| FromServer::StatusChanged {
+        chat,
+        status: Status::Paused,
+        waits_for: None,
+        progress,
+    };
+    screen.receive(changed(None));
+    assert!(screen.sees(detail, cx));
+
+    screen.receive(changed(moving(None)));
+
+    assert!(screen.sees("Moving to orion", cx));
+    assert!(!screen.sees(detail, cx));
+}
+
+/// Where the filled part of the bar begins and how wide it is.
+fn filled(screen: &Screen, cx: &mut TestAppContext) -> (f32, f32) {
+    screen.act(cx, |window, cx| {
+        window.refresh();
+        window.render_frame(cx);
+        let line = window.find("progress-line").bounds();
+        let line = line.scale(window.scale_factor());
+        let accent = ui_appearance::palette(cx).accent;
+        let quads = window.painted_quads().into_iter();
+        let mut filled = quads.filter(|quad| {
+            let is_in_line = line.contains(&quad.bounds.center());
+            is_in_line && quad.background.as_solid() == Some(accent)
+        });
+        let bounds = filled.next().unwrap().bounds;
+        (bounds.origin.x.as_f32(), bounds.size.width.as_f32())
+    })
+}
+
+#[gpui_kit::test]
+fn a_bar_without_an_amount_moves_unless_motion_is_reduced(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(px(1120.), cx);
+    let chat = open_older(&mut screen, false, cx).chat;
+    screen.receive(FromServer::StatusChanged {
+        chat,
+        status: Status::Working,
+        waits_for: None,
+        progress: moving(None),
+    });
+    assert_eq!(heard_of_bar(&screen, cx)["numeric_value"], Value::Null);
+    let draw_twice = |cx: &mut TestAppContext| {
+        cx.executor().advance_clock(Duration::from_millis(300));
+        let first = filled(&screen, cx);
+        cx.executor().advance_clock(Duration::from_millis(300));
+        (first, filled(&screen, cx))
+    };
+
+    let (first, later) = draw_twice(cx);
+    assert_ne!(first, later);
+
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (first, later) = draw_twice(cx);
+    assert_eq!(first, later);
+}
+
+#[gpui_kit::test]
+fn the_bar_of_a_moving_chat_is_as_wide_as_a_phone(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(px(360.), cx);
+    screen.runtime.connect(vec![summary("Older")], cx);
+    screen.click("Chats", cx);
+    screen.click("Older", cx);
+    let (command, answer) = screen.runtime.asked();
+    let Command::Follow { chat, .. } = command else {
+        panic!("not following: {command:?}");
+    };
+    answer
+        .send(Ok(Reply::Following {
+            newest: None,
+            status: Status::Working,
+            progress: None,
+        }))
+        .unwrap();
+    let mut progress = moving(Some((49_999_000_000, 50_000_000_000)));
+    progress.as_mut().unwrap().text = "Moving to the machine in the workshop".to_owned();
+    screen.receive(FromServer::StatusChanged {
+        chat,
+        status: Status::Working,
+        waits_for: None,
+        progress,
+    });
+    let line = |screen: &Screen, cx: &mut TestAppContext| {
+        screen.act(cx, |window, _| window.find("progress-line").bounds())
+    };
+
+    assert_eq!(line(&screen, cx).size.width, px(336.));
+    let amount = screen.act(cx, |window, _| {
+        window.find_by_label("49,999 of 50,000 MB").bounds()
+    });
+    assert_eq!(amount.right(), px(348.));
+    assert!(amount.left() > px(12.));
+
+    cx.simulate_window_resize(screen.window, size(px(1120.), px(720.)));
+    assert_eq!(line(&screen, cx).size.width, px(340.));
+}
+
+#[gpui_kit::test]
+fn a_moving_chat_that_is_opened_again_shows_its_progress(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(px(1120.), cx);
+    screen.runtime.connect(vec![summary("Older")], cx);
+    screen.click("Older", cx);
+    let (_, answer) = screen.runtime.asked();
+
+    answer
+        .send(Ok(Reply::Following {
+            newest: None,
+            status: Status::Working,
+            progress: moving(Some((340_000_000, 1_200_000_000))),
+        }))
+        .unwrap();
+
+    assert!(screen.sees("Moving to orion", cx));
+    assert!(screen.sees("340 of 1,200 MB", cx));
+}
+
+#[gpui_kit::test]
+fn a_message_to_a_moving_chat_looks_sent_and_can_be_taken_back(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(px(1120.), cx);
+    let queued = queue_look(&mut screen, cx);
+    assert!(screen.sees("Waiting for its turn", cx));
+
+    screen.receive(FromServer::StatusChanged {
+        chat: queued.0,
+        status: Status::Working,
+        waits_for: None,
+        progress: moving(None),
+    });
+
+    assert!(!screen.sees("Waiting for its turn", cx));
+    take_back(&mut screen, queued, "Take back", cx);
 }
 
 #[gpui_kit::test]
@@ -932,6 +1168,8 @@ fn the_keyboard_writes_a_message_after_answering_a_question(cx: &mut TestAppCont
     screen.receive(FromServer::StatusChanged {
         chat,
         status: Status::Waiting,
+        waits_for: None,
+        progress: None,
     });
     screen.receive(permission(chat));
 
@@ -1481,7 +1719,12 @@ fn a_running_turn_goes_on_when_another_route_is_chosen(cx: &mut TestAppContext) 
     let turn = vec![PromptQueued { prompt, content }.into(), accepted.into()];
     screen.receive(entries(chat, 3, turn));
     let status = Status::Working;
-    screen.receive(FromServer::StatusChanged { chat, status });
+    screen.receive(FromServer::StatusChanged {
+        chat,
+        status,
+        waits_for: None,
+        progress: None,
+    });
 
     screen.click("Route: Everyday", cx);
     screen.click("Heavy work: Large", cx);
@@ -1508,7 +1751,12 @@ fn a_refused_route_says_why_and_leaves_the_old_one(cx: &mut TestAppContext) {
         detail: "Every account has reached its limit".to_owned(),
     };
     screen.receive(entries(chat, 3, vec![paused.into()]));
-    let status = |status| FromServer::StatusChanged { chat, status };
+    let status = |status| FromServer::StatusChanged {
+        chat,
+        status,
+        waits_for: None,
+        progress: None,
+    };
     screen.receive(status(Status::Paused));
 
     screen.click("Route: Everyday", cx);
@@ -2329,7 +2577,12 @@ fn a_chat_is_archived_and_restored_during_a_turn(cx: &mut TestAppContext) {
     let turn = vec![PromptQueued { prompt, content }.into(), accepted.into()];
     screen.receive(entries(chat, 1, turn));
     let status = Status::Working;
-    screen.receive(FromServer::StatusChanged { chat, status });
+    screen.receive(FromServer::StatusChanged {
+        chat,
+        status,
+        waits_for: None,
+        progress: None,
+    });
     let working = ChatSummary { status, ..older };
 
     choose_for_chat(&screen, "Archive", cx);
@@ -2395,7 +2648,12 @@ fn a_question_of_its_agent_restores_an_archived_chat(cx: &mut TestAppContext) {
     assert!(screen.sees("Restore", cx));
 
     let status = Status::Waiting;
-    screen.receive(FromServer::StatusChanged { chat, status });
+    screen.receive(FromServer::StatusChanged {
+        chat,
+        status,
+        waits_for: None,
+        progress: None,
+    });
     screen.receive(permission(chat));
     screen.receive(FromServer::ChatChanged(ChatSummary {
         archived: false,
@@ -2493,7 +2751,12 @@ fn lose_route(deleted: bool, during_a_turn: bool, cx: &mut TestAppContext) -> (S
         let turn = vec![PromptQueued { prompt, content }.into(), accepted.into()];
         screen.receive(entries(chat, 5, turn));
         let status = Status::Working;
-        screen.receive(FromServer::StatusChanged { chat, status });
+        screen.receive(FromServer::StatusChanged {
+            chat,
+            status,
+            waits_for: None,
+            progress: None,
+        });
     }
 
     assert!(screen.sees("Route: Everyday", cx));
@@ -2534,7 +2797,12 @@ fn send_and_choose_another(screen: &mut Screen, chat: ChatId, cx: &mut TestAppCo
     let held = vec![PromptQueued { prompt, content }.into(), paused.into()];
     screen.receive(entries(chat, 10, held));
     let status = Status::Paused;
-    screen.receive(FromServer::StatusChanged { chat, status });
+    screen.receive(FromServer::StatusChanged {
+        chat,
+        status,
+        waits_for: None,
+        progress: None,
+    });
     assert!(screen.sees(ROUTE_DELETED, cx));
     assert!(screen.sees("You: Hello", cx));
 
@@ -3400,6 +3668,7 @@ fn open_find(source: Source, position: u64, cx: &mut TestAppContext) -> Screen {
     let following = Reply::Following {
         newest: Some(newest),
         status: Status::Idle,
+        progress: None,
     };
     answer.send(Ok(following)).unwrap();
     let rest = history.split_off(20);

@@ -21,7 +21,7 @@ use runtime_harness::{
 use runtime_log::{ChatState, CurrentSession, Interrupted, Log, SessionCopy};
 use runtime_protocol::{
     app::OpenedBy,
-    command::{CommandError, ErrorReason, FollowFrom, RunningTurn},
+    command::{ChatProgress, CommandError, ErrorReason, FollowFrom, ProgressAmount, RunningTurn},
     id::{
         ChatId, HarnessId, MachineId, Mark, Position, PromptId, RouteId, SessionId, Tag, Term,
         Timestamp,
@@ -62,11 +62,14 @@ use crate::{
     files::write_private,
     folders::{make_private, make_private_again},
     harness_settings::cannot_start,
+    held::change_on_arrival,
     logins::{IfNotMoved, KeptLogin, place_login, prepare_placeholders},
+    meter::{LOOKED_AT_EVERY, Meter},
     moves::{
         is_agent_elsewhere, is_session_here, is_session_sandboxed, reason_of_move, unread_move,
     },
     network::{AppInputs, ChatChange, ChatChanged, Network, no_machines_yet},
+    news::News,
     notices::{Told, goes_on_by_itself},
     notifications::{Notice, Notifications},
     refusal::{left_network, refusal, refused},
@@ -95,6 +98,14 @@ const SECOND_COPY_WITHIN: Duration = Duration::from_secs(1);
 /// How long waiting work says nothing while its policy is unknown, as when the control
 /// plane is just adding the chat.
 const POLICY_KNOWN_WITHIN: Duration = Duration::from_secs(10);
+/// How long a message may wait before the chat says what for.
+const SAYS_WHY_AFTER: Duration = Duration::from_secs(5);
+/// The pauses before work is tried again whose agent could not be reached or started.
+const TRIES_AGAIN_AFTER: [Duration; 3] = [
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+    Duration::from_secs(60),
+];
 const ANSWER_COMMANDS_WITHIN: Duration = Duration::from_secs(10 * 60);
 const FOLDER_SETTINGS_LEFT_OUT: &str = "OpenCode no longer uses the settings in this chat's folder, such as its agents, commands and MCP servers. To use them, turn on \"Use harness settings in the folder\" in the settings of OpenCode.";
 
@@ -189,12 +200,51 @@ struct Asking {
 }
 
 type Recording = JoinHandle<Result<(), CommandError>>;
-type Answer = oneshot::Sender<Result<(), CommandError>>;
+pub type Answer = oneshot::Sender<Result<(), CommandError>>;
 
 /// A message for the agent that its keeper has not confirmed yet.
 enum Unconfirmed {
-    Answer { request: Position },
-    Option { option: String, value: Value },
+    Answer {
+        request: Position,
+    },
+    Option {
+        option: String,
+        value: Value,
+    },
+    /// The chat has not left yet.
+    Move,
+}
+
+/// A chat that goes to another machine. Its folder goes first, and the chat takes
+/// commands meanwhile.
+struct Moving {
+    to: MachineId,
+    reason: MoveReason,
+    /// Whether it goes there only because a person chose that place for it.
+    follows_place: bool,
+    meter: Meter,
+    copying: JoinSet<Result<(), CommandError>>,
+    /// The commands that asked for the move.
+    asked_by: Vec<Answer>,
+}
+
+impl Moving {
+    /// Returns whether anybody had asked for the move.
+    fn answer(self, result: &Result<(), CommandError>) -> bool {
+        let told = self.asked_by.into_iter().map(|it| it.send(result.clone()));
+        told.count() > 0
+    }
+}
+
+/// Returns now and then while the folder is copied, and with what came of it at the end.
+/// Never returns without a move.
+async fn next_of_move(moving: &mut Option<Moving>) -> Option<Result<(), CommandError>> {
+    let Some(moving) = moving else {
+        return future::pending().await;
+    };
+    let copied = timeout(LOOKED_AT_EVERY, moving.copying.join_next()).await;
+    let copied = copied.ok().flatten()?;
+    Some(copied.unwrap_or_else(|error| Err(refusal(ErrorReason::Internal, error.to_string()))))
 }
 
 /// Runs one chat until it is deleted. Dropping it leaves its agent running.
@@ -230,6 +280,13 @@ pub async fn run(
         network,
         changes,
         is_held: false,
+        held_for: None,
+        again_at: None,
+        tries: 0,
+        waits_for_check: false,
+        waiting: None,
+        moving: None,
+        has_just_arrived: false,
         notifications,
         told: Told::new(state.newest),
         state,
@@ -283,6 +340,8 @@ pub async fn run(
 
         chat.show_place().await;
         chat.advance().await;
+        chat.look_at_wait();
+        chat.tell_news();
         chat.tell_agent().await;
         chat.keep_asking().await;
         chat.notify().await;
@@ -330,26 +389,36 @@ pub async fn run(
                         continue;
                     }
 
+                    let log = chat.log.clone();
                     let (network, before) = (chat.network.clone(), chat.passing_on.take());
                     chat.passing_on = Some(tokio::spawn(async move {
                         if let Some(before) = before {
                             let _ = before.await;
                         }
 
-                        let _ = answer.send(network.pass_on(id, &change).await);
+                        let on_arrival = change_on_arrival(&network, &log, id, &change).await;
+                        let passed_on = match on_arrival {
+                            Some(result) => result,
+                            None => network.pass_on(id, &change).await,
+                        };
+                        let _ = answer.send(passed_on);
                     }));
                     continue;
                 }
 
                 let is_deletion = change.is_deletion();
-                let result = match chat.make(change).await {
-                    Ok(Some(unconfirmed)) => {
-                        chat.unconfirmed.push((unconfirmed, answer));
-                        continue;
-                    }
-                    Ok(None) => Ok(()),
-                    Err(error) => Err(error),
+                let is_arrival = matches!(change, Change::Arrive { .. });
+                let Some((result, answer)) = chat.make_for(change, answer).await else {
+                    continue;
                 };
+                if is_arrival && result.is_ok() {
+                    for (change, answer) in chat.network.held().take(id) {
+                        if let Some((result, answer)) = chat.make_for(change, answer).await {
+                            let _ = answer.send(result);
+                        }
+                    }
+                }
+
                 let is_deleted = is_deletion && result.is_ok();
                 if is_deleted {
                     requests.close();
@@ -362,6 +431,11 @@ pub async fn run(
                 }
             }
             batch = next_batch(&mut chat.agent) => chat.take(batch).await,
+            copied = next_of_move(&mut chat.moving) => {
+                if let Some(copied) = copied {
+                    chat.end_move(copied).await;
+                }
+            }
             recorded = is_recorded(&mut chat.recording) => {
                 chat.recording = None;
                 chat.take_recorded(recorded);
@@ -384,6 +458,10 @@ pub async fn run(
             }
         }
     }
+}
+
+fn progress(text: String, amount: Option<ProgressAmount>) -> ChatProgress {
+    ChatProgress { text, amount }
 }
 
 /// Never returns without a moment.
@@ -437,6 +515,25 @@ enum Turn {
     },
 }
 
+/// Why the next message of a chat has not started.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WaitsFor {
+    /// It could not be reached or started.
+    AgentToWork,
+    ControlPlane,
+    Ledger,
+    Summary,
+    Agent,
+    Check,
+}
+
+struct Waiting {
+    waits_for: WaitsFor,
+    since: Instant,
+    /// For a person to read, once it has taken a while.
+    text: Option<String>,
+}
+
 struct FailedMove {
     again_at: Instant,
     reason: String,
@@ -458,6 +555,17 @@ struct Chat {
     agent: Option<Agent>,
     /// Something failed, so nothing starts by itself until a person writes.
     is_held: bool,
+    /// What failed then, for a person to read, unless the log says it.
+    held_for: Option<String>,
+    /// When it is tried again by itself, and how often it was.
+    again_at: Option<Instant>,
+    tries: usize,
+    /// Whether work waits until this machine has looked at an agent or login.
+    waits_for_check: bool,
+    waiting: Option<Waiting>,
+    moving: Option<Moving>,
+    /// Whether no turn has started since the chat came from another machine.
+    has_just_arrived: bool,
     /// Commands to answer once the log has what they sent.
     unconfirmed: Vec<(Unconfirmed, Answer)>,
     /// Whether an agent may start or get a prompt on this machine now.
@@ -701,6 +809,29 @@ impl Chat {
         }
     }
 
+    /// Returns what came of the change and whom to tell. `None` if they are told later.
+    async fn make_for(
+        &mut self,
+        change: Change,
+        answer: Answer,
+    ) -> Option<(Result<(), CommandError>, Answer)> {
+        match self.make(change).await {
+            Ok(Some(Unconfirmed::Move)) => {
+                if let Some(moving) = &mut self.moving {
+                    moving.asked_by.push(answer);
+                }
+
+                None
+            }
+            Ok(Some(unconfirmed)) => {
+                self.unconfirmed.push((unconfirmed, answer));
+                None
+            }
+            Ok(None) => Some((Ok(()), answer)),
+            Err(error) => Some((Err(error), answer)),
+        }
+    }
+
     /// Returns what has to reach the log before the change counts as made, if
     /// it is not there yet.
     async fn make(&mut self, change: Change) -> Result<Option<Unconfirmed>, CommandError> {
@@ -769,7 +900,7 @@ impl Chat {
                     self.goes_on_at = None;
                 }
 
-                self.is_held = false;
+                self.release();
             }
             Change::SendPrompt(prompt) => {
                 let blocks: serde_json::Result<Vec<RawJson>> = prompt.content.read();
@@ -784,12 +915,18 @@ impl Chat {
                 self.write(move |log| log.queue_prompt(id, term, now(), &prompt))
                     .await
                     .map_err(refused)?;
-                self.is_held = false;
+                self.release();
                 self.wait_for_a_copy().await;
             }
             Change::WithdrawPrompt(prompt) => {
                 self.reach_agent().await?;
                 if self.pending_prompt() == Some(prompt) {
+                    let waiting = self.waiting.as_ref().filter(|it| it.text.is_some());
+                    if waiting.is_some_and(|it| it.waits_for == WaitsFor::Agent) {
+                        self.stop_turn(RunningTurn::Prompt(prompt)).await?;
+                        return Ok(None);
+                    }
+
                     return Err(refused(runtime_log::Error::PromptAlreadyAccepted(prompt)));
                 }
 
@@ -840,7 +977,12 @@ impl Chat {
                         self.network.another_machine(&wanted)?
                     }
                 };
-                self.leave(to, MoveReason::Requested).await?;
+                if self.network.machine().as_ref() == Some(&to) {
+                    return Ok(None);
+                }
+
+                self.begin_move(to, MoveReason::Requested, false)?;
+                return Ok(Some(Unconfirmed::Move));
             }
             Change::HearCommands => self.hear_commands().await.map_err(|error| {
                 let problem = format!("The chat cannot hear its commands: {error:#}");
@@ -864,8 +1006,9 @@ impl Chat {
                     Some(Event::ChatLeaving(leaving)) => leaving.uncounted_tokens,
                     _ => None,
                 };
-                self.is_held = false;
+                self.release();
                 self.started = None;
+                self.has_just_arrived = true;
             }
             Change::Delete => {
                 self.desktop = None;
@@ -1400,29 +1543,9 @@ impl Chat {
     /// Stops the agent, has a control plane node save everything, and only then
     /// lets the ledger name the new owner.
     async fn leave(&mut self, to: MachineId, reason: MoveReason) -> Result<(), CommandError> {
-        if self.network.machine().as_ref() == Some(&to) {
-            return Ok(());
-        }
-
-        self.network.may_move(self.state.group, &to)?;
-        let only = self.network.chosen_place(self.id, &self.state)?.machine;
-        if only.is_some_and(|only| only != to) {
-            return Err(refusal(
-                ErrorReason::Conflict,
-                "This chat runs only on the machine that was chosen for it. Choose another one for the chat first",
-            ));
-        }
-
-        self.network.report_to(&to).await;
-        if !self.state.open_requests.is_empty() {
-            return Err(refusal(
-                ErrorReason::Conflict,
-                "The agent waits for an answer. Answer it first, then move the chat",
-            ));
-        }
-
+        self.may_leave_for(&to)?;
+        self.tell(None, Some(progress("Saving the chat".to_owned(), None)));
         let term = self.state.newest.term;
-        self.folder_copying(term).check().await?;
         self.desktop = None;
         let started = self.last_start().await.map_err(refused)?;
         let harness = started.and_then(|started| Harness::from_id(&started.harness));
@@ -1432,7 +1555,8 @@ impl Chat {
         let made = blocking(move || fs::create_dir_all(was_here)).await;
         made.map_err(|error| refusal(ErrorReason::Internal, error.to_string()))?;
         self.save_session().await;
-        self.folder_copying(term).hand_over().await?;
+        let meter = Meter::default();
+        self.folder_copying(term).hand_over(&meter).await?;
         let leaving = ChatLeaving {
             to: to.clone(),
             reason,
@@ -1444,6 +1568,7 @@ impl Chat {
         self.wait_until_saved_elsewhere().await?;
         self.send_session().await;
         self.network.give_up(self.id, term).await?;
+        let going_to = to.clone();
         let change = ChatChange::Move { term, to };
         let moved = self.network.change_chat(self.id, change).await;
         self.copying.shutdown().await;
@@ -1452,7 +1577,145 @@ impl Chat {
             self.may_record = true;
         }
 
-        moved.map(drop)
+        moved?;
+        let text = format!("Moving to {}", self.network.name_of(&going_to));
+        self.tell(None, Some(progress(text, None)));
+        self.network.news().hand_on(self.id, &going_to);
+        Ok(())
+    }
+
+    fn may_leave_for(&self, to: &MachineId) -> Result<(), CommandError> {
+        self.network.may_move(self.state.group, to)?;
+        let only = self.network.chosen_place(self.id, &self.state)?.machine;
+        if only.is_some_and(|only| only != *to) {
+            return Err(refusal(
+                ErrorReason::Conflict,
+                "This chat runs only on the machine that was chosen for it. Choose another one for the chat first",
+            ));
+        }
+
+        if !self.state.open_requests.is_empty() {
+            return Err(refusal(
+                ErrorReason::Conflict,
+                "The agent waits for an answer. Answer it first, then move the chat",
+            ));
+        }
+
+        Ok(())
+    }
+
+    /// Copies the folder to where the chat goes. The chat leaves once that is done.
+    fn begin_move(
+        &mut self,
+        to: MachineId,
+        reason: MoveReason,
+        follows_place: bool,
+    ) -> Result<(), CommandError> {
+        self.may_leave_for(&to)?;
+        if self.moving.as_ref().is_some_and(|moving| moving.to == to) {
+            return Ok(());
+        }
+
+        self.stop_move(refusal(
+            ErrorReason::Conflict,
+            "The chat goes to another machine that was chosen since",
+        ));
+        let (network, meter) = (self.network.clone(), Meter::default());
+        let folder = self.folder_copying(self.state.newest.term);
+        let mut copying = JoinSet::new();
+        let (target, counted) = (to.clone(), meter.clone());
+        copying.spawn(async move {
+            network.report_to(&target).await;
+            folder.hand_over(&counted).await
+        });
+        self.moving = Some(Moving {
+            to,
+            reason,
+            follows_place,
+            meter,
+            copying,
+            asked_by: Vec::new(),
+        });
+        Ok(())
+    }
+
+    fn stop_move(&mut self, why: CommandError) {
+        if let Some(moving) = self.moving.take() {
+            moving.answer(&Err(why));
+        }
+    }
+
+    /// Has the chat leave, or remembers why it could not.
+    async fn end_move(&mut self, copied: Result<(), CommandError>) {
+        let Some(moving) = self.moving.take() else {
+            return;
+        };
+        let to = moving.to.clone();
+        let moved = match copied {
+            Ok(()) => self.leave(to.clone(), moving.reason).await,
+            Err(error) => Err(error),
+        };
+        let was_asked = moving.answer(&moved);
+        if let Err(error) = moved {
+            if !was_asked {
+                self.remember_failed_move(to, error);
+            }
+
+            self.follow_right();
+        }
+    }
+
+    /// Takes the chat to the machine that a person chose for it, between two turns. One that
+    /// apps may still put files into goes with its first message. Returns whether it moves.
+    async fn follow_place(&mut self) -> bool {
+        let place = self.network.chosen_place(self.id, &self.state);
+        let only = place.ok().and_then(|place| place.machine);
+        if let Some(moving) = &self.moving {
+            let is_wanted = only.as_ref() == Some(&moving.to);
+            if is_wanted || (only.is_none() && !moving.follows_place) {
+                return true;
+            }
+
+            self.stop_move(refusal(
+                ErrorReason::Conflict,
+                "Another place was chosen for the chat",
+            ));
+        }
+
+        let is_elsewhere = only.is_some() && only != self.network.machine();
+        let is_between_turns = self.state.turn.is_none()
+            && !self.has_work()
+            && !self.state.is_starting()
+            && self.state.open_requests.is_empty()
+            && self.unconfirmed.is_empty()
+            && self.pending_prompt().is_none();
+        if !is_elsewhere || !is_between_turns || may_be_filled(&self.state) {
+            return false;
+        }
+
+        self.forget_old_failed_moves();
+        let Ok(wanted) = self.wanted().await else {
+            return false;
+        };
+        let machine = match self.network.next_turn(&wanted) {
+            Ok(Next::ChosenMachine(machine)) => machine,
+            Ok(Next::Elsewhere { to, .. }) => {
+                let Placement { machine, choice } = to;
+                let reason = MoveReason::Requested;
+                if self.ask_for_summary(Some(&machine), &choice, reason).await {
+                    return true;
+                }
+
+                machine
+            }
+            _ => return false,
+        };
+        if let Err(error) = self.begin_move(machine.clone(), MoveReason::Requested, true) {
+            self.remember_failed_move(machine, error);
+            return false;
+        }
+
+        true
     }
 
     /// Returns once every control plane node that is online and may have the
@@ -1821,7 +2084,7 @@ impl Chat {
             let ended = TurnEnded { outcome, tokens };
             let ended = self.append(vec![ended.into()], None).await;
             if let Err(error) = ended {
-                self.lose_contact(anyhow!(error));
+                self.lose_contact(anyhow!(error)).await;
             }
         }
     }
@@ -1847,7 +2110,7 @@ impl Chat {
         let mut batch = match batch {
             Ok(batch) => batch,
             Err(AgentError::Disconnected(_)) => return self.let_go_of_agent(),
-            Err(error) => return self.lose_contact(anyhow!(error)),
+            Err(error) => return self.lose_contact(anyhow!(error)).await,
         };
         let summary = batch.summary.take();
         let is_shortening = summary
@@ -1861,7 +2124,8 @@ impl Chat {
         let mut options: Vec<(String, Value)> =
             batch.events.iter().filter_map(option_sent).collect();
         let mut events = batch.events.clone();
-        let was_at_work = !is_between_turns || self.state.is_starting();
+        let was_starting = self.state.is_starting();
+        let was_at_work = !is_between_turns || was_starting;
         let may_have_failed = was_at_work || events.iter().any(is_part_of_turn);
         let was_for_summary = summary.is_some();
         if let Some(Summary { reason, text }) = summary {
@@ -1875,7 +2139,7 @@ impl Chat {
                 Err(_) if needs_transcript => {
                     let mut entries = match self.entries(FollowFrom::Start).await {
                         Ok(entries) => entries,
-                        Err(error) => return self.lose_contact(anyhow!(error)),
+                        Err(error) => return self.lose_contact(anyhow!(error)).await,
                     };
                     entries.extend(events.iter().filter_map(|event| self.unsaved_entry(event)));
                     let text = newest_summary(&entries);
@@ -1897,24 +2161,25 @@ impl Chat {
             Ok(()) => {}
             Err(runtime_log::Error::OlderTerm { .. }) => {
                 if let Err(error) = self.take_late(batch).await {
-                    self.lose_contact(error);
+                    self.lose_contact(error).await;
                 }
 
                 return;
             }
-            Err(error) => return self.lose_contact(anyhow!(error)),
+            Err(error) => return self.lose_contact(anyhow!(error)).await,
         }
 
         self.uncounted_tokens = add_tokens(self.uncounted_tokens, batch.unreported_tokens);
         if let Some(agent) = &mut self.agent
             && let Err(error) = agent.confirm(&batch.bookmark)
         {
-            return self.lose_contact(anyhow!(error));
+            return self.lose_contact(anyhow!(error)).await;
         }
 
         for (unconfirmed, answer) in mem::take(&mut self.unconfirmed) {
             let is_confirmed = match &unconfirmed {
                 Unconfirmed::Answer { request } => !self.is_open(*request),
+                Unconfirmed::Move => false,
                 Unconfirmed::Option { option, value } => {
                     let sent = options
                         .iter()
@@ -1940,6 +2205,15 @@ impl Chat {
             && !self.may_try_another_model().await;
         let is_route_untried = batch.ended.is_some() && self.is_route_new;
         self.is_held = !is_route_untried && (self.is_held || is_turned_away || has_failed);
+        if self.is_held && was_starting && batch.ended == Some(ExitCause::Crashed) {
+            let mut exits = batch.events.iter().filter_map(|event| match event {
+                Event::AgentExited(exited) => Some(exited.detail.trim_end_matches('.')),
+                _ => None,
+            });
+            let reason = exits.next().unwrap_or("It ended before it was ready");
+            self.hold(reason, true).await;
+        }
+
         if has_finished_step {
             self.forget_old_failed_moves();
             self.look_at_limits().await;
@@ -2187,6 +2461,17 @@ impl Chat {
     /// Does the next thing that needs no person: reaching the agent, starting
     /// one, or giving it a prompt.
     async fn advance(&mut self) {
+        self.waits_for_check = false;
+        if self.state.turn.is_some() {
+            self.tries = 0;
+            self.has_just_arrived = false;
+        }
+
+        if self.again_at.is_some_and(|at| at <= Instant::now()) {
+            self.again_at = None;
+            self.is_held = false;
+        }
+
         if self.network.right(self.id) == Right::Left {
             if self.state.has_agent()
                 && let Err(error) = self.end_agent_here(Turn::Ends).await
@@ -2248,18 +2533,22 @@ impl Chat {
         let waits_for_policy = !self.is_held && is_being_added && self.has_work() && !is_taken;
         if waits_for_policy && let Err(error) = policy {
             if let Err(error) = self.wait_for_policy(error).await {
-                self.lose_contact(error);
+                self.lose_contact(error).await;
             }
 
             return;
         }
 
-        if self.is_held || !self.may_start || self.shorten(false) || !self.has_work() {
+        if self.is_held || !self.may_start || self.follow_place().await {
+            return;
+        }
+
+        if self.shorten(false) || !self.has_work() {
             return;
         }
 
         if let Err(error) = self.begin_work().await {
-            self.lose_contact(error);
+            self.lose_contact(error).await;
         }
     }
 
@@ -2311,7 +2600,10 @@ impl Chat {
                 detail: error.message,
             });
             match next {
-                Next::NotKnown => return Ok(()),
+                Next::NotKnown => {
+                    self.waits_for_check = true;
+                    return Ok(());
+                }
                 Next::OwnLogin => break (None, None),
                 Next::Here { choice, moved } => break (Some(choice), moved),
                 Next::Nowhere { until, detail } => {
@@ -2324,7 +2616,7 @@ impl Chat {
                 }
                 Next::ChosenMachine(machine) => {
                     let reason = MoveReason::Requested;
-                    if !self.stays_after_trying(machine, reason).await {
+                    if self.moves_if_it_may(machine, reason) {
                         return Ok(());
                     }
                 }
@@ -2334,7 +2626,7 @@ impl Chat {
                         return Ok(());
                     }
 
-                    if !self.stays_after_trying(machine, reason).await {
+                    if self.moves_if_it_may(machine, reason) {
                         return Ok(());
                     }
                 }
@@ -2437,14 +2729,15 @@ impl Chat {
         }
     }
 
-    /// Moves the chat, or remembers why it could not. Returns whether it may go on here.
-    async fn stays_after_trying(&mut self, machine: MachineId, reason: MoveReason) -> bool {
-        let Err(error) = self.leave(machine.clone(), reason).await else {
+    /// Begins to move the chat, or remembers why it may not.
+    fn moves_if_it_may(&mut self, machine: MachineId, reason: MoveReason) -> bool {
+        let begun = self.begin_move(machine.clone(), reason, false);
+        if let Err(error) = begun {
+            self.remember_failed_move(machine, error);
             return false;
-        };
-        self.remember_failed_move(machine, error);
-        self.follow_right();
-        self.may_start
+        }
+
+        true
     }
 
     /// Whether the next agent can have the session of the newest one. Also `true` if it is not
@@ -2530,6 +2823,147 @@ impl Chat {
         Ok(())
     }
 
+    /// What the next message waits for, if neither the log nor the status says so.
+    fn waits_for(&self) -> Option<WaitsFor> {
+        let right = self.network.right(self.id);
+        let is_tried_again = self.is_held && self.again_at.is_some();
+        let has_ended_badly = matches!(self.state.status(), Status::Paused | Status::Failed);
+        let is_said =
+            (has_ended_badly && !is_tried_again) || right == Right::Left || self.is_elsewhere();
+        if is_said || !self.has_work() {
+            None
+        } else if self.is_held {
+            Some(WaitsFor::AgentToWork)
+        } else if !self.may_start && matches!(right, Right::Owned { .. }) {
+            Some(WaitsFor::ControlPlane)
+        } else if !self.may_start {
+            Some(WaitsFor::Ledger)
+        } else if self.is_summing_up() {
+            Some(WaitsFor::Summary)
+        } else if self.pending_prompt().is_some() {
+            Some(WaitsFor::Agent)
+        } else {
+            self.waits_for_check.then_some(WaitsFor::Check)
+        }
+    }
+
+    /// Finds out why the next message has not started, once that has taken a while.
+    fn look_at_wait(&mut self) {
+        let waiting = self.waiting.take();
+        self.waiting = self.waits_for().map(|waits_for| {
+            let same = waiting.filter(|it| it.waits_for == waits_for);
+            same.unwrap_or_else(|| Waiting {
+                waits_for,
+                since: Instant::now(),
+                text: None,
+            })
+        });
+        let untold = self.waiting.as_ref().filter(|it| it.text.is_none());
+        let due = untold.filter(|it| it.since.elapsed() >= SAYS_WHY_AFTER);
+        let Some(waits_for) = due.map(|it| it.waits_for) else {
+            return;
+        };
+        let (cause, text) = self.describe_wait(waits_for);
+        eprintln!("Chat {} has a message that waits: {cause}", self.id);
+        if let Some(waiting) = &mut self.waiting {
+            waiting.text = Some(text);
+        }
+    }
+
+    /// Tells those who follow the chat, on every machine, what its log does not say.
+    fn tell_news(&self) {
+        let right = self.network.right(self.id);
+        if self.may_write(right) || right == Right::Left {
+            let progress = self.progress();
+            let waits_for = self.waiting.as_ref().and_then(|it| it.text.clone());
+            let waits_for = waits_for.or_else(|| self.why_not_moved());
+            self.tell(waits_for.filter(|_| progress.is_none()), progress);
+        }
+    }
+
+    fn tell(&self, waits_for: Option<String>, progress: Option<ChatProgress>) {
+        let news = News {
+            term: self.state.newest.term,
+            waits_for,
+            progress,
+        };
+        self.network.news().tell(self.id, news);
+    }
+
+    fn progress(&self) -> Option<ChatProgress> {
+        if let Some(moving) = &self.moving {
+            let text = format!("Moving to {}", self.network.name_of(&moving.to));
+            return Some(progress(text, moving.meter.amount()));
+        }
+
+        let summing_up_for = self.agent.as_ref().and_then(Agent::summing_up_for);
+        if let Some(reason) = summing_up_for {
+            let text = match reason {
+                MoveReason::Compaction => "Shortening the chat",
+                _ => "Saving the chat",
+            };
+            return Some(progress(text.to_owned(), None));
+        }
+
+        let is_starting = self.has_just_arrived && self.may_start && !self.is_held;
+        let is_paused = matches!(self.state.status(), Status::Paused | Status::Failed);
+        if !is_starting || is_paused || !self.has_work() {
+            return None;
+        }
+
+        let agent = self.state.agent.as_ref().filter(|_| self.state.has_agent());
+        let harness = agent.and_then(|agent| Harness::from_id(&agent.harness));
+        let name = harness.map_or("the agent", Harness::name);
+        Some(progress(format!("Starting {name}"), None))
+    }
+
+    /// Why a chat without a message is not on the machine that a person chose for it.
+    fn why_not_moved(&self) -> Option<String> {
+        let place = self.network.chosen_place(self.id, &self.state).ok()?;
+        let to = place.machine.filter(|_| !self.has_work())?;
+        let failed = self.failed_moves.get(&to)?;
+        Some(format!(
+            "This chat has not moved to {}. {}. It is tried again by itself.",
+            self.network.name_of(&to),
+            failed.reason.trim_end_matches('.')
+        ))
+    }
+
+    /// For the server's log, and for a person to read.
+    fn describe_wait(&self, waits_for: WaitsFor) -> (&'static str, String) {
+        match waits_for {
+            WaitsFor::AgentToWork => (
+                "its agent failed",
+                self.held_for.clone().unwrap_or_else(|| {
+                    "This chat's agent could not go on. Send any message to try again.".to_owned()
+                }),
+            ),
+            WaitsFor::ControlPlane => (
+                "the control plane does not answer",
+                "This machine cannot reach the network's control plane, so it may not start this chat's agent. The chat goes on by itself once the control plane is back.".to_owned(),
+            ),
+            WaitsFor::Ledger => (
+                "the control plane has not recorded it",
+                match &self.not_recorded {
+                    Some(error) => error.message.clone(),
+                    None => "This chat is still being added to the network. It goes on by itself once the control plane answers.".to_owned(),
+                },
+            ),
+            WaitsFor::Summary => (
+                "its agent sums it up",
+                "The agent is summing this chat up first. The message starts by itself after that.".to_owned(),
+            ),
+            WaitsFor::Agent => (
+                "its agent has not accepted it",
+                "The agent has the message and does not answer. Take the message back to stop the agent, then send it again.".to_owned(),
+            ),
+            WaitsFor::Check => (
+                "an agent or login of its route is being checked",
+                "Mycelium Runtime is checking an agent or login of this chat's route. The message starts by itself after that, within 2 minutes.".to_owned(),
+            ),
+        }
+    }
+
     /// When a chat that cannot run may go on by itself, or has to say why it does not.
     fn try_again_at(&self) -> Option<Instant> {
         let paused_until = self.state.paused.as_ref().and_then(|it| it.until);
@@ -2541,7 +2975,16 @@ impl Chat {
             .map(|since| since + POLICY_KNOWN_WITHIN);
         let desktop = self.desktop.as_ref();
         let desktop_ends = desktop.and_then(|desktop| desktop.access.ends_at(&self.network));
-        let once = [usage_is_back, policy_is_late, desktop_ends];
+        let untold = self.waiting.as_ref().filter(|it| it.text.is_none());
+        let wait_is_due = untold.map(|it| it.since + SAYS_WHY_AFTER);
+        let again_at = self.again_at.filter(|_| self.is_held);
+        let once = [
+            usage_is_back,
+            policy_is_late,
+            desktop_ends,
+            wait_is_due,
+            again_at,
+        ];
         let ahead = once.into_iter().flatten().chain(moves);
         ahead.filter(|moment| *moment > Instant::now()).min()
     }
@@ -2667,7 +3110,7 @@ impl Chat {
         }
 
         if let Err(error) = self.try_connect().await {
-            self.lose_contact(error);
+            self.lose_contact(error).await;
         }
     }
 
@@ -3317,13 +3760,60 @@ impl Chat {
 
     /// Lets go of the agent, which its keeper keeps running and recording. The
     /// next command that needs it connects again and reads what was missed.
-    fn lose_contact(&mut self, error: anyhow::Error) {
+    async fn lose_contact(&mut self, error: anyhow::Error) {
         eprintln!(
             "Chat {} is waiting for its next command: {error:#}",
             self.id
         );
+        let may_have_message = self.pending_prompt().is_some();
+        let is_missing = matches!(error.downcast_ref(), Some(StartError::ProgramMissing(_)));
         self.let_go_of_agent();
+        let mut reason = format!("{error:#}").trim_end_matches('.').to_owned();
+        if may_have_message {
+            reason.push_str(
+                ". It may already have your message, so Mycelium Runtime does not send that again by itself",
+            );
+        }
+
+        self.hold(&reason, !may_have_message && !is_missing).await;
+    }
+
+    /// Starts nothing until a person writes, or for a while if work waits and it `may_try_again`.
+    /// Says why if the log does not.
+    async fn hold(&mut self, reason: &str, may_try_again: bool) {
         self.is_held = true;
+        let pause = TRIES_AGAIN_AFTER.get(self.tries);
+        let pause = pause.filter(|_| may_try_again && self.has_work());
+        self.again_at = pause.map(|pause| Instant::now() + *pause);
+        let reason = format!("This chat's agent could not go on: {reason}");
+        if self.again_at.is_some() {
+            self.tries += 1;
+            self.held_for = Some(format!("{reason}. Mycelium Runtime tries again by itself."));
+            return;
+        }
+
+        let detail = format!("{reason}. Send any message to try again.");
+        self.held_for = Some(detail.clone());
+        let is_silent = match self.state.status() {
+            Status::Idle | Status::Paused => true,
+            Status::Failed => self.tries > 0,
+            _ => false,
+        };
+        let may_write = self.may_write(self.network.right(self.id));
+        if is_silent
+            && may_write
+            && self.has_work()
+            && let Err(error) = self.pause(None, detail).await
+        {
+            eprintln!("Chat {} could not save why it waits: {error:#}", self.id);
+        }
+    }
+
+    /// Lets work start again, as after something new from a person.
+    fn release(&mut self) {
+        self.is_held = false;
+        self.again_at = None;
+        self.tries = 0;
     }
 
     /// Denies what an agent that has ended still asked, and deletes what its

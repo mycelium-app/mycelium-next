@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use runtime_protocol::{
     app::{ChannelId, OpenedBy},
     command::ChatSummary,
-    id::{ChatId, GroupId},
+    id::{ChatId, GroupId, Tag},
     log::ChatFolder,
 };
 use tokio::{
@@ -13,7 +13,7 @@ use tokio::{
     task::{JoinHandle, JoinSet, spawn_blocking},
 };
 use workspaces_protocol::{
-    files,
+    ASSISTANT_TAG, files,
     message::{FromWindow, Reply, Request, ToWindow},
 };
 
@@ -260,6 +260,13 @@ async fn chat_here(
 
     let folder = folder_of(&summary).ok_or(Problem::NoFolder)?;
     Ok((summary, folder))
+}
+
+/// Whether it is a workspace that was started without a folder. Those its agent starts
+/// have to be the same, or they would follow the rules for chats with a folder.
+pub fn starts_only_own_folders(chat: &ChatSummary) -> bool {
+    let is_assistant = chat.tags.contains(&Tag::new(ASSISTANT_TAG));
+    chat.folder == ChatFolder::Throwaway && !is_assistant
 }
 
 pub fn folder_of(chat: &ChatSummary) -> Option<PathBuf> {

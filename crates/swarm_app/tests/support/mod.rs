@@ -241,6 +241,7 @@ impl Screen {
             Command::Follow { .. } => Ok(Reply::Following {
                 newest: None,
                 status: Status::Idle,
+                progress: None,
             }),
             Command::ChangeSettings { changes, based_on } => {
                 self.changes.push(Change {

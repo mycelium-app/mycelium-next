@@ -2,13 +2,13 @@ use std::sync::Arc;
 
 use runtime_log::{Change, ChatState, Follower, Log, Page, Result};
 use runtime_protocol::{
-    command::{FollowFrom, FromServer, Reply},
+    command::{ChatProgress, FollowFrom, FromServer, Reply},
     id::{ChatId, GroupId, Mark},
     log::Status,
 };
 use tokio::sync::{mpsc, watch};
 
-use crate::{blocking::blocking, reader::Reader};
+use crate::{blocking::blocking, news::Known, reader::Reader};
 
 const LARGEST_PAGE: usize = 500;
 
@@ -25,6 +25,9 @@ pub struct Following {
     changes: Follower,
     from: FollowFrom,
     status: Status,
+    news: watch::Receiver<Known>,
+    /// What the client was told that the chat waits for, and does.
+    told: (Option<String>, Option<ChatProgress>),
     /// The entry the client was told its history ends at, until it has it.
     awaited: Option<Mark>,
     to_client: mpsc::Sender<FromServer>,
@@ -46,9 +49,12 @@ impl Following {
         })
         .await?;
         let status = state.status();
+        let news = reader.network().news().follow();
+        let progress = news_of(&news.borrow(), chat, &state).1;
         let reply = Reply::Following {
             newest: Some(state.newest),
             status,
+            progress: progress.clone(),
         };
         let following = Self {
             chat,
@@ -59,6 +65,8 @@ impl Following {
             changes,
             from,
             status,
+            news,
+            told: (None, progress),
             awaited: Some(state.newest),
             to_client,
         };
@@ -129,11 +137,17 @@ impl Following {
                 }
             }
 
-            if self.status != status && state.newest == page.newest {
+            let news = news_of(&self.news.borrow_and_update(), self.chat, &state);
+            let is_news = (self.status, &self.told) != (status, &news);
+            if is_news && state.newest == page.newest {
                 self.status = status;
+                self.told.clone_from(&news);
+                let (waits_for, progress) = news;
                 let changed = FromServer::StatusChanged {
                     chat: self.chat,
                     status,
+                    waits_for,
+                    progress,
                 };
                 if !self.send(changed).await {
                     return Ok(());
@@ -143,6 +157,7 @@ impl Following {
             let change = tokio::select! {
                 change = self.changes.changed(end) => change,
                 _ = self.settings.changed() => continue,
+                Ok(()) = self.news.changed() => continue,
             };
             match change {
                 Change::Entries => {}
@@ -178,6 +193,18 @@ impl Following {
     async fn send(&self, message: FromServer) -> bool {
         self.to_client.send(message).await.is_ok()
     }
+}
+
+/// What the chat waits for, and what it does. A machine that had the chat before its log went on
+/// elsewhere has nothing to say any more.
+fn news_of(
+    known: &Known,
+    chat: ChatId,
+    state: &ChatState,
+) -> (Option<String>, Option<ChatProgress>) {
+    let news = known.of(chat).filter(|it| it.term >= state.newest.term);
+    news.map(|it| (it.waits_for.clone(), it.progress.clone()))
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

@@ -13,19 +13,21 @@ use futures_util::future::join_all;
 use runtime_harness::spec::Moved;
 use runtime_log::{ChatState, Held};
 use runtime_protocol::{
-    command::{CommandError, ErrorReason, FollowFrom},
+    command::{ChatProgress, CommandError, ErrorReason, FollowFrom, ProgressAmount},
     id::{ChatId, MachineId, Mark, Position, Term},
     log::{ChatFolder, ChatMoved, Entry, Event, MoveReason},
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::RwLockReadGuard;
+use tokio::{pin, sync::RwLockReadGuard, time::timeout};
 
 use crate::{
     blocking::blocking,
     chat::{Change, read_entries},
     chats::{Chats, CopyOf},
     copies::{Copies, CopyError, Description},
-    copying_folders::CopySender,
+    copying_folders::{CopySender, measured},
+    meter::{LOOKED_AT_EVERY, Meter},
+    news::News,
     refusal::{refusal, refused},
 };
 
@@ -99,9 +101,18 @@ impl Chats {
         }
 
         let machine = self.network().machine().ok_or_else(no_network)?;
-        let (folder, missing_files) = self
-            .bring_folder(chat, term, &state, &entries, &machine, sources)
-            .await?;
+        let meter = Meter::default();
+        let (folder, missing_files) = {
+            let bringing = self.bring_folder(chat, term, &state, &entries, sources, &meter);
+            pin!(bringing);
+            loop {
+                let brought = timeout(LOOKED_AT_EVERY, &mut bringing).await;
+                self.tell_arriving(chat, term, Ok(meter.amount()));
+                if let Ok(brought) = brought {
+                    break brought?;
+                }
+            }
+        };
         let moved = ChatMoved {
             machine,
             folder,
@@ -114,6 +125,35 @@ impl Chats {
         let arrived = self.request(chat, arrival).await;
         self.finish(arrived).await?;
         Ok(())
+    }
+
+    /// Says how far a chat is on its way to this machine, or why it does not get here.
+    pub fn tell_arriving(
+        &self,
+        chat: ChatId,
+        term: Term,
+        got: Result<Option<ProgressAmount>, &CommandError>,
+    ) {
+        let network = self.network();
+        let me = network.machine();
+        let name = me.map(|me| network.name_of(&me)).unwrap_or_default();
+        let progress = got.map(|amount| ChatProgress {
+            text: format!("Moving to {name}"),
+            amount,
+        });
+        let waits_for = progress.as_ref().err().map(|error| {
+            format!(
+                "This chat has not reached {name} yet. {}. It is tried again by itself.",
+                error.message.trim_end_matches('.')
+            )
+        });
+        let progress = progress.ok();
+        let news = News {
+            term,
+            waits_for,
+            progress,
+        };
+        network.news().tell(chat, news);
     }
 
     /// Keeps this machine from leaving its network while it gets the chat.
@@ -220,16 +260,17 @@ impl Chats {
         term: Term,
         state: &ChatState,
         entries: &[Entry],
-        machine: &MachineId,
         sources: BTreeMap<Moment, MachineId>,
+        meter: &Meter,
     ) -> Result<(String, Vec<String>), CommandError> {
+        let machine = self.network().machine().ok_or_else(no_network)?;
         let throwaway = self.setup().throwaway_folder(chat);
         let used_last = match &state.folder {
             ChatFolder::Chosen(folder) => PathBuf::from(folder),
             ChatFolder::Throwaway => throwaway.clone(),
         };
         let was_last_here = match last_machine(entries) {
-            Some(last) => last == *machine,
+            Some(last) => last == machine,
             None => self.setup().agent_folder(chat).exists(),
         };
         let is_its_folder = match &state.folder {
@@ -278,9 +319,10 @@ impl Chats {
         if let Some((_, node)) = fetched {
             let question = Fetch { chat, term, held };
             let network = self.network();
-            network
-                .fetch_folder(&node, &question, copies.clone())
-                .await?;
+            meter.begin();
+            let fetching = network.fetch_folder(&node, &question, copies.clone(), meter);
+            let measuring = network.folder_size(&node, &question);
+            measured(fetching, measuring, meter).await?;
             let reading = copies.clone();
             newest = blocking(move || newest_folder(&reading)).await?;
         }

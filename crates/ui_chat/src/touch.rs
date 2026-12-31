@@ -38,9 +38,13 @@ pub struct Sheet {
     rows: Vec<Row>,
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "nearly every row is an entry, so a box would save nothing"
+)]
 enum Row {
     Heading(SharedString),
-    Entry(Entry),
+    Entry(Box<Entry>),
 }
 
 type Act = Rc<dyn Fn(&mut Window, &mut App)>;
@@ -180,7 +184,7 @@ impl Sheet {
     }
 
     pub fn entry(mut self, entry: Entry) -> Self {
-        self.rows.push(Row::Entry(entry));
+        self.rows.push(Row::Entry(Box::new(entry)));
         self
     }
 

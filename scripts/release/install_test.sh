@@ -169,11 +169,49 @@ joins_with_the_code_that_is_typed_and_only_once() {
 }
 
 an_arbiter_starts_once_it_has_joined() {
-  install arbiter && grep -q "Run this again with: arbiter join" "$work/said" &&
+  install arbiter && grep -q "starts once it is in a network" "$work/said" &&
     ! grep -q restart "$HOME/systemctl.log" || return 1
   install_in_a_terminal arbiter join &&
     grep -qx -- '--user restart mycelium-arbiter.service' "$HOME/systemctl.log" &&
     ! grep -q "restart mycelium-runtime.service" "$HOME/systemctl.log"
+}
+
+printed_commands() {
+  sed -n 's/^  //p' "$work/said" | grep "$1"
+}
+
+without_the_folder_in_path_it_prints_what_works_in_this_shell() {
+  install || return 1
+  grep -q "~/.local/bin is not in the PATH of this shell" "$work/said" &&
+    [ "$(printed_commands join)" = '~/.local/bin/runtime_server join' ] || return 1
+  echo one-code | sh -c "$(printed_commands join)" && [ "$(cat "$HOME/joined-with")" = one-code ]
+}
+
+with_the_folder_in_path_it_prints_the_short_name() {
+  PATH="$HOME/.local/bin:$PATH" install && ! grep -q "not in the PATH" "$work/said" &&
+    [ "$(printed_commands join)" = "runtime_server join" ]
+}
+
+a_joined_machine_is_not_told_to_join() {
+  install_in_a_terminal join && ! grep -q "To join a network" "$work/said" &&
+    grep -q "use ~/.local/bin/runtime_server here" "$work/said" || return 1
+  install && ! grep -q "To join a network" "$work/said"
+}
+
+an_arbiter_prints_the_command_that_joins_and_starts_it() {
+  install arbiter || return 1
+  joining="$(printed_commands join)"
+  case "$joining" in '~/.local/bin/runtime_arbiter '*) ;; *) return 1 ;; esac
+  echo one-code | sh -c "$joining" && [ -e "$HOME/.local/share/mycelium-arbiter/joined.json" ] &&
+    grep -qx -- '--user enable --now mycelium-arbiter.service' "$HOME/systemctl.log" || return 1
+  install && ! grep -q "starts once it is in a network" "$work/said"
+}
+
+beside_another_program_of_the_same_name_it_prints_the_whole_path() {
+  mkdir -p "$HOME/.local/bin"
+  echo mine >"$HOME/.local/bin/runtime_server"
+  install && ! grep -q "alone works after" "$work/said" &&
+    [ "$(printed_commands join)" = '~/.local/share/mycelium-runtime/current/bin/runtime_server join' ]
 }
 
 an_arbiter_stays_one_when_nothing_is_said() {
@@ -277,6 +315,11 @@ check "a wrong checksum changes nothing" a_wrong_checksum_changes_nothing
 check "a version that says another number changes nothing" a_version_that_says_another_number_changes_nothing
 check "it joins with the code that is typed, and only once" joins_with_the_code_that_is_typed_and_only_once
 check "an arbiter starts once it has joined" an_arbiter_starts_once_it_has_joined
+check "without its folder in PATH it prints commands that work in this shell" without_the_folder_in_path_it_prints_what_works_in_this_shell
+check "with its folder in PATH it prints the short name" with_the_folder_in_path_it_prints_the_short_name
+check "a machine that has joined is not told to join" a_joined_machine_is_not_told_to_join
+check "an arbiter prints the command that joins and starts it" an_arbiter_prints_the_command_that_joins_and_starts_it
+check "beside another program of the same name it prints the whole path" beside_another_program_of_the_same_name_it_prints_the_whole_path
 check "an arbiter stays one when nothing is said" an_arbiter_stays_one_when_nothing_is_said
 check "an arbiter that has not joined stays one too" an_arbiter_that_has_not_joined_stays_one_too
 check "an arbiter that stops at once is a failure" an_arbiter_that_stops_at_once_is_a_failure

@@ -28,7 +28,7 @@ use crate::{
     desktop::{self, LONGEST_TEXT, LONGEST_WAIT, MOST_ACTIONS},
     problem::Problem,
     server::Server,
-    window::folder_of,
+    window::{folder_of, starts_only_own_folders},
     workflows::shorten,
 };
 
@@ -189,7 +189,9 @@ fn tools() -> Vec<Tool> {
             "propose_workflow",
             "Propose a workflow",
             "Proposes work for several agents. The person sees it in this chat and starts it. \
-             Steps without a common order run at the same time. You get a message when it ends.",
+             Steps without a common order run at the same time. You get a message when it ends. In \
+             a workspace that was started without a folder, name none: each step gets a new, empty \
+             folder and sees of the others only their results.",
             Kind::Own,
             object(
                 json!({
@@ -238,7 +240,9 @@ fn tools() -> Vec<Tool> {
             "start_workspace",
             "Start a workspace",
             "Starts an agent with a chat of its own, in this chat's group. The folder is this \
-             chat's, the one of another workspace in the group, or inside one of them.",
+             chat's, the one of another workspace in the group, or inside one of them. A \
+             workspace that was started without a folder names none: each one it starts gets a \
+             new, empty folder.",
             Kind::Start,
             object(
                 json!({
@@ -629,6 +633,13 @@ impl AgentTools {
             return Err(Problem::other("Keep the workflow to 30 steps"));
         }
 
+        let own = self.server.chat(caller.chat);
+        if own.as_ref().is_some_and(starts_only_own_folders)
+            && proposed.steps.iter().any(|step| step.folder.is_some())
+        {
+            return Err(Problem::OnlyOwnFolders);
+        }
+
         let steps = proposed.steps.into_iter().map(|step| Step {
             key: step.key,
             title: step.title,
@@ -755,8 +766,13 @@ impl AgentTools {
 
     async fn start_workspace(&self, caller: &Caller, start: Start) -> Result<ToolOutput, Problem> {
         let message = not_empty(start.message)?;
-        let (folder, machine) = match start.folder {
-            Some(folder) => {
+        let own = self.server.learn_chat(caller.chat).await;
+        let (folder, machine) = match (start.folder, own) {
+            (Some(_), Some(own)) if starts_only_own_folders(&own) => {
+                return Err(Problem::OnlyOwnFolders);
+            }
+            (None, Some(own)) if starts_only_own_folders(&own) => (None, own.machine),
+            (Some(folder), _) => {
                 let near = self.workspace_with(caller.group, &folder);
                 let near = near.ok_or_else(|| {
                     Problem::other(
@@ -764,17 +780,16 @@ impl AgentTools {
                          the first one there",
                     )
                 })?;
-                (folder, near.machine)
+                (Some(folder), near.machine)
             }
-            None => {
-                let own = self.server.learn_chat(caller.chat).await;
-                let own = own.ok_or_else(|| {
-                    Problem::other(
-                        "This chat is not a workspace. Give the folder of a workspace in your group",
-                    )
-                })?;
+            (None, Some(own)) => {
                 let folder = folder_of(&own).ok_or(Problem::NoFolder)?;
-                (folder.to_string_lossy().into_owned(), own.machine)
+                (Some(folder.to_string_lossy().into_owned()), own.machine)
+            }
+            (None, None) => {
+                return Err(Problem::other(
+                    "This chat is not a workspace. Give the folder of a workspace in your group",
+                ));
             }
         };
         let chat = ChatId::generate();

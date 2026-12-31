@@ -697,6 +697,7 @@ impl ImportDialog {
         let shown = div().text_color(colours.muted).child(label.clone());
         let bar = Progress::new("imported")
             .value(percent)
+            .color(colours.accent)
             .h(px(6.))
             .accessibility_label("Chats imported");
         let on = quiet_button("in-background", "Continue in the background", cx)

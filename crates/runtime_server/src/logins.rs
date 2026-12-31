@@ -6,7 +6,7 @@ use std::{
     collections::BTreeMap,
     env,
     ffi::OsString,
-    fs::{File, OpenOptions},
+    fs::{File, OpenOptions, TryLockError},
     io::{self, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
@@ -56,6 +56,10 @@ const TRIES: u32 = 5;
 /// [`LOGIN_TOKEN`] a minute.
 const RENEWED_WITHIN: Duration = Duration::from_secs(45);
 const TRIED_AGAIN: Duration = Duration::from_millis(500);
+const LOCK_TRIED_AGAIN: Duration = Duration::from_millis(50);
+/// How long a login that another program uses is waited for.
+const TURN_WITHIN: Duration = Duration::from_secs(25);
+const IN_USE: &str = "Another program has been using this login for 25 seconds";
 
 /// What [`LOGIN_TOKEN`] does. It runs in the folder of a chat, so it leaves that first.
 /// It can run where every file is read-only.
@@ -125,15 +129,27 @@ pub fn token_command(harness: Harness, login: &Path, address: &str) -> Result<Ve
 }
 
 /// Whose turn it is to look after a login folder, until the file is dropped. Two programs
-/// that renew the same login can sign each other out.
+/// that renew the same login can sign each other out. Fails with
+/// [`io::ErrorKind::TimedOut`] if another program keeps it for too long.
 pub async fn turn(login: &Path) -> io::Result<File> {
     let login = login.to_owned();
-    blocking(move || {
-        let file = turn_file(&login)?;
-        file.lock()?;
-        Ok(file)
-    })
-    .await
+    let file = blocking(move || turn_file(&login)).await?;
+    let taken = async {
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(()),
+                Err(TryLockError::WouldBlock) => sleep(LOCK_TRIED_AGAIN).await,
+                Err(TryLockError::Error(error)) => return Err(error),
+            }
+        }
+    };
+    let taken = timeout(TURN_WITHIN, taken).await;
+    taken.unwrap_or_else(|_| Err(in_use()))?;
+    Ok(file)
+}
+
+fn in_use() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, IN_USE)
 }
 
 fn turn_file(login: &Path) -> io::Result<File> {
@@ -211,6 +227,7 @@ pub async fn place_login(
         make_private(&to)?;
         let lock = turn_file(&to)?;
         let is_used = || is_login_used(&log, &setup_here, me.as_ref(), harness, Some(&from));
+        let begun = since_boot();
         loop {
             if lock.try_lock().is_ok() {
                 if !is_used()? {
@@ -227,6 +244,10 @@ pub async fn place_login(
                 }
 
                 lock.unlock()?;
+            }
+
+            if since_boot().saturating_sub(begun) > TURN_WITHIN {
+                return Err(in_use().into());
             }
 
             thread::sleep(TRIED_AGAIN);

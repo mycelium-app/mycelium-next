@@ -228,7 +228,10 @@ fn choice(harness: &str, account: AccountId) -> RouteChoice {
 }
 
 fn add_account(client: &mut Client, harness: &str) -> AccountId {
-    let account = AccountId::generate();
+    add_account_as(client, harness, AccountId::generate())
+}
+
+fn add_account_as(client: &mut Client, harness: &str, account: AccountId) -> AccountId {
     let kind = AccountKind::Subscription {
         harness: HarnessId::new(harness),
     };
@@ -469,6 +472,222 @@ fn send(client: &mut Client, chat: ChatId, text: &str) -> PromptId {
     let id = PromptId::generate();
     client.ask(Server::prompt(chat, id, text)).unwrap();
     id
+}
+
+const NEVER_ANSWERS: &str = "#!/bin/sh\nexec /bin/sleep 1000\n";
+
+/// Has another program use the logins of an account, for chats with and without a policy, as long as the files are open.
+fn use_login(folders: &Folders, account: AccountId) -> [File; 2] {
+    let logins = folders.data().join("logins");
+    let mut private = DirBuilder::new();
+    private.recursive(true).mode(0o700).create(&logins).unwrap();
+    ["", "-hidden-sandboxed"].map(|kind| {
+        let lock = File::create(logins.join(format!("{account}{kind}.lock"))).unwrap();
+        lock.lock().unwrap();
+        lock
+    })
+}
+
+#[test]
+fn a_chat_starts_at_once_while_a_later_agent_of_its_route_never_answers() {
+    let folders = Folders::new();
+    folders.install("acp_mock", &agent(FINISHES));
+    folders.install("codex-acp", NEVER_ANSWERS);
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(Duration::from_secs(20));
+    create_network(&mut client, "atlas");
+    route_through(&mut client, &["mock", "codex"]);
+    let chat = client.start_chat_on_route();
+
+    send(&mut client, chat, "work");
+    let transcript = client.follow_until(chat, |it| ended_turns(it) == 1);
+
+    assert_eq!(transcript.spoken(), "done");
+    assert_eq!(pauses(&transcript), []);
+}
+
+#[test]
+fn a_chat_starts_at_once_while_another_program_uses_a_later_login_of_its_route() {
+    let folders = Folders::new();
+    folders.install("acp_mock", &agent(FINISHES));
+    folders.install("codex-acp", &agent(FINISHES));
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(Duration::from_secs(20));
+    create_network(&mut client, "atlas");
+    let used = AccountId::generate();
+    let _lock = use_login(&folders, used);
+    add_account_as(&mut client, "codex", used);
+    let free = add_account(&mut client, "mock");
+    let steps = [choice("mock", free), choice("codex", used)];
+    let steps = steps.map(|choice| RouteStep {
+        choices: vec![choice],
+    });
+    use_route(&mut client, steps.into());
+    let chat = client.start_chat_on_route();
+
+    send(&mut client, chat, "work");
+    let transcript = client.follow_until(chat, |it| ended_turns(it) == 1);
+
+    assert_eq!(transcript.spoken(), "done");
+    assert_eq!(pauses(&transcript), []);
+}
+
+#[test]
+fn a_chat_says_that_it_waits_for_a_check_and_goes_on_with_the_next_agent() {
+    let folders = Folders::new();
+    folders.install("codex-acp", NEVER_ANSWERS);
+    folders.install("acp_mock", &agent(FINISHES));
+    let (server, log) = Server::start_with_log(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    create_network(&mut client, "atlas");
+    let accounts = route_through(&mut client, &["codex", "mock"]);
+    let chat = client.start_chat_on_route();
+
+    send(&mut client, chat, "work");
+    let reason = client.wait_for_reason(chat);
+
+    assert!(reason.contains("is checking an agent or login"), "{reason}");
+    client.wait_until_nothing_waits();
+    let transcript = client.follow_until(chat, |it| ended_turns(it) == 1);
+    let used: Vec<_> = starts(&transcript).iter().map(|it| it.account).collect();
+    assert_eq!(used, [Some(accounts[1])]);
+    let logged = fs::read_to_string(log).unwrap();
+    let waits = format!("Chat {chat} has a message that waits: an agent or login of its route");
+    assert_eq!(logged.matches(&waits).count(), 1, "{logged}");
+}
+
+#[test]
+fn a_chat_whose_only_login_cannot_be_checked_says_why_and_starts_once_it_can() {
+    let folders = Folders::new();
+    folders.install("codex-acp", &agent(FINISHES));
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(Duration::from_secs(120));
+    create_network(&mut client, "atlas");
+    let used = AccountId::generate();
+    let lock = use_login(&folders, used);
+    add_account_as(&mut client, "codex", used);
+    let step = RouteStep {
+        choices: vec![choice("codex", used)],
+    };
+    use_route(&mut client, vec![step]);
+    let chat = client.start_chat_on_route();
+
+    send(&mut client, chat, "work");
+    let transcript = client.follow_until(chat, |it| !pauses(it).is_empty());
+
+    let detail = &pauses(&transcript)[0].detail;
+    let expected = "Another program has been using this login for 25 seconds";
+    assert!(detail.contains(expected), "{detail}");
+    drop(lock);
+    client.follow_until(chat, |it| ended_turns(it) == 1);
+}
+
+#[test]
+fn a_chat_whose_agent_never_starts_is_paused_in_the_end_and_says_why() {
+    let folders = Folders::new();
+    folders.install("acp_mock", &agent(FINISHES));
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(Duration::from_secs(120));
+    let chat = client.start_chat();
+    let agents = folders.data().join("agents");
+    fs::create_dir_all(&agents).unwrap();
+    let in_the_way = agents.join(chat.to_string());
+    fs::write(&in_the_way, "").unwrap();
+
+    send(&mut client, chat, "work");
+    let transcript = client.follow_until(chat, |it| !pauses(it).is_empty());
+
+    let detail = &pauses(&transcript)[0].detail;
+    assert!(detail.contains("Send any message to try again"), "{detail}");
+    fs::remove_file(in_the_way).unwrap();
+    send(&mut client, chat, "go on");
+    client.follow_until(chat, |it| ended_turns(it) == 2);
+}
+
+/// It fails at its first start, once the test lets it. With `loses` in a prompt it ends without a word, and with any
+/// other it finishes.
+fn agent_that_fails_once() -> String {
+    let start = "#!/bin/sh\nif [ ! -e \"$HOME/failed\" ]; then\n  while [ ! -e \"$HOME/go\" ]; do /bin/sleep 0.05; done\n  : > \"$HOME/failed\"\n  exit 3\nfi";
+    let on_prompt = format!(
+        r#"case $line in *loses*)
+        echo lost >> "$HOME/lost"
+        exit 3 ;;
+      esac
+      {FINISHES}"#
+    );
+    agent(&on_prompt).replacen("#!/bin/sh", start, 1)
+}
+
+#[test]
+fn messages_run_in_order_after_a_start_that_failed_once() {
+    let folders = Folders::new();
+    folders.install("acp_mock", &agent_that_fails_once());
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    let chat = client.start_chat();
+    let messages = ["work", "go on"].map(|text| send(&mut client, chat, text));
+
+    fs::write(folders.home().join("go"), "").unwrap();
+    let transcript = client.follow_until(chat, |it| ended_turns(it) == 2);
+
+    let accepted = accepted_by_each_agent(&transcript);
+    assert_eq!(accepted, [vec![], messages.to_vec()]);
+    assert_eq!(exits(&transcript), [ExitCause::Crashed]);
+    assert_eq!(pauses(&transcript), []);
+}
+
+#[test]
+fn a_message_that_its_agent_may_have_is_not_sent_again_by_itself() {
+    let folders = Folders::new();
+    folders.install("acp_mock", &agent_that_fails_once());
+    fs::write(folders.home().join("failed"), "").unwrap();
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    let chat = client.start_chat();
+    send(&mut client, chat, "loses");
+    client.follow_until(chat, |it| exits(it) == [ExitCause::Crashed]);
+
+    fs::remove_file(folders.home().join("failed")).unwrap();
+    fs::write(folders.home().join("go"), "").unwrap();
+    let tried_again = client.start_chat();
+    send(&mut client, tried_again, "work");
+    client.follow_until(tried_again, |it| it.spoken() == "done");
+
+    let asked = fs::read_to_string(folders.home().join("lost")).unwrap();
+    assert_eq!(asked, "lost\n");
+}
+
+#[test]
+fn a_message_that_its_agent_never_accepts_says_so_and_can_be_taken_back() {
+    let folders = Folders::new();
+    let never_accepts = format!(
+        r#"[ -e "$HOME/asked" ] || {{ : > "$HOME/asked"; continue; }}
+      {FINISHES} ;;
+    *'"session/cancel"'*)
+      exit 1"#
+    );
+    folders.install("acp_mock", &agent(&never_accepts));
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    let chat = client.start_chat();
+    let prompt = send(&mut client, chat, "work");
+
+    let reason = client.wait_for_reason(chat);
+
+    assert!(reason.contains("does not answer"), "{reason}");
+    client
+        .ask(Command::WithdrawPrompt { chat, prompt })
+        .unwrap();
+    send(&mut client, chat, "go on");
+    client.follow_until(chat, |it| it.spoken() == "done");
 }
 
 #[test]

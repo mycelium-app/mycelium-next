@@ -730,6 +730,60 @@ impl Client {
         }
     }
 
+    /// Returns once the server says that the chat's next message waits, with the reason.
+    pub fn wait_for_reason(&mut self, chat: ChatId) -> String {
+        self.follow(chat, FollowFrom::Newest(1)).unwrap();
+        loop {
+            if let FromServer::StatusChanged {
+                waits_for: Some(reason),
+                ..
+            } = self.next_message()
+            {
+                return reason;
+            }
+        }
+    }
+
+    /// What the chats do, in order, until `is_enough`. Each once in a row, whatever its amount.
+    pub fn follow_progress(
+        &mut self,
+        chat: ChatId,
+        is_enough: impl Fn(&[Option<String>], &[Event]) -> bool,
+    ) -> Vec<Option<String>> {
+        let reply = self.follow(chat, FollowFrom::Start).unwrap();
+        let Reply::Following { progress, .. } = reply else {
+            panic!("expected to follow, got {reply:?}");
+        };
+        let mut texts = vec![progress.map(|it| it.text)];
+        let mut events = Vec::new();
+        while !is_enough(&texts, &events) {
+            match self.next_message() {
+                FromServer::StatusChanged { progress, .. } => {
+                    texts.push(progress.map(|it| it.text));
+                }
+                FromServer::Entries { entries, .. } => {
+                    events.extend(entries.iter().filter_map(|entry| entry.read().unwrap()));
+                }
+                _ => {}
+            }
+        }
+
+        texts.dedup();
+        texts
+    }
+
+    /// Returns once the server says that the chat's next message no longer waits.
+    pub fn wait_until_nothing_waits(&mut self) {
+        loop {
+            if let FromServer::StatusChanged {
+                waits_for: None, ..
+            } = self.next_message()
+            {
+                return;
+            }
+        }
+    }
+
     pub fn next_change(&mut self) -> ChatSummary {
         loop {
             if let FromServer::ChatChanged(summary) = self.next_message() {

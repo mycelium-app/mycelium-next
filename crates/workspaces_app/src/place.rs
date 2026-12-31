@@ -27,11 +27,14 @@ use crate::{
     widgets::{choice, entry, folder_name, one_line},
 };
 
+const NO_FOLDER: &str = "No folder";
+
 pub struct Place {
     chats: Entity<Chats>,
     servers: Entity<Servers>,
     /// `None` is the default machine.
     machine: Option<MachineId>,
+    /// `None` lets Runtime make one for the chat alone.
     folder: Option<String>,
     homes: HashMap<On, String>,
     asked: HashSet<On>,
@@ -51,16 +54,17 @@ impl Place {
         }
     }
 
-    pub fn chosen(&self, cx: &App) -> Option<NewPlace> {
-        Some(NewPlace {
-            folder: ChatFolder::Chosen(self.folder.clone()?),
+    pub fn chosen(&self, cx: &App) -> NewPlace {
+        let folder = self.folder.clone();
+        NewPlace {
+            folder: folder.map_or(ChatFolder::Throwaway, ChatFolder::Chosen),
             machine: self.on(cx),
             tags: [].into(),
-        })
+        }
     }
 
-    pub fn choose_folder(&mut self, folder: String, cx: &mut Context<Self>) {
-        self.folder = Some(folder);
+    fn choose_folder(&mut self, folder: Option<String>, cx: &mut Context<Self>) {
+        self.folder = folder;
         cx.notify();
     }
 
@@ -127,10 +131,11 @@ pub fn choices(place: &Entity<Place>, cx: &mut App) -> Vec<AnyElement> {
     let chats = this.chats.read(cx);
     let on = this.on(cx);
     let chosen = this.folder.clone();
-    let name = chosen
-        .as_deref()
-        .map_or("Choose a folder", folder_name)
-        .to_owned();
+    let (picture, name) = match chosen.as_deref() {
+        Some(path) => (icons::FOLDER, folder_name(path)),
+        None => (icons::NO_FOLDER, NO_FOLDER),
+    };
+    let name = name.to_owned();
     let mut folders = known_folders(chats, on.as_ref());
     folders.truncate(8);
     if let Some(machine) = &on {
@@ -147,38 +152,38 @@ pub fn choices(place: &Entity<Place>, cx: &mut App) -> Vec<AnyElement> {
     let menu_name = format!("Folder on {}", this.machine_name(cx));
 
     let opened = place.clone();
-    let folder = choice("folder", icon(icons::FOLDER), "Folder", name, cx);
-    let folder = if known.is_empty() {
-        folder
-            .on_click(move |_, window, cx| open_folders(&opened, window, cx))
-            .into_any_element()
-    } else {
-        folder
-            .dropdown_menu(move |menu, _, _| {
-                let menu = menu
-                    .accessibility_label(menu_name.clone())
-                    .min_w(px(330.))
-                    .scrollable(true);
-                let menu = known.iter().fold(menu, |menu, (shown, path)| {
-                    let (place, chosen_path) = (opened.clone(), path.clone());
-                    menu.item(
-                        folder_item(path, shown.clone())
-                            .checked(Some(path) == chosen.as_ref())
-                            .on_click(move |_, _, cx| {
-                                let path = chosen_path.clone();
-                                place.update(cx, |this, cx| this.choose_folder(path, cx));
-                            }),
-                    )
-                });
-                let place = opened.clone();
-                menu.separator().item(entry(
-                    "Choose another folder",
-                    icons::FOLDER,
-                    move |window, cx| open_folders(&place, window, cx),
-                ))
-            })
-            .into_any_element()
-    };
+    let folder =
+        choice("folder", icon(picture), "Folder", name, cx).dropdown_menu(move |menu, _, _| {
+            let place = opened.clone();
+            let menu = menu
+                .accessibility_label(menu_name.clone())
+                .min_w(px(330.))
+                .scrollable(true)
+                .item(
+                    no_folder_item()
+                        .checked(chosen.is_none())
+                        .on_click(move |_, _, cx| {
+                            place.update(cx, |this, cx| this.choose_folder(None, cx));
+                        }),
+                );
+            let menu = known.iter().fold(menu, |menu, (shown, path)| {
+                let (place, chosen_path) = (opened.clone(), path.clone());
+                menu.item(
+                    folder_item(path, shown.clone())
+                        .checked(Some(path) == chosen.as_ref())
+                        .on_click(move |_, _, cx| {
+                            let path = Some(chosen_path.clone());
+                            place.update(cx, |this, cx| this.choose_folder(path, cx));
+                        }),
+                )
+            });
+            let place = opened.clone();
+            menu.separator().item(entry(
+                "Choose another folder",
+                icons::FOLDER,
+                move |window, cx| open_folders(&place, window, cx),
+            ))
+        });
 
     let mut machines: Vec<MachineSummary> = running_machines(chats).cloned().collect();
     machines.sort_by_key(|machine| machine.name.to_lowercase());
@@ -198,7 +203,21 @@ pub fn choices(place: &Entity<Place>, cx: &mut App) -> Vec<AnyElement> {
         })
         .into_any_element()
     });
-    [Some(folder), machine].into_iter().flatten().collect()
+    [Some(folder.into_any_element()), machine]
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+fn no_folder_item() -> PopupMenuItem {
+    PopupMenuItem::element(|_, _| {
+        div()
+            .h_flex()
+            .gap_2()
+            .child(icon(icons::NO_FOLDER).size_4().flex_none())
+            .child(NO_FOLDER)
+    })
+    .accessibility_label(NO_FOLDER)
 }
 
 fn folder_item(path: &str, shown: String) -> PopupMenuItem {
@@ -217,7 +236,7 @@ fn folder_item(path: &str, shown: String) -> PopupMenuItem {
 }
 
 /// Lets the person look for a folder on the machine of the new workspace.
-pub fn open_folders(place: &Entity<Place>, window: &mut Window, cx: &mut App) {
+fn open_folders(place: &Entity<Place>, window: &mut Window, cx: &mut App) {
     let title = format!("Folder on {}", place.read(cx).machine_name(cx));
     let place = place.clone();
     let view = cx.new(|cx| Folders::new(place, window, cx));
@@ -319,7 +338,7 @@ impl Folders {
         if let Some((path, _)) = &self.shown {
             let path = path.clone();
             self.place
-                .update(cx, |place, cx| place.choose_folder(path, cx));
+                .update(cx, |place, cx| place.choose_folder(Some(path), cx));
             window.close_dialog(cx);
         }
     }

@@ -57,8 +57,18 @@ pub enum FromServer {
     /// them. They were written by an owner that had been cut off. The entries
     /// that replace them follow.
     Rewound { chat: ChatId, to: Option<Position> },
-    /// A chat the client follows changed status.
-    StatusChanged { chat: ChatId, status: Status },
+    /// A chat the client follows changed status, or got further.
+    StatusChanged {
+        chat: ChatId,
+        status: Status,
+        /// Why its next message has not started, if its log does not say so. For a person
+        /// to read. A server before 0.12.2 never says it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        waits_for: Option<String>,
+        /// What the chat is doing, if that can take long. `None` from older servers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        progress: Option<ChatProgress>,
+    },
     /// A chat in a list the client follows is new or changed.
     ChatChanged(ChatSummary),
     /// A chat the client follows, by itself or in a list, was deleted, or this
@@ -81,6 +91,21 @@ pub enum FromServer {
     SignIn(SignInEvent),
     /// For an app's server, and for the channels this connection opened.
     App(app::Event),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatProgress {
+    /// For a person to read, such as "Moving to orion".
+    pub text: String,
+    /// `None` while nobody knows how much there is to do.
+    pub amount: Option<ProgressAmount>,
+}
+
+/// In bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgressAmount {
+    pub done: u64,
+    pub total: u64,
 }
 
 /// A turn that has not ended, by what it can be stopped with.
@@ -411,6 +436,9 @@ pub enum Reply {
     Following {
         newest: Option<Mark>,
         status: Status,
+        /// What the chat is doing, if that can take long. `None` from older servers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        progress: Option<ChatProgress>,
     },
     Harnesses(Vec<HarnessSummary>),
     Machines(Vec<MachineSummary>),

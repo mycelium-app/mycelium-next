@@ -2,19 +2,21 @@
 
 mod server;
 
-use std::{fs, os::unix::fs::symlink, path::Path};
+use std::{fs, os::unix::fs::symlink, path::Path, time::Duration};
 
 use runtime_log::Log;
 use runtime_protocol::{
     app::{Address, AgentInputs, Scope},
     command::{ChatSummary, Command, CommandError, ErrorReason, Reply, StartChat},
-    id::{ChatId, MachineId, Term, Timestamp},
+    id::{ChatId, MachineId, PromptId, Term, Timestamp},
     log::{ChatCreated, ChatFolder, ChatMoved, Event, PlaceChanged},
     settings::{GroupPolicy, PlaceChoice, Role},
 };
 
 use crate::server::{
-    Client, Folders, Server, Transcript, mock_agent,
+    Client, Folders, Server, Transcript,
+    agent::{FINISHES, agent},
+    mock_agent,
     network::{
         WITHIN, are_online, create_network, finished_turns, join, moved, paused, prompt, reason,
         start_in, wait_until,
@@ -339,6 +341,139 @@ fn a_chat_with_a_chosen_machine_goes_there_with_its_next_message_and_nowhere_els
         to: Some(atlas_id),
     };
     assert_eq!(reason(on_orion.ask(back)), ErrorReason::Conflict);
+}
+
+/// A chat on atlas that has had one turn, with a file of 8 MB that cannot be compressed.
+fn chat_with_files(on_atlas: &mut Client, at_atlas: &Folders) -> ChatId {
+    let chat = on_atlas.start_chat();
+    prompt(on_atlas, chat, "one");
+    finished_turns(on_atlas, chat, 1);
+    let folder = at_atlas.data().join("folders").join(chat.to_string());
+    let mut state = 1_u64;
+    let bytes = std::iter::repeat_with(|| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        state.to_be_bytes()
+    });
+    let bytes: Vec<u8> = bytes.take(1_000_000).flatten().collect();
+    fs::write(folder.join("large"), bytes).unwrap();
+    chat
+}
+
+fn has_moved(events: &[Event]) -> bool {
+    events.iter().any(|it| matches!(it, Event::ChatMoved(_)))
+}
+
+#[test]
+fn a_chat_without_a_message_moves_as_soon_as_its_machine_is_chosen_and_says_so() {
+    let (at_atlas, at_orion) = (Folders::new(), Folders::new());
+    let [atlas, orion] = [&at_atlas, &at_orion].map(Server::start);
+    let (mut on_atlas, mut on_orion) = (atlas.connect(), orion.connect());
+    let [_, orion_id] = with_worker(&mut on_atlas, &mut on_orion);
+    let chat = chat_with_files(&mut on_atlas, &at_atlas);
+
+    set_place(&mut on_atlas, chat, &only(&orion_id)).unwrap();
+    let said = on_atlas.follow_progress(chat, |said, events| {
+        has_moved(events) && said.last() == Some(&None)
+    });
+
+    let said: Vec<_> = said.iter().map(Option::as_deref).collect();
+    let started = said.iter().position(Option::is_some).unwrap();
+    let ended = said.len() - 1;
+    let while_it_moves = &said[started..ended];
+    assert!(while_it_moves.iter().all(Option::is_some), "{said:?}");
+    assert_eq!(while_it_moves[0], Some("Moving to orion"));
+    assert_eq!(while_it_moves.last(), Some(&Some("Moving to orion")));
+}
+
+#[test]
+fn a_message_can_be_taken_back_in_each_step_of_a_move() {
+    let (at_atlas, at_orion) = (Folders::new(), Folders::new());
+    let starts_late = "#!/bin/sh\nwhile [ ! -e \"$HOME/go\" ]; do /bin/sleep 0.05; done";
+    at_orion.install(
+        "acp_mock",
+        &agent(FINISHES).replacen("#!/bin/sh", starts_late, 1),
+    );
+    let [atlas, orion] = [&at_atlas, &at_orion].map(Server::start);
+    let (mut on_atlas, mut on_orion) = (atlas.connect(), orion.connect());
+    let [_, orion_id] = with_worker(&mut on_atlas, &mut on_orion);
+    let steps = ["Moving to orion", "Saving the chat", "Starting"];
+
+    for step in steps {
+        let chat = chat_with_files(&mut on_atlas, &at_atlas);
+        set_place(&mut on_atlas, chat, &only(&orion_id)).unwrap();
+        let taken_back = PromptId::generate();
+        let mut other = atlas.connect();
+        other.wait_at_most(WITHIN);
+        other.ask(Server::prompt(chat, taken_back, "two")).unwrap();
+        on_atlas.follow_progress(chat, |said, _| {
+            let said = said.last().and_then(Option::as_deref);
+            said.is_some_and(|said| said.starts_with(step))
+        });
+
+        let withdraw = Command::WithdrawPrompt {
+            chat,
+            prompt: taken_back,
+        };
+        assert_eq!(other.ask(withdraw), Ok(Reply::Done), "{step}");
+
+        moved(&mut on_atlas, chat, &orion_id, 1);
+        let became = |transcript: &Transcript| {
+            transcript.pick(|event| match event {
+                Event::PromptWithdrawn(it) => Some((it.prompt, "taken back")),
+                Event::PromptAccepted(it) if it.prompt == taken_back => {
+                    Some((it.prompt, "started"))
+                }
+                _ => None,
+            })
+        };
+        let transcript = on_atlas.follow_until(chat, |it| !became(it).is_empty());
+        assert_eq!(became(&transcript), [(taken_back, "taken back")], "{step}");
+    }
+}
+
+#[test]
+fn a_message_sent_while_its_chat_moves_starts_there_and_the_app_hears_each_step() {
+    let (at_atlas, at_orion) = (Folders::new(), Folders::new());
+    let [atlas, orion] = [&at_atlas, &at_orion].map(Server::start);
+    let (mut on_atlas, mut on_orion) = (atlas.connect(), orion.connect());
+    let [_, orion_id] = with_worker(&mut on_atlas, &mut on_orion);
+    let chat = chat_with_files(&mut on_atlas, &at_atlas);
+    set_place(&mut on_atlas, chat, &only(&orion_id)).unwrap();
+    prompt(&mut on_atlas, chat, "two");
+
+    let said = on_atlas.follow_progress(chat, |_, events| {
+        let ended = events.iter().filter(|it| matches!(it, Event::TurnEnded(_)));
+        ended.count() == 2
+    });
+
+    let said: Vec<_> = said.iter().map(Option::as_deref).collect();
+    let started = said.iter().position(Option::is_some).unwrap();
+    let last = said.iter().rposition(Option::is_some).unwrap();
+    assert!(said[started..last].iter().all(Option::is_some), "{said:?}");
+    assert!(said[last].unwrap().starts_with("Starting"), "{said:?}");
+}
+
+#[test]
+fn a_chat_that_cannot_move_to_its_chosen_machine_says_why_without_a_message() {
+    let (at_atlas, at_orion) = (Folders::new(), Folders::new());
+    let [atlas, orion] = [&at_atlas, &at_orion].map(Server::start);
+    let (mut on_atlas, mut on_orion) = (atlas.connect(), orion.connect());
+    let [_, orion_id] = with_worker(&mut on_atlas, &mut on_orion);
+    on_atlas.wait_at_most(WITHIN + Duration::from_secs(30));
+    let chat = chat_with_files(&mut on_atlas, &at_atlas);
+    let folder = at_atlas.data().join("folders").join(chat.to_string());
+    let aside = at_atlas.home().join("aside");
+    fs::rename(&folder, &aside).unwrap();
+
+    set_place(&mut on_atlas, chat, &only(&orion_id)).unwrap();
+    let reason = on_atlas.wait_for_reason(chat);
+
+    assert!(reason.contains("has not moved to orion"), "{reason}");
+    assert!(reason.contains("not there any more"), "{reason}");
+    fs::rename(aside, folder).unwrap();
+    moved(&mut on_atlas, chat, &orion_id, 1);
 }
 
 #[test]

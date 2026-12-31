@@ -441,7 +441,11 @@ fn answer(
                 entries,
             };
             runtime.send(&AppId::new(APP), machine, message);
-            Ok(Answer::Following { newest, status })
+            Ok(Answer::Following {
+                newest,
+                status,
+                progress: None,
+            })
         }
         Command::DeleteChat { chat } => {
             chats.delete(*chat);
