@@ -1,5 +1,5 @@
 {
-  description = "Mycelium Runtime 0.12.0, and a chat window that uses it";
+  description = "Mycelium Runtime 0.12.1, and a chat window that uses it";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
   inputs.nixpkgs-stable.url = "github:NixOS/nixpkgs/nixos-26.11";
@@ -11,7 +11,7 @@
       nixpkgs-stable,
     }:
     let
-      version = "0.12.0";
+      version = "0.12.1";
       pkgs = import nixpkgs {
         system = "x86_64-linux";
         config.allowUnfreePredicate = package: nixpkgs.lib.getName package == "claude-code";
@@ -21,10 +21,10 @@
     // {
       packages.x86_64-linux.default = pkgs.callPackage ./package.nix {
         inherit version;
-        built = "1798709433";
+        built = "1798715579";
         programs = pkgs.fetchurl {
-          url = "https://github.com/mycelium-app/mycelium-next/releases/download/v${version}/mycelium-runtime-0.12.0-x86_64-linux.tar.xz";
-          sha256 = "ba8204cb5697dcc239f49d8ca9a640009eadf1c2610ad9d80c2eaa80fcf87bd4";
+          url = "https://github.com/mycelium-app/mycelium-next/releases/download/v${version}/mycelium-runtime-0.12.1-x86_64-linux.tar.xz";
+          sha256 = "141551adc6be0f5f4218262bed69e981a4742ef35dc75234067360b4700a65ef";
         };
         manifests = pkgs.lib.filesystem.listFilesRecursive ./apps;
         inherit (nixpkgs-stable.legacyPackages.x86_64-linux) opencode;
