@@ -6,6 +6,7 @@ use gpui_kit::{
     component::{
         Disableable, StyledExt, WindowExt, button::Button, checkbox::Checkbox, input::InputState,
     },
+    prelude::FluentBuilder,
     *,
 };
 use runtime_protocol::{
@@ -33,6 +34,8 @@ use crate::{
 const NAME: &str = "Import from Mycelium";
 const LONGEST_LIST: Pixels = px(420.);
 const PICTURE: Pixels = px(26.);
+/// A narrower window has what is said about something below its name.
+const FITS_BESIDE: Pixels = px(560.);
 const READ_AGAIN: Duration = Duration::from_secs(1);
 
 enum Stage {
@@ -272,7 +275,7 @@ impl ImportDialog {
         )
     }
 
-    fn assistant(&self, found: &FoundAssistant, cx: &mut Context<Self>) -> Div {
+    fn assistant(&self, found: &FoundAssistant, is_narrow: bool, cx: &mut Context<Self>) -> Div {
         let id = found.id;
         let is_chosen = self.choice.assistants.contains(&id);
         let tick = Checkbox::new(ElementId::Name(format!("assistant-{id}").into()))
@@ -296,14 +299,14 @@ impl ImportDialog {
             false => counts.join(", "),
         };
         let picture = assistant_picture(&found.icon, &found.colour, PICTURE, cx);
-        line(cx)
-            .child(tick)
-            .child(picture)
-            .child(one_line(found.name.clone()).flex_1())
-            .child(muted(detail, cx))
+        line(cx).child(tick).child(picture).child(
+            parts(is_narrow)
+                .child(one_line(found.name.clone()).when(!is_narrow, |name| name.flex_1()))
+                .child(muted(detail, cx)),
+        )
     }
 
-    fn project(&self, found: &FoundProject, cx: &mut Context<Self>) -> Div {
+    fn project(&self, found: &FoundProject, is_narrow: bool, cx: &mut Context<Self>) -> Div {
         let id = found.id;
         let is_chosen = self.choice.projects.contains(&id);
         let tick = Checkbox::new(ElementId::Name(format!("project-{id}").into()))
@@ -328,8 +331,11 @@ impl ImportDialog {
         line(cx)
             .child(tick)
             .child(self.project_picture(found.group, cx))
-            .child(one_line(found.name.clone()).flex_1())
-            .child(muted(detail, cx))
+            .child(
+                parts(is_narrow)
+                    .child(one_line(found.name.clone()).when(!is_narrow, |name| name.flex_1()))
+                    .child(muted(detail, cx)),
+            )
     }
 
     /// A group that is not here yet looks as an import makes it.
@@ -354,7 +360,7 @@ impl ImportDialog {
             .child(picture)
     }
 
-    fn found(&self, found: &Found, cx: &mut Context<Self>) -> AnyElement {
+    fn found(&self, found: &Found, is_narrow: bool, cx: &mut Context<Self>) -> AnyElement {
         if is_empty(found) {
             let nothing = note("nothing", "There is nothing to import");
             return nothing.text_color(palette(cx).muted).into_any_element();
@@ -363,12 +369,12 @@ impl ImportDialog {
         let assistants: Vec<Div> = found
             .assistants
             .iter()
-            .map(|found| self.assistant(found, cx))
+            .map(|found| self.assistant(found, is_narrow, cx))
             .collect();
         let projects: Vec<Div> = found
             .projects
             .iter()
-            .map(|found| self.project(found, cx))
+            .map(|found| self.project(found, is_narrow, cx))
             .collect();
         let parts = [("Assistants", assistants), ("Projects", projects)];
         let parts = parts.into_iter().filter(|(_, rows)| !rows.is_empty());
@@ -381,10 +387,10 @@ impl ImportDialog {
             .into_any_element()
     }
 
-    fn result(&self, outcome: &Outcome, cx: &App) -> Option<AnyElement> {
+    fn result(&self, outcome: &Outcome, is_narrow: bool, cx: &App) -> Option<AnyElement> {
         let rows = outcome.notes.iter().enumerate();
         let mut rows: Vec<AnyElement> = rows
-            .map(|(place, noted)| self.noted(place, noted, cx).into_any_element())
+            .map(|(place, noted)| self.noted(place, noted, is_narrow, cx).into_any_element())
             .collect();
         if !outcome.left_out.is_empty() {
             let others = sentences(&outcome.left_out);
@@ -395,7 +401,7 @@ impl ImportDialog {
         (!rows.is_empty()).then(|| list("result").children(rows).into_any_element())
     }
 
-    fn noted(&self, place: usize, noted: &Noted, cx: &App) -> Div {
+    fn noted(&self, place: usize, noted: &Noted, is_narrow: bool, cx: &App) -> Div {
         let picture = match &noted.of {
             Of::Assistant { icon, colour } => {
                 assistant_picture(icon, colour, PICTURE, cx).into_any_element()
@@ -404,21 +410,26 @@ impl ImportDialog {
         };
         let said = sentences(&noted.notes);
         let label = format!("{}: {said}", noted.name);
-        let said = warning(&said, cx).flex_1().min_w_0();
+        let said = warning(&said, cx)
+            .min_w_0()
+            .when(!is_narrow, |said| said.flex_1());
+        let name = one_line(noted.name.clone()).when(!is_narrow, |name| {
+            name.w(text(px(150.), cx)).flex_shrink_0()
+        });
         line(cx)
-            .py(px(4.))
             .child(picture)
-            .child(
-                one_line(noted.name.clone())
-                    .w(text(px(150.), cx))
-                    .flex_shrink_1(),
-            )
-            .child(spoken(said, ("noted", place), Role::Label, label))
+            .child(parts(is_narrow).child(name).child(spoken(
+                said,
+                ("noted", place),
+                Role::Label,
+                label,
+            )))
     }
 }
 
 impl Render for ImportDialog {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_narrow = window.viewport_size().width < FITS_BESIDE;
         let (content, action, leave) = match &self.stage {
             Stage::Looking => {
                 let looking = working("looking", "Looking for assistants and projects", cx);
@@ -452,7 +463,7 @@ impl Render for ImportDialog {
                 (Some(reason), Some(action), Some("Cancel"))
             }
             Stage::Choosing(found) if is_empty(found) => {
-                (Some(self.found(found, cx)), None, Some("Close"))
+                (Some(self.found(found, is_narrow, cx)), None, Some("Close"))
             }
             Stage::Choosing(found) => {
                 let label = match self.chosen() {
@@ -460,10 +471,14 @@ impl Render for ImportDialog {
                     chosen => format!("Import {chosen}"),
                 };
                 let action = self.action(label, cx);
-                (Some(self.found(found, cx)), Some(action), Some("Cancel"))
+                (
+                    Some(self.found(found, is_narrow, cx)),
+                    Some(action),
+                    Some("Cancel"),
+                )
             }
             Stage::Imported(outcome) => {
-                let result = self.result(outcome, cx);
+                let result = self.result(outcome, is_narrow, cx);
                 (result, Some(self.action("Done", cx)), None)
             }
         };
@@ -506,7 +521,21 @@ fn list(id: &'static str) -> Stateful<Div> {
 }
 
 fn line(cx: &App) -> Div {
-    div().h_flex().min_h(row(px(40.), cx)).gap(px(12.))
+    div()
+        .h_flex()
+        .min_h(row(px(40.), cx))
+        .py(px(4.))
+        .gap(px(12.))
+}
+
+/// Holds a name and what is said about it.
+fn parts(is_narrow: bool) -> Div {
+    let parts = div().flex_1().min_w_0();
+    if is_narrow {
+        parts.v_flex()
+    } else {
+        parts.h_flex().gap(px(12.))
+    }
 }
 
 fn muted(said: String, cx: &App) -> Div {

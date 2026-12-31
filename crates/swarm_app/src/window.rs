@@ -40,7 +40,7 @@ use crate::{
     usage::usage,
 };
 
-const NARROW: Pixels = px(640.);
+pub const NARROW: Pixels = px(640.);
 /// From this width on, the panel stands beside the page by itself.
 const WIDE: Pixels = px(1040.);
 const MINUTE: Duration = Duration::from_secs(60);

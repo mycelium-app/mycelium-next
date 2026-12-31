@@ -579,7 +579,7 @@ async fn the_state_comes_first_and_again_after_each_change_even_with_mentions_of
         id: GroupId::generate(),
         name: "Work".to_owned(),
     };
-    let told = for_routers("hub", true, &[work.clone()]);
+    let told = for_routers("hub", true, std::slice::from_ref(&work));
     runtime.send(ToMcp::ForRouters(told)).await;
 
     let next = next_message(&mut socket).await;

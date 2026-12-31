@@ -4,7 +4,7 @@ mod support;
 
 use std::collections::BTreeMap;
 
-use gpui_kit::{Pixels, TestAppContext, px};
+use gpui_kit::{Pixels, TestAppContext, px, test::TestQueryExt};
 use runtime_protocol::{
     account::SignInPage,
     command::Command,
@@ -232,4 +232,25 @@ fn a_new_workspace_can_start_in_the_folder_of_a_project(cx: &mut TestAppContext)
     world.click("Folder: Choose a folder", cx);
     world.click("harbour, /work/harbour", cx);
     assert!(world.sees("Folder: harbour", cx));
+}
+
+#[gpui_kit::test]
+fn a_note_has_room_in_a_narrow_window(cx: &mut TestAppContext) {
+    let outcome = Outcome {
+        imported: 1,
+        notes: vec![Noted {
+            of: Of::Project { group: None },
+            name: "harbour".to_owned(),
+            notes: vec!["Left out the folder on orion, which is offline".to_owned()],
+        }],
+        left_out: Vec::new(),
+    };
+    let mut world = world([Answer::Found(found()), Answer::Imported(outcome)]);
+    open(&mut world, NARROW, cx);
+    world.click("Import 2", cx);
+    let label = "harbour: Left out the folder on orion, which is offline";
+    let width = world.act(cx, |window, _| {
+        window.find_by_label(label).bounds().size.width
+    });
+    assert!(width > px(200.), "{width}");
 }

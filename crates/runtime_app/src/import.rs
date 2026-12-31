@@ -856,7 +856,7 @@ pub(crate) fn list(id: &'static str, rows: Vec<Div>, window: &Window, cx: &App) 
         .overflow_y_scroll()
         .border_b_1()
         .border_color(palette(cx).line)
-        .children(rows)
+        .children(rows.into_iter().map(|row| row.flex_none()))
 }
 
 /// One row of what became of something: what it is about on the left, and what

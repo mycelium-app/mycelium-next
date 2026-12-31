@@ -321,7 +321,7 @@ impl Server {
                 name: new.name.clone(),
                 folders: Default::default(),
             });
-            for NewFolder { machine, path, .. } in folders.iter().copied() {
+            for NewFolder { machine, path, .. } in &folders {
                 let known = project.folders.entry(machine.clone());
                 known.or_insert_with(|| path.clone());
             }

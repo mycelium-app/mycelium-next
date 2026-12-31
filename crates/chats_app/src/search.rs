@@ -269,7 +269,7 @@ impl ChatsWindow {
         for (summary, finds) in by_chat {
             let chat = summary.chat;
             let title = chat_title(&summary);
-            let group = group_of(summary.group, &groups);
+            let group = group_of(summary.group, groups);
             let name = match group {
                 Some((_, group)) => format!("{title}, {}", group.name),
                 None => title.to_string(),

@@ -44,6 +44,7 @@ pub fn sign_in_steps(address: &str, code: Option<&str>, cx: &App) -> Div {
     });
     let buttons = div()
         .h_flex()
+        .flex_wrap()
         .gap_2()
         .when(is_web, |this| this.child(open))
         .child(copy);

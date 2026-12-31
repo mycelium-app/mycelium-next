@@ -11,8 +11,8 @@ use gpui_kit::{
 use jiff::{Timestamp as Moment, civil::Date, tz::TimeZone};
 use runtime_protocol::id::{GroupId, Timestamp};
 use ui_appearance::{
-    TextBox, confirm, delete_button, field, main_button, pick, problem, quiet_button, select, text,
-    text_field,
+    TextBox, confirm, delete_button, field, main_button, palette, pick, problem, quiet_button,
+    select, text, text_field,
 };
 use workspaces_protocol::{
     message::What,
@@ -345,7 +345,7 @@ impl ScheduleForm {
             .h_flex()
             .justify_between()
             .text_size(text(px(13.), cx))
-            .font_medium()
+            .text_color(palette(cx).muted)
             .child("Paused")
             .child(paused)
     }

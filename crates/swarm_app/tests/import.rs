@@ -2,7 +2,7 @@
 
 mod support;
 
-use gpui_kit::TestAppContext;
+use gpui_kit::{TestAppContext, px};
 use runtime_protocol::{
     account::SignInPage,
     id::{ChatId, GroupId, MachineId},
@@ -177,6 +177,30 @@ fn an_agent_that_the_server_refuses_is_not_counted(cx: &mut TestAppContext) {
     assert!(screen.sees("0 agents imported", cx));
     let result = "Housekeeper: This machine may not use that group.";
     assert!(screen.sees(result, cx));
+}
+
+#[gpui_kit::test]
+fn the_buttons_of_a_new_agent_stay_at_the_end_in_a_narrow_window(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(NARROW, cx);
+    screen.connect(cx);
+    screen.click_id("first-agent", cx);
+    let tokens = screen.starting_with("Tokens a day:", cx);
+    let fields_end = screen.place(&tokens[0], cx).right();
+    let button = screen.place("Create agent", cx);
+    assert!((fields_end - button.right()).abs() < px(1.));
+}
+
+#[gpui_kit::test]
+fn a_narrow_window_has_what_came_of_an_agent_under_its_name(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(NARROW, cx);
+    screen.sign_in = signed_in();
+    screen.in_mycelium = Ok(vec![found("Housekeeper", None)]);
+    open(&mut screen, cx);
+
+    screen.click("Import 1 agent", cx);
+    let result = screen.starting_with("Housekeeper: Paused.", cx);
+    let width = screen.place(&result[0], cx).size.width;
+    assert!(width > NARROW / 2., "{width:?} wide");
 }
 
 #[gpui_kit::test]

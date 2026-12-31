@@ -32,6 +32,7 @@ use crate::{
     icons::{self, icon},
     parts::agent_picture,
     swarm::{Deed, Refused, Swarm},
+    window::NARROW,
     words,
 };
 
@@ -356,7 +357,8 @@ impl ImportDialog {
         agent_picture(found.start.agent, colour, PICTURE)
     }
 
-    fn agents(&self, agents: &[Found], cx: &mut Context<Self>) -> Div {
+    /// `is_narrow` puts when and where an agent runs under its name.
+    fn agents(&self, agents: &[Found], is_narrow: bool, cx: &mut Context<Self>) -> Div {
         let muted = palette(cx).muted;
         let rows = agents.iter().enumerate().map(|(place, found)| {
             let (agent, name) = (found.start.agent, found.start.name.clone());
@@ -368,22 +370,28 @@ impl ImportDialog {
                 .on_change(cx.listener(move |this, is_on: &bool, _, cx| {
                     this.tick(agent, *is_on, cx);
                 }));
+            let note = div()
+                .min_w_0()
+                .text_size(text(px(13.), cx))
+                .text_color(muted)
+                .child(note);
+            let said = div().flex_1().min_w_0();
+            let said = if is_narrow {
+                said.v_flex().child(name).child(note)
+            } else {
+                said.h_flex()
+                    .gap(px(12.))
+                    .child(div().flex_1().min_w_0().child(name))
+                    .child(note.flex_1().text_right())
+            };
             div()
                 .h_flex()
                 .gap(px(12.))
                 .min_h(px(40.))
+                .py(px(4.))
                 .child(tick)
                 .child(self.picture(found, cx))
-                .child(div().flex_1().min_w_0().child(name))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_right()
-                        .text_size(text(px(13.), cx))
-                        .text_color(muted)
-                        .child(note),
-                )
+                .child(said)
         });
         let rows: Vec<Div> = rows.collect();
         div().v_flex().children(rows)
@@ -412,10 +420,10 @@ impl ImportDialog {
         }
     }
 
-    fn result(&self, imported: &[Found], cx: &mut Context<Self>) -> Div {
+    fn result(&self, imported: &[Found], is_narrow: bool, cx: &mut Context<Self>) -> Div {
         let rows = imported.iter().enumerate();
         let rows: Vec<Div> = rows
-            .map(|(place, found)| self.shown_result(place, found, cx))
+            .map(|(place, found)| self.shown_result(place, found, is_narrow, cx))
             .collect();
         let done = main_button("done", "Done", cx)
             .on_click(cx.listener(|this, _, window, cx| this.close(window, cx)));
@@ -426,7 +434,7 @@ impl ImportDialog {
             .child(footer().mt(px(2.)).child(done))
     }
 
-    fn shown_result(&self, place: usize, found: &Found, cx: &App) -> Div {
+    fn shown_result(&self, place: usize, found: &Found, is_narrow: bool, cx: &App) -> Div {
         let colours = *palette(cx);
         let agent = found.start.agent;
         let (said, colour) = match self.refused.get(&agent) {
@@ -434,9 +442,8 @@ impl ImportDialog {
             None => (what_came_of(found), colours.warning),
         };
         let label = format!("{}: {said}", found.start.name);
-        let result = div()
+        let shown = div()
             .flex()
-            .flex_1()
             .min_w_0()
             .gap(px(8.))
             .text_size(text(px(13.), cx))
@@ -449,24 +456,29 @@ impl ImportDialog {
                     .text_color(colour),
             )
             .child(div().flex_1().min_w_0().child(said));
+        let name = div().mt(px(2.)).child(found.start.name.clone());
+        let spoken_result =
+            |shown: Div| spoken(shown, ("result", place), Role::Label, label).mt(px(3.));
+        let said = div().flex_1().min_w_0();
+        let said = if is_narrow {
+            said.v_flex().child(name).child(spoken_result(shown))
+        } else {
+            said.flex()
+                .gap(px(12.))
+                .child(name.w(text(NAME, cx)).flex_none())
+                .child(spoken_result(shown.flex_1()))
+        };
         div()
             .flex()
             .items_start()
             .gap(px(12.))
             .py(px(7.))
             .child(self.picture(found, cx))
-            .child(
-                div()
-                    .w(text(NAME, cx))
-                    .flex_none()
-                    .mt(px(2.))
-                    .child(found.start.name.clone()),
-            )
-            .child(spoken(result, ("result", place), Role::Label, label).mt(px(3.)))
+            .child(said)
     }
 
     /// What there is to do now, with the main button for it.
-    fn choice(&self, cx: &mut Context<Self>) -> Div {
+    fn choice(&self, is_narrow: bool, cx: &mut Context<Self>) -> Div {
         let main = |id: &'static str, label: String, cx: &mut Context<Self>| {
             let button = main_button(id, label, cx)
                 .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)));
@@ -521,7 +533,8 @@ impl ImportDialog {
                 };
                 let import = main("import", label, cx);
                 let import = unavailable(import, !found.iter().any(can_come));
-                (self.agents(found, cx).into_any_element(), Some(import))
+                let agents = self.agents(found, is_narrow, cx);
+                (agents.into_any_element(), Some(import))
             }
         };
         let cancel = quiet_button("cancel", "Cancel", cx)
@@ -537,10 +550,11 @@ impl ImportDialog {
 }
 
 impl Render for ImportDialog {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_narrow = window.viewport_size().width < NARROW;
         let content = match &self.imported {
-            Some(imported) => self.result(imported, cx),
-            None => self.choice(cx),
+            Some(imported) => self.result(imported, is_narrow, cx),
+            None => self.choice(is_narrow, cx),
         };
         content.id("import-dialog").test_support()
     }

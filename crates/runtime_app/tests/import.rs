@@ -678,6 +678,44 @@ fn the_result_names_every_tool_that_is_no_longer_denied_first(cx: &mut TestAppCo
 }
 
 #[gpui_kit::test]
+fn many_names_of_tools_do_not_run_into_the_next_line_of_the_result(cx: &mut TestAppContext) {
+    let tools: Vec<String> = (0..40).map(|it| format!("delete_branch_{it}")).collect();
+    let first = format!(
+        "No Group, Tracker: 40 tools no longer denied: {}",
+        tools.join(", ")
+    );
+    let opened = |server: &str, tools: Vec<String>| OpenedTools {
+        place: Place::NoGroup,
+        server: server.to_owned(),
+        other_tools: tools.is_empty(),
+        tools,
+    };
+    let others = (0..12).map(|it| opened(&format!("Notes {it}"), Vec::new()));
+    let imported = ImportedRules {
+        total: 9,
+        imported: 9,
+        opened: std::iter::once(opened("Tracker", tools))
+            .chain(others)
+            .collect(),
+        problems: Vec::new(),
+    };
+    let mut screen = rules_dialog(signed_in(), cx);
+    found_rules(&mut screen, vec![our_rules(9)], cx);
+    screen.click("No Group", cx);
+    screen.click("Import 9 rules", cx);
+    let (_, answer) = request(screen.asked_one(cx));
+    answer.send(Ok(Reply::RulesImported(imported))).unwrap();
+    assert!(screen.asked(cx).is_empty());
+
+    let next = "No Group, Notes 0: Its tools are no longer denied";
+    let (end, start) = screen.act(cx, |window, _| {
+        let end = window.find_by_label(&first).bounds().bottom();
+        (end, window.find_by_label(next).bounds().top())
+    });
+    assert!(end <= start, "{end:?} is below {start:?}");
+}
+
+#[gpui_kit::test]
 fn done_closes_the_dialog_and_asks_nothing_more(cx: &mut TestAppContext) {
     let work = GroupId::generate();
     let mut screen = rules_dialog(signed_in(), cx);

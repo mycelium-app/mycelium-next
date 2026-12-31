@@ -1159,6 +1159,73 @@ fn an_idle_agent_that_hung_up_before_the_server_restarted_is_replaced_once_its_t
 }
 
 #[test]
+fn an_idle_agent_that_hung_up_is_replaced_if_its_tools_changed_while_its_server_was_away() {
+    let [here, there] = [folders(), folders()];
+    there.install("codex-acp", &agent(CALLS_A_TOOL));
+    let atlas = Server::start(&here);
+    let orion = Server::start(&there);
+    let [mut on_atlas, mut on_orion] = [&atlas, &orion].map(Server::connect);
+    on_orion.wait_at_most(WITHIN);
+    create_network(&mut on_atlas, "atlas");
+    join(&mut on_atlas, &mut on_orion, "orion", Role::Worker);
+    free_throwaway_chats(&mut on_atlas);
+    let post = add_server(&mut on_atlas);
+    allow(&mut on_atlas, post, &[("show", Rule::Allow)]);
+    wait_until(
+        || no_group(&mut on_orion).tools.contains_key(&post),
+        |knows| *knows,
+    );
+    let codex = AgentChoice {
+        harness: HarnessId::new("codex"),
+        model: None,
+    };
+    let start = StartChat {
+        folder: ChatFolder::Throwaway,
+        agent: Some(codex),
+        ..start_in(Path::new("/"))
+    };
+    let chat = start.chat;
+    on_orion.ask(Command::StartChat(start)).unwrap();
+    prompt(&mut on_orion, chat, "read_tools");
+    assert_eq!(said(&mut on_orion, chat, 1), "read;");
+
+    drop(on_orion);
+    orion.kill();
+    let more = [("show", Rule::Allow), ("send", Rule::Allow)];
+    allow(&mut on_atlas, post, &more);
+    let orion = Server::start(&there);
+    let mut on_orion = orion.connect();
+    on_orion.wait_at_most(WITHIN);
+
+    wait_until_agent_is_gone(&mut on_orion, chat);
+}
+
+#[test]
+fn an_idle_agent_that_hung_up_goes_on_after_a_restart_if_its_tools_are_the_same() {
+    let folders = folders();
+    folders.install("codex-acp", &agent(CALLS_A_TOOL));
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    let (chat, _) = chat_with_one_tool(&mut client, "codex");
+    prompt(&mut client, chat, "read_tools");
+    finished_turns(&mut client, chat, 2);
+
+    drop(client);
+    server.kill();
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    wait_until_ready(&mut client);
+    prompt(&mut client, chat, "read_tools");
+    finished_turns(&mut client, chat, 3);
+    prompt(&mut client, chat, "post__show");
+
+    let transcript = finished_turns(&mut client, chat, 4);
+    assert!(transcript.spoken().ends_with(&format!("{KEY}/1;")));
+    assert_eq!(starts(&transcript).len(), 1);
+}
+
+#[test]
 fn an_agent_that_never_reads_its_tools_again_finishes_its_turn_before_it_is_replaced() {
     let folders = folders();
     folders.install("codex-acp", &agent(CALLS_A_TOOL));

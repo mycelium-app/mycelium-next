@@ -303,10 +303,9 @@ impl DutyForm {
         div()
             .h_flex()
             .flex_wrap()
-            .justify_between()
             .gap(px(8.))
             .child(import)
-            .child(dialog_footer(main, cx))
+            .child(dialog_footer(main, cx).ml_auto())
     }
 
     fn change(&mut self, change: impl FnOnce(&mut Self), cx: &mut Context<Self>) {

@@ -1347,6 +1347,7 @@ impl Chat {
                 answer_within,
                 rereads: spec.harness.rereads_tools(),
                 ran_before: self.agent.is_some(),
+                read_tools: self.setup.read_tools_file(self.id),
             };
             approvals.serve_tools(port, tools);
         }

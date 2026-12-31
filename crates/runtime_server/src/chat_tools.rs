@@ -19,6 +19,7 @@ use runtime_protocol::{
     raw::RawJson,
 };
 use serde::Deserialize;
+use serde_json::json;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{
@@ -151,6 +152,8 @@ pub struct ChatTools {
     pub rereads: bool,
     /// Whether the agent ran before this server, and may have hung up already.
     pub ran_before: bool,
+    /// Tells this server and later ones which tools the agent read last.
+    pub read_tools: PathBuf,
 }
 
 impl ChatTools {
@@ -158,7 +161,10 @@ impl ChatTools {
         let mut strangers = JoinSet::new();
         let mut attached = JoinSet::new();
         let mut listening = JoinSet::new();
-        if self.ran_before && !self.rereads {
+        if !self.ran_before {
+            let earlier = self.read_tools.clone();
+            let _ = blocking(move || fs::remove_file(earlier)).await;
+        } else if !self.rereads {
             listening.spawn(self.clone().listen(None, to_chat.clone()));
         }
 
@@ -200,7 +206,8 @@ impl ChatTools {
         let Admitted { read, write } = agent;
         let (to_node, messages) = mpsc::channel(MESSAGES_WAITING);
         let mut sending = Box::pin(send_to_node(to, messages));
-        let mut hearing = Box::pin(hear_node(from, write, to_node.clone(), to_chat));
+        let read_tools = self.read_tools.clone();
+        let mut hearing = Box::pin(hear_node(from, write, to_node.clone(), to_chat, read_tools));
         let mut requests = Requests::default();
         tokio::select! {
             ended = &mut sending => return ended.map(|()| None),
@@ -220,19 +227,30 @@ impl ChatTools {
         })))
     }
 
-    /// Tells the chat once the tools change, first on what the agent left. A node that
-    /// was not asked for a list on this stream tells of any change.
+    /// Tells the chat once the tools are others than the agent read, first on what the
+    /// agent left. On a new stream it reads them itself, because they can have changed
+    /// while nobody listened.
     async fn listen(self, left: Option<Listening>, to_chat: mpsc::Sender<FromAgent>) -> Result<()> {
         if let Some(left) = left {
             left.await;
         }
 
         loop {
-            let ToolsStream { mut from, to: _to } = self.open().await?;
+            let ToolsStream { mut from, mut to } = self.open().await?;
+            let file = self.read_tools.clone();
+            let known = blocking(move || fs::read_to_string(file)).await.ok();
+            if known.is_some() {
+                let list = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
+                let _ = to.send(&FromChat::Message(RawJson::of(&list)?)).await;
+            }
+
             while let Ok(heard) = from.next().await {
-                if let ToChat::Message(message) = heard
-                    && says_tools_changed(&message)
-                {
+                let ToChat::Message(message) = heard else {
+                    continue;
+                };
+                let listed = listed_tools(&message);
+                let is_other = listed.is_some() && listed != known;
+                if is_other || says_tools_changed(&message) {
                     to_chat.send(FromAgent::ToolsChanged).await?;
                     return Ok(());
                 }
@@ -309,6 +327,7 @@ async fn hear_node(
     mut write: OwnedWriteHalf,
     to_node: mpsc::Sender<FromChat>,
     to_chat: mpsc::Sender<FromAgent>,
+    read_tools: PathBuf,
 ) -> Result<()> {
     let mut asked = Questions {
         open: HashMap::new(),
@@ -320,6 +339,17 @@ async fn hear_node(
             ToChat::Message(message) => {
                 if says_tools_changed(&message) {
                     asked.to_chat.send(FromAgent::ToolsChanged).await?;
+                }
+
+                if let Some(listed) = listed_tools(&message) {
+                    let file = read_tools.clone();
+                    let kept = blocking(move || {
+                        make_private(file.parent().context("a file without a folder")?)?;
+                        write_private(&file, listed.as_bytes())
+                    });
+                    if let Err(error) = kept.await {
+                        eprintln!("Which tools an agent read could not be saved: {error:#}");
+                    }
                 }
 
                 write_line(&mut write, &message).await?;
@@ -356,6 +386,23 @@ async fn hear_node(
 
 fn says_tools_changed(message: &RawJson) -> bool {
     method(message).as_deref() == Some("notifications/tools/list_changed")
+}
+
+/// Stands for the tools in an answer to `tools/list`. The same tools give the same text.
+fn listed_tools(message: &RawJson) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Answer {
+        result: Listed,
+    }
+
+    #[derive(Deserialize)]
+    struct Listed {
+        tools: RawJson,
+    }
+
+    let answer = message.read::<Answer>().ok()?;
+    let tools = blake3::hash(answer.result.tools.as_str().as_bytes());
+    Some(tools.to_hex().to_string())
 }
 
 fn method(message: &RawJson) -> Option<String> {

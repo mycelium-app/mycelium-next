@@ -385,6 +385,12 @@ impl Setup {
         self.agent_folder(chat).join("given.json")
     }
 
+    /// Which tools the chat's newest agent read last. Missing if it read none, or if an
+    /// earlier version heard it.
+    pub fn read_tools_file(&self, chat: ChatId) -> PathBuf {
+        self.agent_folder(chat).join("read_tools")
+    }
+
     pub async fn given(&self, chat: ChatId) -> Result<Given> {
         let file = self.given_file(chat);
         blocking(move || match fs::read(file) {
