@@ -17,7 +17,7 @@ use runtime_protocol::{
 use tokio::{
     sync::{Mutex as AsyncMutex, mpsc, watch},
     task::AbortHandle,
-    time::{Instant, sleep, timeout},
+    time::{Instant, sleep, sleep_until, timeout},
 };
 
 use crate::{
@@ -28,8 +28,8 @@ use crate::{
     records::{self, News, Page, WriteId},
     renewal::{OwnedChat, Renewal, RenewalRequest, STOP_AFTER},
     voter::{
-        self, Change, LeaderId, LogId, Outgoing, Proposed, Question, Seat, Store, Voter,
-        VoterError, encode,
+        self, Change, LeaderId, LogId, Outgoing, Proposed, Question, SAVED_WITHIN, Seat, Voter,
+        VoterError, encode, rows_of,
     },
 };
 
@@ -48,6 +48,10 @@ pub enum LedgerError {
     /// it is safe to ask for it again.
     #[error("not enough control plane nodes answered. Try again")]
     Unavailable,
+    /// The control plane nodes are in touch, but the change did not reach their
+    /// disks in time. As with [`LedgerError::Unavailable`], it may still be made.
+    #[error("the disk of a control plane node is slow. The change may still be made")]
+    SlowDisk,
     #[error("another control plane node leads")]
     NotLeading,
     #[error("the ledger at this path already belongs to a network")]
@@ -141,9 +145,7 @@ impl Ledger {
             return Err(LedgerError::NothingToStartFrom);
         }
 
-        let (applied, rows) = Store::open(from)
-            .and_then(|old| old.rows())
-            .map_err(VoterError::from)?;
+        let (applied, rows) = rows_of(from).map_err(VoterError::from)?;
         let Some(applied) = applied else {
             return Err(LedgerError::NothingToStartFrom);
         };
@@ -293,6 +295,11 @@ impl Ledger {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn voter(&self) -> &Voter {
+        &self.inner.voter
+    }
+
     /// The machine that let this one in. Without it, a copy that is still
     /// empty waits for the leader to connect. Changes nothing later.
     pub fn joined_through(&self, machine: MachineId) {
@@ -358,6 +365,26 @@ impl Ledger {
             return Err(Refusal::UnknownMachine.into());
         }
 
+        let question = match question {
+            Question::Propose { seen, change } => {
+                let voter = &self.inner.voter;
+                let proposing = async { Ok(voter.propose(None, seen, change).await?) };
+                let proposed = self.inner.in_time(proposing).await;
+                let has_lost_touch = || {
+                    let in_touch = voter.last_in_touch();
+                    in_touch.is_some_and(|at| at.elapsed() >= ANSWER_WITHIN)
+                };
+                let proposed = match proposed {
+                    Err(LedgerError::Unavailable) => Proposed::OutOfTouch,
+                    Ok(Proposed::Outdated | Proposed::NotLeading) if has_lost_touch() => {
+                        Proposed::OutOfTouch
+                    }
+                    proposed => proposed?,
+                };
+                return Ok(encode(&proposed)?);
+            }
+            question => question,
+        };
         let answer_within = question.answer_within();
         let answer = async {
             if let Question::Renew { machine, request } = question {
@@ -415,7 +442,8 @@ impl Ledger {
 
     /// Makes all of the changes or none, and returns the version that the
     /// records now have. It counts once, however often it is delivered.
-    /// [`LedgerError::Unavailable`] leaves open whether it was or will be made.
+    /// [`LedgerError::Unavailable`] and [`LedgerError::SlowDisk`] leave open whether it
+    /// was or will be made.
     /// `allowed` is given the facts just before the write, and is asked again
     /// if another change came first.
     pub async fn write_records(
@@ -445,9 +473,7 @@ impl Ledger {
             });
             planned.await
         };
-        timeout(ANSWER_WITHIN, write)
-            .await
-            .map_err(|_| LedgerError::Unavailable)??;
+        self.inner.in_time(write).await?;
         tried.ok_or(LedgerError::Unavailable)
     }
 
@@ -658,9 +684,7 @@ impl Ledger {
         &self,
         plan: impl Fn(&Contents) -> Result<Vec<Edit>, LedgerError>,
     ) -> Result<(), LedgerError> {
-        timeout(ANSWER_WITHIN, self.inner.change(plan))
-            .await
-            .map_err(|_| LedgerError::Unavailable)?
+        self.inner.in_time(self.inner.change(plan)).await
     }
 }
 
@@ -722,6 +746,34 @@ impl Inner {
         Ok(app.map_or(now.facts_changed, |app| now.records.newest(app)))
     }
 
+    /// Gives up soon if not enough machines are in touch, and later if they are.
+    async fn in_time<T>(
+        &self,
+        work: impl Future<Output = Result<T, LedgerError>>,
+    ) -> Result<T, LedgerError> {
+        let began = Instant::now();
+        let too_late = async {
+            loop {
+                let in_touch = self.voter.last_in_touch().max(Some(began)).unwrap_or(began);
+                let (lost, late) = (in_touch + ANSWER_WITHIN, began + SAVED_WITHIN);
+                if lost <= Instant::now() {
+                    return LedgerError::Unavailable;
+                }
+
+                if late <= Instant::now() {
+                    return LedgerError::SlowDisk;
+                }
+
+                sleep_until(lost.min(late)).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            done = work => done,
+            error = too_late => Err(error),
+        }
+    }
+
     async fn change(
         &self,
         mut plan: impl FnMut(&Contents) -> Result<Vec<Edit>, LedgerError>,
@@ -762,8 +814,19 @@ impl Inner {
             Some(leader) if leader == self.me => Ok(self.voter.propose(None, seen, change).await?),
             Some(leader) => {
                 let question = Question::Propose { seen, change };
-                let answer = self.voter.post.peer(leader).ask(&question).await;
-                Ok(answer.unwrap_or(Proposed::NotLeading))
+                let peer = self.voter.post.peer(leader.clone());
+                let waiting = self.voter.raft.wait(None);
+                let is_replaced = waiting.metrics(
+                    move |now| now.current_leader.as_ref() != Some(&leader),
+                    "another leader",
+                );
+                tokio::select! {
+                    answer = peer.ask(&question) => match answer {
+                        Ok(Proposed::OutOfTouch) => Err(LedgerError::Unavailable),
+                        answer => Ok(answer.unwrap_or(Proposed::NotLeading)),
+                    },
+                    _ = is_replaced => Ok(Proposed::NotLeading),
+                }
             }
             None => Ok(Proposed::NotLeading),
         }
@@ -891,7 +954,7 @@ impl Inner {
                 .await?
             {
                 Proposed::Done(_) => return Ok(()),
-                Proposed::NotLeading => return Err(LedgerError::NotLeading),
+                Proposed::NotLeading | Proposed::OutOfTouch => return Err(LedgerError::NotLeading),
                 Proposed::Outdated => sleep(RETRY_AFTER).await,
             }
         }
@@ -974,7 +1037,7 @@ impl Inner {
     }
 }
 
-async fn write_first(
+pub(crate) async fn write_first(
     voter: Voter,
     me: &MachineId,
     key: &LedgerKey,
@@ -1000,7 +1063,7 @@ async fn write_first(
 
         voter
             .raft
-            .wait(Some(ANSWER_WITHIN))
+            .wait(None)
             .state(ServerState::Leader, "the first machine leads")
             .await
             .map_err(voter::stopped)?;
@@ -1011,8 +1074,9 @@ async fn write_first(
             .map_err(|error| VoterError::from(io::Error::other(error)))?;
         Ok(())
     };
-    if let Err(error) = written.await {
-        let _ = voter.close().await;
+    let written = timeout(SAVED_WITHIN, written).await;
+    if let Err(error) = written.unwrap_or(Err(LedgerError::SlowDisk)) {
+        let _ = timeout(ANSWER_WITHIN, voter.close()).await;
         return Err(error);
     }
 

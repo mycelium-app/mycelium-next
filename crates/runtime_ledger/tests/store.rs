@@ -131,7 +131,7 @@ async fn a_write_whose_answer_is_lost_counts_once() {
                     let now = read(&network, by, &key).await.unwrap();
                     assert_eq!(now.version, version);
                 }
-                Err(LedgerError::Unavailable) => {}
+                Err(LedgerError::Unavailable | LedgerError::SlowDisk) => {}
                 Err(error) => panic!("{key}: {error}"),
             }
         }

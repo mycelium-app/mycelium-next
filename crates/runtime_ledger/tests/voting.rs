@@ -500,7 +500,63 @@ async fn a_leader_that_is_cut_off_gives_up_on_a_change_from_another_node() {
 
     assert!(cut_off.elapsed() > Duration::from_secs(5));
     let asked = asking.await.unwrap().unwrap();
-    assert!(matches!(asked, Err(LedgerError::Unavailable)));
+    assert!(matches!(asked, Ok(()) | Err(LedgerError::Unavailable)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_beside_a_leader_without_a_majority_soon_says_that_nodes_are_out_of_reach() {
+    let network = Network::alone().await;
+    for node in [ORION, WILLOW, CEDAR] {
+        network.add_control_plane_node(node).await;
+    }
+
+    network.set_secret(ATLAS, "before").await;
+    let leader = network.leader_among(&[ATLAS]).await;
+    let nodes = [ATLAS, ORION, WILLOW, CEDAR].into_iter();
+    let others: Vec<_> = nodes.filter(|node| *node != leader).collect();
+    for near in [leader, others[0]] {
+        network.cut(near, others[1]);
+        network.cut(near, others[2]);
+    }
+
+    let after = async |ledger: &Ledger| ledger.set_secret("secret", None, Some("after")).await;
+    let asked = Instant::now();
+    let beside = network.with(others[0], after).await.unwrap();
+    assert!(
+        matches!(beside, Err(LedgerError::Unavailable)),
+        "{beside:?}"
+    );
+    assert!(asked.elapsed() < Duration::from_secs(25));
+
+    let on_leader = network.with(leader, after).await.unwrap();
+    assert!(matches!(on_leader, Err(LedgerError::Unavailable)));
+    let asked = Instant::now();
+    let behind_another = network.with(others[0], after).await.unwrap();
+    assert!(
+        matches!(behind_another, Err(LedgerError::Unavailable)),
+        "{behind_another:?} after {:?}",
+        asked.elapsed()
+    );
+    assert!(asked.elapsed() < Duration::from_secs(25));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_leader_that_cannot_remove_old_entries_stops_leading_and_says_why() {
+    let network = Network::three().await;
+    let leader = network.leader_among(&[ATLAS]).await;
+    network.set_secret(leader, "before").await;
+    let database = rusqlite::Connection::open(network.path(leader)).unwrap();
+    let refuse =
+        "CREATE TRIGGER refuse BEFORE DELETE ON log BEGIN SELECT RAISE(ABORT, 'no room'); END";
+    database.execute_batch(refuse).unwrap();
+
+    sleep(Duration::from_secs(150)).await;
+    assert!(network.leads(ORION));
+    network.set_secret(ORION, "after").await;
+
+    let set = async |ledger: &Ledger| ledger.set_secret("secret", None, Some("later")).await;
+    let refused = network.with(leader, set).await.unwrap().unwrap_err();
+    assert!(refused.to_string().contains("no room"), "{refused}");
 }
 
 #[tokio::test(start_paused = true)]

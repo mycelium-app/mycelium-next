@@ -4,6 +4,7 @@
 mod message;
 mod store;
 mod types;
+mod writer;
 
 use std::{
     collections::BTreeSet,
@@ -16,30 +17,35 @@ use std::{
 
 use futures_util::{StreamExt, stream};
 use openraft::{
-    Config, Raft, ServerState, SnapshotPolicy,
-    async_runtime::WatchReceiver,
+    Config, Raft, RaftMetrics, ServerState, SnapshotPolicy,
+    async_runtime::{Instant as _, WatchReceiver},
     error::{ClientWriteError, Fatal},
     raft::{StreamAppendError, WriteOption},
 };
 use serde::{Deserialize, Serialize};
 use tokio::{
-    sync::mpsc,
+    sync::{mpsc, watch},
     task::AbortHandle,
-    time::{Instant, sleep},
+    time::{Instant, sleep, timeout, timeout_at},
 };
 
 use message::AppendAnswer;
 pub use message::Outgoing;
-pub(crate) use message::{Post, Proposed, Question};
-pub(crate) use store::{Applied, Store};
+pub(crate) use message::{Post, Proposed, Question, SAVED_WITHIN};
+pub(crate) use store::{Applied, Store, rows_of};
 pub use types::Seat;
 pub(crate) use types::{Change, LeaderId, LogId, Row, RowId, Sealed, Types, Write};
+use writer::Writes;
 
 use runtime_protocol::id::MachineId;
 
 /// Names the stream that carries one question and its answer.
 pub const STREAM: &str = "ledger";
 
+/// A shorter wait for the disk is normal on a busy machine.
+pub(crate) const DISK_IS_SLOW_AFTER: Duration = Duration::from_secs(3);
+/// Several heartbeats.
+const ANSWERS_WITHIN: Duration = Duration::from_secs(2);
 const HAND_OVER_RETRY: Duration = Duration::from_secs(4);
 const TIDY_EVERY: Duration = Duration::from_secs(60);
 const LOOK_FOR_LEADER_EVERY: Duration = Duration::from_secs(5);
@@ -66,6 +72,8 @@ pub struct Voter {
 
 struct Contact {
     leader_heard: Option<Instant>,
+    /// Also counts what this voter could not answer yet.
+    leader_asked: Option<Instant>,
     /// Machines to reach besides the members, until this voter knows its
     /// leader as a member: the one that let it in, or the newest list that
     /// others have.
@@ -126,12 +134,14 @@ impl Voter {
 
         let contact = Arc::new(Mutex::new(Contact {
             leader_heard: None,
+            leader_asked: None,
             named: Members::default(),
         }));
         let looking = look_for_leader(me, raft.clone(), post.clone(), contact.clone());
         let mut tasks = vec![
             tokio::spawn(tidy(raft.clone(), store.clone())).abort_handle(),
             tokio::spawn(looking).abort_handle(),
+            tokio::spawn(follow_writes(raft.clone(), store.writes())).abort_handle(),
         ];
         if seat == Seat::Arbiter {
             tasks.push(tokio::spawn(hand_over_when_possible(raft.clone())).abort_handle());
@@ -179,6 +189,34 @@ impl Voter {
     /// that was removed is never told, and only loses touch.
     pub fn is_in_touch(&self) -> bool {
         is_in_touch(&self.raft, &self.contact)
+    }
+
+    /// When this voter last knew that most votes can be reached: as the leader,
+    /// because they answered, and otherwise because it heard its leader. While
+    /// it waits for its disk it cannot answer a new leader, so a question counts.
+    pub(crate) fn last_in_touch(&self) -> Option<Instant> {
+        let is_writing = self.store.writes().borrow().waiting_since.is_some();
+        let asked = lock(&self.contact).leader_asked.filter(|_| is_writing);
+        self.last_agreed().max(asked)
+    }
+
+    fn last_agreed(&self) -> Option<Instant> {
+        let metrics = self.raft.metrics();
+        let metrics = metrics.borrow_watched();
+        if metrics.state != ServerState::Leader {
+            return lock(&self.contact).leader_heard;
+        }
+
+        let is_only_voter = metrics
+            .membership_config
+            .voter_ids()
+            .eq([metrics.id.clone()]);
+        if is_only_voter {
+            return Some(Instant::now());
+        }
+
+        let acked = metrics.last_quorum_acked.as_ref()?;
+        Instant::now().checked_sub(acked.elapsed())
     }
 
     /// Nobody has added this machine to a network yet.
@@ -230,6 +268,7 @@ impl Voter {
     pub(crate) async fn answer_question(&self, question: Question) -> Result<Vec<u8>, VoterError> {
         match question {
             Question::Append(request) => {
+                lock(&self.contact).leader_asked = Some(Instant::now());
                 let mut answers = pin!(self.raft.stream_append(stream::iter([request])));
                 let answer = answers.next().await.ok_or_else(|| stopped("no answer"))?;
                 let answer: AppendAnswer =
@@ -305,12 +344,12 @@ impl Voter {
             .raft
             .client_write_many([change], option)
             .await
-            .map_err(stopped)?;
+            .map_err(|fatal| self.why_stopped(fatal))?;
         let result = results
             .next()
             .await
             .ok_or_else(|| stopped("no result"))?
-            .map_err(|fatal: Fatal<Types>| stopped(fatal))?;
+            .map_err(|fatal: Fatal<Types>| self.why_stopped(fatal))?;
         match result {
             Ok(written) => Ok(Proposed::Done(written.log_id)),
             Err(ClientWriteError::PreconditionFailed(_)) => Ok(Proposed::Outdated),
@@ -319,6 +358,14 @@ impl Voter {
             }
             Err(error) => Err(stopped(error)),
         }
+    }
+
+    fn why_stopped(&self, fatal: impl std::fmt::Display) -> VoterError {
+        let failure = self.store.writes().borrow().failure.clone();
+        failure.map_or_else(
+            || stopped(fatal),
+            |first| VoterError::Storage(io::Error::other(first.to_string())),
+        )
     }
 
     async fn is_newest(&self, seen: LogId) -> Proposed {
@@ -378,10 +425,16 @@ pub(crate) async fn close<Owner>(
 ) -> Result<(), VoterError> {
     let voter = voter(&owner);
     let mut file_in_use = voter.store.applied();
+    let writes = voter.store.writes();
     let running = voter.raft.metrics().borrow_watched().running_state.clone();
     let ended = voter.raft.try_shutdown().await;
     drop(owner);
     while file_in_use.changed().await.is_ok() {}
+
+    let failure = writes.borrow().failure.clone();
+    if let Some(first) = failure {
+        return Err(VoterError::Storage(io::Error::other(first.to_string())));
+    }
 
     running.map_err(stopped)?;
     ended.map_err(stopped)
@@ -480,7 +533,7 @@ async fn look_for_leader(
 async fn tidy(raft: Raft<Types, Store>, store: Store) {
     loop {
         sleep(TIDY_EVERY).await;
-        if store.empty_write_ahead_file().is_err() {
+        if store.empty_write_ahead_file().await.is_err() {
             continue;
         }
 
@@ -509,23 +562,70 @@ async fn tidy(raft: Raft<Types, Store>, store: Store) {
     }
 }
 
+/// Stops the voter once its file cannot be written any more. While the disk of
+/// a leader is slow, another node leads if there is a majority without this one.
+async fn follow_writes(raft: Raft<Types, Store>, mut writes: watch::Receiver<Writes>) {
+    loop {
+        let now = writes.borrow_and_update().clone();
+        if now.failure.is_some() {
+            let _ = raft.shutdown().await;
+            return;
+        }
+
+        let changed = match now.waiting_since {
+            Some(since) => timeout_at(since + DISK_IS_SLOW_AFTER, writes.changed()).await,
+            None => Ok(writes.changed().await),
+        };
+        match changed {
+            Ok(Ok(())) => continue,
+            Ok(Err(_)) => return,
+            Err(_) => {}
+        }
+
+        let successor = successor(&raft.metrics().borrow_watched(), true);
+        if let Some(successor) = successor
+            && raft.trigger().transfer_leader(successor).await.is_err()
+        {
+            return;
+        }
+
+        let _ = timeout(HAND_OVER_RETRY, writes.changed()).await;
+    }
+}
+
+/// A node that can lead at once, if this voter leads.
+fn successor(now: &RaftMetrics<Types>, needs_majority_without_leader: bool) -> Option<MachineId> {
+    if now.state != ServerState::Leader {
+        return None;
+    }
+
+    let caught_up = |id: &MachineId| {
+        let matched = now.replication.as_ref().and_then(|all| all.get(id));
+        let answered = now.heartbeat.as_ref().and_then(|all| all.get(id));
+        let answered = answered.and_then(Option::as_ref);
+        *id != now.id
+            && answered.is_some_and(|answered| answered.elapsed() < ANSWERS_WITHIN)
+            && matched
+                .is_some_and(|matched| matched.as_ref().map(|log| log.index) == now.last_log_index)
+    };
+    let membership = now.membership_config.membership();
+    let have_majority = membership.get_joint_config().iter().all(|voters| {
+        let ready = voters.iter().filter(|id| caught_up(id));
+        ready.count() * 2 > voters.len()
+    });
+    if needs_majority_without_leader && !have_majority {
+        return None;
+    }
+
+    now.membership_config
+        .voter_ids()
+        .find(|id| membership.get_node(id) == Some(&Seat::ControlPlane) && caught_up(id))
+}
+
 async fn hand_over_when_possible(raft: Raft<Types, Store>) {
     let mut metrics = raft.metrics();
     loop {
-        let successor = {
-            let now = metrics.borrow_and_update();
-            let caught_up = |id: &MachineId| {
-                let matched = now.replication.as_ref().and_then(|all| all.get(id));
-                matched.is_some_and(|matched| {
-                    matched.as_ref().map(|log| log.index) == now.last_log_index
-                })
-            };
-            now.membership_config.voter_ids().find(|id| {
-                now.state == ServerState::Leader
-                    && now.membership_config.membership().get_node(id) == Some(&Seat::ControlPlane)
-                    && caught_up(id)
-            })
-        };
+        let successor = successor(&metrics.borrow_and_update(), false);
         if let Some(successor) = successor {
             if raft.trigger().transfer_leader(successor).await.is_err() {
                 return;

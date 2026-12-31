@@ -171,6 +171,8 @@ const HEAR_NEWS_WITHIN: Duration = Duration::from_secs(2);
 const MOVED_WITHIN: Duration = Duration::from_secs(30 * 60);
 const PASS_ON_AGAIN: Duration = Duration::from_millis(200);
 const ASK_AGAIN: Duration = Duration::from_secs(1);
+/// Less than a control plane node waits for a slow disk, which another one would wait for too.
+const ASK_NO_OTHER_AFTER: Duration = Duration::from_secs(30);
 const ANSWER_SETTINGS_WITHIN: Duration = Duration::from_secs(60);
 pub(crate) const PASSED_ON_WITHIN: Duration = Duration::from_secs(60);
 const WELCOME_WITHIN: Duration = Duration::from_secs(60);
@@ -2524,9 +2526,14 @@ impl Place {
         question: &impl Serialize,
     ) -> Answer<A> {
         let mut result = Err(out_of_contact());
+        let began = Instant::now();
         for node in self.control_plane() {
-            match ask(&self.mesh, &node, name, question).await {
-                Some(Err(error)) if is_worth_asking_another(&error) => result = Err(error),
+            let answer = ask(&self.mesh, &node, name, question).await;
+            let may_ask_another = began.elapsed() < ASK_NO_OTHER_AFTER;
+            match answer {
+                Some(Err(error)) if may_ask_another && is_worth_asking_another(&error) => {
+                    result = Err(error);
+                }
                 Some(answer) => return answer,
                 None => {}
             }
@@ -3670,6 +3677,10 @@ fn not_changed(error: LedgerError) -> CommandError {
             refusal(kind, message)
         }
         LedgerError::Unavailable => out_of_contact(),
+        LedgerError::SlowDisk => refusal(
+            ErrorReason::Unavailable,
+            "The disk of a control plane node is slow, so this change may not be saved yet. Check it before you try again.",
+        ),
         error => failed(&error.into()),
     }
 }
@@ -3736,6 +3747,17 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn a_slow_disk_is_not_told_as_missing_machines() {
+        let slow = not_changed(LedgerError::SlowDisk);
+        assert_eq!(slow.reason, ErrorReason::Unavailable);
+        assert_eq!(
+            slow.message,
+            "The disk of a control plane node is slow, so this change may not be saved yet. Check it before you try again."
+        );
+        assert_ne!(slow, out_of_contact());
+    }
 
     fn state_of_new_chat(folder: &Path, chat: ChatId, of_chat: ChatFolder) -> ChatState {
         let name = format!("{}.db", ChatId::generate());

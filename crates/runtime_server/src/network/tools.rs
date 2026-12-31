@@ -36,14 +36,14 @@ use tokio::{
     runtime::Handle,
     sync::{OwnedMutexGuard, mpsc, oneshot},
     task::{AbortHandle, JoinSet},
-    time::{Duration, sleep, timeout},
+    time::{Duration, Instant, sleep, timeout},
 };
 
 use uuid::Uuid;
 
 use super::{
-    ASK_AGAIN, Answer, ChannelEnd, Network, Place, Priority, Stream, TAKE_REQUEST_WITHIN, ToOther,
-    accounts, ask,
+    ASK_AGAIN, ASK_NO_OTHER_AFTER, Answer, ChannelEnd, Network, Place, Priority, Stream,
+    TAKE_REQUEST_WITHIN, ToOther, accounts, ask,
     instructions::{named_groups, proven_name},
     internal, is_worth_asking_another, not_allowed, not_changed, out_of_contact, owned_chat,
     read_message, rules, write_message,
@@ -220,8 +220,11 @@ impl Network {
         }
 
         let place = self.place()?;
-        match place.mcp(place.mesh.machine(), request.clone()).await {
-            Err(error) if is_worth_asking_another(&error) => match &request {
+        let began = Instant::now();
+        let answer = place.mcp(place.mesh.machine(), request.clone()).await;
+        let may_ask_another = began.elapsed() < ASK_NO_OTHER_AFTER;
+        match answer {
+            Err(error) if may_ask_another && is_worth_asking_another(&error) => match &request {
                 mcp::Request::ListCalls(CallFilter {
                     pages: Some(CallPages::Network(before)),
                     ..

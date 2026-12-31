@@ -32,3 +32,10 @@ Depends on: `runtime_protocol`.
   counts.
 - Tests run on tokio's paused clock. `openraft` picks its own random election
   timeouts, so a failing seed in `tests/trouble.rs` may need several runs.
+- One task writes the file, in the order it was asked. A log entry counts as
+  saved, and a vote is given, only once the disk has it. Reading uses another
+  connection, and finds entries that are still being written in memory.
+- A write that fails is the last one: every later one gets the first error, and
+  the voter stops. While a leader waits more than three seconds for its disk, it
+  hands over, if most votes are there without it.
+- Tests in `src/slow_disk.rs` hold up those writes on the paused clock.

@@ -21,7 +21,10 @@ use super::types::{Change, LogId, Row, Seat, Snapshot, SnapshotMeta, Types, Vote
 use crate::renewal::RenewalRequest;
 
 const ANSWER_WITHIN: Duration = Duration::from_secs(5);
-const LEDGER_ANSWER_WITHIN: Duration = Duration::from_secs(10);
+const RENEWED_WITHIN: Duration = Duration::from_secs(10);
+/// How long a change waits for a slow disk. Less than a machine waits for
+/// another one that makes the change for it.
+pub(crate) const SAVED_WITHIN: Duration = Duration::from_secs(45);
 const SNAPSHOT_WITHIN: Duration = Duration::from_secs(300);
 
 /// A question for another voter. Pass its answer to `reply`, or drop `reply`
@@ -66,7 +69,8 @@ impl Question {
     pub(crate) fn answer_within(&self) -> Duration {
         match self {
             Self::Snapshot { .. } => SNAPSHOT_WITHIN,
-            Self::Propose { .. } | Self::Renew { .. } => LEDGER_ANSWER_WITHIN,
+            Self::Propose { .. } => SAVED_WITHIN,
+            Self::Renew { .. } => RENEWED_WITHIN,
             _ => ANSWER_WITHIN,
         }
     }
@@ -80,6 +84,9 @@ pub(crate) enum Proposed {
     Outdated,
     /// Another machine leads, or none. The change may still be made later.
     NotLeading,
+    /// The leader cannot reach most of the votes. The change may still be made
+    /// later.
+    OutOfTouch,
 }
 
 pub(super) type AppendAnswer = Result<Option<LogId>, StreamAppendError<Types>>;

@@ -84,7 +84,7 @@ Where the build differs from the design, and problems that cost time. Kept by th
 | OpenCode 1.19.6 | Opens no session while one of the person's own MCP servers never answers | None. The person has to remove that server |
 | `openraft` 0.10.2 | Handing over leadership changes its own metrics, so code that reacts to metrics repeats without end | We wait 4 seconds after each attempt |
 | `openraft` 0.10.2 | `shutdown` returns while its storage is still in use and hides a storage error | `runtime_ledger` waits for the file and reports the error |
-| `openraft` 0.10.2 | A write on a leader that has lost its majority never returns | `runtime_ledger` gives up on the answer after 10 seconds |
+| `openraft` 0.10.2 | A write on a leader that has lost its majority never returns | `runtime_ledger` gives up on the answer 10 seconds after most voters last answered |
 | `rmcp` 3.17.0 | Follows proxy variables when it signs in, which bypasses our address checks | `runtime_server` starts `runtime_mcp` without them |
 | `rmcp` 3.17.0 | `Auto` does not fall back to `initialize` when a server refuses the version and lists only older ones | `runtime_mcp` connects once more with the newest version both speak |
 | `rmcp` 3.17.0 | Refreshes a login again after waiting for the lock, even if another machine has just done so | It uses the newest login, so nothing is lost |
@@ -274,7 +274,11 @@ Where the build differs from the design, and problems that cost time. Kept by th
 - **A server that stops while it hands over a nearly full account** can leave that turn ended as "Stopped". The person has to send the message again.
 - **Not tested in moving chats:** a machine that lags behind the ledger during a move, and the 256 MiB limit of a message between machines.
 - **Machines of one network on a crowded local network:** without a relay, they can take longer to find each other again after a restart, the more machines there are. They keep trying. Joining is not affected. Not measured.
-- **On a very slow disk,** a change to the network, such as letting a machine in, can fail with "Not enough control plane nodes can be reached", although only the disk is slow. Saving it is limited to 10 seconds. On the build machine, 5 of 75 network tests failed this way during other builds, and 0 of 75 with their data in memory.
+- **On a very slow disk,** a change to the network is refused after 45 seconds, and the message says that a control plane node's disk is slow. The change can still be saved after that. One write of 4 KB took 12 seconds on the build machine. Waiting ends sooner, after 10 seconds, if most control plane nodes cannot be reached.
+- **Starting a network on a disk that stands still** is given up after 45 seconds, but the answer can take 55, because closing the file gets 10 more.
+- **A node that still hears a leader without a majority** can blame a slow disk after 45 seconds, if the answers of that leader are lost but its heartbeats arrive.
+- **If the connection to a control plane node is lost while it makes a change,** the next one is asked, with its own 45 seconds. If none answers, the message does not say that the change may have been made. Trying again is safe: a setting that is already as wanted counts as changed.
+- **If the leader's disk stands still,** another control plane node leads after about three seconds, if most votes are there without it. With one or two votes nobody can, and if a change is being saved, chats can pause after 20 seconds.
 - **If the old port of `runtime_proxy` is taken** when it starts again, it uses another one after ten seconds. Agents that are running then cannot reach their provider until they are restarted.
 - **API accounts:** an app cannot list the models of one yet. No real agent has been tried with a real provider.
 - **Removing an account** removes its key in a second change to the ledger. If the server stops or the control plane loses its majority between the two, the key stays in the ledger.
