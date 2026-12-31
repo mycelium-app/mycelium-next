@@ -1,8 +1,8 @@
-# Mycelium
-
 > <picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/mycelium-app/mycelium-next/HEAD/docs/ai-x-dark.svg"><img align="left" width="72" height="72" alt="AI:X" src="docs/ai-x-light.svg"></picture>
 > **This software is [AI made](https://0rwx.com/).**<br>
-> This software is still quite heavy in development, most components are stable but may exhibit weird behaviour. My confidence level of this project is 3/5.
+> This software is still quite heavy in development, most components are stable but may exhibit weird behaviour. My confidence level of this project is 3/5.<br clear="left">
+
+# Mycelium
 
 Mycelium is an agent platform and runtime.
 
