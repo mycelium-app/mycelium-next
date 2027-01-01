@@ -45,6 +45,9 @@ pub struct FolderCopy {
     pub chat: ChatId,
     /// The term in which the asking machine owns the chat.
     pub term: Term,
+    /// The state of the ledger that says so. 0 from a machine with an older version.
+    #[serde(default)]
+    pub seen: u64,
     /// The copy that follows the question. `None` only asks what is held.
     pub copy: Option<String>,
 }
@@ -490,6 +493,7 @@ impl FolderCopying {
         let mut question = FolderCopy {
             chat: self.chat,
             term: self.term,
+            seen: self.network.seen(),
             copy: None,
         };
         let sender = CopySender::new(&self.network, &self.setup, self.chat, state).await;

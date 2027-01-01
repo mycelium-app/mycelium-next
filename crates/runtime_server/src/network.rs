@@ -79,7 +79,7 @@ use crate::{
     moves::{Fetch, Holding},
     news::{AllNews, NewsOfChats},
     providers::ModelRequest,
-    refusal::refusal,
+    refusal::{on_its_way, refusal},
     rights::{OutOfReach, Right, Rights},
     routing::{Report, Routing},
     updates::OwnUpdates,
@@ -128,6 +128,9 @@ const PASS_ON: &str = "pass_on";
 const DESKTOP: &str = "desktop";
 const OWNER: &str = "owner";
 const HOLDING: &str = "holding";
+/// The same two questions with the state of the ledger that the asking machine has seen.
+const OWNER_SINCE: &str = "owner_since";
+const HOLDING_SINCE: &str = "holding_since";
 const FETCH_LOG: &str = "fetch_log";
 const FETCH_SESSION: &str = "fetch_session";
 const FETCH_FOLDER: &str = "fetch_folder";
@@ -169,6 +172,13 @@ const NEWS_AGAIN_AFTER: Duration = Duration::from_secs(5);
 const HEAR_NEWS_WITHIN: Duration = Duration::from_secs(2);
 /// How long a change is passed on again while its chat moves.
 const MOVED_WITHIN: Duration = Duration::from_secs(30 * 60);
+/// How long a machine waits until its ledger has what another machine saw in its own.
+const CATCHES_UP_WITHIN: Duration = Duration::from_secs(10);
+/// How long a node waits for its own ledger before it asks the others who runs a chat.
+const OWN_LEDGER_WITHIN: Duration = Duration::from_secs(1);
+/// How long the other control plane nodes have to say who runs a chat after one did not
+/// know it, or was behind.
+const OTHERS_KNOW_WITHIN: Duration = Duration::from_secs(2);
 const PASS_ON_AGAIN: Duration = Duration::from_millis(200);
 const ASK_AGAIN: Duration = Duration::from_secs(1);
 /// Less than a control plane node waits for a slow disk, which another one would wait for too.
@@ -346,7 +356,8 @@ pub enum Arriving {
     Folder(FolderCopy, FolderStream),
     /// What a client of the other machine asks of a chat that runs here.
     Change(ChatId, Change, CopyReply),
-    Holding(ChatId, CopyReply),
+    /// With the state of the ledger that the other machine has seen.
+    Holding(ChatId, u64, CopyReply),
     Desktop(ChatId, bool, Stream),
     ModelRequest(ModelRequest, ModelStream),
     GitRequest(git::GitRequest, ModelStream),
@@ -730,7 +741,7 @@ impl Network {
         }
 
         let place = self.place()?;
-        let owner = place.find_owner(chat).await?;
+        let owner = place.find_owner(chat, place.rights.seen()).await?;
         if owner == *place.mesh.machine() {
             return Ok(None);
         }
@@ -1243,7 +1254,8 @@ impl Network {
     /// The machine that runs a chat that may be opened here. Asks the control
     /// plane if this machine is not part of it.
     pub async fn find_owner(&self, chat: ChatId) -> Answer<MachineId> {
-        self.place()?.find_owner(chat).await
+        let place = self.place()?;
+        place.find_owner(chat, place.rights.seen()).await
     }
 
     /// The group that the control plane has for a chat, as far as this machine knows. A log
@@ -1535,7 +1547,7 @@ impl Network {
         let until = Instant::now() + MOVED_WITHIN;
         loop {
             let place = self.place()?;
-            let owner = place.find_owner(chat).await?;
+            let owner = place.find_owner(chat, place.rights.seen()).await?;
             let answer = place.pass_on_to(&owner, chat, change).await;
             let is_unavailable =
                 matches!(&answer, Err(error) if error.reason == ErrorReason::Unavailable);
@@ -1548,7 +1560,8 @@ impl Network {
                 .borrow()
                 .of(chat)
                 .is_some_and(|it| it.progress.is_some());
-            let has_moved = place.find_owner(chat).await.is_ok_and(|now| now != owner);
+            let now = place.find_owner(chat, place.rights.seen()).await;
+            let has_moved = now.is_ok_and(|now| now != owner);
             if !has_moved && !(is_moving && self.is_online(&owner)) {
                 return answer;
             }
@@ -1559,7 +1572,9 @@ impl Network {
 
     pub async fn holding(&self, node: &MachineId, chat: ChatId) -> Answer<Holding> {
         let place = self.place()?;
-        let answer: Option<Answer<Holding>> = ask(&place.mesh, node, HOLDING, &chat).await;
+        let answer: Option<Answer<Holding>> = place
+            .ask_since([HOLDING_SINCE, HOLDING], node, chat, place.rights.seen())
+            .await;
         answer.unwrap_or_else(|| Err(no_answer()))
     }
 
@@ -1631,13 +1646,20 @@ impl Network {
 
     /// Whether `asker` owns the chat in the term it claims, so that it may have
     /// everything there is of it. A worker has no ledger, so it asks the control plane, which
-    /// only says who the owner is.
-    pub async fn may_fetch(&self, chat: ChatId, asker: &MachineId, claimed: Term) -> Answer<()> {
+    /// only says who the owner is. `seen` is the state of the ledger that `asker` has seen.
+    pub async fn may_fetch(
+        &self,
+        chat: ChatId,
+        asker: &MachineId,
+        claimed: Term,
+        seen: u64,
+    ) -> Answer<()> {
+        self.catch_up_with(seen).await;
         let owns = if self.is_control_plane() {
             let known = self.known_chat(chat)?;
             known.owner == *asker && known.term == claimed
         } else {
-            self.find_owner(chat).await? == *asker
+            self.place()?.find_owner(chat, seen).await? == *asker
         };
         if owns {
             return Ok(());
@@ -1707,6 +1729,19 @@ impl Network {
     pub async fn give_up(&self, chat: ChatId, term: Term) -> Answer<()> {
         let given_up = self.place()?.rights.give_up(chat, term).await;
         given_up.map_err(|error| failed(&error))
+    }
+
+    /// Waits until the ledger here has what another machine saw in its own, if that comes
+    /// soon. Until then this machine cannot tell a new chat from one that does not exist.
+    pub async fn catch_up_with(&self, seen: u64) {
+        if let Ok(place) = self.place() {
+            place.catch_up_with(seen, CATCHES_UP_WITHIN).await;
+        }
+    }
+
+    /// The state of the ledger that [`Network::owned`] is from.
+    pub fn seen(&self) -> u64 {
+        self.place().map_or(0, |place| place.rights.seen())
     }
 
     /// Every chat that the control plane gave to this machine.
@@ -2697,10 +2732,7 @@ impl Place {
 
     async fn pass_on_to(&self, owner: &MachineId, chat: ChatId, change: &Change) -> Answer<()> {
         if owner == self.mesh.machine() {
-            return Err(refusal(
-                ErrorReason::Unavailable,
-                "The chat is on its way to this machine. Try again in a moment",
-            ));
+            return Err(on_its_way());
         }
 
         let question = (chat, change);
@@ -2715,18 +2747,68 @@ impl Place {
         })
     }
 
-    async fn find_owner(&self, chat: ChatId) -> Answer<MachineId> {
-        if self.takes_part() {
-            return self.owner(self.mesh.machine(), chat);
+    /// Whether the ledger here got there in time.
+    async fn catch_up_with(&self, seen: u64, within: Duration) -> bool {
+        match &self.ledger {
+            Some(ledger) => timeout(within, ledger.has_reached(seen)).await.is_ok(),
+            None => false,
+        }
+    }
+
+    /// Asks the second question if the machine does not know the first one.
+    async fn ask_since<A: DeserializeOwned>(
+        &self,
+        [question, older]: [&str; 2],
+        node: &MachineId,
+        chat: ChatId,
+        seen: u64,
+    ) -> Option<A> {
+        let answer = ask(&self.mesh, node, question, &(chat, seen)).await;
+        if answer.is_some() {
+            return answer;
         }
 
-        let asked = self.control_plane().into_iter().map(|node| async move {
-            ask::<_, Answer<MachineId>>(&self.mesh, &node, OWNER, &chat).await
+        ask(&self.mesh, node, older, &chat).await
+    }
+
+    /// `seen` is a state of the ledger that this machine knows of. The chat can be newer than
+    /// that, so a control plane node that does not know it counts only if no other one does. A
+    /// node whose own ledger is behind goes by it only if no other one answers soon.
+    async fn find_owner(&self, chat: ChatId, seen: u64) -> Answer<MachineId> {
+        let mut otherwise = None;
+        if self.takes_part() {
+            let is_up_to_date = self.catch_up_with(seen, OWN_LEDGER_WITHIN).await;
+            let known = self.owner(self.mesh.machine(), chat);
+            let is_settled = !is_unknown(&known) || self.facts()?.deleted_chats.contains_key(&chat);
+            if is_up_to_date && is_settled {
+                return known;
+            }
+
+            otherwise = Some(known);
+        }
+
+        let asked = self.other_nodes().into_iter().map(|node| async move {
+            let names = [OWNER_SINCE, OWNER];
+            self.ask_since(names, &node, chat, seen).await
         });
         let asked: FuturesUnordered<_> = asked.collect();
         let mut answers = asked.filter_map(ready);
-        let first = answers.next().await;
-        first.unwrap_or_else(|| Err(out_of_contact()))
+        loop {
+            let next = answers.next();
+            let answer = match otherwise {
+                Some(_) => timeout(OTHERS_KNOW_WITHIN, next).await.ok().flatten(),
+                None => next.await,
+            };
+            match answer {
+                Some(answer)
+                    if is_unknown(&answer) && otherwise.as_ref().is_none_or(is_unknown) =>
+                {
+                    otherwise = Some(answer);
+                }
+                Some(answer) => return answer,
+                None => return otherwise.unwrap_or_else(|| Err(out_of_contact())),
+            }
+        }
     }
 
     /// The deleted chats that `holder` may still have a copy of.
@@ -2989,13 +3071,16 @@ impl Place {
 
                 return;
             }
-            OWNER => match serde_json::from_slice(&question) {
-                Ok(chat) => encode(&self.owner(&from, chat)),
+            OWNER | OWNER_SINCE => match chat_since(name == OWNER, &question) {
+                Ok((chat, seen)) => {
+                    self.catch_up_with(seen, CATCHES_UP_WITHIN).await;
+                    encode(&self.owner(&from, chat))
+                }
                 Err(_) => None,
             },
-            HOLDING => {
-                if let Ok(chat) = serde_json::from_slice(&question) {
-                    let copy = Arriving::Holding(chat, CopyReply(stream));
+            HOLDING | HOLDING_SINCE => {
+                if let Ok((chat, seen)) = chat_since(name == HOLDING, &question) {
+                    let copy = Arriving::Holding(chat, seen, CopyReply(stream));
                     let _ = self.copies.send(CopyArriving { from, copy }).await;
                 }
 
@@ -3411,6 +3496,20 @@ async fn deliver(place: Arc<Place>, mut delivery: mpsc::UnboundedReceiver<Outgoi
     }
 }
 
+fn is_unknown(owner: &Answer<MachineId>) -> bool {
+    matches!(owner, Err(error) if error.reason == ErrorReason::ChatNotFound)
+}
+
+/// The chat of a question, and the state of the ledger that the asking machine has seen. A
+/// machine with an older version does not say that.
+fn chat_since(is_older: bool, question: &[u8]) -> serde_json::Result<(ChatId, u64)> {
+    if is_older {
+        return Ok((serde_json::from_slice(question)?, 0));
+    }
+
+    serde_json::from_slice(question)
+}
+
 /// `None` if the machine did not answer.
 async fn ask<Q: Serialize, A: DeserializeOwned>(
     mesh: &Mesh,
@@ -3747,6 +3846,7 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+    use crate::{changes::Changes, follow::wait_for_log, reader::Reader};
 
     #[test]
     fn a_slow_disk_is_not_told_as_missing_machines() {
@@ -3759,17 +3859,21 @@ mod tests {
         assert_ne!(slow, out_of_contact());
     }
 
-    fn state_of_new_chat(folder: &Path, chat: ChatId, of_chat: ChatFolder) -> ChatState {
-        let name = format!("{}.db", ChatId::generate());
-        let log = runtime_log::Log::open(folder.join(name)).unwrap();
-        let created = runtime_protocol::log::ChatCreated {
+    fn new_chat(folder: ChatFolder) -> runtime_protocol::log::ChatCreated {
+        runtime_protocol::log::ChatCreated {
             group: None,
-            folder: of_chat,
+            folder,
             tags: BTreeSet::new(),
             route: None,
             agent: None,
             limits: LimitChoices::default(),
-        };
+        }
+    }
+
+    fn state_of_new_chat(folder: &Path, chat: ChatId, of_chat: ChatFolder) -> ChatState {
+        let name = format!("{}.db", ChatId::generate());
+        let log = runtime_log::Log::open(folder.join(name)).unwrap();
+        let created = new_chat(of_chat);
         let at = runtime_protocol::id::Timestamp(0);
         log.create_chat(chat, Term::FIRST, at, &created).unwrap();
         log.state(chat).unwrap()
@@ -3817,6 +3921,115 @@ mod tests {
         created.unwrap();
         assert!(is_owner);
         assert!(!orion.is_owner_within(&orion_id, chat, Duration::ZERO).await);
+    }
+
+    async fn becomes_control_plane(network: &Network) {
+        let place = network.place().unwrap();
+        let mut news = place.ledger.as_ref().unwrap().changes();
+        while !network.is_control_plane() {
+            assert!(news.next().await);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_node_that_is_behind_waits_for_what_the_asking_machine_saw() {
+        let nodes = super::tools::tests::atlas_and_orion(Role::ControlPlane).await;
+        let [atlas, orion] = nodes.each_ref().map(|node| &node.0);
+        let [atlas_id, orion_id] = [atlas, orion].map(|node| node.machine().unwrap());
+        let [at_atlas, at_orion] = [atlas, orion].map(|node| node.place().unwrap());
+        becomes_control_plane(orion).await;
+
+        for _ in 0..20 {
+            let chat = ChatId::generate();
+            let place = PlaceChoice::default();
+            let create = ChatChange::create(None, &ChatFolder::Throwaway, place);
+            atlas.change_chat(chat, create).await.unwrap();
+            let seen = at_atlas.facts().unwrap().at;
+
+            let (may_fetch, told) = tokio::join!(
+                orion.may_fetch(chat, &atlas_id, Term::FIRST, seen),
+                at_atlas.ask_since([OWNER_SINCE, OWNER], &orion_id, chat, seen),
+            );
+
+            may_fetch.unwrap();
+            assert_eq!(told, Some(Answer::Ok(atlas_id.clone())));
+            let older = at_atlas.ask_since(["unknown", OWNER], &orion_id, chat, seen);
+            assert_eq!(older.await, Some(Answer::Ok(atlas_id.clone())));
+
+            atlas.change_chat(chat, ChatChange::Delete).await.unwrap();
+            let seen = at_atlas.facts().unwrap().at;
+            let owner = timeout(OTHERS_KNOW_WITHIN, at_orion.find_owner(chat, seen)).await;
+            let owner = owner.unwrap().unwrap_err();
+            assert_eq!(owner.reason, ErrorReason::ChatNotFound);
+            let may_fetch = orion.may_fetch(chat, &atlas_id, Term::FIRST, seen).await;
+            assert_eq!(may_fetch.unwrap_err().reason, ErrorReason::Unavailable);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_node_whose_ledger_stays_behind_still_says_soon_who_runs_a_chat() {
+        let nodes = super::tools::tests::atlas_and_orion(Role::ControlPlane).await;
+        let [atlas, orion] = nodes.each_ref().map(|node| &node.0);
+        let chat = ChatId::generate();
+        let create = ChatChange::create(None, &ChatFolder::Throwaway, PlaceChoice::default());
+        atlas.change_chat(chat, create).await.unwrap();
+        becomes_control_plane(orion).await;
+        let place = orion.place().unwrap();
+        assert_eq!(orion.find_owner(chat).await, Ok(atlas.machine().unwrap()));
+
+        let owner = timeout(CATCHES_UP_WITHIN / 2, place.find_owner(chat, u64::MAX)).await;
+
+        assert_eq!(owner.unwrap(), Ok(atlas.machine().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn a_chat_is_opened_on_a_machine_that_was_not_told_that_it_has_it() {
+        let (network, folder) = super::tools::tests::open().await;
+        network.create("atlas".to_owned()).await.unwrap();
+        let place = network.place().unwrap();
+        let ledger = place.ledger.as_ref().unwrap();
+        let chat = ChatId::generate();
+        let (new, atlas) = (runtime_ledger::NewChat::default(), place.mesh.machine());
+        let created = ledger.create_chat(chat, &new, atlas, |_| Ok(true)).await;
+        created.unwrap();
+        let log = Arc::new(runtime_log::Log::open(folder.path().join("log")).unwrap());
+        let (reader, changes) = (Reader::here(network.clone()), Changes::new());
+        let mut rights = network.follow_rights();
+
+        let opening = wait_for_log(&log, &reader, chat, &changes);
+        let arriving = async {
+            while !network.owned().contains(&(chat, Term::FIRST)) {
+                rights.changed().await.unwrap();
+            }
+
+            let at = runtime_protocol::id::Timestamp(0);
+            log.create_chat(chat, Term::FIRST, at, &new_chat(ChatFolder::Throwaway))
+                .unwrap();
+            changes.publish(chat);
+        };
+        let (opened, ()) = tokio::join!(opening, arriving);
+
+        opened.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_node_asks_the_others_about_a_chat_that_is_not_in_its_ledger_yet() {
+        let nodes = super::tools::tests::atlas_and_orion(Role::ControlPlane).await;
+        let [atlas, orion] = nodes.each_ref().map(|node| &node.0);
+        let atlas_id = atlas.machine().unwrap();
+        for _ in 0..20 {
+            let chat = ChatId::generate();
+            let place = PlaceChoice::default();
+            let create = ChatChange::create(None, &ChatFolder::Throwaway, place);
+            atlas.change_chat(chat, create).await.unwrap();
+
+            let owner = orion.place().unwrap().find_owner(chat, 0).await;
+
+            assert_eq!(owner.unwrap(), atlas_id);
+        }
+
+        let never_there = orion.find_owner(ChatId::generate()).await;
+        assert_eq!(never_there.unwrap_err().reason, ErrorReason::ChatNotFound);
     }
 
     #[tokio::test]

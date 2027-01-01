@@ -2,7 +2,7 @@
 //! the program changes afterwards counts, and has the helper carry the copy out.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fs::{self, File},
     io::{self, Write},
     os::{
@@ -386,7 +386,7 @@ impl Calls {
                 .wait_while(locked(&self.asked), |asked| asked.waiting.is_empty());
             drop(asked);
             thread::sleep(TIME_BETWEEN_LOOKS);
-            let mut waiting: Vec<(u64, u64, u32, bool)> = locked(&self.asked)
+            let waiting: Vec<(u64, u64, u32, bool)> = locked(&self.asked)
                 .waiting
                 .iter()
                 .map(|(id, it)| {
@@ -394,15 +394,10 @@ impl Calls {
                     (*id, it.question, it.thread, is_long)
                 })
                 .collect();
-            // The kernel gives a signal for the whole process to one thread, and to the
-            // first one if that can take it.
-            waiting.sort_by_key(|(_, _, thread, _)| *thread);
-            let mut has_taken_one = HashSet::new();
             for (id, question, thread, is_long) in waiting {
                 let status = Status::of(thread).unwrap_or_default();
-                let interrupted = status.has_a_signal
-                    || (status.may_take_a_signal && has_taken_one.insert(status.process));
-                if is_long && (interrupted || !still_waits(self.caught.as_fd(), question)) {
+                if is_long && (status.is_interrupted || !still_waits(self.caught.as_fd(), question))
+                {
                     let _ = send(&self.helper, &ToHelper::Stop { id }, &[]);
                 }
             }
@@ -493,9 +488,10 @@ fn as_number(argument: u64) -> i32 {
 struct Status {
     process: i32,
     umask: u32,
-    has_a_signal: bool,
-    /// One was sent to its process, and any thread of that may handle it.
-    may_take_a_signal: bool,
+    /// Whether a signal would end its call. One for the whole process is for the thread that
+    /// the kernel woke. That goes on waiting for the answer, but only the end of its process
+    /// can wake it again, which the kernel shows as another state.
+    is_interrupted: bool,
 }
 
 impl Status {
@@ -517,13 +513,14 @@ impl Status {
             signals.unwrap_or(0)
         };
         let handled = signals("SigCgt:") & !signals("SigBlk:");
+        let was_woken = line("State:").is_some_and(|it| it.starts_with('D'));
+        let interrupts = |name| signals(name) & handled != 0;
         let umask = line("Umask:").and_then(|it| u32::from_str_radix(it, 8).ok());
 
         Self {
             process: line("Tgid:").and_then(|it| it.parse().ok()).unwrap_or(0),
             umask: umask.unwrap_or(0o077),
-            has_a_signal: signals("SigPnd:") & handled != 0,
-            may_take_a_signal: signals("ShdPnd:") & handled != 0,
+            is_interrupted: interrupts("SigPnd:") || (was_woken && interrupts("ShdPnd:")),
         }
     }
 }
@@ -602,25 +599,31 @@ mod tests {
     }
 
     #[test]
-    fn only_a_signal_that_is_handled_and_not_held_back_interrupts() {
+    fn only_a_signal_that_the_thread_was_chosen_for_and_handles_interrupts() {
         let (alarm, none) = ("0000000000002000", "0000000000000000");
-        let status = |own: &str, shared: &str, held: &str, handled: &str| {
+        let status = |state: &str, own: &str, shared: &str, held: &str, handled: &str| {
             Status::read(&format!(
-                "Name:\ta\nUmask:\t0027\nTgid:\t7\nSigPnd:\t{own}\nShdPnd:\t{shared}\n\
+                "Name:\ta\nUmask:\t0027\nState:\t{state}\nTgid:\t7\nSigPnd:\t{own}\nShdPnd:\t{shared}\n\
                  SigBlk:\t{held}\nSigIgn:\t{none}\nSigCgt:\t{handled}\n"
             ))
         };
-        let expected = |has_a_signal, may_take_a_signal| Status {
+        let expected = |is_interrupted| Status {
             process: 7,
             umask: 0o027,
-            has_a_signal,
-            may_take_a_signal,
+            is_interrupted,
         };
 
-        assert_eq!(status(alarm, none, none, alarm), expected(true, false));
-        assert_eq!(status(none, alarm, none, alarm), expected(false, true));
-        assert_eq!(status(alarm, alarm, alarm, alarm), expected(false, false));
-        assert_eq!(status(alarm, alarm, none, none), expected(false, false));
-        assert_eq!(status(none, none, none, alarm), expected(false, false));
+        let (sleeps, was_woken) = ("S (sleeping)", "D (disk sleep)");
+        for state in [sleeps, was_woken] {
+            let status = |own, shared, held, handled| status(state, own, shared, held, handled);
+            assert_eq!(status(alarm, none, none, alarm), expected(true));
+            assert_eq!(
+                status(none, alarm, none, alarm),
+                expected(state == was_woken)
+            );
+            assert_eq!(status(alarm, alarm, alarm, alarm), expected(false));
+            assert_eq!(status(alarm, alarm, none, none), expected(false));
+            assert_eq!(status(none, none, none, alarm), expected(false));
+        }
     }
 }

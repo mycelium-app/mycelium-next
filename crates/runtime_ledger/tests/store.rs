@@ -5,8 +5,8 @@ mod network;
 use std::{collections::BTreeSet, fs, path::Path, time::Duration};
 
 use network::{
-    ARBITER, ATLAS, Name, Network, ORION, Trouble, WILLOW, anyone, eventually, id, machine, set,
-    set_group, set_machine,
+    ARBITER, ATLAS, LONG_ENOUGH, Name, Network, ORION, Trouble, WILLOW, anyone, eventually, id,
+    machine, set, set_group, set_machine,
 };
 use runtime_ledger::{
     Facts, Ledger, LedgerError, LedgerKey, Limit, NewChat, News, Page, Refusal,
@@ -18,7 +18,7 @@ use runtime_protocol::{
     raw::RawJson,
     settings::{Role, SettingId},
 };
-use tokio::time::{Instant, sleep};
+use tokio::time::{Instant, sleep, timeout};
 
 const NETWORK: [Scope; 1] = [Scope::Network];
 
@@ -106,6 +106,38 @@ async fn only_one_of_two_nodes_claims_a_record() {
         assert_eq!(claimed.value.read::<String>().unwrap(), winner);
         assert_eq!(claimed.version, version);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_that_was_cut_off_can_wait_for_what_another_one_saw() {
+    let network = Network::three().await;
+    let chat = ChatId::generate();
+    network.cut_off(ORION);
+    network.leader_among(&[ATLAS]).await;
+    network
+        .change(ATLAS, async |ledger| {
+            ledger
+                .create_chat(chat, &NewChat::default(), &id(ATLAS), anyone)
+                .await
+        })
+        .await;
+    let written = write(&network, ATLAS, &[put("a", "one", Expects::Nothing)]).await;
+    let seen = network.facts(ATLAS).at;
+    assert_eq!(written.unwrap(), seen);
+
+    let waited = network.with(ORION, async |ledger| {
+        let waiting = ledger.has_reached(seen);
+        tokio::pin!(waiting);
+        assert!(timeout(LONG_ENOUGH, &mut waiting).await.is_err());
+        network.heal();
+        timeout(LONG_ENOUGH, waiting).await.unwrap();
+        ledger.facts().unwrap()
+    });
+
+    let facts = waited.await.unwrap();
+    assert!(facts.at >= seen);
+    assert_eq!(facts.chats[&chat].owner, id(ATLAS));
+    assert!(read(&network, ORION, "a").await.is_some());
 }
 
 #[tokio::test(start_paused = true)]

@@ -279,6 +279,15 @@ impl Ledger {
         self.changes_of(None)
     }
 
+    /// Returns once this copy has everything up to this [`Facts::at`], and [`Ledger::facts`]
+    /// says so. A node that is cut off can wait for ever, so put a limit on it.
+    pub async fn has_reached(&self, at: u64) {
+        let mut applied = self.inner.voter.store.applied();
+        let _ = applied
+            .wait_for(|now| now.is_some_and(|now| now.index >= at))
+            .await;
+    }
+
     /// Wakes each time the records of this app may have changed.
     pub fn record_changes(&self, app: AppId) -> Changes {
         self.changes_of(Some(app))

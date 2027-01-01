@@ -2669,7 +2669,12 @@ fn refuse_archiving(was_archived: bool, cx: &mut TestAppContext) {
     let told = screen.act(cx, |window, cx| window.notifications(cx).len());
     assert_eq!(told, 1);
     let what = if was_archived { "restored" } else { "archived" };
-    assert!(screen.sees(&format!("The chat was not {what}"), cx));
+    let title = format!("The chat was not {what}");
+    let reason = screen.act(cx, |window, _| {
+        let notice = window.find_by_label(&title);
+        notice.description().map(ToOwned::to_owned)
+    });
+    assert_eq!(reason.as_deref(), Some("The disk is full"));
 
     cx.executor().advance_clock(Duration::from_secs(1));
     screen.click("Try again", cx);

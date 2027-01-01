@@ -58,7 +58,7 @@ use crate::{
     copying_folders::{CopySender, FolderCopy, may_be_filled},
     desktop::{Tickets, Viewer},
     folders::{make_private, make_private_again},
-    follow::Following,
+    follow::{Following, wait_for_log},
     git_requests::ServedGit,
     held::change_on_arrival,
     import::Imports,
@@ -316,7 +316,13 @@ impl Chats {
 
     /// Adds what the owner of a chat sent to this machine's copy.
     async fn receive(&self, from: &MachineId, copy: LogCopy) -> Result<Held, CommandError> {
-        let LogCopy { chat, term, batch } = copy;
+        let LogCopy {
+            chat,
+            term,
+            seen,
+            batch,
+        } = copy;
+        self.network().catch_up_with(seen).await;
         let lock = self.copy_lock(chat, CopyOf::Log);
         let _growing = lock.lock().await;
         let _gaining = self.network().gain_chat().await;
@@ -343,7 +349,13 @@ impl Chats {
         from: &MachineId,
         copy: SessionFilesCopy,
     ) -> Result<HeldSession, CommandError> {
-        let SessionFilesCopy { chat, term, batch } = copy;
+        let SessionFilesCopy {
+            chat,
+            term,
+            seen,
+            batch,
+        } = copy;
+        self.network().catch_up_with(seen).await;
         let lock = self.copy_lock(chat, CopyOf::Log);
         let _growing = lock.lock().await;
         let term = self.0.network.may_receive(chat, from, term)?;
@@ -363,7 +375,13 @@ impl Chats {
         folder: FolderCopy,
         stream: &mut FolderStream,
     ) -> Result<Option<String>, CommandError> {
-        let FolderCopy { chat, term, copy } = folder;
+        let FolderCopy {
+            chat,
+            term,
+            seen,
+            copy,
+        } = folder;
+        self.network().catch_up_with(seen).await;
         let lock = self.copy_lock(chat, CopyOf::Folder);
         let _growing = lock.lock().await;
         self.0.network.may_receive(chat, from, term)?;
@@ -438,10 +456,9 @@ impl Chats {
         from: FollowFrom,
         to_client: mpsc::Sender<FromServer>,
     ) -> Result<(Reply, Following), CommandError> {
-        let log = self.log();
-        let state = blocking(move || log.state(chat)).await.map_err(refused)?;
-        reader.may_open(chat, state.group)?;
-        Following::begin(self.0.log.clone(), reader, chat, from, to_client)
+        let log = self.0.log.clone();
+        wait_for_log(&log, &reader, chat, &self.0.changes).await?;
+        Following::begin(log, reader, chat, from, to_client)
             .await
             .map_err(refused)
     }
@@ -1707,15 +1724,24 @@ async fn receive_copies(chats: Weak<Shared>, mut arriving: mpsc::Receiver<CopyAr
                         .answer(chats.read_models_for(&from, account).await)
                         .await;
                 }
-                Arriving::Holding(chat, reply) => {
+                Arriving::Holding(chat, seen, reply) => {
+                    chats.network().catch_up_with(seen).await;
                     let holding = match chats.network().may_ask_for_holding(chat, &from) {
                         Ok(()) => chats.holding(chat).await,
                         Err(error) => Err(error),
                     };
                     reply.answer(holding).await;
                 }
-                Arriving::FetchLog(Fetch { chat, term, held }, reply) => {
-                    let missing = match chats.network().may_fetch(chat, &from, term).await {
+                Arriving::FetchLog(
+                    Fetch {
+                        chat,
+                        term,
+                        seen,
+                        held,
+                    },
+                    reply,
+                ) => {
+                    let missing = match chats.network().may_fetch(chat, &from, term, seen).await {
                         Ok(()) => {
                             let log = chats.log();
                             let missing = blocking(move || log.missing(chat, term, &held));
@@ -1725,8 +1751,16 @@ async fn receive_copies(chats: Weak<Shared>, mut arriving: mpsc::Receiver<CopyAr
                     };
                     reply.answer(missing).await;
                 }
-                Arriving::FetchSession(Fetch { chat, term, held }, reply) => {
-                    let missing = match chats.network().may_fetch(chat, &from, term).await {
+                Arriving::FetchSession(
+                    Fetch {
+                        chat,
+                        term,
+                        seen,
+                        held,
+                    },
+                    reply,
+                ) => {
+                    let missing = match chats.network().may_fetch(chat, &from, term, seen).await {
                         Ok(()) => {
                             let log = chats.log();
                             let missing = blocking(move || log.missing_session(chat, term, &held));
@@ -1736,8 +1770,16 @@ async fn receive_copies(chats: Weak<Shared>, mut arriving: mpsc::Receiver<CopyAr
                     };
                     reply.answer(missing).await;
                 }
-                Arriving::FetchFolder(Fetch { chat, term, held }, stream) => {
-                    if let Err(error) = chats.network().may_fetch(chat, &from, term).await {
+                Arriving::FetchFolder(
+                    Fetch {
+                        chat,
+                        term,
+                        seen,
+                        held,
+                    },
+                    stream,
+                ) => {
+                    if let Err(error) = chats.network().may_fetch(chat, &from, term, seen).await {
                         return stream.answer(Err(error)).await;
                     }
 
@@ -1745,9 +1787,17 @@ async fn receive_copies(chats: Weak<Shared>, mut arriving: mpsc::Receiver<CopyAr
                         eprintln!("The folder of chat {chat} was not sent: {problem}");
                     }
                 }
-                Arriving::FolderSize(Fetch { chat, term, held }, reply) => {
+                Arriving::FolderSize(
+                    Fetch {
+                        chat,
+                        term,
+                        seen,
+                        held,
+                    },
+                    reply,
+                ) => {
                     let size = async {
-                        chats.network().may_fetch(chat, &from, term).await?;
+                        chats.network().may_fetch(chat, &from, term, seen).await?;
                         let measured = chats.folder_size(chat, held).await;
                         measured.map_err(|problem| refusal(ErrorReason::Unavailable, problem))
                     };

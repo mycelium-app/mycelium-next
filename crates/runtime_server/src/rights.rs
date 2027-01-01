@@ -158,6 +158,11 @@ impl Rights {
         Ok(())
     }
 
+    /// The state of the ledger that [`Rights::owned`] is from.
+    pub fn seen(&self) -> u64 {
+        self.lock().right.seen().unwrap_or(0)
+    }
+
     /// Every chat that the control plane gave to this machine.
     pub fn owned(&self) -> Vec<(ChatId, Term)> {
         let held = self.lock();

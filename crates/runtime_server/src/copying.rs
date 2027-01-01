@@ -26,6 +26,9 @@ pub struct LogCopy {
     pub chat: ChatId,
     /// The term in which the asking machine owns the chat.
     pub term: Term,
+    /// The state of the ledger that says so. 0 from a machine with an older version.
+    #[serde(default)]
+    pub seen: u64,
     /// Entries to add. `None` only asks what the copy holds.
     pub batch: Option<Batch>,
 }
@@ -35,6 +38,9 @@ pub struct LogCopy {
 pub struct SessionFilesCopy {
     pub chat: ChatId,
     pub term: Term,
+    /// See [`LogCopy::seen`].
+    #[serde(default)]
+    pub seen: u64,
     pub batch: Option<SessionBatch>,
 }
 
@@ -49,7 +55,12 @@ pub async fn send_session(
     let mut batch = None;
     let mut before: Option<HeldSession> = None;
     loop {
-        let question = SessionFilesCopy { chat, term, batch };
+        let question = SessionFilesCopy {
+            chat,
+            term,
+            seen: network.seen(),
+            batch,
+        };
         let held = network.send_session(machine, &question).await?;
         if before.as_ref() == Some(&held) {
             return Ok(());
@@ -169,6 +180,7 @@ impl Copy {
         let question = LogCopy {
             chat: self.chat,
             term: self.term,
+            seen: self.network.seen(),
             batch,
         };
         let held = self.network.send_copy(&self.machine, &question).await?;

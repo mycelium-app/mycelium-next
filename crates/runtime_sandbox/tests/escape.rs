@@ -1262,6 +1262,173 @@ tried("no address", lambda: checked(C.connect(at_once.fileno(), ctypes.c_void_p(
     );
 }
 
+const WAITING_CONNECTS: &str = r#"
+slow = socket.socket(socket.AF_UNIX)
+slow.bind("slow")
+slow.listen(0)
+def stream():
+    return socket.socket(socket.AF_UNIX)
+first = stream()
+first.connect("slow")
+taken = []
+signal.signal(signal.SIGALRM, lambda *_: taken.append(1))
+signal.siginterrupt(signal.SIGALRM, True)
+def held_back(how):
+    signal.pthread_sigmask(how, [signal.SIGALRM])
+def wait(takes):
+    held_back(signal.SIG_UNBLOCK if takes else signal.SIG_BLOCK)
+    stream().connect("slow")
+def started(*takes):
+    waits = [threading.Thread(target=wait, args=(it,), daemon=True) for it in takes]
+    for it in waits:
+        it.start()
+    time.sleep(0.2)
+    return waits
+def waiting(waits):
+    return [os.path.exists(f"/proc/self/task/{it.native_id}") for it in waits]
+"#;
+
+/// Its first thread gets the signal, and here cannot take it for a second.
+#[test]
+fn a_signal_for_the_first_thread_ends_no_connect_of_the_others() {
+    let script = r#"
+waits = started(True, True, True)
+signal.setitimer(signal.ITIMER_REAL, 0.2)
+CLONE = {"x86_64": 56, "aarch64": 220}[os.uname().machine]
+HOLDS_UP_ITS_PARENT = 0x4000
+if checked(C.syscall(CLONE, HOLDS_UP_ITS_PARENT | signal.SIGCHLD, 0, 0, 0, 0)) == 0:
+    time.sleep(1)
+    os._exit(0)
+print(len(taken), waiting(waits))
+"#;
+    let output = python(
+        &Chat::new(&isolated()),
+        &format!("{WAITING_CONNECTS}{script}"),
+        &[],
+    );
+
+    assert_eq!(output, "1 [True, True, True]\n");
+}
+
+const SENT_TO_OTHERS: &str = r#"
+held_back(signal.SIG_BLOCK)
+def send():
+    before = len(taken)
+    os.kill(os.getpid(), signal.SIGALRM)
+    for _ in soon():
+        if len(taken) > before:
+            break
+"#;
+
+#[test]
+fn each_signal_that_the_first_thread_holds_back_ends_one_connect() {
+    let script = r#"
+waits = started(True, True, True, True)
+for left in (3, 2):
+    send()
+    for _ in soon():
+        if sum(waiting(waits)) == left:
+            break
+time.sleep(0.3)
+print(len(taken), sum(waiting(waits)))
+"#;
+    let output = python(
+        &Chat::new(&isolated()),
+        &format!("{WAITING_CONNECTS}{SENT_TO_OTHERS}{script}"),
+        &[],
+    );
+
+    assert_eq!(output, "2 2\n");
+}
+
+#[test]
+fn a_signal_ends_the_connect_of_the_only_thread_that_can_take_it() {
+    let script = r#"
+waits = started(False, True, False)
+send()
+time.sleep(0.3)
+print(len(taken), waiting(waits))
+"#;
+    let output = python(
+        &Chat::new(&isolated()),
+        &format!("{WAITING_CONNECTS}{SENT_TO_OTHERS}{script}"),
+        &[],
+    );
+
+    assert_eq!(output, "1 [True, False, True]\n");
+}
+
+#[test]
+fn a_signal_for_the_process_ends_the_connect_of_the_thread_that_it_was_addressed_to() {
+    let script = r#"
+waits = started(True, True, True)
+os.kill(waits[1].native_id, signal.SIGALRM)
+for _ in soon():
+    if not waiting(waits)[1]:
+        break
+time.sleep(0.3)
+print(len(taken), waiting(waits))
+signal.signal(signal.SIGCHLD, lambda *_: taken.append(1))
+signal.siginterrupt(signal.SIGCHLD, True)
+def has_a_child():
+    if os.fork() == 0:
+        time.sleep(0.5)
+        os._exit(0)
+    stream().connect("slow")
+parent = threading.Thread(target=has_a_child, daemon=True)
+parent.start()
+for _ in soon():
+    if len(taken) == 2 and not waiting([parent])[0]:
+        break
+time.sleep(0.3)
+print(len(taken), waiting(waits + [parent]))
+"#;
+    let output = python(
+        &Chat::new(&isolated()),
+        &format!("{WAITING_CONNECTS}{script}"),
+        &[],
+    );
+
+    assert_eq!(
+        output,
+        "1 [True, False, True]\n2 [True, False, True, False]\n"
+    );
+}
+
+/// The kernel goes on from the thread that took the last one.
+#[test]
+fn a_thread_that_connects_again_takes_no_signal_from_the_one_it_was_given_to() {
+    let script = r#"
+begins = threading.Event()
+rounds = [0, 0]
+def connect_again(which):
+    held_back(signal.SIG_BLOCK)
+    if which == 0:
+        begins.wait()
+    held_back(signal.SIG_UNBLOCK)
+    while True:
+        rounds[which] += 1
+        stream().connect("slow")
+waits = [threading.Thread(target=connect_again, args=(it,), daemon=True) for it in (0, 1)]
+for it in waits:
+    it.start()
+time.sleep(0.2)
+send()
+begins.set()
+time.sleep(0.2)
+send()
+time.sleep(0.3)
+print(len(taken), rounds)
+"#;
+    let output = python(
+        &Chat::new(&isolated()),
+        &format!("{WAITING_CONNECTS}{SENT_TO_OTHERS}{script}"),
+        &[],
+    );
+
+    assert_eq!(output, "2 [1, 3]\n");
+}
+
 /// The processes from the program up to the start of its sandbox.
 const ABOVE: &str = r#"
 def parent(process):

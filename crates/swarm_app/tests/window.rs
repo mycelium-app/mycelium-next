@@ -209,7 +209,14 @@ fn an_action_shows_at_once_and_is_taken_back_if_the_server_refuses(cx: &mut Test
 
     let refused = screen.refuse("Other machines changed this. Try again.", cx);
     assert_eq!(refused, Action::Pause { agent });
-    assert!(screen.sees("Not paused", cx));
+    let reason = screen.act(cx, |window, _| {
+        let notice = window.find_by_label("Not paused");
+        notice.description().map(ToOwned::to_owned)
+    });
+    assert_eq!(
+        reason.as_deref(),
+        Some("Other machines changed this. Try again.")
+    );
     assert!(screen.sees("Disk keeper, Waits for a message", cx));
 
     cx.executor().advance_clock(Duration::from_secs(1));

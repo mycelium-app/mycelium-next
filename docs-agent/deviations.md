@@ -272,7 +272,9 @@ Where the build differs from the design, and problems that cost time. Kept by th
 - **A model that a person chose in a running chat** wins over the model of the route, also after the chat changed account because of usage.
 - **A new sign-in or a newly installed agent** is noticed within 10 minutes, or at once when an app lists the agents.
 - **A server that stops while it hands over a nearly full account** can leave that turn ended as "Stopped". The person has to send the message again.
-- **Not tested in moving chats:** a machine that lags behind the ledger during a move, and the 256 MiB limit of a message between machines.
+- **Opening a chat that has just moved** waits up to 5 seconds for its log. Other requests of the same window wait meanwhile.
+- **A worker that reaches only one control plane node** waits up to 10 seconds to learn who runs a chat, if the ledger of that node stands still.
+- **Not tested in moving chats:** the 256 MiB limit of a message between machines.
 - **Machines of one network on a crowded local network:** without a relay, they can take longer to find each other again after a restart, the more machines there are. They keep trying. Joining is not affected. Not measured.
 - **On a very slow disk,** a change to the network is refused after 45 seconds, and the message says that a control plane node's disk is slow. The change can still be saved after that. One write of 4 KB took 12 seconds on the build machine. Waiting ends sooner, after 10 seconds, if most control plane nodes cannot be reached.
 - **Starting a network on a disk that stands still** is given up after 45 seconds, but the answer can take 55, because closing the file gets 10 more.

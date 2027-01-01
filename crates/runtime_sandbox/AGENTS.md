@@ -207,7 +207,10 @@ It needs Sway 1.9 and WayVNC 0.9 or later, and the error says why a desktop did 
 - With `containers`, an agent also reaches the sockets of Docker and Podman, and a command
   that uses the SSH key agent reaches the agent, both by their real place.
 - Each call has a thread of its own in the helper, so a slow one holds up no other. A call
-  that a signal interrupts ends with `EINTR`.
+  that a signal interrupts ends with `EINTR`. For a signal for the whole process, the kernel
+  chooses a thread and wakes it. If that waits for an answer, its state in `/proc` changes
+  from `S` to `D`, so only its call ends. A thread stays in `D` if another one took the
+  signal, and all do after a stop and a continue. Then a later signal can end their calls too.
 - `nono` ties the agent to itself only where it looks at the addresses, so the guard asks
   the kernel to end the agent with `nono`.
 - If the supervisor ends, the calls fail with `ENOSYS`. That holds only because the last

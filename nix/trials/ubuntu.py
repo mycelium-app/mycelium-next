@@ -20,6 +20,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import urllib.parse
 import uuid
 from pathlib import Path
@@ -55,6 +56,8 @@ exec "$tools/stand-in/acp_mock" "$@"
 """
 DROP_IN = """[Service]
 Environment=MYCELIUM_RUNTIME_DEFAULT_HARNESS=mock MYCELIUM_RUNTIME_NO_PUBLIC_RELAYS=true
+"""
+OWN_RELEASES = """[Service]
 Environment=MYCELIUM_RUNTIME_RELEASES={address}
 """
 BROKEN = """#!/bin/sh
@@ -241,15 +244,20 @@ def publish_another(site, work, files, old, version, broken=False):
     shutil.rmtree(packed)
 
 
-def set_up_the_service(machine, person, service, address):
+def updates_only_from_the_trial(machine, person, service, address):
     folder = f".config/systemd/user/{service}.service.d"
     machine.done(person, f"mkdir -p {folder}")
-    machine.write(person, f"{folder}/trial.conf", DROP_IN.format(address=address).encode())
+    machine.write(person, f"{folder}/releases.conf", OWN_RELEASES.format(address=address).encode())
+
+
+def set_up_the_service(machine, person, service):
+    machine.write(person, f".config/systemd/user/{service}.service.d/trial.conf", DROP_IN.encode())
     machine.done(person, f"systemctl --user daemon-reload && systemctl --user restart {service}")
 
 
 def installs_and_runs_what_it_printed(machine, address, version):
     machine.done("sam", "! command -v nix")
+    updates_only_from_the_trial(machine, "sam", "mycelium-runtime", address)
     said = machine.done("sam", f"curl -fsSL {address}/install.sh | MYCELIUM_RUNTIME_RELEASES={address} sh")
     print(said)
     commands = re.findall(r"^  (sudo .*)$|Then run: (.*)$", said, re.MULTILINE)
@@ -279,12 +287,12 @@ def wait_for_server(machine, person):
     wait_until("the server", lambda: machine.run(person, f"test -S {socket}").returncode == 0, 60)
 
 
-def a_chat_in_a_sandbox_answers(machine, person, address, acp_mock):
+def a_chat_in_a_sandbox_answers(machine, person, acp_mock):
     tools = f"{INSTALLED}/current/tools"
     machine.done(person, f"mkdir -p {tools}/stand-in")
     machine.write(person, f"{tools}/stand-in/acp_mock", acp_mock.read_bytes())
     machine.write(person, f"{tools}/bin/acp_mock", STAND_IN.encode())
-    set_up_the_service(machine, person, "mycelium-runtime", address)
+    set_up_the_service(machine, person, "mycelium-runtime")
     wait_for_server(machine, person)
     server = Server(machine, person)
     chat, prompt = str(uuid.uuid4()), str(uuid.uuid4())
@@ -304,16 +312,18 @@ def a_chat_in_a_sandbox_answers(machine, person, address, acp_mock):
     assert "Echo:" in said.replace("\\", ""), transcript
 
 
-def can_check_connections(machine):
-    release = machine.done("sam", "uname -r")
-    return tuple(map(int, release.split(".")[:2])) >= (6, 7)
+def sam_creates_the_network(machine):
+    server = Server(machine, "sam")
+    server.ask({"create_network": {"name": "atlas"}})
+    server.end()
 
 
 def others_join(machine, address):
     server = Server(machine, "sam")
-    server.ask({"create_network": {"name": "atlas"}})
     for person, words, name, role in (("alex", "", "orion", "control_plane"),
                                       ("robin", "arbiter", "willow", "arbiter")):
+        service = "mycelium-arbiter" if role == "arbiter" else "mycelium-runtime"
+        updates_only_from_the_trial(machine, person, service, address)
         code = server.ask("invite")["invitation"]["code"]
         terminal = subprocess.Popen(machine.ssh(person, "-tt"), stdin=subprocess.PIPE,
                                     stdout=subprocess.PIPE, text=True)
@@ -334,15 +344,14 @@ def others_join(machine, address):
         type_line(terminal, "exit")
         rest = joined + terminal.stdout.read()
         assert terminal.wait() == 0, said + shown + rest
-        service = "mycelium-arbiter" if role == "arbiter" else "mycelium-runtime"
         machine.done(person, f"systemctl --user is-active {service}")
         assert f"sudo loginctl enable-linger {person}" in said, said
         machine.done(person, f"sudo loginctl enable-linger {person}")
-        set_up_the_service(machine, person, service, address)
+        set_up_the_service(machine, person, service)
 
     machines = wait_until("three machines online", lambda: all_online(machine), 60)
     own = next(it for it in machines if it["is_this_machine"])
-    assert (own["sandbox_gaps"] == []) == can_check_connections(machine), own
+    assert own["sandbox_gaps"] == [], own
 
 
 def every_agent_shows_its_page_to_sign_in(machine):
@@ -354,9 +363,15 @@ def every_agent_shows_its_page_to_sign_in(machine):
         server.ask({"start_sign_in": {
             "machine": None, "harness": harness, "account": account, "sandboxed": True,
         }})
-        told = server.next("sign_in")
-        while "output" in told:
+        timer = threading.Timer(180, server.process.kill)
+        timer.start()
+        try:
             told = server.next("sign_in")
+            while "output" in told:
+                told = server.next("sign_in")
+        except AssertionError as error:
+            told = str(error)
+        timer.cancel()
         server.end()
         if "page" in told:
             print(f"{harness}: a page of {urllib.parse.urlsplit(told['page']['address']).hostname}")
@@ -494,29 +509,38 @@ def main():
         threading.Thread(target=releases.serve_forever, daemon=True).start()
         address = f"http://{HOST}:{releases.server_port}"
         machine = Machine(work, image)
+        needed_by_the_rest = (installs_and_runs_what_it_printed, sam_creates_the_network, others_join)
+        failed = []
         try:
+            print(f"Linux {machine.done('sam', 'uname -r').strip()}", flush=True)
             for part in (
                 lambda: installs_and_runs_what_it_printed(machine, address, version),
                 lambda: every_tool_runs(machine),
-                lambda: a_chat_in_a_sandbox_answers(machine, "sam", address, acp_mock),
+                lambda: a_chat_in_a_sandbox_answers(machine, "sam", acp_mock),
+                lambda: sam_creates_the_network(machine),
+                lambda: every_agent_shows_its_page_to_sign_in(machine),
                 lambda: others_join(machine, address),
-                lambda: a_chat_in_a_sandbox_answers(machine, "alex", address, acp_mock),
+                lambda: a_chat_in_a_sandbox_answers(machine, "alex", acp_mock),
                 lambda: every_machine_updates_and_the_agent_goes_on(machine, site, work, files, version),
                 lambda: a_broken_version_goes_back(machine, site, work, files, version),
                 lambda: a_wrong_checksum_changes_nothing(machine, address, site, work, files, version),
-                lambda: every_agent_shows_its_page_to_sign_in(machine),
             ):
                 started = time.monotonic()
                 name = part.__code__.co_names[0]
                 try:
                     part()
-                except BaseException:
+                except Exception:
                     print(f"FAIL {name}", flush=True)
+                    traceback.print_exc(file=sys.stdout)
                     print(what_happened(machine))
-                    raise
+                    failed.append(name)
+                    if name in [it.__name__ for it in needed_by_the_rest]:
+                        break
+                    continue
                 print(f"ok   {name}, {time.monotonic() - started:.0f} s", flush=True)
         finally:
             machine.end()
+    sys.exit(f"failed: {', '.join(failed)}" if failed else 0)
 
 
 main()

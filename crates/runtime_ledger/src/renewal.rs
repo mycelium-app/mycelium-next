@@ -150,6 +150,11 @@ impl RightToRun {
         *given_up = term.max(*given_up);
     }
 
+    /// The [`Facts::at`](crate::Facts::at) that names every chat of this machine in its term.
+    pub fn seen(&self) -> Option<u64> {
+        self.seen
+    }
+
     /// The chats this machine owns and has not given up.
     pub fn chats(&self) -> impl Iterator<Item = &OwnedChat> {
         self.chats.iter().filter(|owned| {

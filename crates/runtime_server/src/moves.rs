@@ -52,6 +52,9 @@ pub struct Fetch<T> {
     pub chat: ChatId,
     /// The term in which the asking machine owns the chat.
     pub term: Term,
+    /// The state of the ledger that says so. 0 from a machine with an older version.
+    #[serde(default)]
+    pub seen: u64,
     pub held: T,
 }
 
@@ -86,6 +89,7 @@ impl Chats {
         }
 
         let sources = self.fetch_log(chat, term).await?;
+        self.changes().publish(chat);
         let log = self.log();
         let read = blocking(move || {
             let state = log.state(chat)?;
@@ -206,7 +210,13 @@ impl Chats {
             loop {
                 let log = self.log();
                 let held = blocking(move || log.held(chat)).await.map_err(refused)?;
-                let question = Fetch { chat, term, held };
+                let seen = network.seen();
+                let question = Fetch {
+                    chat,
+                    term,
+                    seen,
+                    held,
+                };
                 let Some(batch) = network.fetch_log(node, &question).await? else {
                     break;
                 };
@@ -240,7 +250,13 @@ impl Chats {
         let held = blocking(move || log.held_session(chat));
         let mut held = held.await.map_err(refused)?;
         loop {
-            let question = Fetch { chat, term, held };
+            let seen = self.network().seen();
+            let question = Fetch {
+                chat,
+                term,
+                seen,
+                held,
+            };
             let Some(batch) = self.network().fetch_session(node, &question).await? else {
                 return Ok(());
             };
@@ -322,8 +338,14 @@ impl Chats {
         }
 
         let fetch = async |node: &MachineId, held: Option<String>, to: &Copies| {
-            let question = Fetch { chat, term, held };
             let network = self.network();
+            let seen = network.seen();
+            let question = Fetch {
+                chat,
+                term,
+                seen,
+                held,
+            };
             meter.begin();
             let fetching = network.fetch_folder(node, &question, to.clone(), meter);
             let measuring = network.folder_size(node, &question);

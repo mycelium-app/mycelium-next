@@ -187,7 +187,7 @@ impl Place {
         Ok(())
     }
 
-    fn other_nodes(&self) -> Vec<MachineId> {
+    pub(super) fn other_nodes(&self) -> Vec<MachineId> {
         let mut nodes = self.control_plane();
         nodes.retain(|node| node != self.mesh.machine());
         nodes

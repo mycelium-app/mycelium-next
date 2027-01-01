@@ -8,6 +8,13 @@ pub fn refusal(reason: ErrorReason, message: impl Into<String>) -> CommandError 
     }
 }
 
+pub fn on_its_way() -> CommandError {
+    refusal(
+        ErrorReason::Unavailable,
+        "The chat is on its way to this machine. Try again in a moment",
+    )
+}
+
 /// What a client is told when the log refuses a change.
 pub fn refused(error: Error) -> CommandError {
     match error {
