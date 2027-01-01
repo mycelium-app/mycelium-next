@@ -5,10 +5,19 @@ use std::sync::Arc;
 use gpui_kit::{component::ActiveTheme, prelude::FluentBuilder, *};
 use image::RgbaImage;
 use runtime_protocol::desktop::{Frame, Input};
+use ui_chat::touch;
+use workspaces_protocol::keysyms::{of_character, of_name};
 
-use crate::{desktop::SURROUND, keysyms};
+use crate::{
+    desktop::SURROUND,
+    keysyms,
+    typing::{Typed, Typing, heard},
+};
 
-const ROUNDING: Pixels = px(3.);
+fn rounding(cx: &App) -> Pixels {
+    px(if touch::is_on(cx) { 14. } else { 3. })
+}
+
 const OUT_OF_REACH: f32 = 0.35;
 /// Of a desktop that has not shown anything yet.
 const FIRST_SHAPE: f32 = 16. / 10.;
@@ -45,6 +54,7 @@ pub struct Screen {
     /// Less than a turn of the wheel.
     scrolled: f32,
     focus: FocusHandle,
+    typing: Entity<Typing>,
 }
 
 impl EventEmitter<Input> for Screen {}
@@ -86,6 +96,9 @@ impl Screen {
             }
         })
         .detach();
+        let typing = cx.new(|_| Typing::default());
+        cx.subscribe(&typing, |this, _, typed: &Typed, cx| this.take(typed, cx))
+            .detach();
         Self {
             picture: None,
             has_control: false,
@@ -96,6 +109,7 @@ impl Screen {
             pointer: (0, 0),
             scrolled: 0.,
             focus,
+            typing,
         }
     }
 
@@ -175,18 +189,28 @@ impl Screen {
     }
 
     fn press(&self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        for keysym in keysyms::of_key(&event.keystroke) {
-            self.send(Input::Key { keysym, down: true }, cx);
-            self.send(
-                Input::Key {
-                    keysym,
-                    down: false,
-                },
-                cx,
-            );
-        }
-
+        self.strike(keysyms::of_key(&event.keystroke), cx);
+        self.typing.update(cx, |typing, _| typing.end());
         cx.stop_propagation();
+    }
+
+    /// Presses each key and lifts it again.
+    fn strike(&self, keysyms: impl IntoIterator<Item = u32>, cx: &mut Context<Self>) {
+        for keysym in keysyms {
+            for down in [true, false] {
+                self.send(Input::Key { keysym, down }, cx);
+            }
+        }
+    }
+
+    fn take(&self, typed: &Typed, cx: &mut Context<Self>) {
+        let backspaces = of_name("backspace").into_iter().cycle();
+        self.strike(backspaces.take(typed.backspaces), cx);
+        let keys = typed.text.chars().filter_map(|character| match character {
+            '\n' => of_name("enter"),
+            _ => Some(of_character(character)),
+        });
+        self.strike(keys, cx);
     }
 
     fn point(&self, cx: &mut Context<Self>) {
@@ -264,8 +288,8 @@ impl Screen {
                 let _ = measured.update(cx, |this, _| this.place = place);
                 place
             },
-            move |_, place, window, _| {
-                let corners = Corners::all(ROUNDING);
+            move |_, place, window, cx| {
+                let corners = Corners::all(rounding(cx));
                 if let Err(error) = window.paint_image(place, place, corners, image, 0, false) {
                     log::warn!("A desktop could not be drawn: {error}");
                 }
@@ -319,6 +343,7 @@ impl Render for Screen {
             .test_support()
             .track_focus(&self.focus)
             .size_full()
+            .relative()
             .children(picture);
         if !self.has_control {
             return screen
@@ -333,8 +358,9 @@ impl Render for Screen {
             .aria_label("The desktop of this chat. Ctrl+Shift+Tab leaves it")
             .key_context("Desktop")
             .tab_index(0)
+            .children(touch::is_on(cx).then(|| heard(&self.typing, &self.focus)))
             .bg(rgb(SURROUND))
-            .rounded(ROUNDING)
+            .rounded(rounding(cx))
             .when(is_focused, |this| {
                 this.shadow(vec![BoxShadow {
                     color: cx.theme().ring,

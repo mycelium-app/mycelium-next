@@ -32,6 +32,8 @@ pub enum Look {
 #[derive(Clone, Debug)]
 pub enum Open {
     Changes,
+    /// The diff of the file that was pressed, on a phone.
+    File,
     Commit(CommitSummary),
 }
 

@@ -147,6 +147,8 @@ fn the_edges_of_controls_can_be_seen() {
     for dark in [true, false] {
         for accent in Accent::ALL {
             let colours = Palette::new(dark, *accent, None);
+            let checkbox = contrast(colours.empty_checkbox, colours.background);
+            assert!(checkbox >= 3., "dark {dark}");
 
             for under in [colours.background, colours.raised, colours.dialog] {
                 assert!(contrast(colours.control, under) >= 3., "dark {dark}");

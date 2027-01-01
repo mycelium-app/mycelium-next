@@ -12,6 +12,7 @@ use artefacts_client::Target;
 use gpui_kit::{
     component::{
         ActiveTheme, StyledExt, TitleBar, WindowExt,
+        button::Button,
         input::{InputEvent, InputState},
     },
     prelude::FluentBuilder,
@@ -22,10 +23,11 @@ use runtime_protocol::{
     id::{ChatId, GroupId, Timestamp},
     settings::Group,
 };
-use ui_appearance::{confirm, palette, text};
+use ui_appearance::{confirm, palette};
 use ui_chat::{
     chats::{Action, Chats, Membership},
     network::Network,
+    touch,
     view::{ChatView, TEXT, show_appearance},
 };
 use workspaces_protocol::{
@@ -34,17 +36,19 @@ use workspaces_protocol::{
 };
 
 use crate::{
-    artefacts_page::ArtefactsPage,
+    artefacts_page::{ArtefactsPage, LeaveArtefacts},
     assistant_form::AssistantForm,
     branches::Branches,
     cards::Cards,
     changes::{Changes, Leave},
+    controls::text,
     desk::Desk,
     desktop::Desktop,
     folder_menu::{FolderMenu, OpenGitTool},
     git::Open,
     header::{show_artefacts_failure, show_failure},
     listing::{self, Entry, Stage},
+    phone::{Opened, Phone},
     place::Place,
     reach::Reach,
     screen,
@@ -53,7 +57,7 @@ use crate::{
     side::{Ask, Side},
     terminal,
     walkthrough::WalkthroughPage,
-    widgets::title_bar,
+    widgets::{PAGE_WIDTH, title, title_bar},
 };
 
 actions!(workspaces_app, [NewWorkspace, ToggleSidebar]);
@@ -83,6 +87,8 @@ pub enum Page {
     Artefacts,
     NeedsYou,
     History,
+    /// Only on a phone.
+    Appearance,
 }
 
 impl Page {
@@ -144,7 +150,9 @@ pub struct WorkspacesWindow {
     pub(crate) reach: Reach,
     pub(crate) side: Entity<Side>,
     pub(crate) shelf: Entity<Shelf>,
-    artefacts: Entity<ArtefactsPage>,
+    pub(crate) artefacts: Entity<ArtefactsPage>,
+    pub(crate) folder_menu: Entity<FolderMenu>,
+    pub(crate) phone: Phone,
     pub(crate) main: Option<Main>,
     pub(crate) cards: Rc<Cards>,
     pub(crate) new_assistant: Option<Entity<AssistantForm>>,
@@ -223,6 +231,7 @@ impl WorkspacesWindow {
         .detach();
         cx.observe(&folder_menu, |this, _, cx| {
             this.view.update(cx, |_, cx| cx.notify());
+            cx.notify();
         })
         .detach();
         cx.observe(&open_todos, |this, _, cx| {
@@ -286,12 +295,22 @@ impl WorkspacesWindow {
         };
         let side = cx.new(|cx| Side::new(reach.clone(), shelf.clone(), cx));
         let artefacts = cx.new(|cx| ArtefactsPage::new(reach.clone(), shelf.clone(), window, cx));
+        cx.subscribe_in(
+            &artefacts,
+            window,
+            |this, _, _: &LeaveArtefacts, window, cx| {
+                this.go_back(window, cx);
+            },
+        )
+        .detach();
         cx.subscribe_in(&side, window, |this, _, ask: &Ask, window, cx| match ask {
+            Ask::OpenFile => this.open_on_phone(Opened::File, window, cx),
             Ask::Close => {
                 this.panel.show(Self::fits_panel(window), false);
                 cx.notify();
             }
             Ask::Open(chat, open) => this.open_changes(*chat, open.clone(), window, cx),
+            Ask::OpenArtefact(chat, target) => this.open_artefact(*chat, *target, window, cx),
             Ask::OpenChat(chat) => this.open(*chat, window, cx),
             Ask::ExpandDesktop(desktop) => this.expand_desktop(desktop, window, cx),
         })
@@ -329,6 +348,8 @@ impl WorkspacesWindow {
             side,
             shelf,
             artefacts,
+            folder_menu,
+            phone: Phone::default(),
             main: None,
             cards,
             new_assistant: None,
@@ -480,6 +501,11 @@ impl WorkspacesWindow {
         self.side.update(cx, |side, cx| {
             side.open_artefact(chat, target, window, cx);
         });
+        if touch::is_on(cx) {
+            self.open_on_phone(Opened::Artefact, window, cx);
+            return;
+        }
+
         self.panel.show(Self::fits_panel(window), true);
         cx.notify();
     }
@@ -496,6 +522,10 @@ impl WorkspacesWindow {
         };
 
         let commit = match open {
+            Open::File => {
+                self.open_on_phone(Opened::Diff, window, cx);
+                return;
+            }
             Open::Changes => None,
             Open::Commit(commit) => Some(commit),
         };
@@ -506,16 +536,24 @@ impl WorkspacesWindow {
         .detach();
         self.main = Some(Main::Changes(page));
         self.panel.step_back();
+        if touch::is_on(cx) {
+            self.open_on_phone(Opened::Main, window, cx);
+        }
+
         cx.notify();
     }
 
-    /// Shows the desktop in place of the chat.
+    /// Shows the desktop in place of the chat. On a phone it is as large as it gets.
     fn expand_desktop(
         &mut self,
         desktop: &Entity<Desktop>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if touch::is_on(cx) {
+            return;
+        }
+
         let changes = cx.observe(desktop, |_, _, cx| cx.notify());
         let screen = desktop.read(cx).screen.clone();
         screen.update(cx, |screen, cx| screen.focus(window, cx));
@@ -532,6 +570,7 @@ impl WorkspacesWindow {
     fn tell_side(&self, window: &Window, cx: &mut Context<Self>) {
         let is_seen = self.page == Page::Workspaces
             && match &self.main {
+                _ if touch::is_on(cx) => self.is_at_parts(),
                 None => self.panel.is_shown(Self::fits_panel(window)),
                 Some(Main::Desktop { .. }) => true,
                 Some(Main::Changes(_) | Main::Walkthrough(_)) => false,
@@ -542,8 +581,19 @@ impl WorkspacesWindow {
         }
     }
 
-    fn leave(&mut self, chat: ChatId, leave: &Leave, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn leave(
+        &mut self,
+        chat: ChatId,
+        leave: &Leave,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_touch = touch::is_on(cx);
         self.main = match leave {
+            Leave::ToChat if is_touch => {
+                self.go_back(window, cx);
+                return;
+            }
             Leave::ToChat => None,
             Leave::ToWalkthrough => {
                 let reach = self.reach.clone();
@@ -555,6 +605,10 @@ impl WorkspacesWindow {
                 Some(Main::Walkthrough(page))
             }
         };
+        if is_touch {
+            self.open_on_phone(Opened::Main, window, cx);
+        }
+
         cx.notify();
     }
 
@@ -611,12 +665,17 @@ impl WorkspacesWindow {
     }
 
     pub(crate) fn show_page(&mut self, page: Page, cx: &mut Context<Self>) {
+        if touch::is_on(cx) {
+            self.show_on_phone(false, self.page, cx);
+        }
+
         self.page = page;
         self.tell_in_front(cx);
         self.sidebar.step_back();
         self.panel.step_back();
         self.main = None;
         match page {
+            Page::Workspaces if touch::is_on(cx) => {}
             Page::Workspaces => {
                 let records = self.servers.read(cx).records();
                 let last = self.last.filter(|chat| {
@@ -630,13 +689,14 @@ impl WorkspacesWindow {
             }
             Page::NeedsYou => self.watch_questions(cx),
             Page::Artefacts => self.shelf.update(cx, Shelf::read),
-            Page::Assistants | Page::NewAssistant | Page::History => {}
+            Page::Assistants | Page::NewAssistant | Page::History | Page::Appearance => {}
         }
 
         cx.notify();
     }
 
     pub(crate) fn write_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_on_phone(true, self.page, cx);
         self.page = Page::Workspaces;
         self.tell_in_front(cx);
         self.last = None;
@@ -650,6 +710,7 @@ impl WorkspacesWindow {
     }
 
     pub fn open(&mut self, chat: ChatId, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_on_phone(true, self.page, cx);
         self.page = Page::Workspaces;
         self.tell_in_front(cx);
         self.last = Some(chat);
@@ -664,7 +725,7 @@ impl WorkspacesWindow {
     }
 
     /// Waits until this window can be read, because its page says what is in front.
-    fn tell_in_front(&self, cx: &mut Context<Self>) {
+    pub(crate) fn tell_in_front(&self, cx: &mut Context<Self>) {
         let view = self.view.clone();
         cx.defer(move |cx| view.update(cx, |view, cx| view.tell_in_front(cx)));
     }
@@ -696,6 +757,10 @@ impl WorkspacesWindow {
             cx,
             move |_, cx| {
                 this.update(cx, |this, cx| {
+                    if touch::is_on(cx) && this.chats.read(cx).current() == Some(chat) {
+                        this.show_page(Page::Workspaces, cx);
+                    }
+
                     this.deleting.insert(chat, entry.group);
                     this.chats
                         .update(cx, |chats, cx| chats.act(Action::Delete(chat), cx));
@@ -782,7 +847,27 @@ impl WorkspacesWindow {
 
     /// The strip at the top of a page, to move the window by.
     pub(crate) fn title_bar(content: impl IntoElement, cx: &App) -> TitleBar {
-        title_bar(content, px(24.), palette(cx).background)
+        title_bar(content, px(24.), palette(cx).background, cx)
+    }
+
+    /// The top of a page with its name, and on a phone with the way back.
+    pub(crate) fn page_bar(
+        name: &'static str,
+        after: Option<Button>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if touch::is_on(cx) {
+            return Self::page_header(name, after, cx).into_any_element();
+        }
+
+        let content = div()
+            .h_flex()
+            .w_full()
+            .max_w(PAGE_WIDTH)
+            .mx_auto()
+            .child(title(name, px(20.), cx).flex_1())
+            .children(after);
+        Self::title_bar(content, cx).into_any_element()
     }
 
     pub(crate) fn fits_panel(window: &Window) -> bool {
@@ -822,6 +907,10 @@ fn refusal(what: &What) -> Option<&'static str> {
 impl Render for WorkspacesWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.tell_side(window, cx);
+        if touch::is_on(cx) {
+            return self.on_phone(window, cx);
+        }
+
         let fits = Self::fits_sidebar(window);
         let shows_sidebar = self.page.has_list() && self.sidebar.is_shown(fits);
         let page = (fits || !shows_sidebar).then(|| {
@@ -832,6 +921,7 @@ impl Render for WorkspacesWindow {
                 Page::Artefacts => self.artefacts.clone().into_any_element(),
                 Page::NeedsYou => self.needs_you(window, cx),
                 Page::History => self.history(window, cx),
+                Page::Appearance => div().into_any_element(),
             };
             div()
                 .id("page")
@@ -860,5 +950,6 @@ impl Render for WorkspacesWindow {
                 this.child(self.workspace_list(!fits, cx))
             })
             .children(page)
+            .into_any_element()
     }
 }

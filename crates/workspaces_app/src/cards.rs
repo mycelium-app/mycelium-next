@@ -9,7 +9,6 @@ use gpui_kit::{
     component::{
         StyledExt,
         input::{InputEvent, InputState},
-        menu::PopupMenuItem,
     },
     *,
 };
@@ -17,16 +16,16 @@ use runtime_protocol::{
     id::{ChatId, GroupId, HarnessId},
     variables::is_refused_for,
 };
-use ui_appearance::{
-    TextBox, filled_button, main_button, palette, problem, quiet_button, split_button, text,
-};
+use ui_appearance::{palette, problem};
 use workspaces_protocol::{
     message::{SecretValue, What},
     record::{AssistantId, Secret, Work, Workflow, WorkflowId, WorkflowState},
 };
 
 use crate::{
+    controls::{TextBox, main_button, quiet_button, split_button, text},
     icons::{self, icon},
+    menu::Choice,
     records::Records,
     servers::Servers,
     shelf::Shelf,
@@ -246,28 +245,14 @@ pub fn access_card(request: &AccessRequest, shelf: &Entity<Shelf>, cx: &App) -> 
     let allowed = decide(Some(request.level));
     let allow = main_button("allow-access", allow_label(name, request.level), cx)
         .on_click(move |_, window, cx| allowed(window, cx));
-    let more = {
-        let colours = *palette(cx);
-        filled_button(
-            "other-access",
-            colours.accent,
-            colours.accent_hover,
-            colours.on_accent,
-            cx,
-        )
-    };
+    let colours = *palette(cx);
     let allow = split_button(
         allow,
-        more,
-        "Other access",
-        move |menu, _, _| {
-            others.iter().fold(menu, |menu, (label, decide)| {
-                let decide = decide.clone();
-                menu.item(
-                    PopupMenuItem::new(label.clone())
-                        .on_click(move |_, window, cx| decide(window, cx)),
-                )
-            })
+        [colours.accent, colours.accent_hover, colours.on_accent],
+        ("other-access", "Other access"),
+        move |menu, _| {
+            let others = others.iter();
+            menu.choices(others.map(|(label, decide)| Choice::new(label.clone(), decide.clone())))
         },
         cx,
     );

@@ -5,18 +5,23 @@ mod server;
 use std::{collections::BTreeSet, mem, path::Path};
 
 use runtime_protocol::{
+    app::{self, OpenedBy},
     backup,
-    command::{Command, ErrorReason, FollowFrom, Reply, StartChat},
-    id::{ChatId, GroupId, PromptId},
+    command::{Command, ErrorReason, FollowFrom, FromServer, Reply, StartChat},
+    desktop::{self, State},
+    id::{ChatId, GroupId, MachineId, McpServerId, PromptId, Tag},
     log::{ChatFolder, Event},
+    mcp::Secret,
     notifications::Request,
     settings::{GroupPolicy, PlaceChoice, Role, SettingId},
 };
+use serde_json::json;
 use server::{
     Client, Folders, Server,
+    app::{App, passes_on, received},
     network::{
-        WITHIN, are_online, change, create_network, finished_turns, found, join, no_group, prompt,
-        reason, start_in, start_in_group, wait_until,
+        WITHIN, are_online, change, create_network, finished_turns, found, join, machine_settings,
+        no_group, prompt, reason, start_in, start_in_group, wait_until,
     },
     phone::Phone,
 };
@@ -71,7 +76,7 @@ fn a_chat_is_started_used_and_deleted_from_a_phone() {
 }
 
 #[test]
-fn a_phone_may_do_nothing_but_use_chats() {
+fn a_phone_may_do_nothing_but_use_chats_and_apps() {
     let folders = Folders::new();
     let (_server, mut at_atlas) = atlas(&folders);
     let chat = at_atlas.start_chat();
@@ -99,15 +104,16 @@ fn a_phone_may_do_nothing_but_use_chats() {
         },
         Command::Backup(backup::Request::Read),
         Command::Notifications(Request::SendTest),
-        Command::MoveChat {
+        Command::App(app::Command::AttachDesktop {
+            ticket: Secret::new("made up".to_owned()),
+        }),
+        Command::App(app::Command::PrepareTerminal {
             chat,
-            to: Some(node.clone()),
-        },
-        Command::SetTags {
-            chat,
-            tags: BTreeSet::new(),
-        },
-        Command::StartChat(start_in(folders.home())),
+            command: None,
+        }),
+        Command::App(app::Command::OpenPersonChannel {
+            server: McpServerId::generate(),
+        }),
         Command::StartChat(StartChat {
             place: PlaceChoice {
                 machine: None,
@@ -156,6 +162,7 @@ fn a_phone_that_is_removed_is_cut_off() {
 
     assert_eq!(removed, Ok(Reply::Done));
     is_closed(app);
+    phone.until_removed(&node);
 }
 
 #[test]
@@ -242,4 +249,184 @@ fn a_chat_that_never_was_is_not_found_on_a_phone() {
     let sent = Server::prompt(ChatId::generate(), PromptId::generate(), "hello");
 
     assert_eq!(reason(app.ask(sent)), ErrorReason::ChatNotFound);
+}
+
+/// The worker orion in the network of atlas.
+fn orion(at_atlas: &mut Client, folders: &Folders) -> (Server, Client, MachineId) {
+    let server = Server::start(folders);
+    let mut client = server.connect();
+    let machine = join(at_atlas, &mut client, "orion", Role::Worker);
+
+    (server, client, machine)
+}
+
+fn remove(client: &mut Client, machine: MachineId) {
+    let removed = client.ask(Command::ChangeSettings {
+        changes: vec![(SettingId::Machine(machine), None)],
+        based_on: Vec::new(),
+    });
+    assert_eq!(removed, Ok(Reply::Done));
+}
+
+/// Waits until the server of an app has heard of a channel by `by`, and if `is_over` also
+/// of its end.
+fn hears(app: &Path, by: &OpenedBy, is_over: bool) {
+    received(app, |got| {
+        let events = || {
+            got.iter().filter_map(|message| match message {
+                FromServer::App(event) => Some(event),
+                _ => None,
+            })
+        };
+        let opened = events().find_map(|event| match event {
+            app::Event::ChannelOpened { channel, by: it } if it == by => Some(*channel),
+            _ => None,
+        });
+        opened.is_some_and(|opened| {
+            !is_over
+                || events().any(|event| {
+                    matches!(event, app::Event::ChannelClosed { channel, .. } if *channel == opened)
+                })
+        })
+    });
+}
+
+#[test]
+fn a_phone_starts_a_chat_in_a_folder_and_tags_and_moves_one() {
+    let (first, second) = (Folders::new(), Folders::new());
+    let (_atlas, mut at_atlas) = atlas(&first);
+    let (_orion, _at_orion, other) = orion(&mut at_atlas, &second);
+    let (phone, node) = Phone::join(&mut at_atlas, Role::Viewer);
+    let mut app = phone.connect(&node).unwrap();
+    let in_folder = start_in(first.home());
+    let chat = in_folder.chat;
+    let tags = BTreeSet::from([Tag::new("notes")]);
+
+    app.ask(Command::StartChat(in_folder)).unwrap();
+    let tagged = Command::SetTags {
+        chat,
+        tags: tags.clone(),
+    };
+    app.ask(tagged).unwrap();
+    assert_eq!(at_atlas.list(tags), [chat]);
+
+    let chat = start_in_group(&mut app, None);
+    let to = Some(other);
+    assert_eq!(app.ask(Command::MoveChat { chat, to }), Ok(Reply::Done));
+}
+
+#[test]
+fn a_phone_uses_apps_on_every_machine_until_it_is_removed() {
+    let (first, second) = (Folders::new(), Folders::new());
+    let notes = [&first, &second].map(|folders| folders.install_app("notes", &passes_on()));
+    let (_atlas, mut at_atlas) = atlas(&first);
+    let (_orion, _at_orion, other) = orion(&mut at_atlas, &second);
+    let (phone, node) = Phone::join(&mut at_atlas, Role::Viewer);
+    let mut app = phone.connect(&node).unwrap();
+
+    for (machine, notes) in [None, Some(other)].into_iter().zip(&notes) {
+        let mut channel = App::open_on(machine, notes.clone(), &mut app);
+        channel.ask(&mut app, Command::ListMachines).unwrap();
+    }
+
+    let by = OpenedBy::Phone {
+        phone: phone.machine(),
+        through: node,
+    };
+    for notes in &notes {
+        hears(notes, &by, false);
+    }
+
+    remove(&mut at_atlas, phone.machine());
+
+    for notes in &notes {
+        hears(notes, &by, true);
+    }
+}
+
+#[test]
+fn a_phone_sees_desktops_while_it_and_its_node_may_open_the_chat() {
+    let (first, second) = (Folders::new(), Folders::new());
+    let (_atlas, mut at_atlas) = atlas(&first);
+    let (_orion, mut at_orion, _) = orion(&mut at_atlas, &second);
+    let (phone, node) = Phone::join(&mut at_atlas, Role::Viewer);
+    let chats = [at_atlas.start_chat(), at_orion.start_chat()];
+    let open = || {
+        chats.map(|chat| {
+            let mut desktop = phone.connect(&node).unwrap();
+            let opens = || {
+                desktop = phone.connect(&node).unwrap();
+                desktop.ask(Command::App(app::Command::OpenDesktop { chat }))
+            };
+            wait_until(opens, Result::is_ok).unwrap();
+            let shown: desktop::Event = serde_json::from_str(&desktop.receive_line()).unwrap();
+            let (state, has_control) = (State::Off, false);
+            assert_eq!(shown, desktop::Event::State { state, has_control });
+            desktop
+        })
+    };
+    let group = no_group(&mut at_atlas);
+
+    let desktops = open();
+    let mut without_atlas = group.clone();
+    without_atlas.machines.remove(&node);
+    change(&mut at_atlas, SettingId::Group(None), &without_atlas).unwrap();
+    desktops.into_iter().for_each(is_closed);
+
+    change(&mut at_atlas, SettingId::Group(None), &group).unwrap();
+    let desktops = open();
+    remove(&mut at_atlas, phone.machine());
+    desktops.into_iter().for_each(is_closed);
+}
+
+#[test]
+fn a_viewer_that_asks_a_worker_directly_is_cut_off_once_it_is_removed() {
+    let (first, second) = (Folders::new(), Folders::new());
+    let notes = second.install_app("notes", &passes_on());
+    let (_atlas, mut at_atlas) = atlas(&first);
+    let (_orion, mut at_orion, other) = orion(&mut at_atlas, &second);
+    let chat = at_orion.start_chat();
+    let (phone, node) = Phone::join(&mut at_atlas, Role::Viewer);
+    wait_until(
+        || at_orion.machines(),
+        |machines| machines.iter().any(|it| it.machine == phone.machine()),
+    );
+    phone.reach(&[&node, &other]);
+    let desktop = phone
+        .ask_directly(&other, "desktop", &json!([chat, false]))
+        .unwrap();
+    let question = json!({ "app": "notes", "is_server": false });
+    let channel = phone
+        .ask_directly(&other, "app_channel", &question)
+        .unwrap();
+    let by = OpenedBy::Window(Some(phone.machine()));
+    hears(&notes, &by, false);
+
+    remove(&mut at_atlas, phone.machine());
+    hears(&notes, &by, true);
+    phone.until_closed(desktop);
+    phone.until_closed(channel);
+}
+
+#[test]
+fn a_phone_uses_servers_as_a_person_only_with_the_right_to_change_settings() {
+    let folders = Folders::new();
+    let (_server, mut at_atlas) = atlas(&folders);
+    let (phone, node) = Phone::join(&mut at_atlas, Role::Viewer);
+    let server = McpServerId::generate();
+    let asked = Command::App(app::Command::OpenPersonChannel { server });
+    let mut app = phone.connect(&node).unwrap();
+    assert_eq!(reason(app.ask(asked.clone())), ErrorReason::NotAllowed);
+    let id = SettingId::Machine(phone.machine());
+    let mut willow = machine_settings(&mut at_atlas, &phone.machine());
+
+    willow.can_change_settings = true;
+    change(&mut at_atlas, id.clone(), &willow).unwrap();
+    is_closed(app);
+    let mut app = phone.connect(&node).unwrap();
+    assert_ne!(reason(app.ask(asked)), ErrorReason::NotAllowed);
+
+    willow.can_change_settings = false;
+    change(&mut at_atlas, id, &willow).unwrap();
+    is_closed(app);
 }

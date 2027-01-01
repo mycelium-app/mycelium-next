@@ -6,17 +6,17 @@ use gpui_kit::{
     component::{
         ActiveTheme, Sizable, StyledExt,
         input::{Textarea, TextareaState},
-        menu::DropdownMenu,
         spinner::Spinner,
     },
     prelude::FluentBuilder,
     *,
 };
 use runtime_protocol::id::{ChatId, GroupId};
-use ui_appearance::{
-    confirm, icon_button, list_entry, main_button, palette, quiet_button, row, text, typing_edge,
+use ui_appearance::{confirm, palette, typing_edge};
+use ui_chat::{
+    chats::{Chats, Membership},
+    touch,
 };
-use ui_chat::chats::{Chats, Membership};
 use workspaces_protocol::{
     message::What,
     record::{
@@ -26,10 +26,12 @@ use workspaces_protocol::{
 
 use crate::{
     cards::approve_buttons,
+    controls::{icon_button, list_entry, main_button, quiet_button, row, text},
     git_panel::empty,
     icons::{self, icon},
     limits::shown_time,
     listing::{self, Entry},
+    menu::MenuButton,
     reach::Reach,
     schedule::{Done, ScheduleForm, describe},
     secret_form::open_secret,
@@ -229,13 +231,14 @@ impl AssistantPanel {
         };
         let this = cx.entity();
         let known = name.clone();
+        let more = format!("More for {name}");
         let menu = icon_button(
             ElementId::Name(format!("secret-menu-{name}").into()),
             icons::MORE,
-            format!("More for {name}"),
+            more.clone(),
             cx,
-        )
-        .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+        );
+        let menu = MenuButton::new(menu, more, Anchor::TopRight, move |menu, _| {
             let (panel, name) = (this.clone(), known.clone());
             let replace = item("Replace", icons::EDIT, move |window, cx| {
                 let (servers, group, assistant) = {
@@ -262,7 +265,7 @@ impl AssistantPanel {
                     },
                 );
             });
-            menu.item(replace).item(remove.danger())
+            menu.choice(replace).choice(remove.danger())
         });
         div()
             .h_flex()
@@ -294,6 +297,18 @@ impl AssistantPanel {
         let save = main_button("save-instructions", "Save", cx)
             .on_click(cx.listener(|this, _, _, cx| this.save_instructions(cx)));
         let is_typing = self.instructions.focus_handle(cx).is_focused(window);
+        let typed = div()
+            .flex_1()
+            .min_h_0()
+            .rounded(px(9.))
+            .bg(palette(cx).raised)
+            .text_size(text(px(13.), cx))
+            .child(
+                Textarea::new(&self.instructions)
+                    .appearance(false)
+                    .h_full()
+                    .aria_label("Instructions"),
+            );
         div()
             .v_flex()
             .size_full()
@@ -301,23 +316,11 @@ impl AssistantPanel {
             .px(px(12.))
             .pt(px(4.))
             .pb(px(12.))
-            .child(typing_edge(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .rounded(px(9.))
-                    .bg(palette(cx).raised)
-                    .text_size(text(px(13.), cx))
-                    .child(
-                        Textarea::new(&self.instructions)
-                            .appearance(false)
-                            .h_full()
-                            .aria_label("Instructions"),
-                    ),
-                is_typing,
-                false,
-                cx,
-            ))
+            .child(if touch::is_on(cx) {
+                typed
+            } else {
+                typing_edge(typed, is_typing, false, cx)
+            })
             .child(
                 div()
                     .h_flex()

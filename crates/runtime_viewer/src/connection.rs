@@ -1,46 +1,73 @@
 //! An app's connection, as `runtime_client` has it to the Runtime of its own
 //! machine, over the network.
 
-use std::time::Duration;
+use std::{future::Future, time::Duration};
 
-use runtime_client::{Lost, Request, Update};
-use runtime_mesh::Stream;
+use runtime_client::{Lost, Request, Update, desktop};
 use runtime_protocol::{
+    app,
     client::{Client, ConnectError, RequestError},
-    command::{Command, FromServer, VERSION},
-    id::MachineId,
+    command::{Command, CommandError, FromServer, VERSION},
 };
 use tokio::{
+    io::{AsyncRead, AsyncWrite},
     sync::{mpsc, oneshot},
+    task::JoinSet,
     time::{Instant, sleep_until},
 };
 
-use crate::member::{NotOpened, Visit};
-
-const RETRY: Duration = Duration::from_millis(500);
+pub(crate) const RETRY: Duration = Duration::from_millis(500);
 /// How long it may look for a node before the person is told.
-const LOOKS_FOR: Duration = Duration::from_secs(10);
+pub(crate) const LOOKS_FOR: Duration = Duration::from_secs(10);
 const NO_CONNECTION: &str = "No connection to your network";
 const NEWER_NETWORK: &str =
     "Your network runs a newer version of Mycelium Runtime. Update this app";
 const OLDER_NETWORK: &str =
     "Your network runs an older version of Mycelium Runtime. Update it there";
 
+/// Where an app's connection can go.
+pub(crate) trait Nodes {
+    type Node;
+    type Read: AsyncRead + Unpin + Send + 'static;
+    type Write: AsyncWrite + Unpin + Send + 'static;
+
+    /// Those within reach, the best first.
+    fn nodes(&self) -> Vec<Self::Node>;
+
+    /// A stream to a server that has read nothing yet.
+    fn open(
+        &self,
+        node: &Self::Node,
+    ) -> impl Future<Output = Result<(Self::Read, Self::Write), NotOpened>> + Send;
+}
+
+/// Why no node took the app's connection.
+pub(crate) enum NotOpened {
+    NoNode,
+    Refused(CommandError),
+}
+
 /// Serves the app at one node after another. Returns once the app is gone. A network that is
-/// newer than the app is `Update::OtherServer`: only a newer app helps.
+/// newer than the app is `Update::OtherServer`: only a newer app helps. Every connection
+/// that the app asked for closes when this is dropped.
 pub(crate) async fn keep_connected(
-    visit: &Visit<'_>,
+    nodes: &impl Nodes,
     requests: &mut mpsc::UnboundedReceiver<Request>,
     updates: &mpsc::UnboundedSender<Update>,
 ) {
     let mut lost_at = Instant::now();
+    let mut apart = JoinSet::new();
 
     loop {
-        match connect(visit).await {
+        match connect(nodes).await {
             Ok((node, client, messages)) => {
                 let _ = updates.send(Update::Connected);
 
-                if serve(visit, &node, &client, messages, requests, updates).await {
+                if serve(
+                    nodes, &node, &client, messages, requests, updates, &mut apart,
+                )
+                .await
+                {
                     return;
                 }
 
@@ -80,14 +107,14 @@ enum NotConnected {
     Refused(String),
 }
 
-type Connected = (MachineId, Client, mpsc::UnboundedReceiver<FromServer>);
+type Connected<N> = (N, Client, mpsc::UnboundedReceiver<FromServer>);
 
 /// The first node that takes the app, or what one said against it.
-async fn connect(visit: &Visit<'_>) -> Result<Connected, Option<NotConnected>> {
+async fn connect<N: Nodes>(nodes: &N) -> Result<Connected<N::Node>, Option<NotConnected>> {
     let mut reason = None;
 
-    for node in visit.nodes() {
-        let stream = match visit.open_app(&node).await {
+    for node in nodes.nodes() {
+        let stream = match nodes.open(&node).await {
             Ok(stream) => stream,
             Err(NotOpened::NoNode) => continue,
             Err(NotOpened::Refused(error)) => {
@@ -112,27 +139,33 @@ async fn connect(visit: &Visit<'_>) -> Result<Connected, Option<NotConnected>> {
 }
 
 async fn client_over(
-    stream: Stream,
+    (read, write): (
+        impl AsyncRead + Unpin + Send + 'static,
+        impl AsyncWrite + Unpin + Send + 'static,
+    ),
 ) -> Result<(Client, mpsc::UnboundedReceiver<FromServer>), ConnectError> {
     let (messages, received) = mpsc::unbounded_channel();
     let on_message = move |message| {
         let _ = messages.send(message);
     };
-    let client = Client::over(stream.recv, stream.send, on_message).await?;
+    let client = Client::over(read, write, on_message).await?;
 
     Ok((client, received))
 }
 
 /// Returns whether the app is gone, and not the node.
-async fn serve(
-    visit: &Visit<'_>,
-    node: &MachineId,
+async fn serve<N: Nodes>(
+    nodes: &N,
+    node: &N::Node,
     client: &Client,
     mut messages: mpsc::UnboundedReceiver<FromServer>,
     requests: &mut mpsc::UnboundedReceiver<Request>,
     updates: &mpsc::UnboundedSender<Update>,
+    apart: &mut JoinSet<()>,
 ) -> bool {
     loop {
+        while apart.try_join_next().is_some() {}
+
         tokio::select! {
             message = messages.recv() => match message {
                 Some(message) => {
@@ -143,8 +176,14 @@ async fn serve(
             request = requests.recv() => match request {
                 Some(Request::Command { command, answer }) => pass_on(client, command, answer),
                 Some(Request::Apart(requests)) => {
-                    if let Ok(stream) = visit.open_app(node).await {
-                        tokio::spawn(serve_apart(stream, requests));
+                    if let Ok(stream) = nodes.open(node).await {
+                        apart.spawn(serve_apart(stream, requests));
+                    }
+                }
+                Some(Request::Desktop(served)) => {
+                    if let Ok((read, write)) = nodes.open(node).await {
+                        let command = app::Command::OpenDesktop { chat: served.chat };
+                        apart.spawn(desktop::serve_over(read, write, command, served));
                     }
                 }
                 Some(_) => {}
@@ -161,7 +200,13 @@ fn pass_on(client: &Client, command: Command, answer: oneshot::Sender<runtime_cl
     });
 }
 
-async fn serve_apart(stream: Stream, mut requests: mpsc::UnboundedReceiver<Request>) {
+async fn serve_apart(
+    stream: (
+        impl AsyncRead + Unpin + Send + 'static,
+        impl AsyncWrite + Unpin + Send + 'static,
+    ),
+    mut requests: mpsc::UnboundedReceiver<Request>,
+) {
     let Ok((client, _messages)) = client_over(stream).await else {
         return;
     };

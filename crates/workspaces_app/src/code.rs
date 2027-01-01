@@ -9,15 +9,23 @@ use gpui_kit::{
     prelude::FluentBuilder,
     *,
 };
-use ui_appearance::{code_size, palette, text};
+use ui_appearance::{code_size, palette};
+use ui_chat::touch;
+
+use crate::controls::text;
 use workspaces_protocol::git::{FileDiff, Hunk, LineKind};
 
 const LINE: Pixels = px(20.);
+const TOUCHED_LINE: Pixels = px(22.);
+/// Beside the numbers and the lines.
+const AROUND: Pixels = px(34.);
 
 pub struct Code {
     rows: Rc<Vec<Row>>,
     /// Enough for the highest number.
     number_width: Pixels,
+    /// How many characters the longest line has.
+    longest: usize,
     list: ListState,
 }
 
@@ -141,24 +149,50 @@ impl Code {
         });
         let digits = highest.max().unwrap_or(0).max(1).ilog10() + 1;
         let number_width = px(22.).max(px(7.5) * f32::from(u16::try_from(digits).unwrap_or(10)));
+        let lengths = rows.0.iter().map(|row| match row {
+            Row::Line { text, .. } => text.chars().count(),
+            _ => 0,
+        });
         Self {
+            longest: lengths.max().unwrap_or(0),
             number_width,
             list: ListState::new(rows.0.len(), ListAlignment::Top, px(400.)),
             rows: Rc::new(rows.0),
         }
     }
 
-    /// Fills the room it gets. `button` is what can be done with a hunk.
-    pub fn show(&self, button: impl Fn(&Place, &App) -> Option<Button> + 'static) -> List {
+    /// Fills the room it gets. `button` is what can be done with a hunk. On a phone, long lines
+    /// go on to the right.
+    pub fn show(
+        &self,
+        button: impl Fn(&Place, &App) -> Option<Button> + 'static,
+        cx: &App,
+    ) -> AnyElement {
         let rows = self.rows.clone();
         let number_width = self.number_width;
-        list(self.list.clone(), move |index, _, cx| {
+        let lines = list(self.list.clone(), move |index, _, cx| {
             rows.get(index).map_or_else(
                 || div().into_any_element(),
                 |row| row.draw(index, number_width, &button, cx),
             )
         })
-        .size_full()
+        .size_full();
+        if !touch::is_on(cx) {
+            return lines.into_any_element();
+        }
+
+        let text = cx.text_system();
+        let font = text.resolve_font(&font(cx.theme().mono_font_family.clone()));
+        let size = code_size(cx);
+        let character = text.ch_advance(font, size).unwrap_or(size * 0.6);
+        let count = f32::from(u16::try_from(self.longest).unwrap_or(u16::MAX));
+        let width = number_width + AROUND + character * count;
+        div()
+            .id("code")
+            .size_full()
+            .overflow_x_scroll()
+            .child(div().h_full().min_w_full().w(width.ceil()).child(lines))
+            .into_any_element()
     }
 }
 
@@ -183,7 +217,10 @@ impl Row {
                 .role(Role::Label)
                 .aria_label(label)
         };
+        let is_touch = touch::is_on(cx);
+        let height = if is_touch { TOUCHED_LINE } else { LINE };
         match self {
+            Self::Hunk(_) if is_touch && index == 0 => div().into_any_element(),
             Self::File(path) => row(path.clone())
                 .flex()
                 .items_center()
@@ -214,8 +251,9 @@ impl Row {
                     .gap(px(10.))
                     .pl(px(10.))
                     .pr(px(14.))
-                    .line_height(LINE)
-                    .text_color(colours.soft)
+                    .line_height(height)
+                    .text_color(if is_touch { colours.text } else { colours.soft })
+                    .when(is_touch, Styled::whitespace_nowrap)
                     .when_some(back, |this, back| this.bg(back.opacity(0.18)))
                     .child(
                         div()
@@ -225,7 +263,7 @@ impl Row {
                             .text_color(colours.muted)
                             .child(number.to_string()),
                     )
-                    .child(div().flex_1().min_w_0().min_h(LINE).child(text.clone()))
+                    .child(div().flex_1().min_w_0().min_h(height).child(text.clone()))
                     .into_any_element()
             }
             Self::Note(note) => row((*note).into())

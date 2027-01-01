@@ -112,7 +112,7 @@ impl Server {
             due.message
         );
         let content = json(&serde_json::json!([{ "type": "text", "text": text }]))?;
-        self.write_to_assistant(due.group, due.assistant, run.prompt, content)
+        self.write_to_assistant(due.group, due.assistant, run.prompt, content, None)
             .await?;
         self.update(due.group, &key, |run: Option<Run>| {
             Ok(run.map(|run| Run {
@@ -172,11 +172,12 @@ impl Server {
     }
 
     /// Starts the chat of an assistant on the machine it works on. A repeat does
-    /// not start a second one.
+    /// not start a second one. `phone` is the one that asks for it, if one does.
     pub async fn start_assistant(
         &self,
         group: Option<GroupId>,
         id: AssistantId,
+        phone: Option<&MachineId>,
     ) -> Result<ChatId, Problem> {
         let assistant: Assistant = self.read_record(group, &Key::Assistant(id)).await?;
         let Some(machine) = self.other_home(id, &assistant) else {
@@ -186,7 +187,7 @@ impl Server {
             group,
             assistant: id,
         };
-        started(Box::pin(self.ask_machine(machine, request)).await?)
+        started(Box::pin(self.ask_machine(machine, request, phone)).await?)
     }
 
     /// The machine that has to start the chat of the assistant, if it is not this one.
@@ -197,13 +198,15 @@ impl Server {
     }
 
     /// Sends a message to an assistant from the machine it works on, and starts
-    /// its chat if it has none. A repeat does neither twice.
+    /// its chat if it has none. A repeat does neither twice. `phone` is the one that asks
+    /// for it, if one does.
     pub async fn write_to_assistant(
         &self,
         group: Option<GroupId>,
         id: AssistantId,
         prompt: PromptId,
         content: RawJson,
+        phone: Option<&MachineId>,
     ) -> Result<ChatId, Problem> {
         let assistant: Assistant = self.read_record(group, &Key::Assistant(id)).await?;
         if let Some(machine) = self.other_home(id, &assistant) {
@@ -213,7 +216,7 @@ impl Server {
                 prompt,
                 content,
             };
-            return started(Box::pin(self.ask_machine(machine, request)).await?);
+            return started(Box::pin(self.ask_machine(machine, request, phone)).await?);
         }
 
         let chat = self.chat_of(group, id, &assistant).await?;
@@ -230,7 +233,7 @@ impl Server {
                     return Err(problem);
                 }
 
-                Box::pin(self.write_to_assistant(group, id, prompt, content)).await
+                Box::pin(self.write_to_assistant(group, id, prompt, content, phone)).await
             }
             Err(problem) => Err(problem),
         }

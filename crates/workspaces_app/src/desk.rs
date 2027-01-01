@@ -7,7 +7,7 @@ use runtime_protocol::{
     git::Repository,
     id::{ChatId, GroupId},
 };
-use ui_appearance::{filled_button, list_entry, palette, row, text};
+use ui_appearance::{filled_button, palette};
 use ui_artefacts::{
     draw::{kind_icon, kind_name},
     library::Entry,
@@ -22,6 +22,7 @@ use workspaces_protocol::{STARTED, record::AssistantId};
 use crate::{
     assistant_panel::started_row,
     cards::{Cards, access_card, refused_secrets},
+    controls::{list_entry, row, text},
     folder_menu::FolderMenu,
     goal::{goal_card, todo_card},
     icons::{self, icon},

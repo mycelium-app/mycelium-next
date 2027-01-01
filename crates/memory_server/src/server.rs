@@ -8,7 +8,7 @@ use memory_protocol::{
     connected::{ANSWER_WITHIN_MS, AppKey, ConnectedApp},
     contract::{AppAnswer, AppRequest, CONTRACT, FromApp, Outcome, ToApp},
     draft::{Draft, Problem, one_line},
-    memory::{By, Place},
+    memory::{By, MemoryId, Place},
     message::{Everything, FromWindow, Refused, Reply, Request, Store as Reach, ToWindow, Update},
     person,
 };
@@ -202,11 +202,9 @@ impl Server {
             }
             Event::StoreInReach(is_in_reach) => self.memories().is_in_reach = is_in_reach,
             Event::ChannelOpened { channel, by } => match by {
-                OpenedBy::Window(machine) => {
-                    let (messages, received) = mpsc::unbounded_channel();
-                    windows.retain(|_, messages| !messages.is_closed());
-                    windows.insert(channel, messages);
-                    tokio::spawn(self.clone().serve_channel(channel, machine, received));
+                OpenedBy::Window(machine) => self.open_window(channel, machine, windows),
+                OpenedBy::Phone { through, .. } => {
+                    self.open_window(channel, Some(through), windows);
                 }
                 OpenedBy::Mcp => {
                     let server = self.clone();
@@ -232,6 +230,19 @@ impl Server {
 
         self.changed.send_replace(());
         Ok(())
+    }
+
+    /// A phone may open every group, so the machine it is connected through limits it.
+    fn open_window(
+        self: &Arc<Self>,
+        channel: ChannelId,
+        machine: Option<MachineId>,
+        windows: &mut Windows,
+    ) {
+        let (messages, received) = mpsc::unbounded_channel();
+        windows.retain(|_, messages| !messages.is_closed());
+        windows.insert(channel, messages);
+        tokio::spawn(self.clone().serve_channel(channel, machine, received));
     }
 
     fn memories(&self) -> MutexGuard<'_, Memories> {
@@ -804,6 +815,14 @@ impl Server {
         let saved = self.save(|store, _| {
             let everything = visible(store.everything(), places);
             let update = person::update(&everything, request.clone(), now())?;
+            let known = &store.everything().memories;
+            let is_hidden =
+                |id: &MemoryId| known.contains_key(id) && !everything.memories.contains_key(id);
+            if update.memories.keys().any(is_hidden) {
+                let message = "Nothing was saved, because this ID is already in use";
+                return Err(Problem::from(message).into());
+            }
+
             Ok(((), update))
         });
         match saved.await {

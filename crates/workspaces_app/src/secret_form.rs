@@ -5,13 +5,16 @@ use gpui_kit::{
     *,
 };
 use runtime_protocol::id::GroupId;
-use ui_appearance::{FormDialog, dialog_footer, main_button, text_field};
+use ui_appearance::{FormDialog, dialog_footer};
 use workspaces_protocol::{
     message::{SecretValue, What},
     record::{AssistantId, secret_name_problem},
 };
 
-use crate::servers::Servers;
+use crate::{
+    controls::{main_button, text_field},
+    servers::Servers,
+};
 
 struct SecretForm {
     servers: Entity<Servers>,

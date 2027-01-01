@@ -24,7 +24,10 @@ Depends on: all libraries.
 - A phone is a machine with the role Viewer that opens the stream `viewer` on a control plane
   node, and then speaks the socket's protocol. `may_phone_ask` in `connection.rs` lists what it
   may do, and a new command has to say it there. `reader.rs` says for whom chats are read:
-  what a phone sees is what both the phone and the node may open.
+  what a phone sees is what both the phone and the node may open. It may use every app and
+  desktop on every machine, so the app's server and the machine with the desktop hear which
+  phone asks and through which node. It is never a window at that node. Once it is removed,
+  the node closes everything that it has open, because an older machine does not know it.
 - A click on a button of a notification goes the way of an answer from a window.
 - Each notification gets a key that no later one of this machine reuses. A click
   that was on its way when a replacement was shown therefore answers nothing, and

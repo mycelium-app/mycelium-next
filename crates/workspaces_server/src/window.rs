@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use runtime_protocol::{
     app::{ChannelId, OpenedBy},
     command::ChatSummary,
-    id::{ChatId, GroupId, Tag},
+    id::{ChatId, GroupId, MachineId, Tag},
     log::ChatFolder,
 };
 use tokio::{
@@ -72,7 +72,8 @@ impl Window {
                 | Request::StartWorkspace(_)
                 | Request::FindToImport
                 | Request::Import(_)
-                | Request::RunOnDesktop { .. } => {
+                | Request::RunOnDesktop { .. }
+                | Request::ForPhone { .. } => {
                     let (server, by, channel) =
                         (self.server.clone(), self.by.clone(), self.channel);
                     tokio::spawn(async move {
@@ -93,7 +94,7 @@ impl Window {
 
     /// Requests whose order counts.
     async fn answer(&mut self, request: Request) -> Result<Reply, Problem> {
-        let is_window = matches!(self.by, OpenedBy::Window(_));
+        let is_window = matches!(self.by, OpenedBy::Window(_) | OpenedBy::Phone { .. });
         if !is_window {
             return Err(Problem::NotAllowed);
         }
@@ -114,22 +115,32 @@ impl Window {
                         (self.server.clone(), self.by.clone(), self.channel);
                     self.watching = Some(tokio::spawn(async move {
                         let mut changes = server.rules.subscribe();
-                        let mut was_unknown = false;
-                        let folder = loop {
-                            if let Ok((_, folder)) = chat_here(&server, &by, chat).await {
-                                break folder;
+                        let mut is_first = true;
+                        loop {
+                            let here = chat_here(&server, &by, chat).await;
+                            let was_first = std::mem::replace(&mut is_first, false);
+                            let Ok((_, folder)) = here else {
+                                if changes.changed().await.is_err() {
+                                    return;
+                                }
+
+                                continue;
+                            };
+                            if !was_first {
+                                server.send(channel, &ToWindow::FolderChanged { chat });
                             }
 
-                            was_unknown = true;
-                            if changes.changed().await.is_err() {
-                                return;
+                            let is_same = async || {
+                                let here = chat_here(&server, &by, chat).await;
+                                here.is_ok_and(|(_, now)| now == folder)
+                            };
+                            tokio::select! {
+                                () = server.watch(channel, chat, &folder) => {}
+                                () = async {
+                                    while changes.changed().await.is_ok() && is_same().await {}
+                                } => {}
                             }
-                        };
-                        if was_unknown {
-                            server.send(channel, &ToWindow::FolderChanged { chat });
                         }
-
-                        server.watch(channel, chat, folder).await;
                     }));
                 }
             }
@@ -137,7 +148,7 @@ impl Window {
                 chat_here(&self.server, &self.by, chat).await?;
                 let opened = self
                     .terminals
-                    .open(&self.server, self.channel, chat, size)
+                    .open(&self.server, self.channel, &self.by, chat, size)
                     .await?;
                 return Ok(Reply::Terminal(opened));
             }
@@ -192,7 +203,9 @@ async fn answer_apart(
         }
         Request::StartAssistant { group, assistant } => {
             check_group(server, by, group).await?;
-            let chat = server.start_assistant(group, assistant).await?;
+            let chat = server
+                .start_assistant(group, assistant, phone_of(by))
+                .await?;
             Ok(Reply::Started { chat })
         }
         Request::WriteToAssistant {
@@ -203,7 +216,7 @@ async fn answer_apart(
         } => {
             check_group(server, by, group).await?;
             let chat = server
-                .write_to_assistant(group, assistant, prompt, content)
+                .write_to_assistant(group, assistant, prompt, content, phone_of(by))
                 .await?;
             Ok(Reply::Started { chat })
         }
@@ -225,7 +238,32 @@ async fn answer_apart(
             server.run_on_desktop(chat, command).await?;
             Ok(Reply::Done)
         }
+        Request::ForPhone { phone, request } => {
+            let OpenedBy::Server(through) = by else {
+                return Err(Problem::NotAllowed);
+            };
+            let is_passed_on = matches!(
+                *request,
+                Request::StartAssistant { .. } | Request::WriteToAssistant { .. }
+            );
+            if !is_passed_on {
+                return Err(Problem::NotAllowed);
+            }
+
+            let by = OpenedBy::Phone {
+                phone,
+                through: through.clone(),
+            };
+            Box::pin(answer_apart(server, channel, &by, *request)).await
+        }
         _ => Err(Problem::NotAllowed),
+    }
+}
+
+fn phone_of(by: &OpenedBy) -> Option<&MachineId> {
+    match by {
+        OpenedBy::Phone { phone, .. } => Some(phone),
+        _ => None,
     }
 }
 

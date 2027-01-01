@@ -73,6 +73,18 @@ pub enum Route {
 /// The machines connected now. A machine that is not here cannot be reached.
 pub type Links = BTreeMap<MachineId, Route>;
 
+/// Machines that were removed from the network for good.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Removed {
+    pub machines: BTreeSet<MachineId>,
+    /// The state of the ledger that says so.
+    pub at: u64,
+}
+
+/// The machines that said that this one was removed, each with the newest state of the
+/// ledger that it named. See [`Mesh::set_removed`].
+pub type Removals = BTreeMap<MachineId, u64>;
+
 /// A stream another machine opened.
 #[derive(Debug)]
 pub struct Incoming {
@@ -124,6 +136,8 @@ impl Mesh {
             machines: Mutex::default(),
             dialling: watch::Sender::default(),
             links: watch::Sender::default(),
+            removed: Mutex::default(),
+            removals: watch::Sender::default(),
             invitation: Mutex::default(),
             incoming: incoming_sender,
             next_connection: AtomicU64::new(0),
@@ -147,6 +161,19 @@ impl Mesh {
     /// those through a relay that is no longer on it.
     pub fn set_network(&self, network: Network) {
         self.shared.set_network(network);
+    }
+
+    /// Who hears that it was removed, and [`Removed::at`], when it is turned away. Any other
+    /// machine that is not on the list hears nothing. Call it before
+    /// [`set_network`](Self::set_network), so that a machine hears it as it is cut off.
+    pub fn set_removed(&self, removed: Removed) {
+        *lock(&self.shared.removed) = removed;
+    }
+
+    /// Follows who said that this machine was removed, since it started. An older machine
+    /// never says it.
+    pub fn removals(&self) -> watch::Receiver<Removals> {
+        self.shared.removals.subscribe()
     }
 
     /// Follows which machines are connected, and how. A loss that is repaired
@@ -371,6 +398,8 @@ struct Shared {
     machines: Mutex<BTreeMap<MachineId, Machine>>,
     dialling: watch::Sender<Dialling>,
     links: watch::Sender<Links>,
+    removed: Mutex<Removed>,
+    removals: watch::Sender<Removals>,
     invitation: Mutex<Option<OpenInvitation>>,
     incoming: mpsc::Sender<Incoming>,
     next_connection: AtomicU64,
@@ -399,7 +428,7 @@ impl Shared {
             if let Some(held) = &state.held
                 && !listed
             {
-                held.connection.close();
+                self.refuse(&held.connection);
             }
 
             listed
@@ -440,6 +469,34 @@ impl Shared {
 
     fn is_listed(&self, machine: &MachineId) -> bool {
         lock(&self.machines).contains_key(machine)
+    }
+
+    /// Closes the connection of a machine that is not on the list.
+    fn refuse(&self, connection: &Connection) {
+        let removed = lock(&self.removed);
+
+        if removed.machines.contains(&connection.machine) {
+            connection.close_as_removed(removed.at);
+        } else {
+            connection.close();
+        }
+    }
+
+    fn note_removal(&self, connection: &Connection) {
+        let Some(state) = connection.removed_at() else {
+            return;
+        };
+
+        self.removals.send_if_modified(|removals| {
+            let machine = connection.machine.clone();
+            let is_newer = removals.get(&machine).is_none_or(|known| *known < state);
+
+            if is_newer {
+                removals.insert(machine, state);
+            }
+
+            is_newer
+        });
     }
 
     fn connection(&self, machine: &MachineId) -> Option<Connection> {
@@ -502,10 +559,19 @@ impl Shared {
                 .transport
                 .connect(machine, Purpose::Network, &[])
                 .await?;
-            let mut greeting = connection.accept().await?;
-            greeting.recv.read_u8().await?;
+            let greeting = async {
+                let mut greeting = connection.accept().await?;
+                greeting.recv.read_u8().await?;
 
-            io::Result::Ok((connection, greeting))
+                io::Result::Ok(greeting)
+            };
+            let greeting = greeting.await;
+
+            if greeting.is_err() {
+                self.note_removal(&connection);
+            }
+
+            greeting.map(|greeting| (connection, greeting))
         })
         .await??;
 
@@ -539,6 +605,7 @@ impl Shared {
 
     async fn answer(self: &Arc<Self>, connection: &Connection) -> io::Result<()> {
         if !self.is_listed(&connection.machine) {
+            self.refuse(connection);
             return Err(io::ErrorKind::PermissionDenied.into());
         }
 
@@ -596,7 +663,7 @@ impl Shared {
         let mut machines = lock(&self.machines);
 
         let Some(state) = machines.get_mut(machine) else {
-            connection.close();
+            self.refuse(&connection);
             return Err(io::ErrorKind::PermissionDenied.into());
         };
 
@@ -643,6 +710,7 @@ impl Shared {
         });
 
         tokio::join!(receive, follow);
+        self.note_removal(&connection);
         self.update_held(machine, id, |held| *held = None);
     }
 

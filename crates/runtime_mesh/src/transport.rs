@@ -158,6 +158,24 @@ impl Connection {
         }
     }
 
+    /// What [`close_as_removed`](Self::close_as_removed) told this side. Nothing if the
+    /// connection ended in another way.
+    pub fn removed_at(&self) -> Option<u64> {
+        match &self.link {
+            Link::Iroh(connection) => connection.removed_at(),
+            Link::Memory(connection) => connection.removed_at(),
+        }
+    }
+
+    /// Closes it, and tells the other machine that it was removed by this state of the
+    /// ledger.
+    pub fn close_as_removed(&self, at: u64) {
+        match &self.link {
+            Link::Iroh(connection) => connection.close_as_removed(at),
+            Link::Memory(connection) => connection.close_as_removed(at),
+        }
+    }
+
     /// Ends every stream on it at once, on both sides.
     pub fn close(&self) {
         match &self.link {

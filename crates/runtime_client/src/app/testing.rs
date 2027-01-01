@@ -20,7 +20,7 @@ use runtime_protocol::{
     mcp::{self, Secret},
     mycelium::{self, Part, Question, Reading},
     raw::RawJson,
-    settings::{Group, GroupPolicy, LimitChoices, PlaceChoice, Role, SettingId},
+    settings::{self, Group, GroupPolicy, LimitChoices, PlaceChoice, Role, SettingId},
     signed_call::{self, Origin, PrivateKey, audience_of},
 };
 use serde_json::{Value, json};
@@ -129,6 +129,7 @@ struct Connection {
 enum ConnectionKind {
     Server(AppId),
     Window,
+    Phone(MachineId),
     Mcp,
 }
 
@@ -219,6 +220,15 @@ impl PretendRuntime {
         machine: &MachineId,
     ) -> (Runtime, mpsc::UnboundedReceiver<FromServer>) {
         self.connect(ConnectionKind::Window, machine)
+    }
+
+    /// The connection of the app of a phone to the machine `through`.
+    pub fn open_phone(
+        &self,
+        phone: &MachineId,
+        through: &MachineId,
+    ) -> (Runtime, mpsc::UnboundedReceiver<FromServer>) {
+        self.connect(ConnectionKind::Phone(phone.clone()), through)
     }
 
     /// The machine reaches no other one: nobody there can write or hears of
@@ -450,7 +460,11 @@ impl Link {
         let mut state = lock(&self.runtime.0);
         let connection = state.connections.get(&self.connection);
         let connection = connection.ok_or(RequestError::Disconnected)?;
-        if connection.kind != ConnectionKind::Window && only_for_people(&command) {
+        let is_person = matches!(
+            connection.kind,
+            ConnectionKind::Window | ConnectionKind::Phone(_)
+        );
+        if !is_person && only_for_people(&command) {
             let refused = refusal(ErrorReason::NotAllowed, "Only a person can do this");
             return Err(RequestError::Refused(refused));
         }
@@ -580,7 +594,17 @@ impl State {
             let group = RawJson::of(group).expect("a group is always valid JSON");
             (SettingId::Group(*id), group)
         });
-        Reply::Settings(settings.collect())
+        let machines = self.machines.iter().map(|(id, machine)| {
+            let machine = settings::Machine {
+                name: id.to_string(),
+                role: machine.role,
+                can_change_settings: machine.role == Role::ControlPlane,
+                vnc: false,
+            };
+            let machine = RawJson::of(&machine).expect("a machine is always valid JSON");
+            (SettingId::Machine(id.clone()), machine)
+        });
+        Reply::Settings(settings.chain(machines).collect())
     }
 
     fn disconnect(&mut self, connection: u64) {
@@ -779,6 +803,10 @@ impl State {
                 let in_network = self.machine(&here).in_network;
                 OpenedBy::Window(in_network.then_some(here))
             }
+            ConnectionKind::Phone(phone) => OpenedBy::Phone {
+                phone,
+                through: here,
+            },
             ConnectionKind::Mcp => OpenedBy::Mcp,
         };
         let opened = Event::ChannelOpened { channel: other, by };

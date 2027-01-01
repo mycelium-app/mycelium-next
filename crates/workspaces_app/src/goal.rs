@@ -1,31 +1,29 @@
 //! What stands above the message box: the goal of a chat, and its to-do list.
 
 use gpui_kit::{
-    component::{
-        Sizable, StyledExt, WindowExt, input::InputState, menu::DropdownMenu, spinner::Spinner,
-    },
+    component::{Sizable, StyledExt, WindowExt, input::InputState, spinner::Spinner},
     prelude::FluentBuilder,
     *,
 };
 use runtime_protocol::id::{ChatId, GroupId};
-use ui_appearance::{
-    FormDialog, dialog_footer, icon_button, list_entry, main_button, palette, quiet_button, row,
-    text, text_field,
-};
+use ui_appearance::{FormDialog, dialog_footer, palette};
 use workspaces_protocol::{
     message::What,
     record::{Goal, GoalLimits, GoalState, Todo, TodoState},
 };
 
 use crate::{
+    controls::{icon_button, list_entry, main_button, quiet_button, row, text, text_field},
     icons::{self, icon},
     limits::{read_percent, read_time, read_tokens, shown_time, typed_time, typed_tokens},
+    menu::MenuButton,
     servers::{Servers, now},
     widgets::{entry, one_line, sign},
 };
 
 /// The time that a goal used fits beside its text.
 const FITS_NOTE: Pixels = px(560.);
+const MORE: &str = "More for this goal";
 
 fn card(cx: &App) -> Div {
     div()
@@ -134,20 +132,20 @@ pub fn goal_card(
         })
     });
     let (known, more) = (goal.clone(), servers.clone());
-    let menu = icon_button("goal-menu", icons::MORE, "More for this goal", cx)
-        .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
-            let (servers, goal) = (more.clone(), known.clone());
-            let edit = entry("Edit goal", icons::EDIT, move |window, cx| {
-                open_goal(group, chat, Some(&goal), &servers, window, cx);
-            });
-            let servers = more.clone();
-            let remove = entry("Remove goal", icons::DELETE, move |_, cx| {
-                servers.update(cx, |servers, cx| {
-                    servers.change(group, What::RemoveGoal { chat }, cx);
-                });
-            });
-            menu.item(edit).item(remove.danger())
+    let button_more = icon_button("goal-menu", icons::MORE, MORE, cx);
+    let menu = MenuButton::new(button_more, MORE, Anchor::BottomRight, move |menu, _| {
+        let (servers, goal) = (more.clone(), known.clone());
+        let edit = entry("Edit goal", icons::EDIT, move |window, cx| {
+            open_goal(group, chat, Some(&goal), &servers, window, cx);
         });
+        let servers = more.clone();
+        let remove = entry("Remove goal", icons::DELETE, move |_, cx| {
+            servers.update(cx, |servers, cx| {
+                servers.change(group, What::RemoveGoal { chat }, cx);
+            });
+        });
+        menu.choice(edit).choice(remove.danger())
+    });
     card(cx)
         .child(
             line(cx)

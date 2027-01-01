@@ -1292,37 +1292,27 @@ impl Chats {
         &self.0.tickets
     }
 
-    /// Opens the desktop of a chat on whichever machine runs it, for a window here or, if
-    /// `is_server`, for the server of an app.
+    /// Opens the desktop of a chat on whichever machine runs it, for a window here or of
+    /// `phone`, or, if `is_server`, for the server of an app.
     pub async fn open_desktop(
         &self,
         chat: ChatId,
         is_server: bool,
+        phone: Option<&MachineId>,
     ) -> Result<Viewer, CommandError> {
         let network = self.network();
-        if let Some(stream) = network.desktop_stream(chat, is_server).await? {
+        if let Some(stream) = network.desktop_stream(chat, is_server, phone).await? {
             return Ok(Viewer::Remote(stream));
         }
 
-        let by = match (is_server, network.machine()) {
-            (false, here) => app::OpenedBy::Window(here),
-            (true, Some(here)) => app::OpenedBy::Server(here),
-            (true, None) => {
-                return Err(refusal(
-                    ErrorReason::Unavailable,
-                    "This machine is in no network. Create or join one first",
-                ));
-            }
-        };
+        let by = network.asks_here(is_server, phone)?;
         self.desktop_here(chat, by).await
     }
 
     async fn desktop_here(&self, chat: ChatId, by: app::OpenedBy) -> Result<Viewer, CommandError> {
         let log = self.log();
         let state = blocking(move || log.state(chat)).await.map_err(refused)?;
-        if let app::OpenedBy::Window(Some(machine)) | app::OpenedBy::Server(machine) = &by {
-            self.network().may_open(state.group, machine)?;
-        }
+        self.network().may_open_by(state.group, &by)?;
 
         let (reply, received) = oneshot::channel();
         let request = Request::Desktop { by, reply };
@@ -1650,13 +1640,8 @@ async fn receive_copies(chats: Weak<Shared>, mut arriving: mpsc::Receiver<CopyAr
                         .answer(chats.change_for(from, chat, change).await)
                         .await;
                 }
-                Arriving::Desktop(chat, server, mut stream) => {
+                Arriving::Desktop(chat, by, mut stream) => {
                     let admitted = chats.admit_desktop(&from);
-                    let by = if server {
-                        app::OpenedBy::Server(from)
-                    } else {
-                        app::OpenedBy::Window(Some(from))
-                    };
                     let viewer = match &admitted {
                         Ok(_) => chats.desktop_here(chat, by).await,
                         Err(error) => Err(error.clone()),

@@ -1,10 +1,10 @@
-//! The window on a phone: the open chat, the list that slides in over it, and pages
-//! and sheets in place of dialogs and menus.
+//! The window on a phone: the list of chats, the pages that lie over it, and sheets in place
+//! of dialogs and menus.
+
+use std::rc::Rc;
 
 use gpui_kit::{
-    component::{
-        Icon, IconName, Sizable, StyledExt, WindowExt, button::Button, button::ButtonVariants,
-    },
+    component::{Icon, IconName, StyledExt, WindowExt, button::Button},
     prelude::FluentBuilder,
     *,
 };
@@ -14,43 +14,76 @@ use runtime_protocol::{
     log::Status,
     version::{is_newer, numbers},
 };
-use ui_appearance::{
-    Accent, Appearance, CodeSize, Times, appearance, change, focus_line_inside, list_entry,
-    palette, text,
-};
+use ui_appearance::{Accent, CodeSize, Times, focus_line_inside, list_entry, palette, text};
 use ui_chat::{
-    chats::{Action, Link},
+    chats::{Action, Chats, Link},
     network::Network,
     rows,
-    touch::{self, Entry, KIT_SIZE, PRESSED, Sheet},
-    view::{chat_sheet, chat_title, symbol},
+    swipe::{Pages, Sends, held, pages, swiped, swiped_row},
+    touch::{self, Entry, PRESSED, ROW, Sheet, header, page, round_button, setting},
+    view::{ChatView, chat_sheet, chat_title, symbol},
 };
 
-use crate::window::{ADD, BACK, ChatsWindow, MENU, group_of, nothing_archived, state_of};
+use crate::window::{ADD, BACK, ChatsWindow, group_of, nothing_archived, state_of};
 
-const DRAWER: Pixels = px(304.);
-const ROW: Pixels = px(52.);
-const HEADER: Pixels = px(56.);
 const NO_CONNECTION: &[u8] = include_bytes!("../icons/no_connection.svg");
 const DOWNLOAD: &[u8] = include_bytes!("../icons/download.svg");
 const MORE_UPRIGHT: &[u8] = include_bytes!("../icons/more_upright.svg");
 const NEWEST_APP: &str =
     "https://github.com/mycelium-app/mycelium-next/releases/latest/download/mycelium-chats.apk";
 
-/// What covers the open chat.
+/// What lies over the list of chats.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Page {
+enum Page {
+    Chat,
+    Search,
     Archived,
     Appearance,
 }
 
+/// The list of chats at the bottom, and the pages over it. A page that was left stays until
+/// another takes its place, because it is still seen while it moves away.
+pub(crate) struct Stack {
+    over_list: Vec<Page>,
+    pages: Pages,
+}
+
+impl Default for Stack {
+    fn default() -> Self {
+        Self {
+            over_list: Vec::new(),
+            pages: Pages::new(0, 0),
+        }
+    }
+}
+
+impl Stack {
+    /// `None` for the list.
+    fn page(&self, index: usize) -> Option<Page> {
+        self.over_list.get(index.checked_sub(1)?).copied()
+    }
+
+    fn front(&self) -> Option<Page> {
+        self.page(self.pages.at())
+    }
+
+    fn open(&mut self, page: Page, cx: &App) {
+        if self.front() != Some(page) {
+            let at = self.pages.at();
+            self.over_list.truncate(at);
+            self.over_list.push(page);
+            self.pages.show(at + 1, cx);
+        }
+    }
+}
+
 /// The list as it was last drawn, to keep its place while it does not change.
-pub(crate) struct Drawer {
+pub(crate) struct Listed {
     state: ListState,
     headings: Vec<bool>,
 }
 
-impl Default for Drawer {
+impl Default for Listed {
     fn default() -> Self {
         Self {
             state: ListState::new(0, ListAlignment::Top, px(200.)),
@@ -82,29 +115,23 @@ fn newer_app(machines: &[MachineSummary], own: &str) -> Option<String> {
 
 impl ChatsWindow {
     pub(crate) fn on_phone(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let edges = window.insets().effective();
         let colours = *palette(cx);
-        let page = match self.page {
-            Some(Page::Archived) => Some(self.archived_page(cx)),
-            Some(Page::Appearance) => Some(appearance_page(cx)),
-            None => None,
-        };
-        let is_covered = page.is_some();
-        let shown = match page {
-            Some(page) => page,
-            None => div()
-                .id("chat")
-                .role(Role::Main)
-                .v_flex()
-                .size_full()
-                .child(self.phone_header(cx))
-                .children(self.no_connection(cx))
-                .child(div().flex_1().min_h_0().child(self.view.clone()))
-                .into_any_element(),
-        };
-        let is_listed = self.list_in_front && !is_covered;
-        let drawer = is_listed.then(|| self.drawer(edges, window, cx));
-        let sheet = touch::sheet(window, cx);
+        let shown = self.stack.pages.shown(window, cx);
+        let behind = shown.behind.map(|index| self.page_at(index, window, cx));
+        let front = self.page_at(shown.front, window, cx);
+        let (this, moved) = (cx.entity(), cx.entity());
+        let finger = swiped(
+            "pages",
+            move |way, cx| this.read(cx).stack.pages.leads(way),
+            move |swipe, window, cx| {
+                moved.update(cx, |this, cx| {
+                    let width = window.viewport_size().width;
+                    this.move_pages(window, cx, |pages, cx| pages.swipe(swipe, width, cx));
+                });
+            },
+            window,
+            cx,
+        );
         div()
             .relative()
             .size_full()
@@ -112,18 +139,37 @@ impl ChatsWindow {
             .text_color(colours.text)
             .text_size(text(px(16.), cx))
             .line_height(relative(1.5))
+            .child(finger)
             .child(self.back(cx))
-            .child(
-                div()
-                    .size_full()
-                    .pt(edges.top)
-                    .pb(edges.bottom)
-                    .pl(edges.left)
-                    .pr(edges.right)
-                    .child(shown),
-            )
-            .children(drawer)
-            .children(sheet)
+            .child(pages(shown, front, behind, colours.background))
+            .children(touch::sheet(window, cx))
+            .into_any_element()
+    }
+
+    fn page_at(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let edges = window.insets().effective();
+        let page = match self.stack.page(index) {
+            None => self.list_page(cx),
+            Some(Page::Search) => self.search_page(cx),
+            Some(Page::Archived) => self.archived_page(cx),
+            Some(Page::Appearance) => appearance_page(cx),
+            Some(Page::Chat) => div()
+                .id("chat")
+                .role(Role::Main)
+                .v_flex()
+                .size_full()
+                .child(self.chat_header(index, cx))
+                .children(self.no_connection(cx))
+                .child(div().flex_1().min_h_0().child(self.view.clone()))
+                .into_any_element(),
+        };
+        div()
+            .size_full()
+            .pt(edges.top)
+            .pb(edges.bottom)
+            .pl(edges.left)
+            .pr(edges.right)
+            .child(page)
             .into_any_element()
     }
 
@@ -138,16 +184,18 @@ impl ChatsWindow {
                         return;
                     }
 
-                    let can_go_back = window.has_active_dialog(cx)
-                        || touch::has_sheet(cx)
-                        || this.read(cx).covers_chat();
-                    if !can_go_back {
+                    let closes = window.has_active_dialog(cx) || touch::has_sheet(cx);
+                    if !closes && this.read(cx).stack.front().is_none() {
                         return;
                     }
 
                     window.prevent_default();
                     cx.stop_propagation();
-                    if back.phase == BackGesturePhase::Committed {
+                    if !closes {
+                        this.update(cx, |this, cx| {
+                            this.move_pages(window, cx, |pages, cx| pages.back(back.phase, cx));
+                        });
+                    } else if back.phase == BackGesturePhase::Committed {
                         this.update(cx, |this, cx| this.go_back(window, cx));
                     }
                 });
@@ -157,33 +205,54 @@ impl ChatsWindow {
         .size_0()
     }
 
-    fn covers_chat(&self) -> bool {
-        self.list_in_front || self.page.is_some()
-    }
-
     fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if window.has_active_dialog(cx) {
             window.close_dialog(cx);
-        } else if !touch::close_sheet(window, cx) && self.page.take().is_none() {
-            self.list_in_front = false;
+        } else if !touch::close_sheet(window, cx) {
+            self.move_pages(window, cx, |pages, cx| {
+                pages.back(BackGesturePhase::Committed, cx);
+            });
         }
 
         cx.notify();
     }
 
-    fn show_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.list_in_front = true;
-        self.list_focus.focus(window, cx);
+    /// The keyboard goes away with the page it was for.
+    fn move_pages(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        moves: impl FnOnce(&mut Pages, &mut App),
+    ) {
+        let before = self.stack.pages.at();
+        moves(&mut self.stack.pages, cx);
+        if self.stack.pages.at() != before {
+            self.list_focus.focus(window, cx);
+            self.tell_shown(cx);
+        }
+
         cx.notify();
     }
 
-    fn show_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
-        self.page = Some(page);
+    fn open_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        self.stack.open(page, cx);
         self.list_focus.focus(window, cx);
+        self.tell_shown(cx);
         cx.notify();
     }
 
-    fn phone_header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    /// Lays the open chat over what is shown now.
+    pub(crate) fn show_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_page(Page::Chat, window, cx);
+    }
+
+    fn tell_shown(&self, cx: &mut Context<Self>) {
+        let is_shown = self.stack.front() == Some(Page::Chat);
+        self.chats
+            .update(cx, |chats, cx| chats.set_shown(is_shown, cx));
+    }
+
+    fn chat_header(&self, index: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let current = self.chats.read(cx).current();
         let title = match current {
             Some(chat) => self.view.read(cx).title(chat, cx),
@@ -199,9 +268,12 @@ impl ChatsWindow {
                 },
             )
         });
-        let menu = round_button("show-list", MENU, "Chats")
-            .on_click(cx.listener(|this, _, window, cx| this.show_list(window, cx)));
-        header(Some(menu), title, more, cx)
+        let to = match self.stack.page(index - 1) {
+            Some(Page::Search) => "Back to the search",
+            Some(Page::Archived) => "Back to archived chats",
+            _ => "Back to chats",
+        };
+        header(Some(back_button("back-from-chat", to, cx)), title, more, cx)
     }
 
     fn no_connection(&self, cx: &App) -> Option<impl IntoElement + use<>> {
@@ -242,13 +314,7 @@ impl ChatsWindow {
         Some(bar)
     }
 
-    fn drawer(
-        &mut self,
-        edges: Edges<Pixels>,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let colours = *palette(cx);
+    fn list_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let mut lines = Vec::new();
         for (heading, chats) in self.by_age(false, cx) {
             lines.push(Line::Heading(heading));
@@ -259,100 +325,116 @@ impl ChatsWindow {
             .iter()
             .map(|line| matches!(line, Line::Heading(_)))
             .collect();
-        if headings != self.drawer.headings {
-            self.drawer.state.reset(headings.len());
-            self.drawer.headings = headings;
+        if headings != self.listed.headings {
+            self.listed.state.reset(headings.len());
+            self.listed.headings = headings;
         }
 
         let this = cx.entity();
-        let chats = list(self.drawer.state.clone(), move |index, _, cx| {
+        let chats = list(self.listed.state.clone(), move |index, window, cx| {
             this.update(cx, |this, cx| match lines.get(index) {
                 Some(Line::Heading(name)) => age_heading(name.clone(), cx),
-                Some(Line::Chat(summary)) => this.listed(summary, cx),
+                Some(Line::Chat(summary)) => this.listed(summary, window, cx),
                 None => Empty.into_any_element(),
             })
         });
-        let new = round_button("new-chat", ADD, "New chat").on_click(cx.listener(
-            |this, _, window, cx| {
+        let colours = *palette(cx);
+        let (this, chats_now, version) = (cx.entity(), self.chats.clone(), self.version);
+        let more = round_button("more", MORE_UPRIGHT, "More").on_click(move |_, window, cx| {
+            let (this, chats) = (this.clone(), chats_now.clone());
+            let sheet = move |cx: &App| more_sheet(&this, chats.read(cx), version);
+            touch::open_sheet(sheet, window, cx);
+        });
+        let search = div()
+            .id("search")
+            .test_support()
+            .role(Role::Button)
+            .aria_label("Search chats")
+            .focusable()
+            .tab_index(0)
+            .cursor_pointer()
+            .h_flex()
+            .flex_none()
+            .min_h(PRESSED)
+            .mx_4()
+            .mb_2()
+            .px_4()
+            .gap_3()
+            .rounded(px(24.))
+            .bg(colours.raised)
+            .hover(|style| style.bg(colours.hover))
+            .text_color(colours.muted)
+            .child(rows::icon(rows::SEARCH).size(px(20.)).flex_none())
+            .child("Search chats")
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.open_page(Page::Search, window, cx);
+                this.clear_search(window, cx);
+            }));
+        let new = div()
+            .id("new-chat")
+            .test_support()
+            .role(Role::Button)
+            .aria_label("New chat")
+            .focusable()
+            .tab_index(0)
+            .cursor_pointer()
+            .absolute()
+            .right_4()
+            .bottom_4()
+            .size(px(56.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(16.))
+            .bg(colours.accent)
+            .hover(|style| style.bg(colours.accent_hover))
+            .text_color(colours.on_accent)
+            .child(rows::icon(ADD).size(px(24.)))
+            .on_click(cx.listener(|this, _, window, cx| {
                 this.write_new(window, cx);
                 this.view
                     .update(cx, |view, cx| view.start_typing(window, cx));
-            },
-        ));
-        let foot = |id: &'static str, icon: Icon, name: SharedString| {
-            list_entry(id, name.clone(), false, cx)
-                .min_h(ROW)
-                .px(px(20.))
-                .gap_3()
-                .rounded_none()
-                .text_color(colours.text)
-                .child(icon.size(px(20.)).flex_none())
-                .child(name)
-        };
-        let is_searched = self.search.has_answer();
-        let archived = foot("archived", rows::icon(rows::ARCHIVE), "Archived".into()).on_click(
-            cx.listener(|this, _, window, cx| this.show_page(Page::Archived, window, cx)),
-        );
-        let appearance = foot("appearance", Icon::new(IconName::Sun), "Appearance".into())
-            .on_click(
-                cx.listener(|this, _, window, cx| this.show_page(Page::Appearance, window, cx)),
-            );
-        let update = newer_app(self.chats.read(cx).machines(), self.version).map(|version| {
-            let name = format!("Update to {version}").into();
-            foot("update", rows::icon(DOWNLOAD), name).on_click(|_, _, cx| cx.open_url(NEWEST_APP))
-        });
-        let results = self.search_results(cx);
-        let field = self.search_field(window, cx);
-        let content = div()
+            }));
+        div()
             .id("chats")
             .test_support()
             .track_focus(&self.list_focus)
             .role(Role::Navigation)
             .aria_label("Chats")
-            .occlude()
-            .absolute()
-            .top_0()
-            .bottom_0()
+            .relative()
             .v_flex()
-            .w(DRAWER + edges.left)
-            .max_w(relative(0.9))
-            .pt(edges.top)
-            .pb(edges.bottom)
-            .pl(edges.left)
-            .bg(colours.side)
-            .child(header(None, "Chats".into(), Some(new), cx))
-            .child(field)
-            .map(|this| match results {
-                Some(results) => this.child(div().flex_1().min_h_0().child(results)),
-                None => this.child(chats.flex_1().min_h_0()),
-            })
-            .when(!is_searched, |this| {
-                this.children(update).child(archived).child(appearance)
-            })
-            .with_animation(
-                "slide",
-                Animation::new(touch::SLIDE).with_easing(ease_out_quint()),
-                |this, shown| this.left(-DRAWER * (1. - shown)),
-            );
-        let close = cx.entity();
+            .size_full()
+            .child(header(None, "Chats".into(), Some(more), cx))
+            .child(focus_line_inside(search, cx))
+            .children(self.no_connection(cx))
+            .child(chats.flex_1().min_h_0())
+            .child(focus_line_inside(new, cx))
+            .children(touch::undo(cx))
+            .into_any_element()
+    }
+
+    fn search_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        let back = back_button("back-from-search", "Back to chats", cx);
+        let results = self.search_results(cx);
         div()
-            .absolute()
-            .inset_0()
-            .child(touch::scrim("list-scrim", move |_, cx| {
-                close.update(cx, |this, cx| {
-                    this.list_in_front = false;
-                    cx.notify();
-                });
-            }))
-            .child(content)
+            .id("search-page")
+            .role(Role::Main)
+            .v_flex()
+            .size_full()
+            .child(self.search_header(back, cx))
+            .children(results.map(|results| div().flex_1().min_h_0().child(results)))
             .into_any_element()
     }
 
     /// A chat in the list, with what it does now.
-    fn listed(&self, summary: &ChatSummary, cx: &mut Context<Self>) -> AnyElement {
+    fn listed(
+        &self,
+        summary: &ChatSummary,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let chats = self.chats.read(cx);
         let chat = summary.chat;
-        let is_current = chats.current() == Some(chat);
         let refused = chats.has_refused(chat);
         let state = state_of(summary.status, refused);
         let colours = *palette(cx);
@@ -372,17 +454,41 @@ impl ChatsWindow {
                 .bg(colours.accent)
         });
         let row = self
-            .chat_row(("chat", chat), summary, state, is_current, cx)
+            .chat_row(("chat", chat), summary, state, cx)
             .children(status.map(|icon| icon.size(px(20.)).flex_none()))
             .children(works)
-            .when(is_current, |this| {
-                this.px_3().rounded(px(12.)).font_semibold()
-            })
+            .px_4()
             .on_click(cx.listener(move |this, _, window, cx| this.open(chat, window, cx)));
-        div()
-            .when(is_current, Styled::px_2)
-            .child(row)
-            .into_any_element()
+        let view = self.view.clone();
+        let held = held(move |window, cx| {
+            let view = view.clone();
+            touch::open_sheet(move |cx| chat_sheet(chat, &view, cx), window, cx);
+        });
+        let row = div().relative().child(held).child(row);
+        let archive = Sends {
+            name: "Archive".into(),
+            icon: rows::icon(rows::ARCHIVE),
+            act: Rc::new({
+                let view = self.view.clone();
+                move |window, cx| {
+                    let set = move |view: &Entity<ChatView>,
+                                    archived,
+                                    window: &mut Window,
+                                    cx: &mut App| {
+                        let action = Action::SetArchived(chat, archived);
+                        view.update(cx, |view, cx| view.act(action, window, cx));
+                    };
+                    set(&view, true, window, cx);
+                    let view = view.clone();
+                    let undo = move |window: &mut Window, cx: &mut App| {
+                        set(&view, false, window, cx);
+                    };
+                    touch::offer_undo("Chat archived", undo, window, cx);
+                }
+            }),
+        };
+        let id = ElementId::Name(format!("swiped-{chat}").into());
+        swiped_row(id, row, archive, window, cx).into_any_element()
     }
 
     fn chat_row(
@@ -390,7 +496,6 @@ impl ChatsWindow {
         (part, chat): (&str, ChatId),
         summary: &ChatSummary,
         state: Option<&'static str>,
-        is_current: bool,
         cx: &App,
     ) -> gpui_kit::base::ObservedElement<Stateful<Div>> {
         let title = chat_title(summary);
@@ -401,7 +506,7 @@ impl ChatsWindow {
         let label = [Some(title.as_str()), state, name];
         let label: Vec<&str> = label.into_iter().flatten().collect();
         let id = ElementId::Name(format!("{part}-{chat}").into());
-        list_entry(id, label.join(", "), is_current, cx)
+        list_entry(id, label.join(", "), false, cx)
             .min_h(ROW)
             .px(px(20.))
             .gap_3()
@@ -419,7 +524,7 @@ impl ChatsWindow {
             let chat = summary.chat;
             let title = chat_title(&summary);
             let open = self
-                .chat_row(("archived", chat), &summary, None, false, cx)
+                .chat_row(("archived", chat), &summary, None, cx)
                 .flex_1()
                 .pr_0()
                 .on_click(cx.listener(move |this, _, window, cx| this.open(chat, window, cx)));
@@ -436,10 +541,34 @@ impl ChatsWindow {
         });
         let rows: Vec<Div> = rows.collect();
         let bare = is_bare.then(|| nothing_archived(cx));
-        page("Archived chats", rows, cx)
+        let back = back_button("back-from-archived", "Back to chats", cx);
+        page("Archived chats", back, rows, cx)
             .children(bare)
             .into_any_element()
     }
+}
+
+fn back_button(id: &'static str, to: &'static str, cx: &mut Context<ChatsWindow>) -> Button {
+    round_button(id, BACK, to).on_click(cx.listener(|this, _, window, cx| this.go_back(window, cx)))
+}
+
+fn more_sheet(this: &Entity<ChatsWindow>, chats: &Chats, version: &str) -> Sheet {
+    let opens = |page| {
+        let this = this.clone();
+        move |window: &mut Window, cx: &mut App| {
+            this.update(cx, |this, cx| this.open_page(page, window, cx));
+        }
+    };
+    let update = newer_app(chats.machines(), version).map(|version| {
+        let name = format!("Update to {version}");
+        Entry::new(name, |_, cx| cx.open_url(NEWEST_APP)).icon(rows::icon(DOWNLOAD))
+    });
+    let archived = Entry::new("Archived", opens(Page::Archived));
+    let appearance = Entry::new("Appearance", opens(Page::Appearance));
+    Sheet::new("More")
+        .entry(archived.icon(rows::icon(rows::ARCHIVE)))
+        .entry(appearance.icon(Icon::new(IconName::Sun)))
+        .entries(update)
 }
 
 /// What the phone does not decide by itself.
@@ -463,124 +592,13 @@ fn appearance_page(cx: &mut Context<ChatsWindow>) -> AnyElement {
             cx,
         ),
     ];
-    page("Appearance", rows, cx).into_any_element()
-}
-
-/// What is chosen, and the sheet to choose another.
-fn setting<T: Copy + PartialEq + 'static>(
-    name: &'static str,
-    values: Vec<T>,
-    of: fn(&mut Appearance) -> &mut T,
-    label: fn(T) -> &'static str,
-    cx: &App,
-) -> AnyElement {
-    let colours = *palette(cx);
-    let chosen = move |cx: &App| *of(&mut appearance(cx));
-    let value = label(chosen(cx));
-    let sheet = move |cx: &App| {
-        let entries = values.iter().map(|value| {
-            let value = *value;
-            Entry::new(label(value), move |_, cx| {
-                change(cx, |appearance| *of(appearance) = value);
-            })
-            .chosen(chosen(cx) == value)
-        });
-        Sheet::new(name).heading(name).entries(entries)
-    };
-    let row = div()
-        .id(name)
-        .test_support()
-        .role(Role::Button)
-        .aria_label(SharedString::from(format!("{name}: {value}")))
-        .focusable()
-        .tab_index(0)
-        .cursor_pointer()
-        .h_flex()
-        .w_full()
-        .gap_3()
-        .min_h(px(60.))
-        .px(px(20.))
-        .hover(|style| style.bg(colours.hover))
-        .child(div().flex_1().child(name))
-        .child(
-            div()
-                .text_size(text(px(15.), cx))
-                .text_color(colours.muted)
-                .child(value),
-        )
-        .child(Icon::new(IconName::ChevronDown).size(px(18.)))
-        .on_click(move |_, window, cx| touch::open_sheet(sheet.clone(), window, cx));
-    focus_line_inside(row, cx).into_any_element()
-}
-
-/// A page over the chat, with the way back to the list.
-fn page(
-    name: &'static str,
-    rows: impl IntoIterator<Item = impl IntoElement>,
-    cx: &mut Context<ChatsWindow>,
-) -> Stateful<Div> {
-    let back = round_button("back-to-chats", BACK, "Back to chats")
-        .on_click(cx.listener(|this, _, window, cx| this.go_back(window, cx)));
-    div()
-        .id(name)
-        .role(Role::Main)
-        .v_flex()
-        .size_full()
-        .child(header(Some(back), name.into(), None, cx))
-        .child(
-            div()
-                .id("page-rows")
-                .v_flex()
-                .min_h_0()
-                .overflow_y_scroll()
-                .children(rows),
-        )
-}
-
-fn header(before: Option<Button>, name: SharedString, after: Option<Button>, cx: &App) -> Div {
-    let has_button = before.is_some();
-    div()
-        .h_flex()
-        .flex_none()
-        .min_h(HEADER)
-        .px_1()
-        .when(!has_button, |this| this.pl(px(20.)))
-        .gap_1()
-        .children(before)
-        .child(
-            div()
-                .id("title")
-                .test_support()
-                .role(Role::Heading)
-                .aria_level(1)
-                .aria_label(name.clone())
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_size(text(px(19.), cx))
-                .font_semibold()
-                .child(name),
-        )
-        .children(after)
-}
-
-fn round_button(
-    id: impl Into<ElementId>,
-    picture: &[u8],
-    label: impl Into<SharedString>,
-) -> Button {
-    Button::new(id)
-        .ghost()
-        .with_size(KIT_SIZE)
-        .size(PRESSED)
-        .rounded(px(24.))
-        .icon(rows::icon(picture))
-        .accessibility_label(label)
+    let back = back_button("back-from-appearance", "Back to chats", cx);
+    page("Appearance", back, rows, cx).into_any_element()
 }
 
 fn age_heading(name: SharedString, cx: &App) -> AnyElement {
     div()
-        .px(px(20.))
+        .px_4()
         .pt(px(14.))
         .pb_1()
         .text_size(text(px(14.), cx))

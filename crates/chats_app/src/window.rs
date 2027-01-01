@@ -32,7 +32,7 @@ use ui_chat::{
 };
 
 use crate::{
-    phone::{Drawer, Page},
+    phone::{Listed, Stack},
     search::{Search, SearchChats},
     section::Section,
 };
@@ -114,9 +114,8 @@ pub struct ChatsWindow {
     /// Whether the list has the archived chats, and not the others.
     lists_archived: bool,
     pub(crate) list_focus: FocusHandle,
-    /// What covers the chat of a phone.
-    pub(crate) page: Option<Page>,
-    pub(crate) drawer: Drawer,
+    pub(crate) stack: Stack,
+    pub(crate) listed: Listed,
 }
 
 impl ChatsWindow {
@@ -184,8 +183,8 @@ impl ChatsWindow {
             list_in_front: false,
             lists_archived: false,
             list_focus: cx.focus_handle(),
-            page: None,
-            drawer: Drawer::default(),
+            stack: Stack::default(),
+            listed: Listed::default(),
         }
     }
 
@@ -194,6 +193,10 @@ impl ChatsWindow {
         self.lists_archived = false;
         self.chats.update(cx, Chats::write_new);
         self.view.update(cx, |view, cx| view.write(window, cx));
+        if touch::is_on(cx) {
+            self.show_chat(window, cx);
+        }
+
         cx.notify();
     }
 
@@ -211,9 +214,12 @@ impl ChatsWindow {
     /// Opens a chat, also before Runtime has listed it.
     pub fn open(&mut self, chat: ChatId, window: &mut Window, cx: &mut Context<Self>) {
         self.list_in_front = false;
-        self.page = None;
         self.chats.update(cx, |chats, cx| chats.open(chat, cx));
         self.view.update(cx, |view, cx| view.write(window, cx));
+        if touch::is_on(cx) {
+            self.show_chat(window, cx);
+        }
+
         cx.notify();
     }
 
@@ -227,6 +233,10 @@ impl ChatsWindow {
         self.list_in_front = false;
         self.view
             .update(cx, |view, cx| view.open_at(chat, entry, window, cx));
+        if touch::is_on(cx) {
+            self.show_chat(window, cx);
+        }
+
         cx.notify();
     }
 

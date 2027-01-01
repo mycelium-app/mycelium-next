@@ -26,7 +26,8 @@ struct Phone {
     shown: BTreeMap<ChatId, Option<Mark>>,
     changed: Arc<Notify>,
     is_served: bool,
-    rings: bool,
+    /// The apps whose last notice it showed. It may not have every app.
+    rings: BTreeSet<String>,
 }
 
 impl Phone {
@@ -71,16 +72,16 @@ impl Phones {
         }
     }
 
-    /// Whether one of these phones showed the last that it was told.
-    pub fn ring(&self, phones: &[MachineId]) -> bool {
+    /// Whether one of these phones showed the last that it was told of this app.
+    pub fn ring(&self, phones: &[MachineId], app: &str) -> bool {
         let mut known = phones.iter().filter_map(|phone| self.0.get(phone));
-        known.any(|phone| phone.rings)
+        known.any(|phone| phone.rings.contains(app))
     }
 
     /// The phone was not reached.
     pub fn missed(&mut self, phone: &MachineId) {
         if let Some(phone) = self.0.get_mut(phone) {
-            phone.rings = false;
+            phone.rings.clear();
         }
     }
 
@@ -126,7 +127,7 @@ impl Phones {
     pub fn shows(&mut self, phone: &MachineId, show: &Show) {
         if let Some(phone) = self.0.get_mut(phone) {
             phone.shown.insert(show.chat, Some(show.about));
-            phone.rings = true;
+            phone.rings.insert(show.app.clone());
         }
     }
 
@@ -138,7 +139,10 @@ impl Phones {
 
     /// The phone does not show it, and is not asked again.
     pub fn give_up(&mut self, phone: &MachineId, show: &Show) {
-        self.missed(phone);
+        if let Some(phone) = self.0.get_mut(phone) {
+            phone.rings.remove(&show.app);
+        }
+
         self.shows_nothing(phone, show.chat);
         if let Some(phone) = self.0.get_mut(phone)
             && phone.wanted.get(&show.chat) == Some(show)
@@ -241,13 +245,21 @@ mod tests {
         let all = [willow.clone()];
         let told = show(ChatId::generate(), 1);
         phones.show(all.to_vec(), &told);
-        assert!(!phones.ring(&all));
+        assert!(!phones.ring(&all, "chat"));
 
         phones.shows(&willow, &told);
-        assert!(phones.ring(&all));
+        assert!(phones.ring(&all, "chat"));
+
+        let of_notes = Show {
+            app: "notes".to_owned(),
+            ..show(ChatId::generate(), 1)
+        };
+        phones.give_up(&willow, &of_notes);
+        assert!(phones.ring(&all, "chat"));
+        assert!(!phones.ring(&all, "notes"));
 
         phones.missed(&willow);
-        assert!(!phones.ring(&all));
+        assert!(!phones.ring(&all, "chat"));
     }
 
     #[test]

@@ -14,7 +14,11 @@ use runtime_protocol::{
     settings::Role,
 };
 use serde_json::Value;
-use tokio::{io::copy, runtime::Runtime, time::timeout};
+use tokio::{
+    io::{copy, sink},
+    runtime::Runtime,
+    time::timeout,
+};
 
 use crate::server::{
     Client,
@@ -84,6 +88,16 @@ impl Phone {
         self.mesh.machine().clone()
     }
 
+    /// Waits until this node says that the phone was removed.
+    pub fn until_removed(&self, node: &MachineId) {
+        let mut removals = self.mesh.removals();
+        let removed = removals.wait_for(|removals| removals.contains_key(node));
+        let removed = self
+            .running
+            .block_on(async { timeout(WITHIN, removed).await });
+        removed.unwrap().unwrap();
+    }
+
     pub fn reach(&self, nodes: &[&MachineId]) {
         let _running = self.running.enter();
         self.mesh.set_network(Network {
@@ -129,6 +143,39 @@ impl Phone {
         assert_eq!(client.receive(), FromServer::Hello { version: VERSION });
 
         Ok(client)
+    }
+
+    /// Asks a machine for something without a node in between. Returns the stream if it
+    /// agrees.
+    pub fn ask_directly(
+        &self,
+        machine: &MachineId,
+        name: &str,
+        question: &Value,
+    ) -> Result<Stream, CommandError> {
+        let asking = async {
+            let opened = self.mesh.open(machine, name, Priority::Normal).await;
+            let mut stream = opened.unwrap();
+            let question = question.to_string();
+            stream.write_message(question.as_bytes()).await.unwrap();
+            let answer = stream.read_message().await.unwrap();
+            let answer: Result<(), CommandError> = serde_json::from_slice(&answer).unwrap();
+            answer.map(|()| stream)
+        };
+
+        let asked = self
+            .running
+            .block_on(async { timeout(WITHIN, asking).await });
+        asked.unwrap()
+    }
+
+    /// Reads until the machine at the other end closes the stream or is gone.
+    pub fn until_closed(&self, mut stream: Stream) {
+        let read = async { copy(&mut stream.recv, &mut sink()).await };
+        let _ = self
+            .running
+            .block_on(async { timeout(WITHIN, read).await })
+            .unwrap();
     }
 
     /// The next thing that a machine asks about a notification, answered with `answer`.

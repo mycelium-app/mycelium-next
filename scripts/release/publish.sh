@@ -7,7 +7,8 @@
 # GITHUB_TOKEN    may write the contents of the repository
 # PRIVATE_WORDS   a file with one extended regular expression per line; a match stops it
 # FILES           the folder that pack.sh wrote, to not pack again
-# APK             the signed app for Android, from crates/chats_android/build.sh release
+# APKS            the folder with the signed apps for Android, mycelium-chats.apk and
+#                 mycelium-workspaces.apk, from crates/phone_android/build.sh release
 set -euo pipefail
 commit=$1 package=$(realpath "$2") notes=$(realpath "$3")
 version=$("$package/bin/runtime_server" --version)
@@ -27,7 +28,8 @@ github() {
     <<< "Authorization: Bearer $GITHUB_TOKEN"
 }
 
-apk=$(realpath "${APK:?name the signed app for Android}")
+apks=$(realpath "${APKS:?name the folder with the signed apps for Android}")
+apps=(mycelium-chats.apk mycelium-workspaces.apk)
 files=${FILES:-$work/files}
 [ -n "${FILES:-}" ] || "$root/scripts/release/pack.sh" "$package" "$files"
 archive=mycelium-runtime-$version-x86_64-linux.tar.xz
@@ -49,8 +51,10 @@ has_no_private_words() {
 }
 has_no_private_words -rI "$work/source" "$work/flake" "$notes"
 find "$work/programs" "$work/portable" -type f -exec strings -n 6 {} + > "$work/strings"
-mkdir "$work/app"
-unzip -q "$apk" -d "$work/app"
+for app in "${apps[@]}"; do
+  mkdir -p "$work/app/$app"
+  unzip -q "$apks/$app" -d "$work/app/$app"
+done
 # AndroidX brings the public list of all top-level domains, which are ordinary words.
 find "$work/app" -type f -exec strings -n 6 {} + -exec strings -n 6 -e l {} + |
   sed -E "s/aaa\|aarp\|[][()?:a-z0-9|-]+//g" >> "$work/strings"
@@ -67,8 +71,10 @@ for file in "$work"/source/nix/portable/{tools.json,*.service}; do
   cmp "$file" "$unpacked/share/mycelium-runtime/$(basename "$file")"
 done
 
-strings -n 5 -e l "$work/app/AndroidManifest.xml" | grep -Fx "$version" > /dev/null ||
-  { echo "$apk is not $version"; exit 1; }
+for app in "${apps[@]}"; do
+  strings -n 5 -e l "$work/app/$app/AndroidManifest.xml" | grep -Fx "$version" > /dev/null ||
+    { echo "$app is not $version"; exit 1; }
+done
 
 echo "Copying the source"
 export GIT_AUTHOR_NAME=Claude GIT_AUTHOR_EMAIL=noreply@anthropic.com
@@ -98,7 +104,7 @@ publish() {
   mkdir "$work/assets"
   cp "$files/$archive" "$files/$portable" "$files/$portable.sha256" "$files/latest" \
     "$files/mycelium-next-flake.tar.gz" "$work/assets"
-  cp "$apk" "$work/assets/mycelium-chats.apk"
+  cp "${apps[@]/#/$apks/}" "$work/assets"
   for file in "$work"/assets/*; do
     github -X POST -H 'Content-Type: application/octet-stream' -T "$file" \
       "https://uploads.github.com/repos/$repository/releases/$id/assets?name=$(basename "$file")" |

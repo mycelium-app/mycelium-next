@@ -16,8 +16,7 @@ use runtime_protocol::{
 };
 use ui_appearance::{
     FormDialog, GROUP_COLOURS, GROUP_ICONS, WIDE_DIALOG, busy, field, footer, group_symbol,
-    main_button, palette, pick, problem, quiet_button, row, select, sign_in_steps, spoken, text,
-    text_field, working,
+    palette, problem, sign_in_steps, spoken, working,
 };
 use ui_chat::chats::{Chats, Membership};
 use workspaces_protocol::{
@@ -26,7 +25,9 @@ use workspaces_protocol::{
 };
 
 use crate::{
+    controls::{main_button, quiet_button, row, select, text, text_field},
     icons::{self, icon},
+    menu::pick,
     servers::{ODD_ANSWER, Servers},
     widgets::{assistant_picture, heading, note, one_line, symbol},
 };
@@ -270,7 +271,7 @@ impl ImportDialog {
         let button = select("from", "From", None, name.clone(), cx);
         field(
             "From",
-            pick(button, vec![(name, (), true)], |(), _, _| {}),
+            pick("From", button, vec![(name, (), true)], |(), _, _| {}),
             cx,
         )
     }

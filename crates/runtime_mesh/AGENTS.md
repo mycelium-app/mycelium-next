@@ -18,6 +18,9 @@ Depends on: `runtime_protocol`.
   reported at once.
 - A stream belongs to one connection. After a reconnect the caller opens it
   again and decides what to repeat.
+- A machine that is turned away hears that it was removed, and by which state of
+  the ledger, if the caller named it with `Mesh::set_removed`. Any other hears
+  nothing.
 - On the local network, a machine with an open invitation also announces itself
   under a name of its own. All machines under one name share a fixed number of
   announcements, so in a crowd a single one may not be heard for over 10 s.

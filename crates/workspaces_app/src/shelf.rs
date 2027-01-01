@@ -26,7 +26,10 @@ use ui_artefacts::{
     draw::Shown,
     library::{Library, ids_in},
 };
-use ui_chat::chats::{Chats, Link as RuntimeLink, Membership, NetworkRead};
+use ui_chat::{
+    chats::{Chats, Link as RuntimeLink, Membership, NetworkRead},
+    touch,
+};
 use uuid::Uuid;
 use workspaces_protocol::message::{self, Change, What};
 
@@ -40,6 +43,8 @@ const LONGEST_WAIT: Duration = Duration::from_secs(60);
 const LONGEST_TEXT: usize = 256 * 1024;
 /// What an older Runtime says to a command that it does not have.
 const UNKNOWN_COMMAND: &str = "does not understand the request";
+/// A phone has no app that changes the settings of Runtime.
+const ON_A_COMPUTER: &str = "You can do that on a computer, in the settings of Mycelium Runtime.";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -267,19 +272,22 @@ impl Shelf {
         }
 
         let may_use_sign_in = self.may_change_settings(cx);
+        let is_phone = touch::is_on(cx);
         let online = chats.machines().iter().filter(|machine| machine.is_online);
         let able = online.filter(|machine| network.may_change_settings(&machine.machine));
         let able = able.min_by_key(|machine| machine.name.to_lowercase());
         let able = able.map(|machine| machine.name.as_str());
         let Some(server) = &self.server else {
             let sentence = match able {
+                _ if may_use_sign_in && is_phone => Some(ON_A_COMPUTER.to_owned()),
                 _ if may_use_sign_in => None,
                 Some(machine) => Some(format!(
                     "You can do that on {machine}, which can change settings."
                 )),
                 None => Some("You can do that on a machine that can change settings.".to_owned()),
             };
-            let button = may_use_sign_in.then_some(NoticeButton::Settings(None));
+            let button = may_use_sign_in && !is_phone;
+            let button = button.then_some(NoticeButton::Settings(None));
             return away(
                 "Add Artefacts to Mycelium Runtime".to_owned(),
                 sentence,
@@ -290,6 +298,11 @@ impl Shelf {
         let name = &server.name;
         if !may_use_sign_in {
             let (title, sentence) = match able {
+                _ if is_phone => (
+                    format!("{name} can't open on this phone"),
+                    "It uses your own sign-in. On a computer, open Network in the settings of \
+                     Mycelium Runtime and let this phone change settings.",
+                ),
                 Some(machine) => (
                     format!("{name} opens on {machine}"),
                     "Only machines that can change settings use your sign-in.",
@@ -304,6 +317,14 @@ impl Shelf {
                 .address()
                 .map(|address| NoticeButton::Browser(address.origin().into()));
             return away(title, Some(sentence.to_owned()), button);
+        }
+
+        if is_phone && server.access.state != PersonState::SignedIn {
+            return away(
+                format!("Sign in to {name}"),
+                Some(ON_A_COMPUTER.to_owned()),
+                None,
+            );
         }
 
         let settings = Some(NoticeButton::Settings(Some(server.id)));

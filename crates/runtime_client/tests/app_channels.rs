@@ -241,6 +241,33 @@ async fn a_machine_may_open_only_its_own_groups() {
 }
 
 #[tokio::test]
+async fn a_viewer_may_open_every_group_that_exists_while_it_is_in_the_network() {
+    let (runtime, app, atlas, _willow) = network();
+    let phone = runtime.add_machine("orion", Role::Viewer);
+    let work = GroupId::generate();
+    runtime.set_group(Some(work), group("Work", [&atlas]));
+    let (server, _messages) = runtime.start_server(&app, &atlas);
+    let may_open = async |machine, group| server.may_open(Some(machine), group).await.unwrap();
+
+    assert!(may_open(&phone, Some(work)).await);
+    assert!(!may_open(&phone, Some(GroupId::generate())).await);
+    assert!(!may_open(&MachineId::new("removed"), Some(work)).await);
+}
+
+#[tokio::test]
+async fn a_server_hears_which_phone_opened_a_channel() {
+    let (runtime, app, atlas, _willow) = network();
+    let phone = runtime.add_machine("orion", Role::Viewer);
+    let (_server, mut at_server) = runtime.start_server(&app, &atlas);
+    next(&mut at_server);
+    let (window, _messages) = runtime.open_phone(&phone, &atlas);
+    open(&window, &app, None).await.unwrap();
+
+    let through = atlas;
+    assert_eq!(opened(&mut at_server).1, OpenedBy::Phone { phone, through });
+}
+
+#[tokio::test]
 async fn a_machine_that_is_cut_off_learns_of_a_changed_group_afterwards() {
     let (runtime, app, atlas, willow) = network();
     let work = GroupId::generate();

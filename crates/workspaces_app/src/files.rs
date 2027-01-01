@@ -8,22 +8,33 @@ use std::{
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
-use gpui_kit::{component::StyledExt, prelude::FluentBuilder, *};
+use gpui_kit::{
+    component::{StyledExt, button::Button},
+    prelude::FluentBuilder,
+    *,
+};
 use runtime_protocol::id::{ChatId, Timestamp};
-use ui_appearance::{busy, list_entry, palette, problem, quiet_button, text};
-use ui_chat::rows::document;
+use ui_appearance::{busy, palette, problem};
+use ui_chat::{rows::document, touch};
 use workspaces_protocol::files::{Entry, Preview, Reply, Request};
 
 use crate::{
     code::{Code, Rows},
+    controls::{icon_button, list_entry, quiet_button, text},
     git::Git,
     git_panel::{empty, waiting},
-    header::show_failure,
+    header::{show_error, show_failure},
     icons::{self, icon},
+    phone::file_header,
     reach::Reach,
     servers::ODD_ANSWER,
     widgets::{folder_name, one_line},
 };
+
+const NOT_DOWNLOADED: &str = "The file was not downloaded";
+
+/// A file was pressed, on a phone.
+pub struct OpenFile;
 
 pub struct Files {
     reach: Reach,
@@ -52,6 +63,8 @@ struct Line {
     is_folder: bool,
     changed_at: Option<Timestamp>,
 }
+
+impl EventEmitter<OpenFile> for Files {}
 
 impl Files {
     pub fn new(
@@ -196,7 +209,8 @@ impl Files {
             icons::FILE
         };
         let shown = self.shown.as_ref();
-        let is_shown = shown.is_some_and(|shown| shown.path == line.path);
+        let is_touch = touch::is_on(cx);
+        let is_shown = !is_touch && shown.is_some_and(|shown| shown.path == line.path);
         let added = self.added(&line.path, cx).map(|added| {
             div()
                 .flex_none()
@@ -216,14 +230,19 @@ impl Files {
         let id = ElementId::Name(format!("tree-{}", line.path).into());
         let entry = list_entry(id, line.path.clone(), is_shown, cx)
             .w_full()
-            .gap(px(7.))
-            .pl(px(10.) + px(16.) * f32::from(line.depth))
+            .gap(px(if is_touch { 12. } else { 7. }))
+            .pl(px(10.) + px(if is_touch { 24. } else { 16. }) * f32::from(line.depth))
+            .when(is_touch, |this| this.text_color(colours.text))
             .pr(px(10.))
             .text_size(text(px(13.), cx))
             .when(line.is_folder, |this| {
                 this.aria_expanded(self.open.contains(&line.path))
             })
-            .child(icon(picture).size(px(15.)).flex_none())
+            .child(
+                icon(picture)
+                    .size(px(if is_touch { 18. } else { 15. }))
+                    .flex_none(),
+            )
             .child(one_line(name).flex_1())
             .children(added)
             .children(changed)
@@ -232,6 +251,9 @@ impl Files {
                     this.toggle(clicked.path.clone(), cx);
                 } else {
                     this.show(clicked.path.clone(), cx);
+                    if touch::is_on(cx) {
+                        cx.emit(OpenFile);
+                    }
                 }
             }));
         div().px(px(8.)).child(entry).into_any_element()
@@ -245,41 +267,9 @@ impl Files {
                 .accessibility_label(format!("Open {name}"))
                 .on_click(move |_, _, cx| cx.open_with_system(&file))
         });
-        let path = shown.path.clone();
-        let is_busy = self.downloading.as_ref() == Some(&shown.path);
         let download = quiet_button("download", "Download", cx)
             .accessibility_label(format!("Download {name}"));
-        let download = busy(download, is_busy).on_click(cx.listener(move |this, _, window, cx| {
-            this.download(path.clone(), window, cx);
-        }));
-        let body = match &shown.preview {
-            None => waiting().into_any_element(),
-            Some(Err(message)) => div()
-                .p(px(14.))
-                .child(problem("preview", message.clone(), cx))
-                .into_any_element(),
-            Some(Ok((Preview::None { size }, _))) => {
-                let size = format!("This file cannot be shown here. It has {}", bytes(*size));
-                div()
-                    .p(px(14.))
-                    .text_size(text(px(13.), cx))
-                    .text_color(palette(cx).muted)
-                    .child(size)
-                    .into_any_element()
-            }
-            Some(Ok((Preview::Text { text, .. }, _))) if is_document(&shown.path) => {
-                let id = ElementId::Name(format!("document-{}", shown.path).into());
-                div()
-                    .id("document")
-                    .size_full()
-                    .overflow_y_scroll()
-                    .px_4()
-                    .pb_4()
-                    .child(document(id, text, cx))
-                    .into_any_element()
-            }
-            Some(Ok((Preview::Text { .. }, code))) => code.show(|_, _| None).into_any_element(),
-        };
+        let download = self.downloads(download, &shown.path, cx);
         div()
             .v_flex()
             .flex_1()
@@ -299,7 +289,29 @@ impl Files {
                     .children(open)
                     .child(download),
             )
-            .child(div().v_flex().flex_1().min_h_0().child(body))
+            .child(div().v_flex().flex_1().min_h_0().child(contents(shown, cx)))
+    }
+
+    fn downloads(&self, button: Button, path: &str, cx: &mut Context<Self>) -> Button {
+        let is_busy = self.downloading.as_deref() == Some(path);
+        let path = path.to_owned();
+        busy(button, is_busy).on_click(cx.listener(move |this, _, window, cx| {
+            this.download(path.clone(), window, cx);
+        }))
+    }
+
+    /// The shown file as a page of its own.
+    pub(crate) fn page(&self, back: Button, cx: &mut Context<Self>) -> Div {
+        let whole = div().v_flex().size_full();
+        let Some(shown) = &self.shown else {
+            return whole;
+        };
+        let label = format!("Download {}", folder_name(&shown.path));
+        let download = icon_button("download", icons::DOWNLOAD, label, cx);
+        let download = self.downloads(download, &shown.path, cx);
+        whole
+            .child(file_header(back, shown.path.clone(), Some(download), cx))
+            .child(div().v_flex().flex_1().min_h_0().child(contents(shown, cx)))
     }
 
     /// Asks where the file goes, and saves it there.
@@ -310,8 +322,15 @@ impl Files {
 
         let place = cx.prompt_for_new_path(&downloads(), Some(folder_name(&path)));
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(place))) = place.await else {
-                return;
+            let place = match place.await {
+                Ok(Ok(Some(place))) => place,
+                Ok(Ok(None)) | Err(_) => return,
+                Ok(Err(error)) => {
+                    let _ = this.update_in(cx, |_, window, cx| {
+                        show_error(NOT_DOWNLOADED, error.to_string(), window, cx);
+                    });
+                    return;
+                }
             };
             let _ = this.update_in(cx, |this, window, cx| this.save(path, place, window, cx));
         })
@@ -332,11 +351,43 @@ impl Files {
                         let (path, place) = (path.clone(), place.clone());
                         let _ = this.update(cx, |this, cx| this.save(path, place, window, cx));
                     };
-                    show_failure("The file was not downloaded", message, again, window, cx);
+                    show_failure(NOT_DOWNLOADED, message, again, window, cx);
                 }
             });
         })
         .detach();
+    }
+}
+
+/// What is in the file, or why that does not show.
+fn contents(shown: &Shown, cx: &App) -> AnyElement {
+    match &shown.preview {
+        None => waiting().into_any_element(),
+        Some(Err(message)) => div()
+            .p(px(14.))
+            .child(problem("preview", message.clone(), cx))
+            .into_any_element(),
+        Some(Ok((Preview::None { size }, _))) => {
+            let size = format!("This file cannot be shown here. It has {}", bytes(*size));
+            div()
+                .p(px(14.))
+                .text_size(text(px(13.), cx))
+                .text_color(palette(cx).muted)
+                .child(size)
+                .into_any_element()
+        }
+        Some(Ok((Preview::Text { text, .. }, _))) if is_document(&shown.path) => {
+            let id = ElementId::Name(format!("document-{}", shown.path).into());
+            div()
+                .id("document")
+                .size_full()
+                .overflow_y_scroll()
+                .px_4()
+                .pb_4()
+                .child(document(id, text, cx))
+                .into_any_element()
+        }
+        Some(Ok((Preview::Text { .. }, code))) => code.show(|_, _| None, cx),
     }
 }
 
@@ -378,7 +429,8 @@ async fn save(
     }
 
     file.persist(place).map_err(|error| error.to_string())?;
-    Ok(())
+    let finished = files.update(cx, |_, cx| touch::finish_saving(place.to_owned(), cx));
+    finished.map_err(|error| error.to_string())?.await
 }
 
 impl Shown {
@@ -454,7 +506,8 @@ impl Render for Files {
                     .into_any_element()
             }
         };
-        let preview = self.shown.as_ref().map(|shown| self.preview(shown, cx));
+        let shown = self.shown.as_ref().filter(|_| !touch::is_on(cx));
+        let preview = shown.map(|shown| self.preview(shown, cx));
         whole.child(tree).children(preview)
     }
 }

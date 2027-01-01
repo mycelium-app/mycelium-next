@@ -3,9 +3,9 @@
 use std::collections::BTreeMap;
 
 use runtime_protocol::{
-    app::{Address, Change, Command, Expects, Kind, Manifest, Scope},
+    app::{Address, Change, Command, Expects, Kind, Manifest, OpenedBy, Scope},
     command::{self, FromClient},
-    id::{AppId, McpServerId},
+    id::{AppId, MachineId, McpServerId},
     raw::RawJson,
     settings::{Group, Rule},
 };
@@ -130,4 +130,17 @@ fn what_this_version_removes_does_not_come_back() {
     });
     let expected = json!({ "name": "night", "colour": "red", "rules": { "b": { "most": 2 } } });
     assert_eq!(changed, expected);
+}
+
+#[test]
+fn the_server_of_an_app_hears_which_phone_opened_a_channel() {
+    let by = OpenedBy::Phone {
+        phone: MachineId::new("willow"),
+        through: MachineId::new("atlas"),
+    };
+
+    assert_eq!(
+        serde_json::to_value(by).unwrap(),
+        json!({"phone": {"phone": "willow", "through": "atlas"}})
+    );
 }

@@ -5,6 +5,7 @@ use std::{ops::Range, time::Duration};
 use gpui_kit::{
     component::{
         Sizable, StyledExt,
+        button::Button,
         input::{Input, InputState},
         spinner::Spinner,
     },
@@ -21,7 +22,8 @@ use ui_appearance::{
 };
 use ui_chat::{
     network::Network,
-    rows, touch,
+    rows,
+    touch::{self, round_button},
     view::{chat_title, symbol},
 };
 
@@ -138,14 +140,7 @@ impl ChatsWindow {
         let colours = *palette(cx);
         let has_text = !self.search.input.read(cx).value().is_empty();
         let symbol = if self.search.is_slow {
-            div()
-                .id("searching")
-                .test_support()
-                .role(Role::Status)
-                .aria_label("Searching")
-                .flex_none()
-                .child(Spinner::new().small())
-                .into_any_element()
+            searching().into_any_element()
         } else {
             rows::icon(rows::SEARCH)
                 .size(px(16.))
@@ -154,7 +149,6 @@ impl ChatsWindow {
                 .into_any_element()
         };
         let is_typing = self.search.input.focus_handle(cx).is_focused(window);
-        let is_touch = touch::is_on(cx);
         let field = div()
             .h_flex()
             .flex_none()
@@ -167,17 +161,6 @@ impl ChatsWindow {
             .gap(px(8.))
             .bg(colours.raised)
             .rounded(px(8.))
-            .when(is_touch, |this| {
-                this.h_auto()
-                    .min_h(touch::PRESSED)
-                    .mt_0()
-                    .mb_2()
-                    .mx_4()
-                    .pl_4()
-                    .pr_0()
-                    .gap_3()
-                    .rounded(px(24.))
-            })
             .child(symbol)
             .child(
                 div().flex_1().min_w_0().child(
@@ -189,17 +172,37 @@ impl ChatsWindow {
             .when(has_text, |this| {
                 this.child(
                     small_icon_button("clear-search", rows::CLOSE, "Clear search", cx)
-                        .when(is_touch, |button| {
-                            button.size(touch::PRESSED).rounded(px(24.))
-                        })
                         .on_click(cx.listener(|this, _, window, cx| this.clear_search(window, cx))),
                 )
             });
-        if is_touch {
-            field
-        } else {
-            typing_edge(field, is_typing, false, cx)
-        }
+        typing_edge(field, is_typing, false, cx)
+    }
+
+    /// The top of the page to search on a phone.
+    pub(crate) fn search_header(&self, back: Button, cx: &mut Context<Self>) -> Div {
+        let has_text = !self.search.input.read(cx).value().is_empty();
+        let slow = self.search.is_slow.then(searching);
+        let clear = has_text.then(|| {
+            round_button("clear-search", rows::CLOSE, "Clear search")
+                .on_click(cx.listener(|this, _, window, cx| this.clear_search(window, cx)))
+        });
+        div()
+            .h_flex()
+            .flex_none()
+            .min_h(px(56.))
+            .px_1()
+            .gap_1()
+            .text_size(text(px(17.), cx))
+            .child(back)
+            .child(
+                div().flex_1().min_w_0().child(
+                    Input::new(&self.search.input)
+                        .appearance(false)
+                        .aria_label("Search chats"),
+                ),
+            )
+            .children(slow)
+            .children(clear)
     }
 
     pub(crate) fn search_results(
@@ -368,6 +371,16 @@ impl ChatsWindow {
 
         shown
     }
+}
+
+fn searching() -> impl IntoElement {
+    div()
+        .id("searching")
+        .test_support()
+        .role(Role::Status)
+        .aria_label("Searching")
+        .flex_none()
+        .child(Spinner::new().small())
 }
 
 fn marked(text: String, matches: Vec<Range<usize>>, cx: &App) -> StyledText {

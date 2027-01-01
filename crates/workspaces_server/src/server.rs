@@ -84,6 +84,8 @@ pub struct State {
     /// Chats that were deleted since the server started.
     pub gone: HashSet<ChatId>,
     windows: BTreeMap<ChannelId, Open>,
+    /// Goes up when groups may be open to other machines. An answer from before is old.
+    network_changes: u64,
     /// Channels to the servers of other machines, with what they are asked.
     asked: HashMap<ChannelId, oneshot::Sender<Result<message::Reply, String>>>,
     /// Lets one change at a time into a repository.
@@ -154,6 +156,7 @@ impl Server {
                     }
                 }
                 FromServer::NetworkChanged => {
+                    self.state().network_changes += 1;
                     self.check_windows().await;
                     self.rules.send_replace(());
                 }
@@ -397,21 +400,37 @@ impl Server {
                 .collect()
         };
         for (channel, by) in unknown {
-            let may_see = self.may_see(&by, group).await;
-            let mut state = self.state();
-            let window = state.windows.get_mut(&channel);
-            if let Some(groups) = window.and_then(|window| window.groups.as_mut()) {
-                groups.insert(group, may_see);
+            loop {
+                let before = self.state().network_changes;
+                let may_see = self.may_see(&by, group).await;
+                let mut state = self.state();
+                if state.network_changes != before {
+                    continue;
+                }
+
+                let window = state.windows.get_mut(&channel);
+                if let Some(groups) = window.and_then(|window| window.groups.as_mut()) {
+                    groups.insert(group, may_see);
+                }
+
+                break;
             }
         }
     }
 
     pub async fn may_see(&self, by: &OpenedBy, group: Option<GroupId>) -> bool {
-        let machine = match by {
-            OpenedBy::Window(machine) => machine.as_ref(),
-            OpenedBy::Server(machine) => Some(machine),
-            OpenedBy::Mcp => return false,
-        };
+        match by {
+            OpenedBy::Window(machine) => self.is_open_to(machine.as_ref(), group).await,
+            OpenedBy::Server(machine) => self.is_open_to(Some(machine), group).await,
+            OpenedBy::Phone { phone, through } => {
+                self.is_open_to(Some(phone), group).await
+                    && self.is_open_to(Some(through), group).await
+            }
+            OpenedBy::Mcp => false,
+        }
+    }
+
+    async fn is_open_to(&self, machine: Option<&MachineId>, group: Option<GroupId>) -> bool {
         let may = self.runtime.may_open(machine, group).await;
         may.unwrap_or(false)
     }
@@ -550,12 +569,20 @@ impl Server {
         Git::new(prepare, turns)
     }
 
-    /// Asks the server of another machine one thing.
+    /// Asks the server of another machine one thing, if `phone` is given for that phone.
     pub async fn ask_machine(
         &self,
         machine: MachineId,
         request: message::Request,
+        phone: Option<&MachineId>,
     ) -> Result<message::Reply, Problem> {
+        let request = match phone {
+            Some(phone) => message::Request::ForPhone {
+                phone: phone.clone(),
+                request: Box::new(request),
+            },
+            None => request,
+        };
         let open = Command::App(app::Command::OpenChannel {
             app: AppId::new(APP),
             machine: Some(machine),

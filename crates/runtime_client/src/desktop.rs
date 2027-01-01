@@ -12,11 +12,11 @@ use runtime_protocol::{
 };
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::{
-    io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
-    net::{
-        UnixStream,
-        unix::{OwnedReadHalf, OwnedWriteHalf},
+    io::{
+        AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt,
+        BufReader,
     },
+    net::UnixStream,
     sync::{mpsc, watch},
     time::timeout,
 };
@@ -76,9 +76,22 @@ impl Desktop {
 }
 
 /// Opens a desktop with `command`, and serves it until one of the ends is gone.
-pub(crate) async fn serve(socket: &Path, command: app::Command, mut served: Served) {
+pub(crate) async fn serve(socket: &Path, command: app::Command, served: Served) {
+    if let Ok(stream) = UnixStream::connect(socket).await {
+        let (read, write) = stream.into_split();
+        serve_over(read, write, command, served).await;
+    }
+}
+
+/// Does the same over any two streams to a server that has read nothing yet.
+pub async fn serve_over(
+    read: impl AsyncRead + Unpin,
+    write: impl AsyncWrite + Unpin,
+    command: app::Command,
+    mut served: Served,
+) {
     let opened = tokio::select! {
-        opened = open(socket, command) => opened,
+        opened = open(read, write, command) => opened,
         () = served.updates.closed() => return,
     };
     let (read, write) = match opened {
@@ -102,13 +115,12 @@ pub(crate) async fn serve(socket: &Path, command: app::Command, mut served: Serv
     }
 }
 
-async fn open(
-    socket: &Path,
+async fn open<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    read: R,
+    mut write: W,
     command: app::Command,
-) -> Result<(BufReader<OwnedReadHalf>, OwnedWriteHalf), RequestError> {
+) -> Result<(BufReader<R>, W), RequestError> {
     let lost = |_: io::Error| RequestError::Disconnected;
-    let stream = UnixStream::connect(socket).await.map_err(lost)?;
-    let (read, mut write) = stream.into_split();
     let mut read = BufReader::new(read);
     let hello = FromClient::Hello { version: VERSION };
     write_line(&mut write, &hello).await.map_err(lost)?;

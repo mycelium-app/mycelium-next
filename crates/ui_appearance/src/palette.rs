@@ -21,6 +21,8 @@ pub struct Palette {
     pub muted: Hsla,
     /// The line of an input or an empty checkbox.
     pub control: Hsla,
+    /// An empty checkbox that has no line, on a phone.
+    pub empty_checkbox: Hsla,
     pub accent: Hsla,
     pub accent_hover: Hsla,
     pub on_accent: Hsla,
@@ -106,6 +108,7 @@ impl Palette {
             soft: hex(0xcdd0d8),
             muted: hex(0xa3a7b1),
             control: hex(0x858a95),
+            empty_checkbox: hex(0x747985),
             accent: hex(0xa9c4ff),
             accent_hover: hex(0xc0d4ff),
             on_accent: hex(0x0f1a33),
@@ -153,6 +156,7 @@ impl Palette {
             soft: hex(0x3a3e47),
             muted: hex(0x5a5f6b),
             control: hex(0x7a7f8b),
+            empty_checkbox: hex(0x7f8490),
             accent: hex(0x2f5bc4),
             accent_hover: hex(0x244aa5),
             on_accent: hex(0xffffff),

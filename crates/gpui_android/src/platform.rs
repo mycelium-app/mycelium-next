@@ -14,18 +14,20 @@ use android_activity::{
     AndroidApp, InputStatus, MainEvent, PollEvent,
     input::{InputEvent, KeyAction},
 };
-use anyhow::{Result, anyhow};
+use anyhow::{Context as _, Result, anyhow};
 use futures::channel::oneshot;
 use gpui::{
-    Action, ActivityGuard, AnyWindowHandle, AppLifecyclePhase, BackgroundExecutor, ClipboardItem,
-    CursorStyle, DummyKeyboardMapper, ForegroundExecutor, GestureTuning, Keymap, Menu, MenuItem,
-    PathPromptOptions, Platform, PlatformDisplay, PlatformGestures, PlatformKeyboardLayout,
-    PlatformKeyboardMapper, PlatformTextSystem, PlatformWindow, RunnableVariant, ScrollPhysics,
-    Task, ThermalState, WindowAppearance, WindowParams,
+    Action, ActivityGuard, AnyWindowHandle, AppLifecyclePhase, BackGesturePhase,
+    BackgroundExecutor, ClipboardItem, CursorStyle, DummyKeyboardMapper, ForegroundExecutor,
+    GestureTuning, Keymap, Menu, MenuItem, PathPromptOptions, Platform, PlatformDisplay,
+    PlatformGestures, PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem,
+    PlatformWindow, RunnableVariant, ScrollPhysics, Task, ThermalState, WindowAppearance,
+    WindowParams,
 };
 use gpui_renderer_wgpu::CosmicTextSystem;
 
 use crate::{
+    back::{self, Back},
     callback_slot::CallbackSlot,
     clipboard,
     dispatcher::{self, AndroidDispatcher},
@@ -69,11 +71,33 @@ pub fn init_log() {
     );
 }
 
+pub(crate) fn wake() {
+    let app = APP.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(app) = app.as_ref() {
+        app.create_waker().wake();
+    }
+}
+
 /// Whether the person turned animations off in the system's settings. Ask again when the window
 /// comes to the front, because nothing tells when it changes.
 pub fn reduces_motion() -> bool {
     let app = APP.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     app.as_ref().is_some_and(services::reduces_motion)
+}
+
+/// Brings a file that was written to a path of `App::prompt_for_new_path` to where the person
+/// wants it. Waits until all of it is there.
+///
+/// # Errors
+///
+/// The document cannot be written. The file stays, and this can be tried again.
+pub fn finish_saving(path: &Path) -> Result<()> {
+    let app = APP
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let app = app.context("the app has not started")?;
+    services::finish_saving(&app, path)
 }
 
 /// The platform `gpui_platform::current_platform` selects on Android.
@@ -107,6 +131,8 @@ struct PlatformState {
     on_lifecycle: CallbackSlot<Box<dyn FnMut(AppLifecyclePhase)>>,
     on_memory_warning: CallbackSlot<Box<dyn FnMut()>>,
     text_scale: Cell<f32>,
+    /// Whether the app takes the back gesture that goes on.
+    takes_back: Cell<bool>,
     on_text_scale: CallbackSlot<Box<dyn FnMut()>>,
 }
 
@@ -138,6 +164,7 @@ impl AndroidPlatform {
         Self(Rc::new(PlatformState {
             display: Rc::new(AndroidDisplay::new(app.clone())),
             text_scale: Cell::new(services::text_scale(&app).unwrap_or(1.0)),
+            takes_back: Cell::new(false),
             app,
             background_executor: BackgroundExecutor::new(dispatcher.clone()),
             foreground_executor: ForegroundExecutor::new(dispatcher),
@@ -247,6 +274,38 @@ impl PlatformState {
 
     fn notify_lifecycle(&self, phase: AppLifecyclePhase) {
         self.on_lifecycle.with(|callback| callback(phase));
+    }
+
+    fn handle_back(&self) {
+        let Some(window) = self.window() else {
+            return;
+        };
+
+        for heard in back::heard() {
+            match heard {
+                Back::Started { is_from_left } => {
+                    let started = || window.back_started(is_from_left);
+                    let (takes_back, is_used) = back::with_picture(started);
+                    self.takes_back.set(takes_back);
+                    services::answer_back(&self.app, is_used);
+                }
+                Back::Ended { is_committed: true } => {
+                    if self.takes_back.take() {
+                        window.back_ended(BackGesturePhase::Committed);
+                    } else if !window.handle_back() {
+                        services::leave(&self.app);
+                    }
+                }
+                Back::Ended {
+                    is_committed: false,
+                } => {
+                    if self.takes_back.take() {
+                        window.back_ended(BackGesturePhase::Cancelled);
+                        services::answer_back(&self.app, false);
+                    }
+                }
+            }
+        }
     }
 
     fn handle_input(&self) {
@@ -396,12 +455,14 @@ impl Platform for AndroidPlatform {
                 .poll_events(timeout, |event| state.handle_poll_event(event));
             state.flush_text_input();
             state.handle_input();
+            state.handle_back();
 
-            if launch.is_some() && state.app.native_window().is_some() {
-                if let Some(launch) = launch.take() {
-                    launch();
-                }
+            if state.app.native_window().is_some()
+                && let Some(launch) = launch.take()
+            {
+                launch();
             }
+
             more_queued = state.run_main_queue();
             state.run_frame_if_due();
             state.flush_text_input();
@@ -485,15 +546,9 @@ impl Platform for AndroidPlatform {
     fn prompt_for_new_path(
         &self,
         _directory: &Path,
-        _suggested_name: Option<&str>,
+        suggested_name: Option<&str>,
     ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
-        let (sender, receiver) = oneshot::channel();
-        sender
-            .send(needs_kotlin_shell(
-                "the storage access framework file saver",
-            ))
-            .ok();
-        receiver
+        services::pick_new_document(&self.0.app, suggested_name.unwrap_or_default())
     }
 
     fn can_select_mixed_files_and_dirs(&self) -> bool {

@@ -10,13 +10,14 @@ use gpui_kit::{
     *,
 };
 use runtime_protocol::{id::ChatId, log::Status};
-use ui_appearance::{list_entry, palette, row, text, times::distance};
+use ui_appearance::{palette, times::distance};
 use workspaces_protocol::{message::What, record::Flag};
 
 use crate::{
+    controls::{list_entry, row, text},
     icons::{self, icon},
     listing::{self, Entry, Stage},
-    widgets::{PAGE_WIDTH, assistant_picture, one_line, page, sign, symbol, title},
+    widgets::{PAGE_WIDTH, assistant_picture, one_line, page, sign, symbol},
     window::WorkspacesWindow,
 };
 
@@ -81,14 +82,7 @@ impl WorkspacesWindow {
         div()
             .v_flex()
             .size_full()
-            .child(Self::title_bar(
-                div()
-                    .w_full()
-                    .max_w(PAGE_WIDTH)
-                    .mx_auto()
-                    .child(title("Needs you", px(20.), cx)),
-                cx,
-            ))
+            .child(Self::page_bar("Needs you", None, cx))
             .child(
                 page("needs-you-page").py(px(10.)).child(
                     div()

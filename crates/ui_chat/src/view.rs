@@ -1323,12 +1323,31 @@ impl ChatView {
         });
         let view = cx.entity();
         let chip = view.clone();
-        let choices = match current {
-            Some(chat) => self.chat_choices(chat, cx),
-            None => self.new_chat_choices(window, cx),
+        let is_touch = touch::is_on(cx);
+        let (mut choices, others) = match current {
+            Some(chat) => (Vec::new(), self.chat_choices(chat, cx)),
+            None => {
+                let host = self.host.clone();
+                let places = host.choices(self.group(cx), window, cx);
+                (places, self.new_chat_choices(cx))
+            }
         };
         let is_typing = self.input.focus_handle(cx).is_focused(window);
-        let is_touch = touch::is_on(cx);
+        let has_places = !choices.is_empty();
+        if current.is_none() {
+            choices.extend(self.group_choice(cx));
+        }
+
+        let places = (is_touch && has_places).then(|| {
+            let places = choices.drain(..);
+            div()
+                .h_flex()
+                .flex_wrap()
+                .gap_y_1()
+                .ml(px(-8.))
+                .children(places.map(|place| div().min_w_0().max_w_full().child(place)))
+        });
+        choices.extend(others);
         let button = if is_touch { touch::PRESSED } else { px(34.) };
         let round = if is_touch { px(24.) } else { px(9.) };
         let attach = Button::new("attach")
@@ -1438,6 +1457,7 @@ impl ChatView {
                     .accessibility_id("message")
                     .aria_label("Message"),
             )
+            .children(places)
             .child(
                 div()
                     .h_flex()
@@ -1501,24 +1521,24 @@ impl ChatView {
         }
     }
 
-    /// What the person can choose for a new chat.
-    fn new_chat_choices(&self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let host = self.host.clone();
-        let mut choices = host.choices(self.group(cx), window, cx);
+    /// What the person can choose for a new chat besides its place and group.
+    fn new_chat_choices(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let Some(network) = self.network(cx) else {
-            return choices;
+            return Vec::new();
         };
 
         let (group, chosen) = (self.group(cx), self.route(cx));
-        let has_groups = network.groups().len() > 1;
         let has_routes = !network.routes_of(group).is_empty();
-        let groups = has_groups.then(|| self.group_menu(cx));
-        choices.extend(groups);
         if has_routes {
-            choices.extend(self.run_choices(None, group, chosen, cx));
+            self.run_choices(None, group, chosen, cx)
+        } else {
+            Vec::new()
         }
+    }
 
-        choices
+    fn group_choice(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let has_groups = self.network(cx)?.groups().len() > 1;
+        has_groups.then(|| self.group_menu(cx))
     }
 
     fn group_menu(&self, cx: &mut Context<Self>) -> AnyElement {

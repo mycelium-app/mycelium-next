@@ -24,7 +24,7 @@ use runtime_protocol::{
     command::{Command, CommandError, ErrorReason, FromServer, Reply},
     id::{ChatId, GroupId, MachineId},
     raw::RawJson,
-    settings::{Group, SettingId},
+    settings::{Group, Machine, Role, SettingId},
 };
 use serde_json::Value;
 use tokio::{
@@ -185,7 +185,8 @@ impl Runtime {
 
     /// Whether windows and servers on that machine may see the group's data.
     /// `machine` is the one in [`OpenedBy`], and `group` is `None` for No Group. A
-    /// group that does not exist or cannot be read is closed to every machine.
+    /// viewer may see every group that exists. A group that does not exist or cannot
+    /// be read is closed to every machine. Of a phone, ask about both machines.
     pub async fn may_open(
         &self,
         machine: Option<&MachineId>,
@@ -206,7 +207,13 @@ impl Runtime {
             .find(|(setting, _)| *setting == SettingId::Group(group));
         let group = setting.and_then(|(_, group)| group.read::<Group>().ok());
 
-        Ok(group.is_some_and(|group| group.machines.contains(machine)))
+        let is_viewer = settings
+            .iter()
+            .find(|(setting, _)| *setting == SettingId::Machine(machine.clone()))
+            .and_then(|(_, machine)| machine.read::<Machine>().ok())
+            .is_some_and(|machine| machine.role == Role::Viewer);
+
+        Ok(group.is_some_and(|group| is_viewer || group.machines.contains(machine)))
     }
 
     /// Speaks MCP on a channel opened by [`OpenedBy::Mcp`], until it closes. Give

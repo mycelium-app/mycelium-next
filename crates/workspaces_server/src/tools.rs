@@ -808,7 +808,7 @@ impl AgentTools {
         match machine.filter(|machine| Some(machine) != here.as_ref()) {
             Some(machine) => {
                 let request = Request::StartWorkspace(start);
-                self.server.ask_machine(machine, request).await?;
+                self.server.ask_machine(machine, request, None).await?;
             }
             None => self.server.start_workspace(start).await?,
         }

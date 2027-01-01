@@ -1,19 +1,10 @@
 //! The assistants: beside the workspaces, on a page of their own, and the top of
 //! the page of one.
 
-use gpui_kit::{
-    component::{
-        StyledExt,
-        menu::{DropdownMenu, PopupMenu},
-    },
-    prelude::FluentBuilder,
-    *,
-};
+use gpui_kit::{component::StyledExt, prelude::FluentBuilder, *};
 use runtime_protocol::id::{ChatId, GroupId, Timestamp};
-use ui_appearance::{
-    confirm, icon_button, list_entry, main_button, palette, row, text, times::distance,
-};
-use ui_chat::network::Network;
+use ui_appearance::{confirm, palette, times::distance};
+use ui_chat::{network::Network, touch};
 use workspaces_protocol::{
     message::What,
     record::{Assistant, AssistantId},
@@ -21,9 +12,11 @@ use workspaces_protocol::{
 
 use crate::{
     assistant_form::{AssistantForm, Left, open_edit},
+    controls::{icon_button, list_entry, main_button, row, text},
     goal::open_goal,
     icons::{self, icon},
     listing::{self, Stage, short_age},
+    menu::{Menu, MenuButton},
     widgets::{
         PAGE_WIDTH, assistant_picture, entry as item, heading, one_line, page, stage_sign, title,
     },
@@ -145,7 +138,8 @@ impl WorkspacesWindow {
         let colours = *palette(cx);
         let chat = assistant.chat();
         let current = self.chats.read(cx).current();
-        let is_shown = self.page == Page::Workspaces && current == Some(chat);
+        let is_touch = touch::is_on(cx);
+        let is_shown = !is_touch && self.page == Page::Workspaces && current == Some(chat);
         let age = short_age(assistant.at, self.time());
         let group = self.group_name(assistant.group, cx);
         let known = &assistant.known;
@@ -153,7 +147,7 @@ impl WorkspacesWindow {
         let sign = sign.unwrap_or_else(|| {
             div()
                 .flex_none()
-                .text_size(text(px(12.5), cx))
+                .text_size(text(px(if is_touch { 11. } else { 12.5 }), cx))
                 .text_color(colours.muted)
                 .child(age.clone())
                 .into_any_element()
@@ -164,8 +158,16 @@ impl WorkspacesWindow {
             is_shown,
             cx,
         )
-        .gap(px(9.))
-        .child(assistant_picture(&known.icon, &known.colour, px(22.), cx))
+        .gap(px(if is_touch { 12. } else { 9. }))
+        .when(is_touch, |this| {
+            this.min_h(touch::ROW).text_color(colours.text)
+        })
+        .child(assistant_picture(
+            &known.icon,
+            &known.colour,
+            px(if is_touch { 26. } else { 22. }),
+            cx,
+        ))
         .child(
             div()
                 .h_flex()
@@ -202,16 +204,7 @@ impl WorkspacesWindow {
         div()
             .v_flex()
             .size_full()
-            .child(Self::title_bar(
-                div()
-                    .h_flex()
-                    .w_full()
-                    .max_w(PAGE_WIDTH)
-                    .mx_auto()
-                    .child(title("Assistants", px(20.), cx).flex_1())
-                    .child(new),
-                cx,
-            ))
+            .child(Self::page_bar("Assistants", Some(new), cx))
             .child(
                 page("assistants-page").py(px(10.)).child(
                     div()
@@ -291,18 +284,11 @@ impl WorkspacesWindow {
         self.show_page(Page::NewAssistant, cx);
     }
 
-    pub(crate) fn new_assistant(&self, cx: &App) -> AnyElement {
+    pub(crate) fn new_assistant(&self, cx: &mut Context<Self>) -> AnyElement {
         div()
             .v_flex()
             .size_full()
-            .child(Self::title_bar(
-                div().w_full().max_w(PAGE_WIDTH).mx_auto().child(title(
-                    "New assistant",
-                    px(20.),
-                    cx,
-                )),
-                cx,
-            ))
+            .child(Self::page_bar("New assistant", None, cx))
             .child(
                 page("new-assistant-page").py(px(10.)).child(
                     div()
@@ -329,43 +315,40 @@ impl WorkspacesWindow {
         };
         let known = known.clone();
         let menu = self.assistant_menu(id, group, known.clone(), cx);
+        let more = format!("More for {}", known.name);
         bar.child(assistant_picture(&known.icon, &known.colour, px(26.), cx))
             .child(title(known.name.clone(), px(16.), cx).flex_shrink_1())
             .child(div().flex_1())
             .when(can_show_panel, |this| this.child(Self::show_panel(cx)))
-            .child(
-                icon_button(
-                    "assistant-menu",
-                    icons::MORE,
-                    format!("More for {}", known.name),
-                    cx,
-                )
-                .dropdown_menu_with_anchor(Anchor::TopRight, menu),
-            )
+            .child(MenuButton::new(
+                icon_button("assistant-menu", icons::MORE, more.clone(), cx),
+                more,
+                Anchor::TopRight,
+                menu,
+            ))
     }
 
-    fn assistant_menu(
+    pub(crate) fn assistant_menu(
         &self,
         id: AssistantId,
         group: Option<GroupId>,
         known: Assistant,
         cx: &mut Context<Self>,
-    ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static + use<>
-    {
+    ) -> impl Fn(Menu, &App) -> Menu + 'static + use<> {
         let chat = known.chat(id);
         let has_started = self.chats.read(cx).summary(chat).is_some();
         let goal = self.servers.read(cx).records().goal(group, chat).cloned();
         let (chats, servers) = (self.chats.clone(), self.servers.clone());
         let this = cx.entity();
-        move |menu, _, _| {
+        move |menu, _| {
             let (chats, saved) = (chats.clone(), servers.clone());
             let shown = known.clone();
-            let menu = menu
-                .min_w(px(200.))
-                .item(item("Edit", icons::EDIT, move |window, cx| {
-                    let (chats, servers) = (chats.clone(), saved.clone());
-                    open_edit(chats, servers, group, id, &shown, window, cx);
-                }));
+            let menu =
+                menu.least_width(px(200.))
+                    .choice(item("Edit", icons::EDIT, move |window, cx| {
+                        let (chats, servers) = (chats.clone(), saved.clone());
+                        open_edit(chats, servers, group, id, &shown, window, cx);
+                    }));
             let menu = if has_started {
                 let (servers, goal) = (servers.clone(), goal.clone());
                 let name = if goal.is_some() {
@@ -373,7 +356,7 @@ impl WorkspacesWindow {
                 } else {
                     "Set a goal"
                 };
-                menu.item(item(name, icons::GOAL, move |window, cx| {
+                menu.choice(item(name, icons::GOAL, move |window, cx| {
                     open_goal(group, chat, goal.as_ref(), &servers, window, cx);
                 }))
             } else {
@@ -397,7 +380,7 @@ impl WorkspacesWindow {
                     },
                 );
             });
-            menu.separator().item(delete.danger())
+            menu.separator().choice(delete.danger())
         }
     }
 }

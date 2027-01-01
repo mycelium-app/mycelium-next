@@ -18,19 +18,18 @@ use runtime_protocol::{
     id::{GroupId, MachineId},
     log::ChatFolder,
 };
-use ui_appearance::{
-    FormDialog, TextBox, dialog_footer, icon_button, list_entry, main_button, palette, pick,
-    problem, text, unavailable,
-};
+use ui_appearance::{FormDialog, dialog_footer, palette, problem, unavailable};
 use ui_chat::{
     chats::{Chats, NewPlace},
-    repository,
+    repository, touch,
 };
 use workspaces_protocol::message::{Reply, Request};
 
 use crate::{
+    controls::{TextBox, icon_button, list_entry, main_button, text},
     folder_menu::{self, FolderMenu},
     icons::{self, icon},
+    menu::pick,
     servers::{On, Servers, default_machine, running_machines},
     widgets::{choice, folder_name, one_line},
 };
@@ -192,17 +191,27 @@ pub fn choices(
     let (is_open, focus) = (menu.read(cx).is_open, menu.read(cx).focus(cx));
     let shown = menu.clone();
     let opened = menu.clone();
-    let folder = Popover::new("folder-menu")
-        .anchor(Anchor::TopLeft)
-        .w(width)
-        .p_0()
-        .open(is_open)
-        .track_focus(&focus)
-        .on_open_change(move |is_open, window, cx| {
-            opened.update(cx, |menu, cx| menu.show(*is_open, group, window, cx));
-        })
-        .trigger(choice("folder", icon(picture), label, name, cx))
-        .content(move |_, _, _| shown.clone());
+    let pressed = menu.clone();
+    let trigger = choice("folder", icon(picture), label, name, cx);
+    let folder = if touch::is_on(cx) {
+        let open = move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+            pressed.update(cx, |menu, cx| menu.show(true, group, window, cx));
+        };
+        trigger.on_click(open).into_any_element()
+    } else {
+        Popover::new("folder-menu")
+            .anchor(Anchor::TopLeft)
+            .w(width)
+            .p_0()
+            .open(is_open)
+            .track_focus(&focus)
+            .on_open_change(move |is_open, window, cx| {
+                opened.update(cx, |menu, cx| menu.show(*is_open, group, window, cx));
+            })
+            .trigger(trigger)
+            .content(move |_, _, _| shown.clone())
+            .into_any_element()
+    };
 
     let mut machines: Vec<MachineSummary> = running_machines(chats).cloned().collect();
     machines.sort_by_key(|machine| machine.name.to_lowercase());
@@ -217,15 +226,12 @@ pub fn choices(
             })
             .collect();
         let button = choice("machine", icon(icons::LAPTOP), "Machine", name, cx);
-        pick(button, options, move |machine, _, cx| {
+        pick("Machine", button, options, move |machine, _, cx| {
             place.update(cx, |this, cx| this.choose_machine(machine, cx));
         })
         .into_any_element()
     });
-    [Some(folder.into_any_element()), machine]
-        .into_iter()
-        .flatten()
-        .collect()
+    [Some(folder), machine].into_iter().flatten().collect()
 }
 
 /// Lets the person look for a folder on the machine of the new workspace.

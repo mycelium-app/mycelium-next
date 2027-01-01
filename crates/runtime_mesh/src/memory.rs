@@ -139,8 +139,12 @@ impl MemoryNetwork {
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.state)
     }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl State {
@@ -216,6 +220,9 @@ impl MemoryTransport {
     }
 }
 
+/// The state of the ledger by which the other side says that this one was removed.
+type Removal = Arc<Mutex<Option<u64>>>;
+
 /// One machine's end of a connection. It closes when its last clone is
 /// dropped.
 #[derive(Clone)]
@@ -223,6 +230,8 @@ pub struct MemoryConnection {
     condition: watch::Receiver<Condition>,
     ended: CancellationToken,
     ended_there: CancellationToken,
+    removed: Removal,
+    removed_there: Removal,
     to_there: mpsc::UnboundedSender<Stream>,
     from_there: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<Stream>>>,
     _close: Arc<DropGuard>,
@@ -233,11 +242,13 @@ fn connection_pair(condition: watch::Receiver<Condition>) -> (MemoryConnection, 
     let (to_first, from_second) = mpsc::unbounded_channel();
     let first_ended = CancellationToken::new();
     let second_ended = CancellationToken::new();
+    let [first_removed, second_removed] = [Removal::default(), Removal::default()];
 
     tokio::spawn(notice_loss(
         condition.clone(),
         first_ended.clone(),
         second_ended.clone(),
+        [first_removed.clone(), second_removed.clone()],
     ));
 
     let first = MemoryConnection {
@@ -245,6 +256,8 @@ fn connection_pair(condition: watch::Receiver<Condition>) -> (MemoryConnection, 
         condition: condition.clone(),
         ended: first_ended.clone(),
         ended_there: second_ended.clone(),
+        removed: first_removed.clone(),
+        removed_there: second_removed.clone(),
         to_there: to_second,
         from_there: Arc::new(tokio::sync::Mutex::new(from_second)),
     };
@@ -253,6 +266,8 @@ fn connection_pair(condition: watch::Receiver<Condition>) -> (MemoryConnection, 
         condition,
         ended: second_ended,
         ended_there: first_ended,
+        removed: second_removed,
+        removed_there: first_removed,
         to_there: to_first,
         from_there: Arc::new(tokio::sync::Mutex::new(from_first)),
     };
@@ -266,7 +281,17 @@ async fn notice_loss(
     mut condition: watch::Receiver<Condition>,
     first: CancellationToken,
     second: CancellationToken,
+    removals: [Removal; 2],
 ) {
+    let lose = || {
+        for removal in &removals {
+            lock(removal).take();
+        }
+
+        first.cancel();
+        second.cancel();
+    };
+
     loop {
         tokio::select! {
             () = first.cancelled() => break,
@@ -275,8 +300,7 @@ async fn notice_loss(
         }
 
         if timeout(LOST_AFTER, passing(&mut condition)).await.is_err() {
-            first.cancel();
-            second.cancel();
+            lose();
             return;
         }
     }
@@ -285,7 +309,9 @@ async fn notice_loss(
 
     sleep(delay).await;
 
-    let _ = timeout(LOST_AFTER, passing(&mut condition)).await;
+    if timeout(LOST_AFTER, passing(&mut condition)).await.is_err() {
+        lose();
+    }
 
     first.cancel();
     second.cancel();
@@ -331,6 +357,15 @@ impl MemoryConnection {
 
     pub fn is_closed(&self) -> bool {
         self.ended.is_cancelled()
+    }
+
+    pub fn removed_at(&self) -> Option<u64> {
+        self.is_closed().then(|| *lock(&self.removed)).flatten()
+    }
+
+    pub fn close_as_removed(&self, at: u64) {
+        *lock(&self.removed_there) = Some(at);
+        self.close();
     }
 
     pub fn close(&self) {

@@ -96,17 +96,12 @@ impl DesktopAccess {
             ));
         }
 
-        match by {
-            OpenedBy::Window(None) if network.machine().is_none() => Ok(()),
-            OpenedBy::Window(Some(machine)) | OpenedBy::Server(machine) => {
-                network.may_open(self.group, machine)?;
-                network.check_desktop_role(machine, matches!(by, OpenedBy::Server(_)))
-            }
-            _ => Err(refusal(
-                ErrorReason::NotAllowed,
-                "This client cannot open a desktop",
-            )),
+        if *by == OpenedBy::Window(None) && network.machine().is_none() {
+            return Ok(());
         }
+
+        network.may_open_by(self.group, by)?;
+        network.check_role(by)
     }
 
     async fn is_current(&self, network: &Network, log: Arc<Log>) -> io::Result<bool> {

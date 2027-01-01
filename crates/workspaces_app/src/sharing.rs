@@ -10,15 +10,14 @@ use gpui_kit::{
     },
     *,
 };
-use ui_appearance::{
-    FormDialog, TextBox, footer, group_symbol, icon_button, main_button, palette, pick, problem,
-    quiet_button, row, text,
-};
+use ui_appearance::{FormDialog, footer, group_symbol, palette, problem};
 use uuid::Uuid;
 
 use crate::{
     artefacts::{Reply, Request},
+    controls::{TextBox, icon_button, main_button, quiet_button, row, text},
     icons::{self, icon},
+    menu::pick,
     servers::ODD_ANSWER,
     shelf::{Forgotten, Shelf},
     widgets::{choice, one_line},
@@ -259,7 +258,7 @@ impl ShareForm {
         let button = quiet_button(ElementId::Name(format!("level-{id}").into()), level, cx)
             .accessibility_label(format!("Access for {label}: {level}"));
         let (this, reader, target) = (cx.entity(), access.reader.clone(), self.target);
-        let levels = pick(button, options, move |level, window, cx| {
+        let levels = pick("Access", button, options, move |level, window, cx| {
             let reader = reader.clone();
             let share = Request::Share {
                 target,
@@ -292,7 +291,7 @@ impl ShareForm {
 
         let button = choice("add-group", icon(icons::ADD), "Access", "Add a group", cx);
         let (this, target) = (cx.entity(), self.target);
-        let add = pick(button, options, move |group, window, cx| {
+        let add = pick("Add a group", button, options, move |group, window, cx| {
             let share = Request::Share {
                 target,
                 reader: Reader::Group(group),

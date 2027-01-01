@@ -119,7 +119,13 @@ impl Network {
     }
 
     async fn window(&self, machine: &MachineId) -> Window {
-        let (runtime, messages) = self.runtime.open_window(machine);
+        self.window_over(self.runtime.open_window(machine)).await
+    }
+
+    async fn window_over(
+        &self,
+        (runtime, messages): (Runtime, mpsc::UnboundedReceiver<FromServer>),
+    ) -> Window {
         let open = app::Command::OpenChannel {
             app: swarm(),
             machine: None,
@@ -792,7 +798,7 @@ async fn a_chat_without_a_duty_can_read_and_cannot_act() {
 }
 
 #[tokio::test]
-async fn a_window_sees_only_the_groups_of_its_machine() {
+async fn a_window_or_phone_sees_only_the_groups_of_its_machine() {
     let mut network = Network::new();
     let home = GroupId::generate();
     let only_atlas = group("Home", [&network.atlas]);
@@ -811,6 +817,14 @@ async fn a_window_sees_only_the_groups_of_its_machine() {
     let seen = far.start("Disk keeper", Some(network.work), duty()).await;
     assert!(far.book.agent(seen).is_some());
     assert!(far.book.agent(hidden).is_none());
+
+    let phone = network.runtime.add_machine("willow", Role::Viewer);
+    for (through, sees) in [(&network.atlas, true), (&network.orion, false)] {
+        let connection = network.runtime.open_phone(&phone, through);
+        let at_phone = network.window_over(connection).await;
+        assert!(at_phone.book.agent(seen).is_some());
+        assert_eq!(at_phone.book.agent(hidden).is_some(), sees);
+    }
 }
 
 #[tokio::test]

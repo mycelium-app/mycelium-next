@@ -15,8 +15,9 @@ use std::{
 use chats_app::window::{self, ChatsWindow};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext, BackGestureEvent, BackGesturePhase, ClipboardEntry,
-    ClipboardItem, Decorations, Entity, Image, ImageFormat, Pixels, PlatformInput, Role,
-    ScrollDelta, TestAppContext, Tiling, VisualTestContext, Window,
+    ClipboardItem, Decorations, Entity, Image, ImageFormat, LongPressEvent, Pixels, PlatformInput,
+    Role, ScrollDelta, ScrollEvent, ScrollSource, TestAppContext, Tiling, TouchPhase,
+    VisualTestContext, Window,
     base::Root,
     component::WindowExt,
     point, px, size,
@@ -3972,31 +3973,177 @@ fn a_search_asks_for_the_newest_finds_in_the_chats_of_this_app(cx: &mut TestAppC
 }
 
 #[gpui_kit::test]
-fn back_closes_a_sheet_then_the_list_and_then_leaves_a_phone(cx: &mut TestAppContext) {
+fn back_closes_a_sheet_then_a_page_and_then_leaves_a_phone(cx: &mut TestAppContext) {
     let mut screen = Screen::on_phone(cx);
     screen.runtime.connect(vec![summary("Older")], cx);
-    screen.click("Chats", cx);
-    screen.click("Older", cx);
-    assert!(!screen.sees("Archived", cx));
+    assert!(screen.sees("Older", cx));
 
-    screen.click("Chats", cx);
-    screen.click("Appearance", cx);
-    screen.click("Times: Relative", cx);
+    choose(&screen, &["More", "Appearance", "Times: Relative"], cx);
     assert!(screen.sees("Absolute", cx));
+    assert!(!screen.sees("Older", cx));
 
     assert!(screen.go_back(cx));
     assert!(!screen.sees("Absolute", cx));
+    assert!(screen.sees("Times: Relative", cx));
     assert!(screen.go_back(cx));
-    assert!(screen.sees("Archived", cx));
-    assert!(screen.go_back(cx));
-    assert!(!screen.sees("Archived", cx));
+    assert!(!screen.sees("Times: Relative", cx));
+    assert!(screen.sees("Older", cx));
     assert!(!screen.go_back(cx));
+}
+
+#[gpui_kit::test]
+fn a_chat_found_on_a_phone_goes_back_to_the_search(cx: &mut TestAppContext) {
+    let mut screen = Screen::on_phone(cx);
+    let (older, _) = two_chats(&mut screen, cx);
+    let answer = search_for(&mut screen, "herons", cx);
+    answer_with(answer, vec![found(older, Source::Person, 1, "herons")]);
+    screen.click("You: herons", cx);
+    assert!(screen.sees("More for this chat", cx));
+
+    screen.click("Back to the search", cx);
+    assert!(!screen.sees("More for this chat", cx));
+    assert!(screen.sees("You: herons", cx));
+    screen.click("Back to chats", cx);
+    assert!(screen.sees("New chat", cx));
+}
+
+/// Moves a finger sideways from the middle of this, in two steps, and lets go.
+fn swipe(screen: &Screen, label: &str, by: f32, cx: &mut TestAppContext) {
+    let middle = |window: &mut Window| window.find_by_label(label).bounds().center();
+    let position = screen.act(cx, |window, _| middle(window));
+    let steps = [
+        (TouchPhase::Started, by.signum() * 10.),
+        (TouchPhase::Moved, by),
+        (TouchPhase::Ended, 0.),
+    ];
+    for (touch_phase, by) in steps {
+        let finger = ScrollEvent {
+            position,
+            delta: ScrollDelta::Pixels(point(px(by), px(0.))),
+            touch_phase,
+            source: ScrollSource::Touch,
+            ..ScrollEvent::default()
+        };
+        screen.act(cx, |window, cx| {
+            window.dispatch_event(PlatformInput::Scroll(finger), cx);
+        });
+        cx.executor().advance_clock(Duration::from_millis(200));
+    }
+}
+
+#[gpui_kit::test]
+fn a_finger_to_the_right_leaves_a_chat_on_a_phone(cx: &mut TestAppContext) {
+    let mut screen = Screen::on_phone(cx);
+    screen.runtime.connect(vec![summary("Older")], cx);
+    screen.click("Older", cx);
+    assert!(!screen.sees("New chat", cx));
+
+    swipe(&screen, "Message", 250., cx);
+
+    assert!(screen.sees("New chat", cx));
+    assert!(!screen.sees("More for this chat", cx));
+}
+
+#[gpui_kit::test]
+fn a_chat_is_archived_to_the_left_on_a_phone_and_comes_back(cx: &mut TestAppContext) {
+    let mut screen = Screen::on_phone(cx);
+    let older = summary("Older");
+    let chat = older.chat;
+    screen.runtime.connect(vec![older.clone()], cx);
+
+    swipe(&screen, "Older", -200., cx);
+    let (command, answer) = screen.runtime.asked();
+    let archived = true;
+    assert_eq!(command, Command::SetArchived { chat, archived });
+    answer.send(Ok(Reply::Done)).unwrap();
+    screen.receive(FromServer::ChatChanged(ChatSummary { archived, ..older }));
+    assert!(!screen.sees("Older", cx));
+
+    screen.click("Undo", cx);
+    let (command, _answer) = screen.runtime.asked();
+    let archived = false;
+    assert_eq!(command, Command::SetArchived { chat, archived });
+    assert!(screen.sees("Older", cx));
+    assert!(!screen.sees("Undo", cx));
+}
+
+#[gpui_kit::test]
+fn a_held_chat_shows_its_menu_on_a_phone(cx: &mut TestAppContext) {
+    let mut screen = Screen::on_phone(cx);
+    screen.runtime.connect(vec![summary("Older")], cx);
+
+    screen.act(cx, |window, cx| {
+        let position = window.find_by_label("Older").bounds().center();
+        let held = LongPressEvent {
+            phase: TouchPhase::Started,
+            start_position: position,
+            position,
+        };
+        window.dispatch_event(PlatformInput::LongPress(held), cx);
+    });
+
+    assert!(screen.sees("Archive", cx));
+    assert!(screen.sees("Delete", cx));
+    assert!(screen.go_back(cx));
+    assert!(!screen.sees("Delete", cx));
+    assert!(screen.sees("New chat", cx));
+}
+
+/// Each of these is big enough for a finger, and none reaches over the side of the phone.
+fn assert_for_fingers(screen: &Screen, labels: &[&str], cx: &mut TestAppContext) {
+    for label in labels {
+        let place = screen.act(cx, |window, _| window.find_by_label(label).bounds());
+        assert!(place.size.width >= px(48.), "{label} is {:?}", place.size);
+        assert!(place.size.height >= px(48.), "{label} is {:?}", place.size);
+        assert!(
+            place.left() >= px(0.),
+            "{label} starts at {:?}",
+            place.left()
+        );
+        assert!(
+            place.right() <= px(360.),
+            "{label} ends at {:?}",
+            place.right()
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn what_a_finger_reaches_for_on_a_phone_is_big_enough_and_fits(cx: &mut TestAppContext) {
+    let mut screen = Screen::on_phone(cx);
+    let archived = ChatSummary {
+        archived: true,
+        ..summary("Old plans")
+    };
+    let chats = vec![summary(LONG_TITLE), archived];
+    screen.runtime.connect(chats, cx);
+    let list = ["More", "Search chats", LONG_TITLE, "New chat"];
+    assert_for_fingers(&screen, &list, cx);
+
+    screen.click("More", cx);
+    assert_for_fingers(&screen, &["Archived", "Appearance"], cx);
+    screen.click("Archived", cx);
+    let archived = ["Back to chats", "Old plans", "Restore Old plans"];
+    assert_for_fingers(&screen, &archived, cx);
+    screen.go_back(cx);
+
+    choose(&screen, &["More", "Appearance"], cx);
+    assert_for_fingers(&screen, &["Back to chats", "Times: Relative"], cx);
+    screen.go_back(cx);
+
+    screen.click("Search chats", cx);
+    assert_for_fingers(&screen, &["Back to chats"], cx);
+    screen.go_back(cx);
+
+    screen.click(LONG_TITLE, cx);
+    assert_for_fingers(&screen, &["Back to chats", "More for this chat"], cx);
 }
 
 #[gpui_kit::test]
 fn the_sheet_of_the_route_on_a_phone_has_the_machine_and_the_sandbox(cx: &mut TestAppContext) {
     let mut screen = Screen::on_phone(cx);
     write_in_workshop(&mut screen, cx);
+    screen.click("New chat", cx);
 
     screen.click("Route: Everyday", cx);
     assert!(screen.sees("willow, Offline", cx));
@@ -4026,7 +4173,7 @@ fn a_phone_that_may_change_settings_chooses_the_sandbox(cx: &mut TestAppContext)
         .push((id, RawJson::of(&phone).unwrap()));
     change_network(&mut screen, cx);
 
-    choose(&screen, &["Route: Everyday", "No sandbox"], cx);
+    choose(&screen, &["New chat", "Route: Everyday", "No sandbox"], cx);
     screen.click("Route: Everyday", cx);
     screen.click("Web search", cx);
     assert!(screen.sees("No sandbox", cx));
@@ -4054,7 +4201,6 @@ fn a_chat_on_a_phone_goes_on_with_the_route_of_the_sheet(cx: &mut TestAppContext
         limits: Default::default(),
     };
     screen.receive(FromServer::ChatChanged(older));
-    screen.click("Chats", cx);
     screen.click("Older, No Group", cx);
     screen.runtime.asked();
     screen.receive(entries(chat, 1, vec![created.into(), starting()]));
@@ -4074,7 +4220,6 @@ fn a_tool_is_allowed_for_the_chat_from_a_sheet(cx: &mut TestAppContext) {
     let older = summary("Older");
     let chat = older.chat;
     screen.runtime.connect(vec![older], cx);
-    screen.click("Chats", cx);
     screen.click("Older", cx);
     screen.runtime.asked();
     screen.receive(asks_to_allow(chat, &FOR_A_TOOL));
@@ -4091,6 +4236,8 @@ fn a_phone_without_a_connection_says_so_above_the_chat(cx: &mut TestAppContext) 
     screen.runtime.connect(vec![summary("Older")], cx);
     let reason = "No connection to your network";
     screen.lose(reason, None);
+    assert!(screen.sees(reason, cx));
+    screen.click("Older", cx);
     assert!(screen.sees(reason, cx));
 
     screen.runtime.updates.send(Update::Connected).unwrap();
@@ -4118,7 +4265,7 @@ fn a_network_that_is_newer_than_the_phone_offers_the_new_app(cx: &mut TestAppCon
 fn the_list_on_a_phone_offers_a_newer_app_that_is_out(cx: &mut TestAppContext) {
     let mut screen = Screen::on_phone(cx);
     in_network(&mut screen, &[routes().0], cx);
-    screen.click("Chats", cx);
+    screen.click("More", cx);
     assert!(!screen.sees("Update to 999.10.0", cx));
 
     let atlas = screen.runtime.machines.first_mut().unwrap();
@@ -4144,7 +4291,7 @@ fn an_archived_chat_is_restored_on_a_phone(cx: &mut TestAppContext) {
     };
     let chat = older.chat;
     screen.runtime.connect(vec![older], cx);
-    choose(&screen, &["Chats", "Archived", "Restore Older"], cx);
+    choose(&screen, &["More", "Archived", "Restore Older"], cx);
 
     let (command, _answer) = screen.runtime.asked();
     let archived = false;

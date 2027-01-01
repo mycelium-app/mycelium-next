@@ -5,20 +5,21 @@ use gpui_kit::{
     prelude::FluentBuilder,
     *,
 };
-use ui_appearance::{
-    icon_button, list_entry, palette, pick, problem, quiet_button, row, select, text,
-};
+use ui_appearance::{palette, problem};
+use ui_chat::touch;
 use workspaces_protocol::git::{
     CommitSummary, FileDiff, LineKind, Reply, Repository, Request, Side,
 };
 
 use crate::{
     code::{Code, Place, Rows, counts},
+    controls::{icon_button, list_entry, quiet_button, row, select, text},
     editors::{self, Editor},
     git::Git,
     git_panel::{empty, waiting},
     header::editor_menu,
     icons::{self, icon},
+    menu::pick,
     servers::ODD_ANSWER,
     widgets::{one_line, title},
     window::WorkspacesWindow,
@@ -190,7 +191,7 @@ impl Changes {
             .flex_none()
             .px(px(14.))
             .pb(px(10.))
-            .child(pick(button, options, choose))
+            .child(pick("File", button, options, choose))
             .into_any_element()
     }
 
@@ -300,12 +301,12 @@ impl Changes {
                 .flex_none()
                 .px(px(14.))
                 .pb(px(10.))
-                .child(pick(button, options, choose))
+                .child(pick("File", button, options, choose))
                 .into_any_element()
         };
         let (added, removed) = changed_lines(diff);
         let numbers = counts(added, removed, cx);
-        let right = self.diff(diff.path.clone(), numbers, code.show(|_, _| None), cx);
+        let right = self.diff(diff.path.clone(), numbers, code.show(|_, _| None, cx), cx);
         (head, beside(fits, list, right))
     }
 
@@ -370,7 +371,12 @@ fn hunk_button(place: Place, side: Side, git: WeakEntity<Git>, cx: &App) -> Butt
 }
 
 pub fn back_button(cx: &App) -> Button {
-    icon_button("back-to-chat", icons::LEFT, "Back to the chat", cx)
+    let label = if touch::is_on(cx) {
+        "Back"
+    } else {
+        "Back to the chat"
+    };
+    icon_button("back-to-chat", icons::LEFT, label, cx)
 }
 
 impl Render for Changes {

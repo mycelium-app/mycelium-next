@@ -14,7 +14,7 @@ use runtime_protocol::{
         StartChat, VERSION,
     },
     id::{AppId, ChatId, MachineId, Tag, Timestamp},
-    log::{ChatFolder, PromptQueued},
+    log::PromptQueued,
     mcp::Secret,
     notifications,
     settings::{LimitChoices, PlaceChoice, SettingId},
@@ -62,12 +62,23 @@ pub enum Client<'a> {
     Phone(MachineId),
 }
 
-/// Serves the app of a phone until it is gone, or is no phone of this network any more.
+/// Serves an app of a phone until it is gone, or is no phone of this network any more. That
+/// closes its channels and desktops, also those on other machines. It also ends when the
+/// phone gets or loses the right to change settings, and the app then connects again.
 pub async fn serve_phone(stream: Stream, phone: MachineId, chats: Chats) {
     let network = chats.network().clone();
     let mut settings = network.follow_settings();
-    let until_refused =
-        async { while network.admit_phone(&phone).is_ok() && settings.changed().await.is_ok() {} };
+    let until_refused = async {
+        let may_change = || {
+            let rules = network.rules();
+            rules.is_ok_and(|rules| rules.may_change_settings(&phone).is_ok())
+        };
+        let before = may_change();
+        while network.admit_phone(&phone).is_ok()
+            && may_change() == before
+            && settings.changed().await.is_ok()
+        {}
+    };
     let Stream { send, recv } = stream;
     let client = Client::Phone(phone.clone());
     let served = serve(recv, send, client, chats, network.clone());
@@ -103,7 +114,12 @@ pub async fn serve(
     let mut from_client = BufReader::new(read);
     let connection = Connection {
         from_client: &mut from_client,
-        channels: Channels::new(to_client.clone(), network.clone(), app.clone()),
+        channels: Channels::new(
+            to_client.clone(),
+            network.clone(),
+            app.clone(),
+            reader.phone().cloned(),
+        ),
         to_client,
         app,
         opens_desktops,
@@ -242,7 +258,7 @@ impl<R: AsyncBufRead + Unpin> Connection<R> {
             self.answers.spawn(self.channels.clone().accept(arriving));
         }
 
-        let mut may_become_desktop = self.app.is_none() && self.reader.phone().is_none();
+        let mut may_become_desktop = self.app.is_none();
         while let Some(line) = self.next_line().await? {
             let is_for_desktop = mem::take(&mut may_become_desktop);
             while self.answers.try_join_next().is_some() {}
@@ -281,7 +297,13 @@ impl<R: AsyncBufRead + Unpin> Connection<R> {
         Ok(None)
     }
 
-    async fn open_desktop(&self, command: app::Command) -> Result<OpenedDesktop, CommandError> {
+    async fn open_desktop(&mut self, command: app::Command) -> Result<OpenedDesktop, CommandError> {
+        let phone = self.reader.phone().cloned();
+        if let Some(phone) = &phone {
+            let command = Command::App(command.clone());
+            self.check_phone(phone, &command).await?;
+        }
+
         let (chat, owner, is_server) = match command {
             app::Command::AttachDesktop { ticket } => {
                 let (chat, owner) = self.chats.desktop_tickets().redeem(&ticket)?;
@@ -290,7 +312,8 @@ impl<R: AsyncBufRead + Unpin> Connection<R> {
             app::Command::OpenDesktop { chat } => (chat, CancellationToken::new(), false),
             _ => return Err(no_desktop_here()),
         };
-        let viewer = self.chats.open_desktop(chat, is_server).await?;
+        let viewer = self.chats.open_desktop(chat, is_server, phone.as_ref());
+        let viewer = viewer.await?;
         Ok(OpenedDesktop { viewer, owner })
     }
 
@@ -759,13 +782,6 @@ impl<R: AsyncBufRead + Unpin> Connection<R> {
                 self.chats.may_open(&self.reader, chat).await
             }
             PhoneMay::Start(start) => {
-                if start.folder != ChatFolder::Throwaway {
-                    return Err(refusal(
-                        ErrorReason::NotAllowed,
-                        "A chat from a phone cannot use a folder of another machine",
-                    ));
-                }
-
                 self.wait_until_started(start.chat).await;
                 match self.chats.may_open(&self.reader, start.chat).await {
                     Err(error) if error.reason == ErrorReason::ChatNotFound => self
@@ -1110,6 +1126,12 @@ fn may_phone_ask(command: &Command) -> PhoneMay<'_> {
         | Command::FollowNetwork
         | Command::ListRoutes
         | Command::ListModels { .. }
+        | Command::App(
+            app::Command::OpenChannel { .. }
+            | app::Command::OpenPersonChannel { .. }
+            | app::Command::Send { .. }
+            | app::Command::CloseChannel { .. },
+        )
         | Command::Notifications(
             notifications::Request::InFront { chat: None } | notifications::Request::NotInFront,
         ) => PhoneMay::Ask,
@@ -1124,6 +1146,9 @@ fn may_phone_ask(command: &Command) -> PhoneMay<'_> {
         | Command::SetArchived { chat, .. }
         | Command::SetPlace { chat, .. }
         | Command::SetLimits { chat, .. }
+        | Command::SetTags { chat, .. }
+        | Command::MoveChat { chat, .. }
+        | Command::App(app::Command::OpenDesktop { chat })
         | Command::DeleteChat { chat }
         | Command::AnswerAgent { chat, .. }
         | Command::Notifications(notifications::Request::InFront { chat: Some(chat) }) => {
@@ -1131,8 +1156,6 @@ fn may_phone_ask(command: &Command) -> PhoneMay<'_> {
         }
         Command::Notifications(notifications::Request::SendTest)
         | Command::App(_)
-        | Command::SetTags { .. }
-        | Command::MoveChat { .. }
         | Command::ListAccounts
         | Command::CreateNetwork { .. }
         | Command::LeaveNetwork

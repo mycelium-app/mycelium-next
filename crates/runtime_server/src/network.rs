@@ -31,6 +31,7 @@ use runtime_mesh::{
 };
 use runtime_protocol::{
     account::{Login, ModelList, OfferedModel},
+    app::OpenedBy,
     command::{CommandError, ErrorReason, MachineSummary, RelayStatus, SecretChange},
     git::{self as protocol_git, GitTools},
     id::{
@@ -101,7 +102,7 @@ pub use accounts::router_of;
 pub use apps::AppInputs;
 use apps::{READ_IDENTITY, READ_INPUTS};
 pub use backup::{BackupQuestion, LedgerCopy, Plan, StartOver};
-use channels::{AppServers, CHANNEL};
+use channels::{AppServers, CHANNEL, asks_from};
 pub use channels::{ChannelArriving, ChannelEnd, FromOther, ToOther};
 use mentions::START_FOR_MENTION;
 pub use mentions::{Outlook, WaitingMentions, Waits};
@@ -344,6 +345,15 @@ pub enum ChatChanged {
     IsElsewhere,
 }
 
+/// Whose desktop another machine asks for, whether the server of an app asks, and the phone
+/// that asks through that machine. An older machine answers nothing about a phone.
+#[derive(Serialize, Deserialize)]
+struct OpenDesktop(
+    ChatId,
+    bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")] Option<MachineId>,
+);
+
 /// A question from the machine that owns a chat to one that has a copy.
 pub struct CopyArriving {
     pub from: MachineId,
@@ -358,7 +368,7 @@ pub enum Arriving {
     Change(ChatId, Change, CopyReply),
     /// With the state of the ledger that the other machine has seen.
     Holding(ChatId, u64, CopyReply),
-    Desktop(ChatId, bool, Stream),
+    Desktop(ChatId, OpenedBy, Stream),
     ModelRequest(ModelRequest, ModelStream),
     GitRequest(git::GitRequest, ModelStream),
     Git(protocol_git::Request, CopyReply),
@@ -734,7 +744,8 @@ impl Network {
     pub(crate) async fn desktop_stream(
         &self,
         chat: ChatId,
-        server: bool,
+        is_server: bool,
+        phone: Option<&MachineId>,
     ) -> Answer<Option<Stream>> {
         if self.machine().is_none() || matches!(self.right(chat), Right::Owned { .. }) {
             return Ok(None);
@@ -746,9 +757,10 @@ impl Network {
             return Ok(None);
         }
 
+        let question = OpenDesktop(chat, is_server, phone.cloned());
         let opening = async {
             let mut stream = place.mesh.open(&owner, DESKTOP, Priority::Normal).await?;
-            write_message(&mut stream.send, &serde_json::to_vec(&(chat, server))?).await?;
+            write_message(&mut stream.send, &serde_json::to_vec(&question)?).await?;
             let reply = read_message(&mut stream.recv).await?;
             let accepted: Answer<()> = serde_json::from_slice(&reply)?;
 
@@ -771,8 +783,8 @@ impl Network {
             .is_some_and(|machine| machine.vnc)
     }
 
-    pub(crate) fn check_desktop_role(&self, machine: &MachineId, server: bool) -> Answer<()> {
-        self.place()?.check_channel_role(machine, server)
+    pub(crate) fn check_role(&self, by: &OpenedBy) -> Answer<()> {
+        self.place()?.check_role(by)
     }
 
     pub fn settings(&self) -> Answer<Vec<(SettingId, RawJson)>> {
@@ -1413,6 +1425,20 @@ impl Network {
         rules.may_open(group, machine).map_err(not_allowed)
     }
 
+    /// Whether this group is open to every machine that `by` names.
+    pub fn may_open_by(&self, group: Option<GroupId>, by: &OpenedBy) -> Answer<()> {
+        match by {
+            OpenedBy::Window(Some(machine)) | OpenedBy::Server(machine) => {
+                self.may_open(group, machine)
+            }
+            OpenedBy::Phone { phone, through } => {
+                self.may_open(group, phone)?;
+                self.may_open(group, through)
+            }
+            OpenedBy::Window(None) | OpenedBy::Mcp => Ok(()),
+        }
+    }
+
     /// Wakes when a machine connects, goes or is reached in another way.
     pub fn follow_links(&self) -> watch::Receiver<Gone> {
         self.0.gone.subscribe()
@@ -1481,8 +1507,11 @@ impl Network {
         group: Option<GroupId>,
         chosen: &PlaceChoice,
     ) -> Answer<()> {
-        let rules = self.rules()?;
+        let place = self.place()?;
+        let rules = place.rules();
+        let here = place.mesh.machine();
         rules.may_open(group, phone).map_err(not_allowed)?;
+        rules.may_open(group, here).map_err(not_allowed)?;
         let before = PlaceChoice::default();
         let allowed = rules.may_place(phone, group, &before, false, chosen);
         allowed.map(drop).map_err(not_allowed)
@@ -2891,8 +2920,9 @@ impl Place {
                 return;
             }
             DESKTOP => {
-                if let Ok((chat, server)) = serde_json::from_slice(&question) {
-                    let copy = Arriving::Desktop(chat, server, stream);
+                if let Ok(OpenDesktop(chat, is_server, phone)) = serde_json::from_slice(&question) {
+                    let by = asks_from(from.clone(), is_server, phone);
+                    let copy = Arriving::Desktop(chat, by, stream);
                     let _ = self.copies.send(CopyArriving { from, copy }).await;
                 }
 
@@ -3209,6 +3239,14 @@ impl Place {
         machines.remove(self.mesh.machine());
         let uses_public = relays_in(&self.told.borrow().settings).use_public;
         let public_relays = self.public_relays.iter().filter(|_| uses_public);
+        let facts = self.ledger.as_ref().and_then(|it| it.facts().ok());
+        if let Some(facts) = facts {
+            self.mesh.set_removed(runtime_mesh::Removed {
+                machines: facts.removed_machines.clone(),
+                at: facts.at,
+            });
+        }
+
         self.mesh.set_network(runtime_mesh::Network {
             machines,
             called: self.viewers(),

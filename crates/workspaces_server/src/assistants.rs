@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use runtime_protocol::{
     app::{AgentInputs, Change},
-    command::{Command, ErrorReason, StartChat},
+    command::{Command, ErrorReason, Reply, StartChat},
     id::{ChatId, GroupId, PromptId, Tag},
     log::ChatFolder,
 };
@@ -25,6 +25,21 @@ use crate::{
 };
 
 impl Server {
+    /// The group of a chat, as far as this machine has a copy of the chat. Anybody in a
+    /// group may choose the ID of an assistant, and its chat follows from that.
+    async fn known_group(&self, chat: ChatId) -> Result<Option<Option<GroupId>>, Problem> {
+        if let Some(known) = self.chat(chat) {
+            return Ok(Some(known.group));
+        }
+
+        let tags = BTreeSet::new();
+        let Reply::Chats(chats) = self.command(Command::ListChats { tags }).await? else {
+            return Err(Problem::other("Mycelium Runtime gave an odd answer"));
+        };
+        let known = chats.iter().find(|known| known.chat == chat);
+        Ok(known.map(|known| known.group))
+    }
+
     /// The chat of an assistant, which is started if it has none. If that was deleted, the
     /// assistant gets another one. An assistant that is deleted meanwhile keeps none.
     pub async fn chat_of(
@@ -36,6 +51,11 @@ impl Server {
         let mut assistant = assistant.clone();
         loop {
             let chat = assistant.chat(id);
+            let known = self.known_group(chat).await?;
+            if known.is_some_and(|known| known != group) {
+                return Err(Problem::NotAllowed);
+            }
+
             if self.chat(chat).is_some() {
                 return Ok(chat);
             }
@@ -185,6 +205,7 @@ impl Server {
         .await
     }
 
+    /// Its chat stays if this machine has no copy of it, because its group is not known.
     pub async fn delete_assistant(
         &self,
         group: Option<GroupId>,
@@ -200,7 +221,10 @@ impl Server {
                 }
                 None => id.first_chat(),
             };
-            self.command(Command::DeleteChat { chat }).await?;
+            if self.known_group(chat).await? == Some(group) {
+                self.command(Command::DeleteChat { chat }).await?;
+            }
+
             let keys: Vec<Key> = {
                 let state = self.state();
                 let keys = state.records.iter().map(|((_, key), _)| key);
@@ -306,7 +330,7 @@ impl Server {
         text: &str,
     ) -> Result<(), Problem> {
         let content = json(&value!([{ "type": "text", "text": text }]))?;
-        self.write_to_assistant(group, id, PromptId::generate(), content)
+        self.write_to_assistant(group, id, PromptId::generate(), content, None)
             .await?;
         Ok(())
     }

@@ -61,6 +61,10 @@ pub struct ChannelArriving {
 pub(super) struct OpenChannel {
     app: AppId,
     is_server: bool,
+    /// The phone that asks through that machine. One that is older takes it for a window
+    /// there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    phone: Option<MachineId>,
 }
 
 /// The servers of apps that run here and can be reached.
@@ -236,10 +240,12 @@ impl Network {
     }
 
     /// Opens a channel to the server of `app` on `machine`, or on this one. `server` is set
-    /// if the server of that app asks, and not a window.
+    /// if the server of that app asks, and `phone` if a window there does. Otherwise it is a
+    /// window here.
     pub async fn open_channel(
         &self,
         server: Option<&AppId>,
+        phone: Option<&MachineId>,
         app: &AppId,
         machine: Option<MachineId>,
     ) -> Answer<ChannelEnd> {
@@ -253,18 +259,38 @@ impl Network {
         let here = self.machine();
         if let Some(there) = machine.filter(|machine| Some(machine) != here.as_ref()) {
             let place = self.place()?;
-            return place.open_channel(app, server.is_some(), &there).await;
+            return place
+                .open_channel(app, server.is_some(), phone, &there)
+                .await;
         }
 
-        let by = match (server, here) {
-            (None, here) => OpenedBy::Window(here),
-            (Some(_), Some(here)) => OpenedBy::Server(here),
-            (Some(_), None) => {
-                self.place()?;
-                return Err(out_of_contact());
-            }
-        };
+        let by = self.asks_here(server.is_some(), phone)?;
         self.0.servers.open(app, by).await
+    }
+
+    /// Who asks something of this machine: the server of an app here, `phone` through this
+    /// machine, or a window here.
+    pub fn asks_here(&self, is_server: bool, phone: Option<&MachineId>) -> Answer<OpenedBy> {
+        match self.machine() {
+            Some(here) => Ok(asks_from(here, is_server, phone.cloned())),
+            None if is_server || phone.is_some() => {
+                self.place()?;
+                Err(out_of_contact())
+            }
+            None => Ok(OpenedBy::Window(None)),
+        }
+    }
+}
+
+/// Who asks through the machine `from`.
+pub(super) fn asks_from(from: MachineId, is_server: bool, phone: Option<MachineId>) -> OpenedBy {
+    match phone {
+        Some(phone) => OpenedBy::Phone {
+            phone,
+            through: from,
+        },
+        None if is_server => OpenedBy::Server(from),
+        None => OpenedBy::Window(Some(from)),
     }
 }
 
@@ -273,11 +299,13 @@ impl Place {
         &self,
         app: &AppId,
         is_server: bool,
+        phone: Option<&MachineId>,
         there: &MachineId,
     ) -> Answer<ChannelEnd> {
         let question = OpenChannel {
             app: app.clone(),
             is_server,
+            phone: phone.cloned(),
         };
         let opened = async {
             let mut stream = self.mesh.open(there, CHANNEL, Priority::Normal).await?;
@@ -292,16 +320,31 @@ impl Place {
         }
     }
 
-    pub(super) fn check_channel_role(&self, from: &MachineId, is_server: bool) -> Answer<()> {
-        let role = self.settings_of(from).map(|machine| machine.role);
-        match role {
-            Some(Role::ControlPlane | Role::Worker) => Ok(()),
-            Some(Role::Viewer) if !is_server => Ok(()),
-            _ => Err(refusal(
-                ErrorReason::NotAllowed,
-                "A machine in this role runs no servers of apps",
-            )),
+    /// Whether a machine in this role can ask so. Only a control plane node speaks for a
+    /// phone.
+    pub(super) fn check_role(&self, by: &OpenedBy) -> Answer<()> {
+        let role_of = |machine| self.settings_of(machine).map(|machine| machine.role);
+        let is_known = match by {
+            OpenedBy::Window(Some(machine)) => matches!(
+                role_of(machine),
+                Some(Role::ControlPlane | Role::Worker | Role::Viewer)
+            ),
+            OpenedBy::Server(machine) => {
+                matches!(role_of(machine), Some(Role::ControlPlane | Role::Worker))
+            }
+            OpenedBy::Phone { phone, through } => {
+                role_of(phone) == Some(Role::Viewer) && role_of(through) == Some(Role::ControlPlane)
+            }
+            OpenedBy::Window(None) | OpenedBy::Mcp => false,
+        };
+        if is_known {
+            return Ok(());
         }
+
+        Err(refusal(
+            ErrorReason::NotAllowed,
+            "The role of this machine does not let it use apps on another machine",
+        ))
     }
 
     pub(super) async fn accept_channel(
@@ -310,19 +353,19 @@ impl Place {
         question: OpenChannel,
         mut stream: Stream,
     ) -> Result<()> {
-        let OpenChannel { app, is_server } = question;
-        let server = match self.check_channel_role(&from, is_server) {
+        let OpenChannel {
+            app,
+            is_server,
+            phone,
+        } = question;
+        let by = asks_from(from, is_server, phone);
+        let server = match self.check_role(&by) {
             Ok(()) => self.servers.server(&app).await,
             Err(error) => Err(error),
         };
         let answer = serde_json::to_vec(&server.as_ref().map(drop))?;
         write_message(&mut stream.send, &answer).await?;
         if let Ok(server) = server {
-            let by = if is_server {
-                OpenedBy::Server(from)
-            } else {
-                OpenedBy::Window(Some(from))
-            };
             let end = ChannelEnd::over(stream);
             server.send(ChannelArriving { by, end });
         }
@@ -336,7 +379,7 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::{
-        tools::tests::{LONG_ENOUGH, atlas_and_orion, open},
+        tools::tests::{LONG_ENOUGH, atlas_and_another, atlas_and_orion, open},
         *,
     };
 
@@ -361,7 +404,7 @@ mod tests {
         let mut arriving = orion.0.register_server(app.clone());
         let there = orion.0.machine();
 
-        let window = atlas.0.open_channel(None, &app, there).await.unwrap();
+        let window = atlas.0.open_channel(None, None, &app, there).await.unwrap();
         let mut server = arrived(&mut arriving).await;
         assert_eq!(server.by, OpenedBy::Window(atlas.0.machine()));
         for number in 0..100 {
@@ -384,7 +427,7 @@ mod tests {
         let mut arriving = orion.0.register_server(app.clone());
         for machine in [None, orion.0.machine()] {
             let mut here = atlas.0.register_server(app.clone());
-            let window = atlas.0.open_channel(None, &app, machine.clone());
+            let window = atlas.0.open_channel(None, None, &app, machine.clone());
             let mut window = window.await.unwrap();
             let channels = if machine.is_some() {
                 &mut arriving
@@ -404,7 +447,7 @@ mod tests {
         let (network, _folder) = open().await;
         let app = AppId::new("notes");
         let mut arriving = network.register_server(app.clone());
-        let window = network.open_channel(None, &app, None).await.unwrap();
+        let window = network.open_channel(None, None, &app, None).await.unwrap();
         let mut server = arrived(&mut arriving).await;
         assert_eq!(server.by, OpenedBy::Window(None));
 
@@ -413,7 +456,7 @@ mod tests {
         }
 
         assert!(!window.to_other.send(of_size(2)));
-        let small = network.open_channel(None, &app, None).await.unwrap();
+        let small = network.open_channel(None, None, &app, None).await.unwrap();
         let sent = (0..MOST_WAITING).take_while(|_| small.to_other.send(of_size(2)));
         assert_eq!(sent.count(), MOST_WAITING / LEAST_COUNTED);
         heard(&mut server.end).await.unwrap();
@@ -427,13 +470,44 @@ mod tests {
         let mut arriving = atlas.0.register_server(app.clone());
         let there = atlas.0.machine();
 
-        let as_server = phone.0.open_channel(Some(&app), &app, there.clone());
+        let as_server = phone.0.open_channel(Some(&app), None, &app, there.clone());
         let refused = as_server.await.err().unwrap();
-        let _window = phone.0.open_channel(None, &app, there).await.unwrap();
+        let _window = phone.0.open_channel(None, None, &app, there).await.unwrap();
 
         assert_eq!(refused.reason, ErrorReason::NotAllowed);
         let by = arrived(&mut arriving).await.by;
         assert_eq!(by, OpenedBy::Window(phone.0.machine()));
+    }
+
+    #[tokio::test]
+    async fn only_a_control_plane_node_speaks_for_a_phone() {
+        let [atlas, orion] = atlas_and_orion(Role::Worker).await;
+        let phone = open().await;
+        atlas_and_another(&atlas.0, &phone.0, "willow", Role::Viewer).await;
+        let willow = phone.0.machine().unwrap();
+        let app = AppId::new("notes");
+        let mut at_orion = orion.0.register_server(app.clone());
+        let _at_atlas = atlas.0.register_server(app.clone());
+        let mut settings = orion.0.follow_settings();
+        let knows = settings.wait_for(|()| {
+            let place = orion.0.place().unwrap();
+            place.settings_of(&willow).is_some()
+        });
+        timeout(LONG_ENOUGH, knows).await.unwrap().unwrap();
+
+        let there = orion.0.machine();
+        let opened = atlas.0.open_channel(None, Some(&willow), &app, there);
+        let _window = opened.await.unwrap();
+        let there = atlas.0.machine();
+        let opened = orion.0.open_channel(None, Some(&willow), &app, there);
+        let refused = opened.await.err().unwrap();
+
+        let by = OpenedBy::Phone {
+            phone: willow.clone(),
+            through: atlas.0.machine().unwrap(),
+        };
+        assert_eq!(arrived(&mut at_orion).await.by, by);
+        assert_eq!(refused.reason, ErrorReason::NotAllowed);
     }
 
     #[tokio::test]
@@ -444,7 +518,7 @@ mod tests {
         let _swarm = atlas.0.register_server(swarm.clone());
         let there = orion.0.machine();
         let open = async |app: &AppId, machine| {
-            let opened = atlas.0.open_channel(Some(&notes), app, machine).await;
+            let opened = atlas.0.open_channel(Some(&notes), None, app, machine).await;
             opened.map(drop).map_err(|error| error.reason)
         };
 

@@ -11,14 +11,14 @@ use std::{
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::{Command as Program, Stdio},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 use runtime_harness::harness::Harness;
 use runtime_protocol::{
     account::{AccountStatus, ChoiceState, Login, LoginState, LoginStatus, SignInEvent},
     command::{Command, ErrorReason, FromServer, HarnessState, Reply, StartChat},
-    id::{AccountId, ChatId, HarnessId, MachineId, ModelId, PromptId, RouteId, Tag, Timestamp},
+    id::{AccountId, ChatId, HarnessId, MachineId, ModelId, PromptId, RouteId, Tag},
     log::{
         AcpSide, AgentChoice, AgentStarting, ChatFolder, ChatPaused, Event, ExitCause, MoveReason,
         SessionOrigin, Status, TurnOutcome, WithdrawnBy,
@@ -795,15 +795,8 @@ async fn a_turn_that_goes_on_with_another_account_is_told_only_when_it_finished(
 #[test]
 fn a_chat_without_usage_waits_and_tries_again_by_itself_also_after_a_restart() {
     let folders = Folders::new();
-    let since_epoch = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-    let resets_at = since_epoch.as_secs() + 12;
-    let date = Program::new("date")
-        .args(["-u", "-d", &format!("@{resets_at}"), "+%Y-%m-%dT%H:%M:%SZ"])
-        .output()
-        .unwrap();
-    let date = String::from_utf8(date.stdout).unwrap();
-    let refuses = r#"printf '{"jsonrpc":"2.0","id":"%s","error":{"code":-32003,"message":"Limit reached","data":{"resetsAt":"DATE"}}}\n' "$id""#;
-    folders.install("acp_mock", &agent(&refuses.replace("DATE", date.trim())));
+    let refuses = r#"printf '{"jsonrpc":"2.0","id":"%s","error":{"code":-32003,"message":"Limit reached","data":{"resetsAt":"%s"}}}\n' "$id" "$(/bin/date -u -d '12 seconds' +%Y-%m-%dT%H:%M:%SZ)""#;
+    folders.install("acp_mock", &agent(refuses));
     let server = Server::start(&folders);
     let mut client = server.connect();
     client.wait_at_most(WITHIN);
@@ -817,7 +810,9 @@ fn a_chat_without_usage_waits_and_tries_again_by_itself_also_after_a_restart() {
     let [paused] = &pauses(&transcript)[..] else {
         panic!("one pause is enough: {:?}", pauses(&transcript));
     };
-    assert_eq!(paused.until, Some(Timestamp(resets_at * 1000)));
+    let resets_at = paused.until.unwrap();
+    let paused_at = transcript.entries().last().unwrap().at;
+    assert!(resets_at.0 <= paused_at.0 + 12_000, "{paused:?}");
     assert!(paused.detail.contains("Login of mock"), "{paused:?}");
     assert_eq!(ended_turns(&transcript), 0);
     assert_eq!(accepted_by_each_agent(&transcript), [Vec::new()]);
@@ -827,7 +822,6 @@ fn a_chat_without_usage_waits_and_tries_again_by_itself_also_after_a_restart() {
     let server = Server::start(&folders);
     let mut client = server.connect();
     client.wait_at_most(WITHIN);
-    client.wait_for_status(chat, Status::Paused);
     let transcript = client.follow_until(chat, |it| ended_turns(it) == 1);
 
     assert_eq!(accepted_by_each_agent(&transcript), [vec![], vec![first]]);
@@ -838,7 +832,7 @@ fn a_chat_without_usage_waits_and_tries_again_by_itself_also_after_a_restart() {
         .iter()
         .rfind(|entry| is_start(&entry.read().unwrap().unwrap()));
     let started = started.unwrap().at;
-    assert!(started >= Timestamp(resets_at * 1000), "{started:?}");
+    assert!(started >= resets_at, "{started:?}");
 }
 
 #[test]

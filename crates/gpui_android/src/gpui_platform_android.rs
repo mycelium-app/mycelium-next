@@ -52,6 +52,8 @@
 //! ```
 
 #[cfg(target_os = "android")]
+mod back;
+#[cfg(target_os = "android")]
 mod callback_slot;
 #[cfg(target_os = "android")]
 mod clipboard;
@@ -89,4 +91,8 @@ mod window;
 #[cfg(target_os = "android")]
 pub use android_activity::AndroidApp;
 #[cfg(target_os = "android")]
-pub use platform::{AndroidPlatform, current_platform, init, init_log, reduces_motion};
+pub use back::shows_back_picture;
+#[cfg(target_os = "android")]
+pub use platform::{
+    AndroidPlatform, current_platform, finish_saving, init, init_log, reduces_motion,
+};

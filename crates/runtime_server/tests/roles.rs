@@ -151,7 +151,8 @@ fn a_role_that_a_machine_cannot_take_is_refused() {
     let running = Runtime::new().unwrap();
     let secret = SecretKey::generate();
     let (_older, _) = join_as(&mut on_atlas, &running, secret, "willow", Role::Worker);
-    let machines = on_atlas.machines();
+    let all = ["atlas", "orion", "willow"];
+    let machines = wait_until(|| on_atlas.machines(), are_online(&all));
     let willow = machines.iter().find(|it| it.name == "willow").unwrap();
     let older = give_role(&mut on_atlas, &willow.machine, Role::ControlPlane);
     assert!(older.as_ref().unwrap_err().message.contains("Update it"));

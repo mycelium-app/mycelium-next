@@ -38,7 +38,7 @@ use crate::{
     notices::{Saying, is_wanted},
     phones::{News, Phones},
     refusal::{refusal, refused},
-    setup::{CHAT_TAG, Setup},
+    setup::Setup,
 };
 
 /// How long a chat that just started or moved has to reach the ledger of the machine that
@@ -462,11 +462,7 @@ impl Notifications {
         let Some(app) = self.0.setup.desktop_apps.tag_of(&notice.tags) else {
             return;
         };
-        let phones = if app == CHAT_TAG {
-            self.0.network.phones(notice.group)
-        } else {
-            Vec::new()
-        };
+        let phones = self.0.network.phones(notice.group);
         let mut show = Show {
             chat: notice.chat,
             app,
@@ -489,7 +485,7 @@ impl Notifications {
         let phone_rings = rings_on_phone(machine_used, phone_used);
         if phone_rings {
             self.show_on_phones(phones.clone(), &show).await;
-            show.sound &= !self.phones().ring(&phones);
+            show.sound &= !self.phones().ring(&phones, &show.app);
         }
 
         let mut answered = Answered::CannotShow;

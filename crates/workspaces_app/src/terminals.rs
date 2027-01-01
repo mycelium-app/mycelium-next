@@ -3,15 +3,18 @@
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use gpui_kit::{component::StyledExt, prelude::FluentBuilder, *};
 use runtime_protocol::id::ChatId;
-use ui_appearance::{filled_button, icon_button, palette, problem, quiet_button, row, text};
+use ui_appearance::{filled_button, palette, problem};
+use ui_chat::touch;
 use workspaces_protocol::message::{Reply, Request, Size, TerminalId};
 
 use crate::{
+    controls::{icon_button, quiet_button, row, text},
     git_panel::waiting,
-    icons,
+    icons::{self, icon},
     reach::Reach,
     servers::{ODD_ANSWER, On, Said},
     terminal::{Sent, Terminal},
+    widgets::SEGMENT,
 };
 
 pub struct Terminals {
@@ -264,12 +267,93 @@ impl Terminals {
         }
     }
 
+    /// The keys that a soft keyboard does not have.
+    fn key_row(&self, terminal: &Entity<Terminal>, cx: &App) -> impl IntoElement + use<> {
+        let colours = *palette(cx);
+        let key = |name: &'static str, label: &'static str| {
+            filled_button(
+                ElementId::Name(format!("key-{name}").into()),
+                colours.dialog_button,
+                colours.dialog_button_hover,
+                colours.text,
+                cx,
+            )
+            .flex_1()
+            .min_w_0()
+            .h(SEGMENT)
+            .px_0()
+            .rounded(px(10.))
+            .text_size(text(px(11.5), cx))
+            .font_semibold()
+            .accessibility_label(label)
+        };
+        let press = |name: &'static str| {
+            let terminal = terminal.clone();
+            move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                terminal.update(cx, |terminal, cx| terminal.press_named(name, cx));
+            }
+        };
+        let held = terminal.read(cx).held();
+        let modifier =
+            |name: &'static str, label: &'static str, is_held: bool, other: Modifiers| {
+                let terminal = terminal.clone();
+                key(name, label)
+                    .label(name)
+                    .toggled(is_held)
+                    .when(is_held, |key| {
+                        key.bg(colours.selected).text_color(colours.accent)
+                    })
+                    .on_click(move |_, _, cx| {
+                        terminal.update(cx, |terminal, cx| terminal.hold(other, cx));
+                    })
+            };
+        let control = Modifiers {
+            control: !held.control,
+            ..held
+        };
+        let alt = Modifiers {
+            alt: !held.alt,
+            ..held
+        };
+        let arrows = [
+            ("left", "Left", icons::LEFT),
+            ("up", "Up", icons::UP),
+            ("down", "Down", icons::DOWN),
+            ("right", "Right", icons::RIGHT),
+        ];
+        let arrows = arrows.map(|(name, label, picture)| {
+            key(name, label)
+                .icon(icon(picture).size(px(18.)))
+                .on_click(press(name))
+        });
+        div()
+            .id("keys")
+            .role(Role::Group)
+            .aria_label("Keys")
+            .h_flex()
+            .flex_none()
+            .gap(px(6.))
+            .p(px(8.))
+            .child(
+                key("escape", "Escape")
+                    .label("Esc")
+                    .on_click(press("escape")),
+            )
+            .child(key("tab", "Tab").label("Tab").on_click(press("tab")))
+            .child(modifier("Ctrl", "Control", held.control, control))
+            .child(modifier("Alt", "Alt", held.alt, alt))
+            .children(arrows)
+    }
+
     fn tabs(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let colours = *palette(cx);
+        let is_touch = touch::is_on(cx);
         let tabs = self.list.iter().enumerate().map(|(place, tab)| {
             let is_shown = place == self.shown;
             let (colour, text_colour) = if is_shown {
                 (colours.selected, colours.text)
+            } else if is_touch {
+                (colours.background, colours.muted)
             } else {
                 (colours.side, colours.muted)
             };
@@ -342,6 +426,8 @@ impl Render for Terminals {
         });
         let is_opening = tab.is_some_and(|tab| matches!(tab.state, State::Opening));
         let screen = tab.map(|tab| tab.terminal.clone());
+        let keys = screen.as_ref().filter(|_| touch::is_on(cx));
+        let keys = keys.map(|terminal| self.key_row(terminal, cx));
         div()
             .v_flex()
             .size_full()
@@ -358,5 +444,6 @@ impl Render for Terminals {
                         this.child(waiting().absolute().size_full())
                     }),
             )
+            .children(keys)
     }
 }

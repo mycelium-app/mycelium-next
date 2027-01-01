@@ -10,33 +10,32 @@ use gpui_kit::{
         Icon, StyledExt, TitleBar, WindowExt,
         dialog::DialogId,
         input::{Input, InputEvent, InputState},
-        menu::{DropdownMenu, PopupMenu, PopupMenuItem},
     },
     prelude::FluentBuilder,
     *,
 };
-use ui_appearance::{
-    confirm, group_symbol, icon_button, list_entry, main_button, palette, problem, quiet_button,
-    row, text, typing_edge,
-};
+use ui_appearance::{confirm, group_symbol, palette, problem, typing_edge};
 use ui_artefacts::{
     draw::{Shown, kind_icon},
     library::{BranchOf, Entry, Filter},
 };
+use ui_chat::touch;
 use uuid::Uuid;
 
 use crate::{
     artefact_forms::{Named, Placed, open_name, open_place},
     artefacts::Request,
+    controls::{icon_button, list_entry, main_button, quiet_button, row, text},
     files::downloads,
     git_panel::waiting,
     header::show_artefacts_failure,
     icons::{self, icon},
+    menu::{Choice, Menu, MenuButton},
     reach::Reach,
     reader::{Below, Reader, artefact_line, edited},
     sharing::open_sharing,
     shelf::{AnotherPerson, Forgotten, Made, Notice, Shelf, Status},
-    widgets::{PAGE_WIDTH, entry as item, heading, note, one_line, page, title, with_items},
+    widgets::{PAGE_WIDTH, entry as item, heading, note, one_line, page, title},
     window::WorkspacesWindow,
 };
 
@@ -61,6 +60,11 @@ enum Showing {
     List(Filter),
     One(Entity<Reader>),
 }
+
+/// The person goes back to where they came from.
+pub struct LeaveArtefacts;
+
+impl EventEmitter<LeaveArtefacts> for ArtefactsPage {}
 
 pub struct ArtefactsPage {
     reach: Reach,
@@ -157,7 +161,7 @@ impl ArtefactsPage {
         div()
             .v_flex()
             .size_full()
-            .child(WorkspacesWindow::title_bar(div(), cx))
+            .child(Self::bar(cx))
             .child(
                 div()
                     .flex_1()
@@ -179,6 +183,21 @@ impl ArtefactsPage {
             .into_any_element()
     }
 
+    /// Above a page that is not there. On a phone it has the way back.
+    fn bar(cx: &mut Context<Self>) -> AnyElement {
+        if touch::is_on(cx) {
+            return Self::list_header(cx).into_any_element();
+        }
+
+        WorkspacesWindow::title_bar(div(), cx).into_any_element()
+    }
+
+    fn list_header(cx: &mut Context<Self>) -> Div {
+        let leave = cx.listener(|_, _, _, cx| cx.emit(LeaveArtefacts));
+        let back = touch::round_button("leave-artefacts", icons::LEFT, "Back");
+        touch::header(Some(back.on_click(leave)), "Artefacts".into(), None, cx)
+    }
+
     fn sidebar(&self, is_alone: bool, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let colours = *palette(cx);
         let filters = [
@@ -194,13 +213,14 @@ impl ArtefactsPage {
                 .child(one_line(name))
                 .on_click(cx.listener(move |this, _, window, cx| this.list(filter, window, cx)))
         });
+        let is_touch = touch::is_on(cx);
         let is_typing = self.search.focus_handle(cx).is_focused(window);
         let search = div()
             .h_flex()
             .flex_none()
             .min_h(row(px(34.), cx))
             .pl(px(10.))
-            .rounded(px(8.))
+            .rounded(px(if is_touch { 24. } else { 8. }))
             .bg(colours.raised)
             .child(
                 icon(icons::SEARCH)
@@ -221,7 +241,7 @@ impl ArtefactsPage {
             .aria_label("Artefacts")
             .v_flex()
             .h_full()
-            .bg(colours.side)
+            .when(!is_touch, |this| this.bg(colours.side))
             .map(|this| {
                 if is_alone {
                     this.flex_1().min_w_0()
@@ -229,7 +249,11 @@ impl ArtefactsPage {
                     this.w(LIST_WIDTH).flex_none()
                 }
             })
-            .child(
+            .child(if is_touch {
+                Self::list_header(cx)
+                    .child(self.new_button(cx))
+                    .into_any_element()
+            } else {
                 TitleBar::new()
                     .window_controls(is_alone)
                     .h(px(54.))
@@ -243,8 +267,9 @@ impl ArtefactsPage {
                             .font_semibold()
                             .child("Artefacts"),
                     )
-                    .child(self.new_button(cx)),
-            )
+                    .child(self.new_button(cx))
+                    .into_any_element()
+            })
             .child(
                 div()
                     .id("artefacts-rows")
@@ -254,7 +279,11 @@ impl ArtefactsPage {
                     .overflow_y_scroll()
                     .px_2()
                     .pb_3()
-                    .child(typing_edge(search, is_typing, false, cx))
+                    .child(if is_touch {
+                        search
+                    } else {
+                        typing_edge(search, is_typing, false, cx)
+                    })
                     .child(heading("Artefacts", cx).px_2().pt(px(14.)).pb(px(5.)))
                     .children(filters)
                     .child(heading("Pages", cx).px_2().pt(px(14.)).pb(px(5.)))
@@ -361,6 +390,14 @@ impl ArtefactsPage {
         cx.notify();
     }
 
+    /// Goes to the list, and says whether it was not there already.
+    pub fn go_back(&mut self, cx: &mut Context<Self>) -> bool {
+        let was_at_list = self.is_at_list;
+        self.is_at_list = true;
+        cx.notify();
+        !was_at_list
+    }
+
     fn back(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         icon_button("back-to-list", icons::LEFT, "Back to the list", cx).on_click(cx.listener(
             |this, _, _, cx| {
@@ -444,11 +481,11 @@ impl ArtefactsPage {
     fn new_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let (shelf, collection) = (self.shelf.clone(), self.collection_on_screen(cx));
         let is_making = self.shelf.read(cx).is_making();
-        let menu = move |menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
+        let menu = move |menu: Menu, _: &App| {
             let (page, uploaded) = (shelf.clone(), shelf.clone());
             let kinds = NEW.map(|(name, kind)| {
                 let shelf = shelf.clone();
-                let new = move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                let new = move |_: &mut Window, cx: &mut App| {
                     let request = Request::NewArtefact {
                         kind,
                         title: UNTITLED.to_owned(),
@@ -456,23 +493,24 @@ impl ArtefactsPage {
                     };
                     shelf.update(cx, |shelf, cx| shelf.act(request, cx));
                 };
-                PopupMenuItem::new(name).icon(kind_icon(kind)).on_click(new)
+                Choice::new(name, new).picture(kind_icon(kind))
             });
             let menu = menu
-                .scrollable(true)
-                .item(item("Page", icons::FILE, move |window, cx| {
+                .scrolls()
+                .choice(item("Page", icons::FILE, move |window, cx| {
                     new_page(&page, collection, window, cx);
                 }))
                 .separator();
             let upload = item("Upload a file", icons::UPLOAD, move |_, cx| {
                 choose_file(uploaded.clone(), collection, cx);
             });
-            with_items(menu, kinds)
+            menu.choices(kinds)
                 .separator()
-                .item(upload.disabled(is_making))
+                .choice(upload.unavailable(is_making))
         };
-        icon_button("new-artefact", icons::ADD, "New page or artefact", cx)
-            .dropdown_menu_with_anchor(Anchor::TopLeft, menu)
+        let label = "New page or artefact";
+        let button = icon_button("new-artefact", icons::ADD, label, cx);
+        MenuButton::new(button, label, Anchor::TopLeft, menu)
     }
 
     /// `is_small` moves the star and the history into it.
@@ -494,7 +532,7 @@ impl ArtefactsPage {
             .is_some_and(|page| page.is_read_only || page.is_instructions);
         let is_read_only = page.as_ref().is_some_and(|page| page.is_read_only);
         let (reader, entry) = (reader.clone(), entry.clone());
-        let menu = move |menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
+        let menu = move |menu: Menu, _: &App| {
             let inside = page.as_ref().filter(|_| !is_read_only).map(|page| {
                 let place = Place {
                     collection_id: page.collection_id,
@@ -557,19 +595,19 @@ impl ArtefactsPage {
             let changes = rename.chain((!is_fixed).then_some(place));
             let small = [star, history].into_iter().filter(|_| is_small);
             let first = inside.into_iter().chain(changes).chain(small);
-            let menu = with_items(menu, first.chain([copy, open, download]));
+            let menu = menu.choices(first.chain([copy, open, download]));
             if is_fixed {
                 menu
             } else {
-                menu.separator().item(delete.danger())
+                menu.separator().choice(delete.danger())
             }
         };
         let label = match target {
             Target::Page(_) => "More for this page",
             Target::Artefact(_) => "More for this artefact",
         };
-        icon_button("more-artefact", icons::MORE, label, cx)
-            .dropdown_menu_with_anchor(Anchor::TopRight, menu)
+        let button = icon_button("more-artefact", icons::MORE, label, cx);
+        MenuButton::new(button, label, Anchor::TopRight, menu)
     }
 
     fn delete(&mut self, target: Target, title: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -611,7 +649,13 @@ impl ArtefactsPage {
                     is_cut: false,
                 }) => {
                     let saving = cx.background_executor();
-                    saving.spawn(async move { save(&place, &text) }).await
+                    let at = place.clone();
+                    let saved = saving.spawn(async move { save(&at, &text) }).await;
+                    let finished = this.update(cx, |_, cx| touch::finish_saving(place, cx));
+                    match (saved, finished) {
+                        (Ok(()), Ok(finished)) => finished.await,
+                        (saved, _) => saved,
+                    }
                 }
                 Ok(_) => Err("This page is too large. Download it in Artefacts".to_owned()),
                 Err(message) => Err(message),
@@ -726,7 +770,7 @@ impl Render for ArtefactsPage {
             Status::Connected => None,
             Status::Away(notice) => return self.away(notice, cx),
             Status::Unknown => {
-                let bar = WorkspacesWindow::title_bar(div(), cx);
+                let bar = Self::bar(cx);
                 let page = div().v_flex().size_full().child(bar).child(waiting());
                 return page.into_any_element();
             }
@@ -749,7 +793,7 @@ impl Render for ArtefactsPage {
             return div()
                 .v_flex()
                 .size_full()
-                .child(WorkspacesWindow::title_bar(div(), cx))
+                .child(Self::bar(cx))
                 .child(page)
                 .into_any_element();
         }

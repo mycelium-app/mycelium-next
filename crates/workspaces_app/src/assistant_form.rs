@@ -12,12 +12,13 @@ use gpui_kit::{
 };
 use runtime_protocol::id::{GroupId, MachineId, RouteId};
 use ui_appearance::{
-    FormDialog, GROUP_COLOURS, GROUP_ICONS, TextBox, dialog_footer, field, footer, group_colour,
-    group_icon, main_button, palette, pick, quiet_button, select, text_field,
+    FormDialog, GROUP_COLOURS, GROUP_ICONS, dialog_footer, field, footer, group_colour, group_icon,
+    palette,
 };
 use ui_chat::{
     chats::{Chats, Membership},
     network::Network,
+    touch,
 };
 use workspaces_protocol::{
     message::{AssistantLook, What},
@@ -25,7 +26,9 @@ use workspaces_protocol::{
 };
 
 use crate::{
+    controls::{TextBox, main_button, quiet_button, select, text_field},
     icons::{self, icon},
+    menu::pick,
     servers::{Servers, running_machines},
     widgets::{assistant_picture, symbol},
 };
@@ -184,7 +187,7 @@ impl AssistantForm {
             .map(|(id, group)| (group.name.clone().into(), *id, *id == chosen))
             .collect();
         let this = cx.entity();
-        let groups = pick(button, options, move |group, _, cx| {
+        let groups = pick("Group", button, options, move |group, _, cx| {
             this.update(cx, |this, cx| this.choose_group(group, cx));
         });
         Some(groups.into_any_element())
@@ -209,7 +212,7 @@ impl AssistantForm {
         let name = name.map_or_else(|| "Choose a route".into(), |(name, _, _)| name.clone());
         let button = select("route", "Route", Some(icon(icons::ROUTE)), name, cx);
         let this = cx.entity();
-        let routes = pick(button, options, move |route, _, cx| {
+        let routes = pick("Route", button, options, move |route, _, cx| {
             this.update(cx, |this, cx| {
                 this.route = Some(route);
                 cx.notify();
@@ -240,7 +243,7 @@ impl AssistantForm {
         };
         let button = select("machine", "Machine", Some(icon(icons::LAPTOP)), name, cx);
         let this = cx.entity();
-        let machines = pick(button, options, move |machine, _, cx| {
+        let machines = pick("Machine", button, options, move |machine, _, cx| {
             this.update(cx, |this, cx| {
                 this.machine = machine;
                 cx.notify();
@@ -330,7 +333,7 @@ impl Render for AssistantForm {
             .child(name.flex_1());
         let instructions = match &self.of {
             Of::New { instructions } => {
-                let input = TextBox::of_lines("Instructions", instructions).height(px(200.));
+                let input = TextBox::of_lines("Instructions", instructions, px(200.));
                 Some(field("Instructions", input, cx))
             }
             Of::Known { .. } => None,
@@ -367,16 +370,17 @@ struct Look {
 
 fn look_button(look: &Entity<Look>, cx: &App) -> impl IntoElement + use<> {
     let shown = look.read(cx);
-    let picture = assistant_picture(&shown.icon, &shown.colour, px(40.), cx);
+    let size = px(if touch::is_on(cx) { 48. } else { 40. });
+    let picture = assistant_picture(&shown.icon, &shown.colour, size, cx);
     let look = look.clone();
     Popover::new("look")
         .anchor(Anchor::TopLeft)
         .trigger(
             Button::new("look-button")
                 .ghost()
-                .size(px(40.))
+                .size(size)
                 .p_0()
-                .rounded(px(20.))
+                .rounded(size * 0.5)
                 .accessibility_label("Icon and colour")
                 .tooltip("Icon and colour")
                 .child(picture),

@@ -15,7 +15,8 @@ use std::{
 use common::{PATIENCE, connected, hears, lost, only, say, secrets, stream_between, until};
 use iroh_relay::server::{RelayConfig, Server, ServerConfig};
 use runtime_mesh::{
-    Mesh, Network, Priority, RelayAddress, Route, SecretKey, Settings, public_relays, wait_for_call,
+    Mesh, Network, Priority, RelayAddress, Removed, Route, SecretKey, Settings, public_relays,
+    wait_for_call,
 };
 use runtime_protocol::id::MachineId;
 use tokio::{
@@ -134,6 +135,32 @@ async fn refuses_a_stranger_and_cuts_off_a_removed_machine() {
 
     let ended = timeout(Duration::from_secs(1), from_orion.recv.read_u8()).await;
     assert!(ended.expect("orion was not told").is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_machine_hears_it_when_it_is_cut_off_and_when_it_comes_back() {
+    let relay = Relay::start().await;
+    let meshes = start_all::<3>(through(&relay)).await;
+    let [atlas, orion, stranger] = &meshes[..] else {
+        unreachable!()
+    };
+    let mut removals = orion.removals();
+    connected(orion, atlas.machine()).await;
+    connected(atlas, orion.machine()).await;
+
+    for at in [5, 6] {
+        atlas.set_removed(Removed {
+            machines: BTreeSet::from([orion.machine().clone()]),
+            at,
+        });
+        atlas.set_network(through(&relay)(&[]));
+
+        let heard = removals.wait_for(|heard| heard.get(atlas.machine()) == Some(&at));
+        timeout(PATIENCE, heard).await.unwrap().unwrap();
+    }
+
+    lost(stranger, atlas.machine()).await;
+    assert!(stranger.removals().borrow().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]

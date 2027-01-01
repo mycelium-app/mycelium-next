@@ -4,11 +4,7 @@ use std::{path::Path, rc::Rc};
 
 use gpui_kit::{
     component::{
-        Icon, StyledExt, WindowExt,
-        button::Button,
-        input::InputState,
-        menu::{DropdownMenu, PopupMenu, PopupMenuItem},
-        notification::Notification,
+        Icon, StyledExt, WindowExt, button::Button, input::InputState, notification::Notification,
     },
     prelude::FluentBuilder,
     *,
@@ -18,27 +14,29 @@ use runtime_protocol::{
     command::Command,
     id::{ChatId, GroupId, MachineId},
 };
-use ui_appearance::{
-    FormDialog, dialog_footer, failure_notice, icon_button, main_button, palette, text, text_field,
-};
-use ui_chat::{chats::Action, menus::with_submenu, rows};
+use ui_appearance::{FormDialog, dialog_footer, failure_notice, palette};
+use ui_chat::{chats::Action, rows, touch};
 use uuid::Uuid;
 use workspaces_protocol::message::What;
 
 use crate::{
+    changes::Leave,
+    controls::{icon_button, main_button, text, text_field},
     editors::{self, Editor},
     goal::open_goal,
     icons::{self, icon},
     listing::Entry,
+    menu::{Choice, Menu, MenuButton},
     servers::{Servers, running_machines},
     shelf::NotDone,
     sidebar::machine_colour,
-    widgets::{entry as item, one_line, title, with_items},
+    widgets::{entry as item, one_line, title},
     window::{Main, WorkspacesWindow},
 };
 
 /// The page is wide enough for more than the name.
 pub const FITS_DETAILS: Pixels = px(760.);
+const MORE: &str = "More for this workspace";
 
 impl WorkspacesWindow {
     pub(crate) fn workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -110,10 +108,12 @@ impl WorkspacesWindow {
             .children(details)
             .child(div().flex_1())
             .when(can_show_panel, |this| this.child(Self::show_panel(cx)))
-            .child(
-                icon_button("workspace-menu", icons::MORE, "More for this workspace", cx)
-                    .dropdown_menu_with_anchor(Anchor::TopRight, menu),
-            )
+            .child(MenuButton::new(
+                icon_button("workspace-menu", icons::MORE, MORE, cx),
+                MORE,
+                Anchor::TopRight,
+                menu,
+            ))
     }
 
     /// The branch of a workspace, and the machine it is on.
@@ -175,26 +175,26 @@ impl WorkspacesWindow {
         Some((picture, machine.name.clone()))
     }
 
-    fn workspace_menu(
+    pub(crate) fn workspace_menu(
         &self,
         entry: &Entry,
         cx: &mut Context<Self>,
-    ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static + use<>
-    {
+    ) -> impl Fn(Menu, &App) -> Menu + 'static + use<> {
         let (chat, group, archived) = (entry.chat, entry.group, entry.archived);
         let name = entry.name.clone();
         let folder = self.chats.read(cx).local_folder(chat);
+        let explains = touch::is_on(cx) && self.side.read(cx).git(chat).is_some();
         let goal = self.servers.read(cx).records().goal(group, chat).cloned();
         let machines = self.other_machines(entry, cx);
         let servers = self.servers.clone();
         let this = cx.entity();
-        move |menu, window, cx| {
-            let menu = menu.min_w(px(230.));
+        move |menu, _| {
+            let menu = menu.least_width(px(230.));
             let menu = match &folder {
                 Some(folder) => {
                     let opened = folder.clone();
-                    let menu = open_in_editor(menu, folder, window, cx);
-                    menu.item(item("Open folder", icons::FOLDER, move |_, cx| {
+                    let menu = open_in_editor(menu, folder);
+                    menu.choice(item("Open folder", icons::FOLDER, move |_, cx| {
                         cx.open_with_system(&opened);
                     }))
                 }
@@ -206,41 +206,42 @@ impl WorkspacesWindow {
             } else {
                 "Set a goal"
             };
-            let menu = menu.item(item(goal_name, icons::GOAL, move |window, cx| {
+            let menu = menu.choice(item(goal_name, icons::GOAL, move |window, cx| {
                 open_goal(group, chat, goal.as_ref(), &servers, window, cx);
             }));
+            let explain = explains.then(|| {
+                let window_ = this.clone();
+                item("Walk me through it", icons::STEPS, move |window, cx| {
+                    window_.update(cx, |this, cx| {
+                        this.leave(chat, &Leave::ToWalkthrough, window, cx);
+                    });
+                })
+            });
             let (window_, name) = (this.clone(), name.clone());
-            let menu = menu
-                .separator()
-                .item(item("Rename", icons::EDIT, move |window, cx| {
+            let menu = menu.choices(explain).separator().choice(item(
+                "Rename",
+                icons::EDIT,
+                move |window, cx| {
                     let servers = window_.read(cx).servers.clone();
                     open_rename(group, chat, &name, servers, window, cx);
-                }));
+                },
+            ));
             let menu = if machines.is_empty() {
                 menu
             } else {
                 let (machines, window_) = (machines.clone(), this.clone());
-                let picture = Some(icon(icons::MOVE));
-                with_submenu(
-                    menu,
-                    picture,
-                    "Move to another machine",
-                    None,
-                    window,
-                    cx,
-                    move |menu, _, _| {
-                        let items = machines.iter().map(|(machine, name)| {
-                            let (window_, machine) = (window_.clone(), machine.clone());
-                            PopupMenuItem::new(name.clone()).on_click(move |_, window, cx| {
-                                let machine = machine.clone();
-                                window_.update(cx, |this, cx| {
-                                    this.move_to(chat, machine, window, cx);
-                                });
-                            })
-                        });
-                        with_items(menu, items.collect::<Vec<_>>())
-                    },
-                )
+                menu.inside("Move to another machine", icon(icons::MOVE), move || {
+                    let choices = machines.iter().map(|(machine, name)| {
+                        let (window_, machine) = (window_.clone(), machine.clone());
+                        Choice::new(name.clone(), move |window, cx| {
+                            let machine = machine.clone();
+                            window_.update(cx, |this, cx| {
+                                this.move_to(chat, machine, window, cx);
+                            });
+                        })
+                    });
+                    choices.collect()
+                })
             };
             let archive = archived.map(|archived| {
                 let (name, picture) = if archived {
@@ -261,7 +262,7 @@ impl WorkspacesWindow {
             let delete = item("Delete", icons::DELETE, move |window, cx| {
                 window_.update(cx, |this, cx| this.delete(chat, window, cx));
             });
-            with_items(menu, archive).separator().item(delete.danger())
+            menu.choices(archive).separator().choice(delete.danger())
         }
     }
 
@@ -361,29 +362,23 @@ pub fn show_error(
 }
 
 /// Nothing is added if no editor is installed.
-fn open_in_editor(
-    menu: PopupMenu,
-    folder: &Path,
-    window: &mut Window,
-    cx: &mut Context<PopupMenu>,
-) -> PopupMenu {
+fn open_in_editor(menu: Menu, folder: &Path) -> Menu {
     const NAME: &str = "Open in IDE";
     let installed = editors::installed();
     match installed.as_slice() {
         [] => menu,
-        [only] => menu.item(item(NAME, icons::OPEN_IN, open_in(only, folder))),
+        [only] => menu.choice(item(NAME, icons::OPEN_IN, open_in(only, folder))),
         several => {
             let several: Vec<_> = several
                 .iter()
                 .map(|editor| (editor.name, Rc::new(open_in(editor, folder))))
                 .collect();
-            let picture = Some(icon(icons::OPEN_IN));
-            with_submenu(menu, picture, NAME, None, window, cx, move |menu, _, _| {
-                let items = several.iter().map(|(name, open)| {
+            menu.inside(NAME, icon(icons::OPEN_IN), move || {
+                let choices = several.iter().map(|(name, open)| {
                     let open = open.clone();
-                    PopupMenuItem::new(*name).on_click(move |_, window, cx| open(window, cx))
+                    Choice::new(*name, move |window, cx| open(window, cx))
                 });
-                with_items(menu, items.collect::<Vec<_>>())
+                choices.collect()
             })
         }
     }
@@ -399,12 +394,11 @@ pub fn editor_menu(button: Button, editors: &[Editor], path: &Path) -> AnyElemen
     }
 
     let (editors, path) = (editors.to_vec(), path.to_owned());
-    let menu = button.dropdown_menu(move |menu, _, _| {
-        let items = editors.iter().map(|editor| {
-            let open = open_in(editor, &path);
-            PopupMenuItem::new(editor.name).on_click(move |_, window, cx| open(window, cx))
-        });
-        with_items(menu, items.collect::<Vec<_>>())
+    let menu = MenuButton::new(button, "Open in", Anchor::TopLeft, move |menu, _| {
+        let choices = editors
+            .iter()
+            .map(|editor| Choice::new(editor.name, open_in(editor, &path)));
+        menu.choices(choices)
     });
     menu.into_any_element()
 }

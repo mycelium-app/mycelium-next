@@ -30,6 +30,8 @@ use crate::{
     raw_window::RawWindow, screen_reader::ScreenReader, touch::TouchTracker,
 };
 
+type Resized = Box<dyn FnMut(Size<Pixels>, f32)>;
+
 pub(crate) struct WindowShared {
     app: AndroidApp,
     gpu_context: GpuContext,
@@ -53,7 +55,7 @@ pub(crate) struct WindowShared {
     input: CallbackSlot<Box<dyn FnMut(PlatformInput) -> DispatchEventResult>>,
     active_status: CallbackSlot<Box<dyn FnMut(bool)>>,
     visibility_changed: CallbackSlot<Box<dyn FnMut(WindowVisibility)>>,
-    resize: CallbackSlot<Box<dyn FnMut(Size<Pixels>, f32)>>,
+    resize: CallbackSlot<Resized>,
     appearance_changed: CallbackSlot<Box<dyn FnMut()>>,
     insets_changed: CallbackSlot<Box<dyn FnMut(WindowInsets)>>,
     close: CallbackSlot<Box<dyn FnOnce()>>,
@@ -184,22 +186,40 @@ impl WindowShared {
     /// listens for it claims it. Returns whether one did: Android never hears of a key that the
     /// app leaves alone.
     pub(crate) fn handle_back(&self) -> bool {
-        let size = self.bounds.get().size;
-        let start_position = Point::new(size.width / 2.0, size.height / 2.0);
-        let back = |phase, progress| {
-            PlatformInput::BackGesture(BackGestureEvent {
-                phase,
-                start_position,
-                progress,
-            })
-        };
-        let claimed = self
-            .dispatch(back(BackGesturePhase::Started, 0.0))
-            .is_some_and(|result| result.default_prevented);
+        let claimed = self.back(BackGesturePhase::Started, 0.5);
         if claimed {
-            self.dispatch(back(BackGesturePhase::Committed, 1.0));
+            self.back_ended(BackGesturePhase::Committed);
         }
         claimed
+    }
+
+    /// Returns whether the app takes the gesture.
+    pub(crate) fn back_started(&self, is_from_left: bool) -> bool {
+        self.back(
+            BackGesturePhase::Started,
+            if is_from_left { 0.0 } else { 1.0 },
+        )
+    }
+
+    pub(crate) fn back_ended(&self, phase: BackGesturePhase) {
+        self.back(phase, 0.5);
+    }
+
+    fn back(&self, phase: BackGesturePhase, from: f32) -> bool {
+        let size = self.bounds.get().size;
+        let progress = match phase {
+            BackGesturePhase::Committed => 1.0,
+            _ => 0.0,
+        };
+        let start_position = Point::new(size.width * from, size.height / 2.0);
+        let touch = self.touches.borrow_mut().empty(start_position);
+        self.dispatch(PlatformInput::Touch(touch));
+        let result = self.dispatch(PlatformInput::BackGesture(BackGestureEvent {
+            phase,
+            start_position,
+            progress,
+        }));
+        result.is_some_and(|result| result.default_prevented)
     }
 
     // Lifecycle and geometry, called by the event loop
@@ -531,11 +551,12 @@ impl PlatformWindow for AndroidWindow {
         let mut renderer = self.shared.renderer.borrow_mut();
         if renderer.device_lost() {
             let native = self.shared.native.borrow().clone();
-            if let Some(native) = native {
-                if let Err(error) = renderer.recover(&native) {
-                    log::warn!("GPU recovery failed, retrying on the next frame: {error:#}");
-                }
+            if let Some(native) = native
+                && let Err(error) = renderer.recover(&native)
+            {
+                log::warn!("GPU recovery failed, retrying on the next frame: {error:#}");
             }
+
             self.shared.force_next_frame.set(true);
             self.shared.want_frame();
             return;

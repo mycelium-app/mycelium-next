@@ -15,6 +15,7 @@ pub mod place;
 pub mod repository;
 pub mod rows;
 pub mod steps;
+pub mod swipe;
 pub mod touch;
 pub mod transcript;
 pub mod view;

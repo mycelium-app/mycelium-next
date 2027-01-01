@@ -20,9 +20,20 @@ impl Drop for Taken {
 }
 
 impl Network {
-    /// Opens a channel on which a window here uses the server as the person who signed in.
-    pub async fn open_person_channel(&self, server: McpServerId) -> Answer<ChannelEnd> {
+    /// Opens a channel on which a window here, or one of `phone`, uses the server as the
+    /// person who signed in. The phone has to have the right to change settings too, and the
+    /// caller closes the channel once it has not.
+    pub async fn open_person_channel(
+        &self,
+        phone: Option<&MachineId>,
+        server: McpServerId,
+    ) -> Answer<ChannelEnd> {
         let place = self.place()?;
+        if let Some(phone) = phone {
+            let may_change = place.rules().may_change_settings(phone);
+            may_change.map_err(not_allowed)?;
+        }
+
         let mut result = Err(out_of_contact());
         if place.takes_part() {
             match place.take_person_place(place.mesh.machine(), server) {
@@ -329,7 +340,7 @@ mod tests {
     async fn open_channel(node: &Network, server: McpServerId) -> Answer<ChannelEnd> {
         let asking = async {
             loop {
-                match node.open_person_channel(server).await {
+                match node.open_person_channel(None, server).await {
                     Err(error) if error.reason == ErrorReason::Unavailable => {
                         tokio::task::yield_now().await;
                     }
@@ -413,7 +424,7 @@ mod tests {
         for state in [ServerState::Connecting, unreachable] {
             setup.tells(FromMcp::ServerChanged(status(setup.server, state)));
 
-            let refused = setup.atlas.0.open_person_channel(setup.server).await;
+            let refused = setup.atlas.0.open_person_channel(None, setup.server).await;
 
             assert_eq!(
                 refused.map(drop).unwrap_err().reason,
@@ -535,7 +546,7 @@ mod tests {
             windows.push(opened.unwrap());
         }
 
-        let refused = setup.orion.0.open_person_channel(setup.server).await;
+        let refused = setup.orion.0.open_person_channel(None, setup.server).await;
         assert_eq!(
             refused.map(drop).unwrap_err().reason,
             ErrorReason::Unavailable
@@ -543,7 +554,7 @@ mod tests {
         windows.pop().unwrap().to_other.close(None);
         setup.hears_closed().await;
 
-        let opened = setup.orion.0.open_person_channel(setup.server).await;
+        let opened = setup.orion.0.open_person_channel(None, setup.server).await;
         opened.map(drop).unwrap();
     }
 }

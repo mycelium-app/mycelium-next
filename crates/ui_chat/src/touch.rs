@@ -1,30 +1,49 @@
 //! What an app on a phone shows otherwise than on a desktop: controls that fit a finger,
 //! and sheets from the bottom in place of menus.
 
-use std::{rc::Rc, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    rc::Rc,
+    time::Duration,
+};
 
 use gpui_kit::{
-    component::{ActiveTheme, Icon, IconName, StyledExt, button::Button},
+    component::{
+        ActiveTheme, Icon, IconName, Sizable, StyledExt,
+        button::{Button, ButtonVariants},
+    },
     prelude::FluentBuilder,
     *,
 };
 use runtime_protocol::id::MachineId;
-use ui_appearance::{focus_line_inside, palette, text};
+use ui_appearance::{Appearance, appearance, change, focus_line_inside, palette, text};
+
+use crate::rows;
 
 /// The least height of what a finger presses.
 pub const PRESSED: Pixels = px(48.);
 /// The size to name to a round button of the kit, which draws its icon at three quarters of it.
 pub const KIT_SIZE: Pixels = px(32.);
-const ROW: Pixels = px(52.);
+pub const ROW: Pixels = px(52.);
+const HEADER: Pixels = px(56.);
+/// How long something can be undone. The menu still has the way back afterwards.
+const UNDO_FOR: Duration = Duration::from_secs(8);
 /// How long it takes something to slide in.
 pub const SLIDE: Duration = Duration::from_millis(200);
 
 struct Touch {
     machine: MachineId,
     sheet: Option<Open>,
+    undo: Option<Undo>,
 }
 
 impl Global for Touch {}
+
+struct Undo {
+    says: SharedString,
+    act: Act,
+    _ends: Task<()>,
+}
 
 #[derive(Clone)]
 struct Open {
@@ -47,7 +66,7 @@ enum Row {
     Entry(Box<Entry>),
 }
 
-type Act = Rc<dyn Fn(&mut Window, &mut App)>;
+pub type Act = Rc<dyn Fn(&mut Window, &mut App)>;
 
 pub struct Entry {
     name: SharedString,
@@ -198,6 +217,7 @@ pub fn init(machine: MachineId, cx: &mut App) {
     cx.set_global(Touch {
         machine,
         sheet: None,
+        undo: None,
     });
 }
 
@@ -304,6 +324,101 @@ pub fn sheet(window: &Window, cx: &App) -> Option<AnyElement> {
     Some(layer.into_any_element())
 }
 
+/// How a phone brings a file to the document that the person chose.
+type Saver = fn(&Path) -> Result<(), String>;
+
+struct HowToSave(Saver);
+
+impl Global for HowToSave {}
+
+pub fn set_saver(saver: Saver, cx: &mut App) {
+    cx.set_global(HowToSave(saver));
+}
+
+/// Call it after a file was written to a path of `App::prompt_for_new_path`. On a phone that
+/// path only stands for the document that the person chose, and the file gets there now. An
+/// error is for the person, and this can be called again.
+pub fn finish_saving(path: PathBuf, cx: &App) -> Task<Result<(), String>> {
+    match cx.try_global::<HowToSave>() {
+        Some(HowToSave(saver)) => {
+            let saver = *saver;
+            cx.background_executor().spawn(async move { saver(&path) })
+        }
+        None => Task::ready(Ok(())),
+    }
+}
+
+/// Says what was done, with a button that undoes it, for some seconds.
+pub fn offer_undo(
+    says: impl Into<SharedString>,
+    act: impl Fn(&mut Window, &mut App) + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let ends = window.spawn(cx, async move |cx| {
+        cx.background_executor().timer(UNDO_FOR).await;
+        cx.update(end_undo).ok();
+    });
+    cx.global_mut::<Touch>().undo = Some(Undo {
+        says: says.into(),
+        act: Rc::new(act),
+        _ends: ends,
+    });
+    window.refresh();
+}
+
+fn end_undo(window: &mut Window, cx: &mut App) {
+    cx.global_mut::<Touch>().undo = None;
+    window.refresh();
+}
+
+/// What can be undone now. Put it at the bottom of a page that is `relative`.
+pub fn undo(cx: &App) -> Option<AnyElement> {
+    let undo = cx.try_global::<Touch>()?.undo.as_ref()?;
+    let colours = *palette(cx);
+    let act = undo.act.clone();
+    let button = div()
+        .id("undo")
+        .test_support()
+        .role(Role::Button)
+        .aria_label("Undo")
+        .focusable()
+        .tab_index(0)
+        .cursor_pointer()
+        .h_flex()
+        .flex_none()
+        .min_h(PRESSED)
+        .px(px(14.))
+        .rounded(px(12.))
+        .hover(|style| style.bg(colours.hover))
+        .text_color(colours.accent)
+        .font_semibold()
+        .child("Undo")
+        .on_click(move |_, window, cx| {
+            end_undo(window, cx);
+            act(window, cx);
+        });
+    let bar = div()
+        .id("undo-bar")
+        .test_support()
+        .role(Role::Status)
+        .aria_label(undo.says.clone())
+        .occlude()
+        .absolute()
+        .left_3()
+        .right_3()
+        .bottom(px(84.))
+        .h_flex()
+        .min_h(ROW)
+        .pl(px(18.))
+        .pr(px(6.))
+        .rounded(px(14.))
+        .bg(colours.dialog_button)
+        .child(div().flex_1().min_w_0().child(undo.says.clone()))
+        .child(focus_line_inside(button, cx));
+    Some(bar.into_any_element())
+}
+
 /// Darkens what is behind something that slid in. A press on it does `close`.
 pub fn scrim(
     id: &'static str,
@@ -323,6 +438,124 @@ pub fn fill(button: Button, cx: &App) -> Button {
     button.when(is_on(cx), |button| {
         button.h_auto().min_h(PRESSED).flex_1().rounded(px(12.))
     })
+}
+
+/// The top of a page: the way back, its name and what else it does.
+pub fn header(
+    before: Option<Button>,
+    name: SharedString,
+    after: impl IntoIterator<Item = Button>,
+    cx: &App,
+) -> Div {
+    let has_button = before.is_some();
+    div()
+        .h_flex()
+        .flex_none()
+        .min_h(HEADER)
+        .px_1()
+        .when(!has_button, |this| this.pl(px(20.)))
+        .gap_1()
+        .children(before)
+        .child(
+            div()
+                .id("title")
+                .test_support()
+                .role(Role::Heading)
+                .aria_level(1)
+                .aria_label(name.clone())
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(text(px(19.), cx))
+                .font_semibold()
+                .child(name),
+        )
+        .children(after)
+}
+
+/// A button with only an icon.
+pub fn round_button(
+    id: impl Into<ElementId>,
+    picture: &[u8],
+    label: impl Into<SharedString>,
+) -> Button {
+    Button::new(id)
+        .ghost()
+        .with_size(KIT_SIZE)
+        .size(PRESSED)
+        .rounded(px(24.))
+        .icon(rows::icon(picture))
+        .accessibility_label(label)
+}
+
+/// A page with the way back from it.
+pub fn page(
+    name: &'static str,
+    back: Button,
+    rows: impl IntoIterator<Item = impl IntoElement>,
+    cx: &App,
+) -> Stateful<Div> {
+    div()
+        .id(name)
+        .role(Role::Main)
+        .v_flex()
+        .size_full()
+        .child(header(Some(back), name.into(), None, cx))
+        .child(
+            div()
+                .id("page-rows")
+                .v_flex()
+                .min_h_0()
+                .overflow_y_scroll()
+                .children(rows),
+        )
+}
+
+/// A row with what is chosen, which opens a sheet to choose another.
+pub fn setting<T: Copy + PartialEq + 'static>(
+    name: &'static str,
+    values: Vec<T>,
+    of: fn(&mut Appearance) -> &mut T,
+    label: fn(T) -> &'static str,
+    cx: &App,
+) -> AnyElement {
+    let colours = *palette(cx);
+    let chosen = move |cx: &App| *of(&mut appearance(cx));
+    let value = label(chosen(cx));
+    let sheet = move |cx: &App| {
+        let entries = values.iter().map(|value| {
+            let value = *value;
+            Entry::new(label(value), move |_, cx| {
+                change(cx, |appearance| *of(appearance) = value);
+            })
+            .chosen(chosen(cx) == value)
+        });
+        Sheet::new(name).heading(name).entries(entries)
+    };
+    let row = div()
+        .id(name)
+        .test_support()
+        .role(Role::Button)
+        .aria_label(SharedString::from(format!("{name}: {value}")))
+        .focusable()
+        .tab_index(0)
+        .cursor_pointer()
+        .h_flex()
+        .w_full()
+        .gap_3()
+        .min_h(px(60.))
+        .px(px(20.))
+        .hover(|style| style.bg(colours.hover))
+        .child(div().flex_1().child(name))
+        .child(
+            div()
+                .text_size(text(px(15.), cx))
+                .text_color(colours.muted)
+                .child(value),
+        )
+        .child(Icon::new(IconName::ChevronDown).size(px(18.)))
+        .on_click(move |_, window, cx| open_sheet(sheet.clone(), window, cx));
+    focus_line_inside(row, cx).into_any_element()
 }
 
 fn heading(name: SharedString, cx: &App) -> AnyElement {

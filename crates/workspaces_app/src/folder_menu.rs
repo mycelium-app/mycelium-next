@@ -8,6 +8,7 @@ use gpui_kit::{
         StyledExt,
         input::{Input, InputEvent, InputState},
     },
+    prelude::FluentBuilder,
     *,
 };
 use runtime_client::Answer;
@@ -19,13 +20,14 @@ use runtime_protocol::{
     },
     id::{GitToolId, GroupId},
 };
-use ui_appearance::{list_entry, palette, quiet_button, row, text};
+use ui_appearance::palette;
 use ui_chat::{
     chats::{Chats, Membership},
-    repository,
+    repository, touch,
 };
 
 use crate::{
+    controls::{list_entry, quiet_button, row, text},
     icons::{self, icon},
     listing::known_folders,
     place::{self, NO_FOLDER, Place, WorksIn},
@@ -228,7 +230,9 @@ impl FolderMenu {
         self.search.update(cx, |search, cx| {
             search.set_value("", window, cx);
             search.set_placeholder(placeholder, window, cx);
-            search.focus(window, cx);
+            if !touch::is_on(cx) {
+                search.focus(window, cx);
+            }
         });
         self.ask_all(cx);
         cx.notify();
@@ -529,6 +533,29 @@ fn entry_row(
             .flex_none()
             .text_color(colours.text)
     });
+    if touch::is_on(cx) {
+        let detail = (!detail.is_empty()).then(|| {
+            one_line(detail)
+                .text_size(text(px(11.), cx))
+                .line_height(px(18.))
+                .text_color(colours.muted)
+        });
+        let names = div().v_flex().flex_1().min_w_0().line_height(px(22.));
+        return list_entry(id, label, false, cx)
+            .aria_selected(is_current)
+            .min_h(px(60.))
+            .gap(px(14.))
+            .text_color(colours.text)
+            .child(
+                icon(picture)
+                    .size(px(20.))
+                    .flex_none()
+                    .text_color(colours.muted),
+            )
+            .child(names.child(one_line(name)).children(detail))
+            .children(check);
+    }
+
     list_entry(id, label, is_shown, cx)
         .aria_selected(is_current)
         .h(row(px(34.), cx))
@@ -546,6 +573,7 @@ fn entry_row(
 
 fn other_folder_row(cx: &mut Context<FolderMenu>) -> AnyElement {
     let colours = *palette(cx);
+    let is_touch = touch::is_on(cx);
     list_entry(
         ElementId::Name("choose-another-folder".into()),
         "Choose another folder",
@@ -553,10 +581,11 @@ fn other_folder_row(cx: &mut Context<FolderMenu>) -> AnyElement {
         cx,
     )
     .h(row(px(34.), cx))
-    .gap(px(10.))
+    .gap(px(if is_touch { 14. } else { 10. }))
+    .when(is_touch, |this| this.text_color(colours.text))
     .child(
         icon(icons::FOLDER)
-            .size_4()
+            .size(px(if is_touch { 20. } else { 16. }))
             .flex_none()
             .text_color(colours.muted),
     )
@@ -631,6 +660,7 @@ impl Render for FolderMenu {
         let is_search = !typed.is_empty();
         let current = self.place.read(cx).works_in(self.group, cx);
         let mut list = List::default();
+        let is_touch = touch::is_on(cx);
 
         if !is_search {
             let is_current = current == WorksIn::OwnFolder;
@@ -721,8 +751,10 @@ impl Render for FolderMenu {
             div()
                 .flex_none()
                 .p(px(6.))
-                .border_t_1()
-                .border_color(colours.line)
+                .when(is_touch, |this| this.px(px(12.)))
+                .when(!is_touch, |this| {
+                    this.border_t_1().border_color(colours.line)
+                })
                 .child(other_folder_row(cx))
         });
 
@@ -740,8 +772,13 @@ impl Render for FolderMenu {
             .flex_none()
             .h(row(px(48.), cx))
             .pl(px(16.))
-            .border_b_1()
-            .border_color(colours.line)
+            .map(|this| {
+                if is_touch {
+                    this.mx(px(16.)).rounded(px(24.)).bg(colours.background)
+                } else {
+                    this.border_b_1().border_color(colours.line)
+                }
+            })
             .child(
                 icon(icons::SEARCH)
                     .size(px(15.))
@@ -768,7 +805,11 @@ impl Render for FolderMenu {
                     .id("folder-menu-rows")
                     .v_flex()
                     .p(px(6.))
-                    .max_h((window.viewport_size().height * 0.35).min(LIST_HEIGHT))
+                    .when(is_touch, |this| this.px(px(12.)))
+                    .max_h(
+                        (window.viewport_size().height * if is_touch { 0.5 } else { 0.35 })
+                            .min(LIST_HEIGHT),
+                    )
                     .overflow_y_scroll()
                     .track_scroll(&self.scroller)
                     .children(list.children),

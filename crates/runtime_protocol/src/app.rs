@@ -240,6 +240,12 @@ pub enum OpenedBy {
     Window(Option<MachineId>),
     /// The same app's server on this machine.
     Server(MachineId),
+    /// The app of a phone that is connected to the control plane node `through`. What it may
+    /// see has to be open to both.
+    Phone {
+        phone: MachineId,
+        through: MachineId,
+    },
     /// Runtime, for the tools of agents. Each message is one of MCP.
     Mcp,
 }

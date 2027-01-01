@@ -6,12 +6,13 @@ use gpui_kit::{
     *,
 };
 use jiff::Timestamp;
-use ui_appearance::{list_entry, palette, row, text, times::age};
+use ui_appearance::{palette, times::age};
 
 use crate::{
+    controls::{list_entry, row, text},
     icons::{self, icon},
     listing::Entry,
-    widgets::{PAGE_WIDTH, one_line, page, sign, symbol, title},
+    widgets::{PAGE_WIDTH, one_line, page, sign, symbol},
     window::WorkspacesWindow,
 };
 
@@ -67,14 +68,7 @@ impl WorkspacesWindow {
         div()
             .v_flex()
             .size_full()
-            .child(Self::title_bar(
-                div()
-                    .w_full()
-                    .max_w(PAGE_WIDTH)
-                    .mx_auto()
-                    .child(title("History", px(20.), cx)),
-                cx,
-            ))
+            .child(Self::page_bar("History", None, cx))
             .child(
                 page("history-page").py(px(10.)).child(
                     div()
@@ -110,7 +104,7 @@ impl WorkspacesWindow {
             .into_any_element()
     }
 
-    fn matches(&self, entry: &Entry, wanted: &str, cx: &App) -> bool {
+    pub(crate) fn matches(&self, entry: &Entry, wanted: &str, cx: &App) -> bool {
         let branch = self.branches.read(cx).of(entry.chat);
         let texts = [Some(entry.name.as_str()), entry.folder.as_deref(), branch];
         let mut texts = texts.into_iter().flatten();

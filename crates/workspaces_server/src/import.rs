@@ -340,7 +340,8 @@ impl Server {
             in_background(move || folders::list(path.as_deref())).await
         } else {
             let request = Request::Folders { path };
-            self.ask_machine(folder.machine.clone(), request).await
+            self.ask_machine(folder.machine.clone(), request, None)
+                .await
         };
         match listed {
             Ok(_) => None,

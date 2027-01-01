@@ -3,7 +3,7 @@ use std::{collections::BTreeSet, io, sync::Arc, time::Duration};
 use iroh::{
     Endpoint, EndpointAddr, PublicKey, RelayConfig, RelayMode, RelayUrl, TransportAddr, Watcher,
     address_lookup::{AddrFilter, AddressLookup},
-    endpoint::{self, Builder, Incoming, QuicTransportConfig, VarInt, presets},
+    endpoint::{self, Builder, ConnectionError, Incoming, QuicTransportConfig, VarInt, presets},
 };
 use iroh_mdns_address_lookup::MdnsAddressLookup;
 use iroh_relay::{client::ClientBuilder, http::RELAY_PROBE_RELATIVE_PATH};
@@ -25,6 +25,8 @@ use crate::{
 
 const NETWORK_PROTOCOL: &[u8] = b"mycelium-runtime/1";
 const JOIN_PROTOCOL: &[u8] = b"mycelium-runtime-join/1";
+/// Why a connection closed. The state of the ledger follows, as eight bytes.
+const REMOVED: VarInt = VarInt::from_u32(1);
 const LOCAL_SERVICE: &str = "mycelium-runtime";
 
 const KEEP_ALIVE: Duration = Duration::from_secs(1);
@@ -480,6 +482,24 @@ impl IrohConnection {
 
     pub fn is_closed(&self) -> bool {
         self.0.close_reason().is_some()
+    }
+
+    pub fn removed_at(&self) -> Option<u64> {
+        let Some(ConnectionError::ApplicationClosed(closed)) = self.0.close_reason() else {
+            return None;
+        };
+
+        if closed.error_code != REMOVED {
+            return None;
+        }
+
+        let at = closed.reason.as_ref().try_into().ok()?;
+
+        Some(u64::from_be_bytes(at))
+    }
+
+    pub fn close_as_removed(&self, at: u64) {
+        self.0.close(REMOVED, &at.to_be_bytes());
     }
 
     pub fn close(&self) {

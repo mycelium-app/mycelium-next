@@ -34,6 +34,7 @@ use crate::{
     images::Message,
     network::{ModelNames, Network},
     outbox::{Outbox, Unsent},
+    touch,
     transcript::{Delivery, Transcript},
 };
 
@@ -285,12 +286,14 @@ pub struct Chats {
     /// How many answers about the harnesses are due.
     checks: usize,
     machines: Vec<MachineSummary>,
+    answers: Option<MachineId>,
     network: Membership,
     model_names: ModelNames,
     /// How often the network was read, so that only the newest answer counts.
     network_reads: u64,
     opened: HashMap<ChatId, Chat>,
     current: Option<ChatId>,
+    is_covered: bool,
     deleting: BTreeSet<ChatId>,
     /// Chats that were archived or taken back here, until Runtime confirms it.
     archiving: HashMap<ChatId, bool>,
@@ -360,11 +363,13 @@ impl Chats {
             logins: Vec::new(),
             checks: 0,
             machines: Vec::new(),
+            answers: None,
             network: Membership::Unknown,
             model_names: ModelNames::default(),
             network_reads: 0,
             opened: HashMap::new(),
             current: None,
+            is_covered: false,
             deleting: BTreeSet::new(),
             archiving: HashMap::new(),
             sending: HashMap::new(),
@@ -411,6 +416,12 @@ impl Chats {
         Some(&known.name)
     }
 
+    /// The machine whose Runtime answers. A phone is connected through it, and is itself the
+    /// one that `machines` marks as this machine.
+    pub fn answers(&self) -> Option<&MachineId> {
+        self.answers.as_ref()
+    }
+
     /// Those of the network. Empty until Runtime has sent them.
     pub fn machines(&self) -> &[MachineSummary] {
         &self.machines
@@ -425,13 +436,12 @@ impl Chats {
         &self.network
     }
 
-    /// `None` if it is on another machine, or Runtime has not sent it.
+    /// `None` if it is on another machine than the one that answers, or Runtime has not
+    /// sent it.
     pub fn login(&self, login: &Login) -> Option<&HarnessSummary> {
-        let mut machines = self.machines.iter();
-        let is_here = login.machine.as_ref().is_none_or(|machine| {
-            machines.any(|known| known.is_this_machine && known.machine == *machine)
-        });
-        let mut logins = self.logins.iter().filter(|_| is_here);
+        let machine = login.machine.as_ref();
+        let is_known = machine.is_none_or(|machine| self.answers.as_ref() == Some(machine));
+        let mut logins = self.logins.iter().filter(|_| is_known);
         logins.find(|known| {
             known.harness == login.harness
                 && known.account == login.account
@@ -466,6 +476,17 @@ impl Chats {
     /// `None` while a new chat is being written.
     pub fn current(&self) -> Option<ChatId> {
         self.current
+    }
+
+    /// The open chat, if it is on the screen.
+    pub fn looked_at(&self) -> Option<ChatId> {
+        self.current.filter(|_| !self.is_covered)
+    }
+
+    /// On a phone another page can lie over the open chat.
+    pub fn set_shown(&mut self, is_shown: bool, cx: &mut Context<Self>) {
+        self.is_covered = !is_shown;
+        cx.notify();
     }
 
     pub fn chat(&self, chat: ChatId) -> Option<&Chat> {
@@ -1218,6 +1239,16 @@ impl Chats {
             let _ = this.update(cx, |this, cx| {
                 if this.network_reads != read {
                     return;
+                }
+
+                let mut machines = machines;
+                let mut known = machines.iter();
+                let answers = known.find(|known| known.is_this_machine);
+                this.answers = answers.map(|known| known.machine.clone());
+                if let Some(phone) = touch::machine(cx) {
+                    for known in &mut machines {
+                        known.is_this_machine = known.machine == *phone;
+                    }
                 }
 
                 this.machines = machines;

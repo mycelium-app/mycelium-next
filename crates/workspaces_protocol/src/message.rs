@@ -147,6 +147,13 @@ pub enum Request {
         chat: ChatId,
         command: Vec<String>,
     },
+    /// Only from a server, for what a phone asked it. Carries [`Request::StartAssistant`] or
+    /// [`Request::WriteToAssistant`], and is answered as that is. The group has to be open to
+    /// the phone and to the machine in between. A version that does not know this refuses it.
+    ForPhone {
+        phone: MachineId,
+        request: Box<Request>,
+    },
 }
 
 /// Bytes of a terminal's output that the window has not shown yet.

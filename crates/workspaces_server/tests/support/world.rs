@@ -44,6 +44,8 @@ const LONG: Duration = Duration::from_secs(120);
 
 #[derive(Default)]
 struct Chats {
+    /// Those that this machine does not list.
+    without_copy: BTreeSet<ChatId>,
     summaries: BTreeMap<ChatId, ChatSummary>,
     logs: BTreeMap<ChatId, Vec<Entry>>,
     started: Vec<Command>,
@@ -146,6 +148,13 @@ impl World {
         chats.summaries.insert(chat.chat, chat.clone());
         drop(chats);
         self.tell(FromServer::ChatChanged(chat));
+    }
+
+    /// A chat that runs on another machine, and of which this one has no copy.
+    pub fn add_without_copy(&self, chat: ChatSummary) {
+        let mut chats = self.chats.lock().unwrap();
+        chats.without_copy.insert(chat.chat);
+        chats.summaries.insert(chat.chat, chat);
     }
 
     fn tell(&self, message: FromServer) {
@@ -287,7 +296,26 @@ impl World {
     }
 
     pub async fn window_on(&self, here: &MachineId, server: &MachineId) -> Window {
-        let (runtime, messages) = self.runtime.open_window(here);
+        self.reach(self.runtime.open_window(here), server).await
+    }
+
+    /// Workspaces on a phone that is connected to `atlas`.
+    pub async fn phone(&self, phone: &MachineId) -> Window {
+        let app = self.runtime.open_phone(phone, &self.atlas);
+        self.reach(app, &self.atlas).await
+    }
+
+    /// What the server of `here` can ask the one on `atlas`. It replaces the server of `here`.
+    pub async fn server_on(&self, here: &MachineId) -> Window {
+        let app = self.runtime.start_server(&AppId::new(APP), here);
+        self.reach(app, &self.atlas).await
+    }
+
+    async fn reach(
+        &self,
+        (runtime, messages): (Runtime, mpsc::UnboundedReceiver<FromServer>),
+        server: &MachineId,
+    ) -> Window {
         let open = Command::App(app::Command::OpenChannel {
             app: AppId::new(APP),
             machine: Some(server.clone()),
@@ -350,8 +378,12 @@ fn answer(
 ) -> Result<Answer, CommandError> {
     let mut chats = chats.lock().unwrap();
     match command {
-        Command::FollowChats { .. } => {
-            Ok(Answer::Chats(chats.summaries.values().cloned().collect()))
+        Command::FollowChats { tags } | Command::ListChats { tags } => {
+            let all = chats.summaries.values();
+            let found = all.filter(|chat| {
+                tags.is_subset(&chat.tags) && !chats.without_copy.contains(&chat.chat)
+            });
+            Ok(Answer::Chats(found.cloned().collect()))
         }
         Command::StartChat(start) => {
             if chats.deleted.contains(&start.chat) {
@@ -510,6 +542,12 @@ impl Window {
         self.answer_to(id).await
     }
 
+    /// As a server asks for a phone.
+    pub async fn ask_for(&mut self, phone: &MachineId, request: Request) -> Result<Reply, String> {
+        let (phone, request) = (phone.clone(), Box::new(request));
+        self.ask(Request::ForPhone { phone, request }).await
+    }
+
     /// Returns what `answer_to` needs.
     pub async fn send(&mut self, request: Request) -> u64 {
         self.last += 1;
@@ -519,6 +557,13 @@ impl Window {
         let send = Command::App(app::Command::Send { channel, message });
         self.runtime.request(send).await.unwrap();
         id
+    }
+
+    /// As when Runtime ends the channel of a phone that was removed.
+    pub async fn close(&self) {
+        let channel = self.channel;
+        let close = Command::App(app::Command::CloseChannel { channel });
+        self.runtime.request(close).await.unwrap();
     }
 
     /// Sends what a window of another version may send.

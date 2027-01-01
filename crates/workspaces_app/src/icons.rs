@@ -31,6 +31,7 @@ pub const LAPTOP: &[u8] = include_bytes!("../icons/laptop.svg");
 pub const LEFT: &[u8] = include_bytes!("../icons/left.svg");
 pub const LINK: &[u8] = include_bytes!("../icons/link.svg");
 pub const MORE: &[u8] = include_bytes!("../icons/more.svg");
+pub const MORE_UPRIGHT: &[u8] = include_bytes!("../icons/more_upright.svg");
 pub const MOVE: &[u8] = include_bytes!("../icons/move.svg");
 pub const NEEDS_INPUT: &[u8] = include_bytes!("../icons/needs_input.svg");
 pub const NO_FOLDER: &[u8] = include_bytes!("../icons/no_folder.svg");

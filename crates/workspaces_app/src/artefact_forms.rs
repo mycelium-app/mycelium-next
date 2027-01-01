@@ -6,12 +6,14 @@ use gpui_kit::{
     component::{StyledExt, WindowExt, input::InputState},
     *,
 };
-use ui_appearance::{FormDialog, dialog_footer, field, main_button, pick, select, text_field};
+use ui_appearance::{FormDialog, dialog_footer, field};
 use uuid::Uuid;
 
 use crate::{
     artefacts::Request,
+    controls::{main_button, select, text_field},
     icons::{self, icon},
+    menu::pick,
     shelf::{AnotherPerson, Forgotten, Shelf},
 };
 
@@ -222,7 +224,7 @@ impl PlaceForm {
             .into_iter()
             .map(|(name, id)| (name, id, id == chosen))
             .collect();
-        pick(button, options, move |collection, _, cx| {
+        pick("Collection", button, options, move |collection, _, cx| {
             this.update(cx, |this, cx| {
                 this.collection = collection;
                 this.parent = None;
@@ -260,7 +262,7 @@ impl PlaceForm {
             .into_iter()
             .map(|(name, id)| (name, id, id == chosen))
             .collect();
-        Some(pick(button, options, move |parent, _, cx| {
+        Some(pick("Inside", button, options, move |parent, _, cx| {
             this.update(cx, |this, cx| {
                 this.parent = parent;
                 cx.notify();

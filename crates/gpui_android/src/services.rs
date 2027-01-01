@@ -1,8 +1,8 @@
-//! What the app asks of the system: to open an address, to let the person pick images, and how
-//! they want text and motion.
+//! What the app asks of the system: to open an address, to let the person pick images and where
+//! a file goes, and how they want text and motion.
 
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Mutex, MutexGuard, PoisonError},
 };
 
@@ -18,7 +18,10 @@ use crate::java::with_activity;
 
 type Picked = Result<Option<Vec<PathBuf>>>;
 
+type SavesTo = Result<Option<PathBuf>>;
+
 static PICKING: Mutex<Option<oneshot::Sender<Picked>>> = Mutex::new(None);
+static SAVING: Mutex<Option<oneshot::Sender<SavesTo>>> = Mutex::new(None);
 
 pub(crate) fn open_url(app: &AndroidApp, url: &str) {
     with_activity(app, "opening an address", |env, activity| {
@@ -60,6 +63,19 @@ pub(crate) fn leave(app: &AndroidApp) {
     });
 }
 
+/// Tells `BackPreview` whether the app draws the page behind, under its picture.
+pub(crate) fn answer_back(app: &AndroidApp, is_behind_drawn: bool) {
+    with_activity(app, "answering the back gesture", |env, activity| {
+        env.call_method(
+            activity,
+            jni_str!("answerBack"),
+            jni_sig!((is_behind_drawn: jboolean) -> void),
+            &[JValue::Bool(is_behind_drawn)],
+        )?;
+        Ok(())
+    });
+}
+
 /// Shows Android's own picker for images. `None` arrives when the person chose nothing.
 pub(crate) fn pick_images(app: &AndroidApp) -> oneshot::Receiver<Picked> {
     let (sender, receiver) = oneshot::channel();
@@ -73,6 +89,48 @@ pub(crate) fn pick_images(app: &AndroidApp) -> oneshot::Receiver<Picked> {
     }
 
     receiver
+}
+
+/// Shows Android's own picker for a new file. The path that arrives stands for the document
+/// that the person chose, and what is written there reaches it with [`finish_saving`]. `None`
+/// arrives when they chose nothing.
+pub(crate) fn pick_new_document(app: &AndroidApp, name: &str) -> oneshot::Receiver<SavesTo> {
+    let (sender, receiver) = oneshot::channel();
+    *saving() = Some(sender);
+    let shown = with_activity(app, "showing the picker for a new file", |env, activity| {
+        let name = env.new_string(name)?;
+        env.call_method(
+            activity,
+            jni_str!("pickNewDocument"),
+            jni_sig!((name: "java.lang.String") -> void),
+            &[JValue::Object(&name)],
+        )?;
+        Ok(())
+    });
+    if shown.is_none() {
+        tell_saves_to(Err(anyhow!("Android could not ask where the file goes")));
+    }
+
+    receiver
+}
+
+pub(crate) fn finish_saving(app: &AndroidApp, path: &Path) -> Result<()> {
+    let saved = with_activity(app, "saving a file", |env, activity| {
+        let path = env.new_string(path.to_string_lossy())?;
+        env.call_method(
+            activity,
+            jni_str!("finishSaving"),
+            jni_sig!((path: "java.lang.String") -> jboolean),
+            &[JValue::Object(&path)],
+        )?
+        .z()
+    });
+    match saved {
+        Some(true) => Ok(()),
+        _ => Err(anyhow!(
+            "Android could not save the file there. Choose another place"
+        )),
+    }
 }
 
 /// The system's text size, where 1 is the usual one.
@@ -137,6 +195,36 @@ extern "system" fn Java_dev_hdvt_gpui_GpuiActivity_picked<'local>(
         )),
     };
     tell_picked(picked);
+}
+
+/// `GpuiActivity` calls it with the path that stands for the document, or null without one.
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_hdvt_gpui_GpuiActivity_savesTo<'local>(
+    mut env: EnvUnowned<'local>,
+    _: JObject<'local>,
+    path: JString<'local>,
+) {
+    let read = env.with_env(|env| -> Result<_, jni::errors::Error> {
+        if path.is_null() {
+            return Ok(None);
+        }
+
+        path.try_to_string(env).map(PathBuf::from).map(Some)
+    });
+    tell_saves_to(match read.into_outcome() {
+        Outcome::Ok(path) => Ok(path),
+        _ => Err(anyhow!("Android could not say where the file goes")),
+    });
+}
+
+fn tell_saves_to(saves_to: SavesTo) {
+    if let Some(sender) = saving().take() {
+        sender.send(saves_to).ok();
+    }
+}
+
+fn saving() -> MutexGuard<'static, Option<oneshot::Sender<SavesTo>>> {
+    SAVING.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn tell_picked(picked: Picked) {

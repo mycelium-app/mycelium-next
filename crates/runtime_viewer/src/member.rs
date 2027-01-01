@@ -1,6 +1,7 @@
 use std::{
     collections::BTreeSet,
     fs::{self, DirBuilder, File},
+    future::pending,
     io::{self, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
@@ -10,8 +11,8 @@ use std::{
 
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use runtime_mesh::{
-    JoinCode, JoinError, Joining, Mesh, Network, Pictures, Priority, RelayAddress, Route,
-    SecretKey, Settings, StartError, Stream, public_relays, wait_for_call,
+    JoinCode, JoinError, Joining, Mesh, Network, Pictures, Priority, RecvStream, RelayAddress,
+    Route, SecretKey, SendStream, Settings, StartError, public_relays, wait_for_call,
 };
 use runtime_protocol::{
     command::CommandError,
@@ -22,7 +23,10 @@ use runtime_protocol::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::time::{sleep, timeout};
 
-use crate::notice::{NoticeArriving, NoticeReply};
+use crate::{
+    connection::{Nodes, NotOpened},
+    notice::{NoticeArriving, NoticeReply},
+};
 
 const WELCOME: &str = "welcome";
 const SETTINGS: &str = "settings";
@@ -123,6 +127,20 @@ pub struct Member {
     saved: Mutex<Saved>,
 }
 
+/// A phone's place for another app on the same phone. It holds the key: whoever has it is
+/// this machine, so it goes only to an app that is known to be ours.
+pub struct MemberCopy(Vec<u8>);
+
+impl MemberCopy {
+    pub fn from_bytes(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Saved {
     secret: [u8; 32],
@@ -150,12 +168,28 @@ impl Member {
     /// `None` if this phone has not joined a network.
     pub fn open(folder: &Path) -> io::Result<Option<Self>> {
         let saved = match fs::read(folder.join(FILE)) {
-            Ok(saved) => serde_json::from_slice(&saved)?,
+            Ok(saved) => Saved::read(&saved)?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
 
         Ok(Some(Self::new(folder, saved)))
+    }
+
+    /// Saves the place of another app's [`Member::copy`] in `folder`, instead of the one
+    /// there, unless that is the same phone and knows as much. Only one of the two
+    /// may run a [`Phone`](crate::Phone) at a time. An error never tells what the copy holds.
+    pub fn from_copy(folder: &Path, copy: &MemberCopy) -> io::Result<Self> {
+        let saved = Saved::read(copy.as_bytes())?;
+        if let Ok(Some(known)) = Self::open(folder)
+            && known.knows_as_much_as(&saved)
+        {
+            return Ok(known);
+        }
+
+        saved.write(folder)?;
+
+        Ok(Self::new(folder, saved))
     }
 
     fn new(folder: &Path, saved: Saved) -> Self {
@@ -168,6 +202,12 @@ impl Member {
 
     pub fn machine(&self) -> MachineId {
         self.secret.machine()
+    }
+
+    /// What this phone knows now. Take a new one each time, because the machines and relays
+    /// of a network change.
+    pub fn copy(&self) -> io::Result<MemberCopy> {
+        Ok(MemberCopy(serde_json::to_vec(&*self.saved())?))
     }
 
     /// Waits without connections until a machine of the network calls. Drop it
@@ -221,6 +261,11 @@ impl Member {
         }
     }
 
+    fn knows_as_much_as(&self, other: &Saved) -> bool {
+        let saved = self.saved();
+        saved.secret == other.secret && saved.told.at >= other.told.at
+    }
+
     fn take_in(&self, told: Told) -> io::Result<()> {
         let mut saved = self.saved();
         saved.told = told;
@@ -233,6 +278,16 @@ impl Member {
 }
 
 impl Saved {
+    /// An error never tells what is in `bytes`.
+    fn read(bytes: &[u8]) -> io::Result<Self> {
+        serde_json::from_slice(bytes).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the place in the network cannot be read",
+            )
+        })
+    }
+
     fn write(&self, folder: &Path) -> io::Result<()> {
         DirBuilder::new()
             .recursive(true)
@@ -292,15 +347,28 @@ pub(crate) struct Visit<'a> {
     mesh: Mesh,
 }
 
-/// Why no node took the app's connection.
-pub(crate) enum NotOpened {
-    NoNode,
-    Refused(CommandError),
-}
-
 impl Visit<'_> {
     pub(crate) fn connect_to_all(&self) {
         self.mesh.set_network(self.member.network());
+    }
+
+    /// Returns once a control plane node says that this phone was removed, by a state of the
+    /// ledger that is newer than what the phone knows. A node that is behind, is silent or is
+    /// too old to say so never counts.
+    pub(crate) async fn removed(&self) {
+        let mut removals = self.mesh.removals();
+        let removed = removals.wait_for(|removals| {
+            let told = self.member.saved().told.clone();
+            let nodes = told.machines_with(|role| role == Role::ControlPlane);
+
+            removals
+                .iter()
+                .any(|(node, at)| *at > told.at && nodes.contains(node))
+        });
+
+        if removed.await.is_err() {
+            pending().await
+        }
     }
 
     pub(crate) async fn network_changed(&self) {
@@ -309,37 +377,6 @@ impl Visit<'_> {
 
     pub(crate) async fn close(self) {
         self.mesh.close().await;
-    }
-
-    /// The control plane nodes that are connected, those without a relay in
-    /// between first.
-    pub(crate) fn nodes(&self) -> Vec<MachineId> {
-        let told = self.member.saved().told.clone();
-        let nodes = told.machines_with(|role| role == Role::ControlPlane);
-        let links = self.mesh.links().borrow().clone();
-        let (direct, through_relay): (Vec<_>, Vec<_>) = nodes
-            .into_iter()
-            .filter(|node| links.contains_key(node))
-            .partition(|node| links.get(node) == Some(&Route::Direct));
-
-        [direct, through_relay].concat()
-    }
-
-    /// The stream of an app's connection.
-    pub(crate) async fn open_app(&self, node: &MachineId) -> Result<Stream, NotOpened> {
-        let opened = timeout(OPENS_WITHIN, async {
-            let mut stream = self.mesh.open(node, VIEWER, Priority::Normal).await.ok()?;
-            stream.write_message(b"null").await.ok()?;
-            let answer = stream.read_message().await.ok()?;
-            let answer: Result<(), CommandError> = serde_json::from_slice(&answer).ok()?;
-
-            Some(answer.map(|()| stream))
-        });
-
-        match opened.await.ok().flatten() {
-            Some(opened) => opened.map_err(NotOpened::Refused),
-            None => Err(NotOpened::NoNode),
-        }
     }
 
     pub(crate) async fn next_notice(&self) -> NoticeArriving {
@@ -388,6 +425,42 @@ impl Visit<'_> {
                 Ok(()) => self.connect_to_all(),
                 Err(_) => sleep(WELCOME_WITHIN).await,
             }
+        }
+    }
+}
+
+impl Nodes for Visit<'_> {
+    type Node = MachineId;
+    type Read = RecvStream;
+    type Write = SendStream;
+
+    /// The control plane nodes that are connected, those without a relay in
+    /// between first.
+    fn nodes(&self) -> Vec<MachineId> {
+        let told = self.member.saved().told.clone();
+        let nodes = told.machines_with(|role| role == Role::ControlPlane);
+        let links = self.mesh.links().borrow().clone();
+        let (direct, through_relay): (Vec<_>, Vec<_>) = nodes
+            .into_iter()
+            .filter(|node| links.contains_key(node))
+            .partition(|node| links.get(node) == Some(&Route::Direct));
+
+        [direct, through_relay].concat()
+    }
+
+    async fn open(&self, node: &MachineId) -> Result<(RecvStream, SendStream), NotOpened> {
+        let opened = timeout(OPENS_WITHIN, async {
+            let mut stream = self.mesh.open(node, VIEWER, Priority::Normal).await.ok()?;
+            stream.write_message(b"null").await.ok()?;
+            let answer = stream.read_message().await.ok()?;
+            let answer: Result<(), CommandError> = serde_json::from_slice(&answer).ok()?;
+
+            Some(answer.map(|()| (stream.recv, stream.send)))
+        });
+
+        match opened.await.ok().flatten() {
+            Some(opened) => opened.map_err(NotOpened::Refused),
+            None => Err(NotOpened::NoNode),
         }
     }
 }

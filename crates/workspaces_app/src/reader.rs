@@ -15,14 +15,16 @@ use gpui_kit::{
 };
 use jiff::Timestamp;
 use runtime_protocol::id::Timestamp as At;
-use ui_appearance::{icon_button, list_entry, main_button, palette, problem, text, typing_edge};
+use ui_appearance::{palette, problem, typing_edge};
 use ui_artefacts::{
     draw::{self, Shown, kind_icon, kind_name},
     library::Entry,
 };
+use ui_chat::touch;
 
 use crate::{
     artefacts::{Reply, Request},
+    controls::{icon_button, list_entry, main_button, text},
     git_panel::empty,
     icons,
     reach::Reach,
@@ -446,10 +448,18 @@ impl Reader {
     }
 
     fn write_comment(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let is_touch = touch::is_on(cx);
         let failed = self.comment_problem.clone();
         let send = Button::new("send-comment")
             .primary()
-            .small()
+            .map(|button| {
+                if is_touch {
+                    let button = button.with_size(touch::KIT_SIZE).size(touch::PRESSED);
+                    button.rounded(px(24.))
+                } else {
+                    button.small()
+                }
+            })
             .icon(IconName::ArrowUp)
             .accessibility_label("Send comment")
             .tooltip("Send comment")
@@ -458,8 +468,13 @@ impl Reader {
         let composer = div()
             .h_flex()
             .min_h(px(42.))
-            .pr(px(5.))
-            .rounded(px(9.))
+            .map(|this| {
+                if is_touch {
+                    this.pl_2().rounded(px(24.))
+                } else {
+                    this.pr(px(5.)).rounded(px(9.))
+                }
+            })
             .bg(palette(cx).raised)
             .child(
                 div().flex_1().min_w_0().child(
@@ -475,7 +490,11 @@ impl Reader {
             .gap_2()
             .p(px(12.))
             .children(failed.map(|failed| problem("comment", failed, cx)))
-            .child(typing_edge(composer, is_typing, false, cx))
+            .child(if is_touch {
+                composer
+            } else {
+                typing_edge(composer, is_typing, false, cx)
+            })
     }
 
     fn restore_button(&self, cx: &mut Context<Self>) -> Option<Div> {
@@ -559,11 +578,12 @@ pub fn artefact_line(entry: &Entry, reach: &Reach, cx: &App) -> (SharedString, D
     let when = moment(entry.edited_at, reach, cx);
     let detail = format!("{}, {when}", kind_name(entry.kind));
     let label = format!("{}, {detail}", entry.title).into();
+    let is_touch = touch::is_on(cx);
     let line = div()
         .h_flex()
         .w_full()
         .min_w_0()
-        .gap(px(9.))
+        .gap(px(if is_touch { 14. } else { 9. }))
         .child(
             kind_icon(entry.kind)
                 .size_4()
@@ -575,7 +595,7 @@ pub fn artefact_line(entry: &Entry, reach: &Reach, cx: &App) -> (SharedString, D
                 .v_flex()
                 .flex_1()
                 .min_w_0()
-                .line_height(px(17.))
+                .line_height(px(if is_touch { 21. } else { 17. }))
                 .child(
                     one_line(entry.title.clone())
                         .text_size(text(px(13.5), cx))

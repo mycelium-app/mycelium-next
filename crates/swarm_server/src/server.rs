@@ -217,13 +217,8 @@ impl Server {
 
     fn open(&mut self, channel: ChannelId, by: OpenedBy) {
         match by {
-            OpenedBy::Window(machine) => {
-                let (sender, news) = mpsc::unbounded_channel();
-                self.windows.insert(channel, sender);
-                let keeper = self.keeper.clone();
-                let window = Window::new(keeper, channel, machine, self.me.clone(), self.reach);
-                tokio::spawn(window.serve(news));
-            }
+            OpenedBy::Window(machine) => self.open_window(channel, machine),
+            OpenedBy::Phone { through, .. } => self.open_window(channel, Some(through)),
             OpenedBy::Mcp => {
                 let runtime = self.keeper.runtime.clone();
                 let tools = self.tools.clone();
@@ -235,6 +230,15 @@ impl Server {
                 tokio::spawn(async move { runtime.request(close).await });
             }
         }
+    }
+
+    /// A phone may open every group, so the machine it is connected through limits it.
+    fn open_window(&mut self, channel: ChannelId, machine: Option<MachineId>) {
+        let (sender, news) = mpsc::unbounded_channel();
+        self.windows.insert(channel, sender);
+        let keeper = self.keeper.clone();
+        let window = Window::new(keeper, channel, machine, self.me.clone(), self.reach);
+        tokio::spawn(window.serve(news));
     }
 
     fn tell_windows(&mut self, news: &News) {

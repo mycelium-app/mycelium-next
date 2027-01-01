@@ -1,0 +1,34 @@
+[package]
+name = "phone_android"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "What Chats and Workspaces share on Android"
+
+[lib]
+doctest = false
+
+[dependencies]
+runtime_protocol = { workspace = true, features = ["client"] }
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+gpui_android = { path = "../gpui_android" }
+gpui-kit = { version = "=1.1.0", default-features = false, features = ["gpui-pre", "component", "assets", "syntect"] }
+jni = "0.22.4"
+log = "0.4"
+ndk-context = "0.1.1"
+# Packs the icons of gpui-kit into debug builds, which would read them from the computer.
+rust-embed = { version = "8.14.0", features = ["debug-embed"] }
+runtime_client = { path = "../runtime_client" }
+runtime_viewer = { path = "../runtime_viewer" }
+tokio.workspace = true
+ui_appearance = { path = "../ui_appearance" }
+ui_chat = { path = "../ui_chat" }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

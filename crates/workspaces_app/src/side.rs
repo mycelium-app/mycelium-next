@@ -10,28 +10,32 @@ use gpui_kit::{
     *,
 };
 use runtime_protocol::{desktop::Command, id::ChatId};
-use ui_appearance::{
-    filled_button, icon_button, list_entry, palette, pick, quiet_button, row, select, text,
-};
+use ui_appearance::{filled_button, palette};
 use ui_artefacts::library::Entry;
-use ui_chat::chats::{Link, Membership};
+use ui_chat::{
+    chats::{Link, Membership},
+    swipe::{Pages, Swipe, Way, pages, swiped},
+    touch,
+};
 use workspaces_protocol::message::Request;
 
 use crate::{
     assistant_panel::{AssistantPanel, OpenChat, Part},
+    controls::{icon_button, list_entry, quiet_button, row, select, text},
     desktop::{Desktop, Wish},
-    files::Files,
+    files::{Files, OpenFile},
     git::{Git, Open},
     git_panel::{empty, waiting},
     header::show_failure,
     icons,
+    menu::pick,
     reach::Reach,
     reader::{Below, Reader, artefact_line},
     servers::{On, Said, TRY_AGAIN},
     shelf::{Notice, Shelf, Status},
     sidebar::RAIL_WIDTH,
     terminals::Terminals,
-    widgets::{heading, note, title_bar},
+    widgets::{SEGMENT, heading, note, title_bar},
     window::WorkspacesWindow,
 };
 
@@ -40,6 +44,9 @@ const DESKTOP_WIDTH: Pixels = px(420.);
 const ASSISTANT_WIDTH: Pixels = px(390.);
 const AROUND_BAR: Pixels = px(8.);
 const AROUND_TAB: Pixels = px(8.);
+const AROUND_TOUCHED_TAB: Pixels = px(7.);
+const AROUND_TOUCHED_TABS: Pixels = px(5.);
+const TAB_TEXT: Pixels = px(11.5);
 const TEXT_OF_A_BUTTON: Rems = rems(0.875);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,8 +63,11 @@ pub enum Tab {
 pub enum Ask {
     Close,
     Open(ChatId, Open),
+    OpenArtefact(ChatId, Target),
     OpenChat(ChatId),
     ExpandDesktop(Entity<Desktop>),
+    /// The file that was pressed in the files, on a phone.
+    OpenFile,
 }
 
 pub struct Side {
@@ -65,6 +75,8 @@ pub struct Side {
     shelf: Entity<Shelf>,
     tab: Tab,
     assistant_tab: Tab,
+    /// The parts beside one another, on a phone.
+    pages: Pages,
     shown: Option<ChatId>,
     /// Kept while the window is open, with what the person wrote in them.
     benches: HashMap<ChatId, Bench>,
@@ -117,6 +129,7 @@ impl Side {
             shelf,
             tab: Tab::Git,
             assistant_tab: Tab::Of(Part::Work),
+            pages: Pages::new(0, 0),
             shown: None,
             benches: HashMap::new(),
             watching: None,
@@ -137,7 +150,7 @@ impl Side {
         let Some(bench) = self.benches.remove(&old) else {
             return;
         };
-        let files = cx.new(|cx| Files::new(self.reach.clone(), new, None, cx));
+        let files = self.files(new, None, cx);
         self.benches.insert(new, Bench { files, ..bench });
         if self.shown == Some(old) {
             self.show(Some(new), window, cx);
@@ -171,7 +184,7 @@ impl Side {
         let assistant = records.assistant_of(chat);
         let assistant = assistant.and_then(|id| Some((records.assistant(id)?.0, id)));
         if let Some((group, assistant)) = assistant {
-            let files = cx.new(|cx| Files::new(reach.clone(), chat, None, cx));
+            let files = self.files(chat, None, cx);
             let panel = cx.new(|cx| AssistantPanel::new(reach, group, assistant, window, cx));
             cx.subscribe(&panel, |_, _, OpenChat(chat): &OpenChat, cx| {
                 cx.emit(Ask::OpenChat(*chat));
@@ -186,7 +199,7 @@ impl Side {
         }
 
         let git = cx.new(|cx| Git::new(reach.clone(), chat, window, cx));
-        let files = cx.new(|cx| Files::new(reach.clone(), chat, Some(git.clone()), cx));
+        let files = self.files(chat, Some(git.clone()), cx);
         let terminals = cx.new(|cx| Terminals::new(reach.clone(), chat, cx));
         let desktop = cx.new(|cx| Desktop::new(reach, chat, window, cx));
         cx.subscribe_in(&desktop, window, |_, desktop, wish: &Wish, window, cx| {
@@ -222,6 +235,18 @@ impl Side {
         }
     }
 
+    fn files(
+        &self,
+        chat: ChatId,
+        git: Option<Entity<Git>>,
+        cx: &mut Context<Self>,
+    ) -> Entity<Files> {
+        let files = cx.new(|cx| Files::new(self.reach.clone(), chat, git, cx));
+        cx.subscribe(&files, |_, _, _: &OpenFile, cx| cx.emit(Ask::OpenFile))
+            .detach();
+        files
+    }
+
     fn shown_bench(&self) -> Option<&Bench> {
         self.benches.get(&self.shown?)
     }
@@ -230,6 +255,7 @@ impl Side {
     /// person looks at that.
     fn follow_tab(&mut self, cx: &mut Context<Self>) {
         self.watch_desktop(cx);
+        self.pages.show(self.shown_part(), cx);
         match self.shown_bench().map(|bench| &bench.of) {
             Some(Of::Workspace { terminals, .. }) if self.tab == Tab::Terminal => {
                 terminals.clone().update(cx, Terminals::show);
@@ -308,7 +334,20 @@ impl Side {
     /// What the names of all parts need beside each other, with the buttons after them.
     fn parts_width(&self, window: &Window, cx: &App) -> Pixels {
         let font = font(cx.theme().font_family.clone());
-        let size = TEXT_OF_A_BUTTON.to_pixels(window.rem_size());
+        let font = if touch::is_on(cx) {
+            Font {
+                weight: FontWeight::SEMIBOLD,
+                ..font
+            }
+        } else {
+            font
+        };
+        let is_touch = touch::is_on(cx);
+        let (size, around) = if is_touch {
+            (text(TAB_TEXT, cx), AROUND_TOUCHED_TAB)
+        } else {
+            (TEXT_OF_A_BUTTON.to_pixels(window.rem_size()), AROUND_TAB)
+        };
         let names = self.parts().iter().map(|(name, _)| {
             let run = TextRun {
                 len: name.len(),
@@ -321,9 +360,13 @@ impl Side {
             let name = window
                 .text_system()
                 .shape_line((*name).into(), size, &[run], None);
-            name.width.ceil() + AROUND_TAB * 2.
+            name.width.ceil() + around * 2.
         });
         let names = names.fold(px(0.), |all, name| all + name);
+        if is_touch {
+            return names + AROUND_TOUCHED_TABS * 2.;
+        }
+
         let close = row(px(32.), cx);
         names + close + AROUND_BAR * 2. + window_buttons_width(window, cx)
     }
@@ -408,14 +451,31 @@ impl Side {
     ) -> Button {
         let colours = *palette(cx);
         let is_shown = shown == tab;
+        let is_touch = touch::is_on(cx);
         let (colour, text_colour) = if is_shown {
             (colours.selected, colours.text)
+        } else if is_touch {
+            (colours.background, colours.muted)
         } else {
             (colours.side, colours.muted)
         };
-        filled_button(name, colour, colours.hover, text_colour, cx)
-            .h(row(px(30.), cx))
-            .px(AROUND_TAB)
+        let hover = if is_shown && is_touch {
+            colour
+        } else {
+            colours.hover
+        };
+        let button = filled_button(name, colour, hover, text_colour, cx);
+        let button = if is_touch {
+            button
+                .h(SEGMENT)
+                .px(AROUND_TOUCHED_TAB)
+                .rounded(px(12.))
+                .text_size(text(TAB_TEXT, cx))
+                .font_semibold()
+        } else {
+            button.h(row(px(30.), cx)).px(AROUND_TAB)
+        };
+        button
             .label(name)
             .toggled(is_shown)
             .on_click(cx.listener(move |this, _, window, cx| {
@@ -443,30 +503,33 @@ impl Side {
         div()
             .flex_1()
             .min_w_0()
-            .child(pick(button, options, choose))
+            .child(pick("Part", button, options, choose))
             .into_any_element()
     }
 
     fn choose(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
-        let of = self.shown_bench().map(|bench| &bench.of);
-        let terminals = match of {
-            Some(Of::Workspace { terminals, .. }) => {
-                let terminals = terminals.clone();
-                self.tab = tab;
-                Some(terminals)
-            }
-            Some(Of::Assistant(_)) => {
-                self.assistant_tab = tab;
-                None
-            }
-            None => None,
+        self.show_part(tab, cx);
+        let terminals = match self.shown_bench().map(|bench| &bench.of) {
+            Some(Of::Workspace { terminals, .. }) => Some(terminals.clone()),
+            Some(Of::Assistant(_)) | None => None,
         };
-        self.follow_tab(cx);
-        if let Some(terminals) = terminals.filter(|_| tab == Tab::Terminal) {
+        if touch::is_on(cx) {
+            window.blur(cx);
+        } else if let Some(terminals) = terminals.filter(|_| tab == Tab::Terminal) {
             terminals.update(cx, |terminals, cx| terminals.focus(window, cx));
         }
 
         cx.notify();
+    }
+
+    fn show_part(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        match self.shown_bench().map(|bench| &bench.of) {
+            Some(Of::Workspace { .. }) => self.tab = tab,
+            Some(Of::Assistant(_)) => self.assistant_tab = tab,
+            None => {}
+        }
+
+        self.follow_tab(cx);
     }
 
     /// Shows an artefact beside the chat.
@@ -486,7 +549,7 @@ impl Side {
         }
     }
 
-    fn close_artefact(&mut self, cx: &mut Context<Self>) {
+    pub fn close_artefact(&mut self, cx: &mut Context<Self>) {
         let bench = self.shown.and_then(|chat| self.benches.get_mut(&chat));
         if let Some(bench) = bench {
             bench.artefact = None;
@@ -509,7 +572,7 @@ impl Side {
                 sentence,
                 button,
             }) => {
-                let sentence = sentence.filter(|_| button.is_none());
+                let sentence = sentence.filter(|_| button.is_none() || touch::is_on(cx));
                 let button = button.map(|button| {
                     quiet_button("artefacts-action", button.label(), cx).on_click(cx.listener(
                         move |this, _, _, cx| {
@@ -526,6 +589,7 @@ impl Side {
                 .size_full()
                 .items_center()
                 .justify_center()
+                .text_center()
                 .gap(px(12.))
                 .p(px(20.))
                 .text_size(text(px(13.), cx))
@@ -579,11 +643,11 @@ impl Side {
             let (label, line) = artefact_line(entry, &self.reach, cx);
             let id = ElementId::Name(format!("artefact-{target:?}").into());
             list_entry(id, label, false, cx)
-                .min_h(row(px(46.), cx))
+                .min_h(if touch::is_on(cx) { px(60.) } else { px(46.) })
                 .child(line)
-                .on_click(cx.listener(move |this, _, window, cx| {
+                .on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(chat) = this.shown {
-                        this.open_artefact(chat, target, window, cx);
+                        cx.emit(Ask::OpenArtefact(chat, target));
                     }
                 }))
         });
@@ -597,13 +661,13 @@ impl Side {
         })
     }
 
-    fn body(&self, bench: &Bench, cx: &mut Context<Self>) -> AnyElement {
+    fn body(&self, bench: &Bench, tab: Tab, cx: &mut Context<Self>) -> AnyElement {
         match &bench.of {
             Of::Workspace {
                 git,
                 terminals,
                 desktop,
-            } => match self.tab {
+            } => match tab {
                 Tab::Git | Tab::Of(_) => git.clone().into_any_element(),
                 Tab::Files => bench.files.clone().into_any_element(),
                 Tab::Terminal => terminals.clone().into_any_element(),
@@ -612,13 +676,145 @@ impl Side {
             },
             Of::Assistant(panel) => {
                 let has_files = self.shown.is_some_and(|chat| self.has_started(chat, cx));
-                match self.assistant_tab {
+                match tab {
                     Tab::Files if has_files => bench.files.clone().into_any_element(),
                     Tab::Files => empty("No files yet", cx).size_full().into_any_element(),
                     _ => panel.clone().into_any_element(),
                 }
             }
         }
+    }
+}
+
+impl Side {
+    fn shown_tab(&self) -> Tab {
+        match self.shown_bench().map(|bench| &bench.of) {
+            Some(Of::Assistant(_)) => self.assistant_tab,
+            _ => self.tab,
+        }
+    }
+
+    fn shown_part(&self) -> usize {
+        let shown = self.shown_tab();
+        let mut parts = self.parts().iter();
+        parts.position(|(_, tab)| *tab == shown).unwrap_or_default()
+    }
+
+    /// Whether a finger leads to another part, on a phone.
+    pub fn leads(&self, way: Way, cx: &App) -> bool {
+        self.pages.leads(way) && !self.is_desktop_in_use(cx)
+    }
+
+    /// Whether the desktop shows and the person controls it. It gets what a finger does then.
+    pub fn is_desktop_in_use(&self, cx: &App) -> bool {
+        let desktop = self.shown_bench().and_then(|bench| match &bench.of {
+            Of::Workspace { desktop, .. } => Some(desktop),
+            Of::Assistant(_) => None,
+        });
+        let is_in_use = desktop.is_some_and(|desktop| desktop.read(cx).is_in_use());
+        is_in_use && self.shown_tab() == Tab::Desktop
+    }
+
+    fn swipe(&mut self, swipe: Swipe, window: &mut Window, cx: &mut Context<Self>) {
+        self.pages.swipe(swipe, window.viewport_size().width, cx);
+        let part = self.parts().get(self.pages.at());
+        if let Some((_, tab)) = part.filter(|(_, tab)| *tab != self.shown_tab()) {
+            window.blur(cx);
+            self.show_part(*tab, cx);
+        }
+
+        cx.notify();
+    }
+
+    /// The names of the parts above the one that shows.
+    fn on_phone(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let parts = self.parts();
+        self.pages.set_last(parts.len() - 1);
+        let moved = self.pages.shown(window, cx);
+        let shown = self.shown_tab();
+        let edges = window.insets().effective();
+        let room = window.viewport_size().width - edges.left - edges.right;
+        let names: Vec<AnyElement> = if room >= self.parts_width(window, cx) {
+            let names = parts.iter();
+            let names =
+                names.map(|(name, tab)| self.tab_button(name, *tab, shown, cx).into_any_element());
+            names.collect()
+        } else {
+            vec![self.part_choice(parts, shown, cx)]
+        };
+        let bench = self.shown_bench();
+        let mut body = |index: usize| {
+            let tab = parts.get(index).map_or(shown, |(_, tab)| *tab);
+            let body = bench.map(|bench| self.body(bench, tab, cx));
+            div().size_full().children(body).into_any_element()
+        };
+        let front = body(moved.front);
+        let behind = moved.behind.map(body);
+        let (asked, swiped_) = (cx.entity(), cx.entity());
+        let finger = swiped(
+            "parts",
+            move |way, cx| asked.read(cx).leads(way, cx),
+            move |swipe, window, cx| {
+                swiped_.update(cx, |this, cx| this.swipe(swipe, window, cx));
+            },
+            window,
+            cx,
+        );
+        div()
+            .id("side-panel")
+            .role(Role::Complementary)
+            .aria_label("Side panel")
+            .v_flex()
+            .size_full()
+            .child(
+                div()
+                    .h_flex()
+                    .flex_none()
+                    .justify_between()
+                    .px(AROUND_TOUCHED_TABS)
+                    .py(px(2.))
+                    .children(names),
+            )
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(finger)
+                    .child(pages(moved, front, behind, palette(cx).background)),
+            )
+            .into_any_element()
+    }
+
+    /// The file that is open in the files, as a page.
+    pub fn file_page(&self, back: Button, cx: &mut Context<Self>) -> AnyElement {
+        let files = self.shown_bench().map(|bench| bench.files.clone());
+        let page = files.map(|files| files.update(cx, |files, cx| files.page(back, cx)));
+        div().size_full().children(page).into_any_element()
+    }
+
+    /// The artefact that is open, as a page.
+    pub fn artefact_page(&self, back: Button, cx: &mut Context<Self>) -> AnyElement {
+        let Some(reader) = self.shown_bench().and_then(|bench| bench.artefact.clone()) else {
+            return div().into_any_element();
+        };
+        let head = div()
+            .h_flex()
+            .flex_none()
+            .min_h(px(56.))
+            .px_1()
+            .gap_1()
+            .child(back)
+            .child(reader.read(cx).name(cx))
+            .child(Reader::below_button(&reader, Below::Comments, cx))
+            .child(Reader::open_button(&reader, cx));
+        div()
+            .v_flex()
+            .size_full()
+            .child(head)
+            .child(div().flex_1().min_h_0().child(reader))
+            .into_any_element()
     }
 }
 
@@ -635,19 +831,20 @@ fn not_done(command: Command) -> &'static str {
 
 impl Render for Side {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if touch::is_on(cx) {
+            return self.on_phone(window, cx);
+        }
+
         let bench = self.shown_bench();
         let room = window.viewport_size().width - RAIL_WIDTH;
         let fits_parts =
             WorkspacesWindow::fits_panel(window) || room >= self.parts_width(window, cx);
         let tabs = self.parts();
-        let shown = match bench.map(|bench| &bench.of) {
-            Some(Of::Assistant(_)) => self.assistant_tab,
-            _ => self.tab,
-        };
+        let shown = self.shown_tab();
         let artefact = bench.and_then(|bench| bench.artefact.clone());
         let body = match &artefact {
             Some(artefact) => Some(artefact.clone().into_any_element()),
-            None => bench.map(|bench| self.body(bench, cx)),
+            None => bench.map(|bench| self.body(bench, shown, cx)),
         };
         let top: Vec<AnyElement> = match &artefact {
             Some(artefact) => {
@@ -682,8 +879,9 @@ impl Render for Side {
             .v_flex()
             .size_full()
             .bg(palette(cx).side)
-            .child(title_bar(top, AROUND_BAR, palette(cx).side))
+            .child(title_bar(top, AROUND_BAR, palette(cx).side, cx))
             .child(div().flex_1().min_h_0().children(body))
+            .into_any_element()
     }
 }
 

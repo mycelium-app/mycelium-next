@@ -10,16 +10,17 @@ use gpui_kit::{
 };
 use jiff::{Timestamp as Moment, civil::Date, tz::TimeZone};
 use runtime_protocol::id::{GroupId, Timestamp};
-use ui_appearance::{
-    TextBox, confirm, delete_button, field, main_button, palette, pick, problem, quiet_button,
-    select, text, text_field,
-};
+use ui_appearance::{confirm, field, palette, problem};
 use workspaces_protocol::{
     message::What,
     record::{AssistantId, Repeats, Schedule, ScheduleId},
 };
 
-use crate::servers::Servers;
+use crate::{
+    controls::{TextBox, delete_button, main_button, quiet_button, select, text, text_field},
+    menu::pick,
+    servers::Servers,
+};
 
 const DAYS: [&str; 7] = [
     "Monday",
@@ -325,7 +326,7 @@ impl ScheduleForm {
             .map(|(name, every)| ((*name).into(), *every, *every == chosen))
             .collect();
         let button = select("repeats", "Repeats", None, self.every.name(), cx);
-        pick(button, options, move |every, _, cx| {
+        pick("Repeats", button, options, move |every, _, cx| {
             this.update(cx, |this, cx| {
                 this.every = every;
                 cx.notify();
@@ -363,7 +364,7 @@ impl ScheduleForm {
                     .map(|(name, day)| ((*name).into(), day, day == chosen))
                     .collect();
                 let button = select("week-day", "Day", None, day_name(self.week_day), cx);
-                let days = pick(button, options, move |day, _, cx| {
+                let days = pick("Day", button, options, move |day, _, cx| {
                     this.update(cx, |this, cx| {
                         this.week_day = day;
                         cx.notify();
@@ -377,7 +378,7 @@ impl ScheduleForm {
                     .map(|day| (day.to_string().into(), day, day == chosen))
                     .collect();
                 let button = select("month-day", "Day", None, self.month_day.to_string(), cx);
-                let days = pick(button, options, move |day, _, cx| {
+                let days = pick("Day", button, options, move |day, _, cx| {
                     this.update(cx, |this, cx| {
                         this.month_day = day;
                         cx.notify();
@@ -402,7 +403,7 @@ impl Render for ScheduleForm {
         let time = text_field(label, time, self.problems.time.as_ref(), cx);
         let message = field(
             "Message to send",
-            TextBox::of_lines("Message to send", &self.message).height(px(92.)),
+            TextBox::of_lines("Message to send", &self.message, px(92.)),
             cx,
         )
         .children(

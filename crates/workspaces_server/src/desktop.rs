@@ -142,7 +142,7 @@ pub async fn open_program(
     } else {
         let machine = summary.machine.ok_or(Problem::NoFolder)?;
         let request = message::Request::RunOnDesktop { chat, command };
-        server.ask_machine(machine, request).await?;
+        server.ask_machine(machine, request, None).await?;
     }
 
     screen.settle().await;

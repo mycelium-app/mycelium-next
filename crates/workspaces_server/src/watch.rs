@@ -18,10 +18,10 @@ const MOST_FILES: usize = 5_000;
 
 impl Server {
     /// Tells the window each time. Never ends.
-    pub async fn watch(self, channel: ChannelId, chat: ChatId, folder: PathBuf) {
+    pub async fn watch(&self, channel: ChannelId, chat: ChatId, folder: &Path) {
         let mut before = None;
         loop {
-            let now = self.look_of(chat, &folder).await;
+            let now = self.look_of(chat, folder).await;
             let has_changed = before.is_some_and(|before| before != now);
             if has_changed {
                 self.send(channel, &ToWindow::FolderChanged { chat });

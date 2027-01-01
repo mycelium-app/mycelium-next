@@ -1,24 +1,27 @@
 //! The rail, and the list of workspaces beside it.
 
+use std::rc::Rc;
+
 use gpui_kit::{
     component::{
         StyledExt, TitleBar,
         button::{Button, ButtonVariants},
-        menu::{DropdownMenu, PopupMenuItem},
     },
     prelude::FluentBuilder,
     *,
 };
 use runtime_protocol::id::GroupId;
-use ui_appearance::{agent_picture, group_colour, list_entry, palette, row, text};
-use ui_chat::network::Network;
+use ui_appearance::{agent_picture, group_colour, palette};
+use ui_chat::{network::Network, touch};
 use workspaces_protocol::record::Key;
 
 use crate::{
+    controls::{list_entry, row, text},
     icons::{self, icon},
     import::open_import,
     listing::{Entry, Stage, short_age},
-    widgets::{entry as item, heading, one_line, sign, symbol},
+    menu::{Choice, MenuButton},
+    widgets::{entry as item, heading, heading_text, one_line, sign, symbol},
     window::{Page, WorkspacesWindow},
 };
 
@@ -149,32 +152,34 @@ impl WorkspacesWindow {
                 .on_click(cx.listener(|this, _, _, cx| this.show_page(Page::History, cx))),
             )
             .child(div().flex_1())
-            .child(
-                button("settings", icons::SETTINGS, "Settings".to_owned(), false)
-                    .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
-                        let (view, importing) = (view.clone(), importing.clone());
-                        menu.item(item("Appearance", icons::APPEARANCE, |window, cx| {
-                            Self::show_appearance(window, cx);
-                        }))
-                        .item(item(
-                            "Runtime settings",
-                            icons::RUNTIME,
-                            move |window, cx| {
-                                view.update(cx, |view, cx| {
-                                    view.open_settings("accounts", window, cx);
-                                });
-                            },
-                        ))
-                        .item(item(
-                            "Import from Mycelium",
-                            icons::IMPORT,
-                            move |window, cx| {
-                                let (chats, servers) = importing.clone();
-                                open_import(chats, servers, window, cx);
-                            },
-                        ))
-                    }),
-            )
+            .child(MenuButton::new(
+                button("settings", icons::SETTINGS, "Settings".to_owned(), false),
+                "Settings",
+                Anchor::BottomLeft,
+                move |menu, _| {
+                    let (view, importing) = (view.clone(), importing.clone());
+                    menu.choice(item("Appearance", icons::APPEARANCE, |window, cx| {
+                        Self::show_appearance(window, cx);
+                    }))
+                    .choice(item(
+                        "Runtime settings",
+                        icons::RUNTIME,
+                        move |window, cx| {
+                            view.update(cx, |view, cx| {
+                                view.open_settings("accounts", window, cx);
+                            });
+                        },
+                    ))
+                    .choice(item(
+                        "Import from Mycelium",
+                        icons::IMPORT,
+                        move |window, cx| {
+                            let (chats, servers) = importing.clone();
+                            open_import(chats, servers, window, cx);
+                        },
+                    ))
+                },
+            ))
     }
 
     /// `is_alone` if there is no room for a page beside it.
@@ -184,15 +189,6 @@ impl WorkspacesWindow {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let colours = *palette(cx);
-        let mut entries = self.entries(cx);
-        entries.retain(|entry| entry.archived != Some(true));
-        let sections = Stage::ALL.map(|stage| {
-            let of_stage: Vec<&Entry> = entries
-                .iter()
-                .filter(|entry| entry.stage == stage)
-                .collect();
-            (!of_stage.is_empty()).then(|| self.section(stage, &of_stage, cx))
-        });
         div()
             .id("workspace-list")
             .role(Role::Navigation)
@@ -227,22 +223,62 @@ impl WorkspacesWindow {
                     .pb_3()
                     .child(self.assistant_section(cx))
                     .child(heading("Workspaces", cx).px_2().pt(px(8.)).pb(px(4.)))
-                    .children(sections.into_iter().flatten()),
+                    .children(self.sections("", cx)),
             )
+    }
+
+    /// The workspaces with the wanted words, under where they stand.
+    pub(crate) fn sections(&self, wanted: &str, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut entries = self.entries(cx);
+        entries.retain(|entry| entry.archived != Some(true) && self.matches(entry, wanted, cx));
+        let is_open = self.shows_settled || !wanted.is_empty();
+        let sections = Stage::ALL.map(|stage| {
+            let of_stage: Vec<&Entry> = entries
+                .iter()
+                .filter(|entry| entry.stage == stage)
+                .collect();
+            let is_open = is_open || stage != Stage::Settled;
+            (!of_stage.is_empty()).then(|| self.section(stage, &of_stage, is_open, cx))
+        });
+        sections.into_iter().flatten().collect()
+    }
+
+    /// The name of the group that is chosen, and all that can be.
+    pub(crate) fn groups(
+        &self,
+        this: &Entity<Self>,
+        cx: &App,
+    ) -> (SharedString, Rc<dyn Fn() -> Vec<Choice>>) {
+        let groups = self.network(cx).map(Network::groups).unwrap_or_default();
+        let groups = groups
+            .iter()
+            .map(|(id, group)| (Some(*id), group.name.clone().into()));
+        let all = std::iter::once((None, SharedString::from("All groups")));
+        let groups: Vec<(Option<Option<GroupId>>, SharedString)> = all.chain(groups).collect();
+        let chosen = self.only_group;
+        let name = groups.iter().find(|(only, _)| *only == chosen);
+        let name = name.map_or_else(|| "All groups".into(), |(_, name)| name.clone());
+        let this = this.clone();
+        let choices = move || {
+            let choices = groups.iter().map(|(only, name)| {
+                let (this, only) = (this.clone(), *only);
+                Choice::new(name.clone(), move |_, cx| {
+                    this.update(cx, |this, cx| {
+                        this.only_group = only;
+                        cx.notify();
+                    });
+                })
+                .chosen(only == chosen)
+            });
+            choices.collect()
+        };
+        (name, Rc::new(choices))
     }
 
     fn group_filter(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let colours = *palette(cx);
-        let groups = self.network(cx).map(Network::groups).unwrap_or_default();
-        let groups: Vec<(Option<GroupId>, SharedString)> = groups
-            .iter()
-            .map(|(id, group)| (*id, group.name.clone().into()))
-            .collect();
-        let chosen = self.only_group;
-        let name = groups.iter().find(|(id, _)| Some(*id) == chosen);
-        let name = name.map_or_else(|| "All groups".into(), |(_, name)| name.clone());
-        let this = cx.entity();
-        Button::new("group-filter")
+        let (name, choices) = self.groups(&cx.entity(), cx);
+        let button = Button::new("group-filter")
             .ghost()
             .w_full()
             .h(px(54.))
@@ -258,30 +294,19 @@ impl WorkspacesWindow {
                     .child(icon(icons::ALL_GROUPS).size(px(17.)))
                     .child(one_line(name).flex_1())
                     .child(icon(icons::DOWN).size_4()),
-            )
-            .dropdown_menu(move |menu, _, _| {
-                let options = groups.iter().map(|(id, name)| (Some(*id), name.clone()));
-                let all = std::iter::once((None, SharedString::from("All groups")));
-                all.chain(options).fold(
-                    menu.accessibility_label("Groups")
-                        .min_w(px(314.))
-                        .scrollable(true),
-                    |menu, (only, name)| {
-                        let this = this.clone();
-                        menu.item(PopupMenuItem::new(name).checked(only == chosen).on_click(
-                            move |_, _, cx| {
-                                this.update(cx, |this, cx| {
-                                    this.only_group = only;
-                                    cx.notify();
-                                });
-                            },
-                        ))
-                    },
-                )
-            })
+            );
+        MenuButton::new(button, "Groups", Anchor::TopLeft, move |menu, _| {
+            menu.least_width(px(314.)).scrolls().choices(choices())
+        })
     }
 
-    fn section(&self, stage: Stage, entries: &[&Entry], cx: &mut Context<Self>) -> AnyElement {
+    fn section(
+        &self,
+        stage: Stage,
+        entries: &[&Entry],
+        is_open: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let colours = *palette(cx);
         let (picture, colour) = match stage {
             Stage::NeedsInput => (icons::NEEDS_INPUT, colours.warning),
@@ -290,7 +315,6 @@ impl WorkspacesWindow {
             Stage::Working => (icons::WORKING, colours.accent),
             Stage::Settled => (icons::CHECK, colours.muted),
         };
-        let is_open = stage != Stage::Settled || self.shows_settled;
         let name = match stage {
             Stage::Settled => format!("Settled ({})", entries.len()),
             _ => stage.name().to_owned(),
@@ -298,9 +322,7 @@ impl WorkspacesWindow {
         let content = |this: Div| {
             this.h_flex()
                 .gap(px(9.))
-                .text_size(text(px(13.), cx))
-                .font_medium()
-                .text_color(colours.muted)
+                .map(|this| heading_text(this, cx))
                 .child(icon(picture).size_4().text_color(colour))
                 .child(name.clone())
         };
@@ -346,7 +368,8 @@ impl WorkspacesWindow {
         let colours = *palette(cx);
         let chat = entry.chat;
         let chats = self.chats.read(cx);
-        let is_shown = self.page == Page::Workspaces && chats.current() == Some(chat);
+        let is_touch = touch::is_on(cx);
+        let is_shown = !is_touch && self.page == Page::Workspaces && chats.current() == Some(chat);
         let age = short_age(entry.at, self.time());
         let branch = self.branches.read(cx).of(chat).map(str::to_owned);
         let harness = entry.harness.as_ref();
@@ -364,7 +387,13 @@ impl WorkspacesWindow {
             .read(cx)
             .records()
             .is_slow(entry.group, &Key::Workspace(chat));
-        let place = (entry.folder.is_some() || branch.is_some()).then(|| {
+        let folder = entry.folder.clone().filter(|_| is_touch).map(|folder| {
+            one_line(folder)
+                .text_size(text(px(11.), cx))
+                .line_height(px(18.))
+                .text_color(colours.muted)
+        });
+        let place = (!is_touch && (entry.folder.is_some() || branch.is_some())).then(|| {
             div()
                 .h_flex()
                 .min_w_0()
@@ -390,13 +419,14 @@ impl WorkspacesWindow {
                 }))
         });
         let signs = harness
+            .filter(|_| !is_touch)
             .zip(harness_name)
             .map(|(harness, name)| {
                 let picture = agent_picture(harness.as_str());
                 sign("harness", picture, px(15.), colours.muted, name).into_any_element()
             })
             .into_iter()
-            .chain(machine.map(|(picture, name)| {
+            .chain(machine.filter(|_| !is_touch).map(|(picture, name)| {
                 let colour = machine_colour(&name);
                 sign("machine", picture, px(15.), colour, name).into_any_element()
             }));
@@ -406,13 +436,17 @@ impl WorkspacesWindow {
             is_shown,
             cx,
         )
-        .gap_2()
-        .min_h(row(px(45.), cx))
-        .pl(px(20.))
+        .gap(px(if is_touch { 14. } else { 8. }))
+        .min_h(row(px(if is_touch { 60. } else { 45. }), cx))
+        .pl(px(if is_touch { 8. } else { 20. }))
         .pr_2()
         .py(px(5.))
         .when(is_pending, |this| this.opacity(0.6))
-        .child(symbol(self.group(entry.group, cx), px(17.), cx))
+        .child(symbol(
+            self.group(entry.group, cx),
+            px(if is_touch { 18. } else { 17. }),
+            cx,
+        ))
         .child(
             div()
                 .v_flex()
@@ -421,14 +455,16 @@ impl WorkspacesWindow {
                 .child(
                     one_line(entry.name.clone())
                         .line_height(relative(1.36))
+                        .when(is_touch, |this| this.text_color(colours.text))
                         .when(is_shown, |this| this.font_medium()),
                 )
-                .children(place),
+                .children(place)
+                .children(folder),
         )
         .child(
             div()
                 .flex_none()
-                .text_size(text(px(12.5), cx))
+                .text_size(text(px(if is_touch { 11. } else { 12.5 }), cx))
                 .text_color(colours.muted)
                 .child(age),
         )

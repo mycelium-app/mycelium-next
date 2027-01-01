@@ -1,12 +1,7 @@
 //! The Desktop part of the side panel, and the same desktop as a whole page.
 
 use gpui_kit::{
-    component::{
-        ActiveTheme, Sizable, StyledExt,
-        button::Button,
-        menu::{DropdownMenu, PopupMenu},
-        spinner::Spinner,
-    },
+    component::{ActiveTheme, Sizable, StyledExt, button::Button, spinner::Spinner},
     prelude::FluentBuilder,
     *,
 };
@@ -16,13 +11,16 @@ use runtime_protocol::{
     id::ChatId,
 };
 use tokio::sync::{mpsc, watch};
-use ui_appearance::{busy, icon_button, main_button, palette, row, text};
+use ui_appearance::{busy, palette};
+use ui_chat::touch;
 
 use crate::{
     changes::back_button,
+    controls::{icon_button, main_button, row, text},
     git_panel::waiting,
     header::FITS_DETAILS,
     icons::{self, icon},
+    menu::{Menu, MenuButton},
     reach::Reach,
     screen::{Picture, Screen},
     servers::TRY_AGAIN,
@@ -266,6 +264,11 @@ impl Desktop {
     }
 
     /// What the person sees, with what they asked for already done.
+    /// Whether the person uses it, so that a finger on it is for it.
+    pub fn is_in_use(&self) -> bool {
+        matches!(self.shown(), Some((_, true)))
+    }
+
     fn shown(&self) -> Option<(State, bool)> {
         let (state, has_control) = self.known.clone()?;
         let free = if self.is_agents {
@@ -376,7 +379,7 @@ impl Desktop {
                     sign: desktop(),
                     title: format!("VNC is off on {machine}").into(),
                     detail: None,
-                    action: Some(open),
+                    action: (!touch::is_on(cx)).then_some(open),
                 }
             }
             State::Missing(programs) => {
@@ -494,7 +497,7 @@ impl Desktop {
         }
 
         let this = cx.entity();
-        let menu = move |menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
+        let menu = move |menu: Menu, _: &App| {
             let act = |command: Command| {
                 let this = this.clone();
                 move |_: &mut Window, cx: &mut App| {
@@ -505,10 +508,11 @@ impl Desktop {
             };
             let restart = entry("Restart desktop", icons::RESTART, act(Command::Restart));
             let stop = entry("Stop desktop", icons::STOP, act(Command::Stop));
-            menu.min_w(px(200.)).item(restart).item(stop)
+            menu.least_width(px(200.)).choice(restart).choice(stop)
         };
-        let button = icon_button("desktop-menu", icons::MORE, "More for this desktop", cx);
-        let button = button.dropdown_menu_with_anchor(Anchor::TopRight, menu);
+        let label = "More for this desktop";
+        let button = icon_button("desktop-menu", icons::MORE, label, cx);
+        let button = MenuButton::new(button, label, Anchor::TopRight, menu);
         Some(button.into_any_element())
     }
 
@@ -592,7 +596,8 @@ impl Render for Desktop {
         }
 
         let is_out_of_reach = self.is_out_of_reach(cx);
-        let expand = (!is_out_of_reach).then(|| {
+        let is_touch = touch::is_on(cx);
+        let expand = (!is_out_of_reach && !is_touch).then(|| {
             icon_button("expand-desktop", icons::EXPAND, "Expand the desktop", cx)
                 .on_click(cx.listener(|_, _, _, cx| cx.emit(Wish::Expand)))
         });
@@ -601,15 +606,34 @@ impl Render for Desktop {
             .flex_none()
             .min_h(row(px(38.), cx))
             .gap(px(8.))
-            .pl(px(14.))
-            .pr(px(10.))
-            .pb(px(8.))
+            .pl(px(if is_touch { 16. } else { 14. }))
+            .pr(px(if is_touch { 4. } else { 10. }))
+            .pb(px(if is_touch { 0. } else { 8. }))
             .text_size(text(px(13.), cx))
             .child(self.said(cx))
             .child(div().flex_1())
             .children(expand)
             .children(self.more(cx));
         let shape = self.screen.read(cx).shape();
+        if is_touch {
+            let picture = div()
+                .rounded(px(14.))
+                .overflow_hidden()
+                .bg(rgb(SURROUND))
+                .child(self.picture(cx).w_full().aspect_ratio(shape));
+            return div()
+                .v_flex()
+                .size_full()
+                .min_h_0()
+                .child(div().flex_none().p(px(12.)).child(picture))
+                .child(bar)
+                .child(div().flex_1())
+                .children(
+                    self.control(cx)
+                        .map(|button| div().flex().flex_none().p(px(12.)).child(button.flex_1())),
+                );
+        }
+
         let picture = div()
             .flex_none()
             .p(px(12.))
@@ -688,7 +712,7 @@ impl WorkspacesWindow {
         div()
             .v_flex()
             .size_full()
-            .child(title_bar(head, px(14.), colours.side))
+            .child(title_bar(head, px(14.), colours.side, cx))
             .child(
                 div()
                     .flex_1()

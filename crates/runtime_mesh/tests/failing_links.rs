@@ -5,7 +5,7 @@ mod common;
 use std::{collections::BTreeSet, time::Duration};
 
 use common::{connected, hears, lost, only, say, secrets, stream_between, until};
-use runtime_mesh::{MemoryNetwork, Mesh, Network, OpenError, Priority};
+use runtime_mesh::{MemoryNetwork, Mesh, Network, OpenError, Priority, Removed};
 use runtime_protocol::id::MachineId;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -82,6 +82,66 @@ async fn cuts_off_a_removed_machine_at_once() {
 
     assert!(timeout(A_WHILE, atlas.accept()).await.is_err());
     assert!(orion.links().borrow().is_empty());
+}
+
+fn removed(machine: &Mesh, at: u64) -> Removed {
+    Removed {
+        machines: BTreeSet::from([machine.machine().clone()]),
+        at,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_removed_machine_hears_it_when_it_is_cut_off_and_when_it_comes_back() {
+    for lower_stays in [true, false] {
+        let [lower, higher] = machines(&MemoryNetwork::new());
+        let (staying, leaving) = match lower_stays {
+            true => (&lower, &higher),
+            false => (&higher, &lower),
+        };
+        let mut removals = leaving.removals();
+        connected(staying, leaving.machine()).await;
+        connected(leaving, staying.machine()).await;
+
+        for at in [5, 6] {
+            staying.set_removed(removed(leaving, at));
+            staying.set_network(only(&[]));
+
+            let heard = removals.wait_for(|heard| heard.get(staying.machine()) == Some(&at));
+            timeout(A_WHILE, heard).await.unwrap().unwrap();
+        }
+
+        assert!(staying.removals().borrow().is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_machine_that_is_unknown_or_lost_never_hears_that_it_was_removed() {
+    let network = MemoryNetwork::new();
+    let [atlas, orion, willow] = machines(&network);
+    let all = only(&[atlas.machine(), orion.machine(), willow.machine()]);
+
+    connected(&orion, atlas.machine()).await;
+    atlas.set_removed(removed(&willow, 5));
+    atlas.set_network(only(&[]));
+    lost(&orion, atlas.machine()).await;
+    sleep(A_WHILE).await;
+
+    atlas.set_network(all.clone());
+    connected(&orion, atlas.machine()).await;
+    network.cut(atlas.machine(), orion.machine());
+    atlas.set_removed(removed(&orion, 6));
+    atlas.set_network(only(&[]));
+    lost(&orion, atlas.machine()).await;
+
+    atlas.set_removed(Removed::default());
+    atlas.set_network(all);
+    network.heal(atlas.machine(), orion.machine());
+    connected(&orion, atlas.machine()).await;
+    atlas.close().await;
+    sleep(A_WHILE).await;
+
+    assert!(orion.removals().borrow().is_empty());
 }
 
 #[tokio::test(start_paused = true)]

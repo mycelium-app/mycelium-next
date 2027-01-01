@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use memory_protocol::{
     memory::{Filed, MemoryId, Place},
-    message::{Everything, FromWindow, Reply, Request, Store, ToWindow},
+    message::{Everything, FromWindow, Imported, Reply, Request, Store, ToWindow},
 };
 use memory_server::server;
 use runtime_client::app::{
@@ -85,10 +85,17 @@ struct Window {
 
 impl Window {
     async fn open(network: &Network, on: &MachineId) -> Self {
-        let (runtime, messages) = network.runtime.open_window(on);
+        Self::over(network, network.runtime.open_window(on), None).await
+    }
+
+    async fn over(
+        network: &Network,
+        (runtime, messages): (Runtime, UnboundedReceiver<FromServer>),
+        machine: Option<MachineId>,
+    ) -> Self {
         let open = app::Command::OpenChannel {
             app: network.app.clone(),
-            machine: None,
+            machine,
         };
         let opened = runtime.request(Command::App(open)).await.unwrap();
         let command::Reply::App(app::Reply::ChannelOpened { channel }) = opened else {
@@ -312,6 +319,73 @@ async fn a_window_neither_sees_nor_changes_groups_that_its_machine_may_not_use()
         panic!("{answer:?}");
     };
     assert!(matches!(reply, Reply::Refused(_)));
+}
+
+#[tokio::test]
+async fn a_window_cannot_save_over_a_memory_that_it_may_not_see() {
+    let network = Network::new();
+    let saved = network.call(&network.atlas, "remember", new("The port is 4100."));
+    saved.await.unwrap();
+    let mut here = Window::open(&network, &network.atlas).await;
+    here.wait_for(|everything| !everything.memories.is_empty())
+        .await;
+    let before = here.everything.memories.clone();
+    let hidden = before.values().next().unwrap();
+    let connection = network.runtime.open_window(&network.orion);
+    let mut window = Window::over(&network, connection, Some(network.atlas.clone())).await;
+    assert_eq!(window.next().await, ToWindow::Store(Store::InReach));
+    assert!(window.everything.memories.is_empty());
+    let text = "The port is 1.".to_owned();
+    let filed = Filed {
+        place: Place::EveryGroup,
+        ..hidden.filed.clone()
+    };
+    let imported = Imported {
+        id: hidden.id,
+        original: MemoryId::generate(),
+        text: text.clone(),
+        filed: filed.clone(),
+        learned: hidden.learned,
+        updated: None,
+    };
+    let add = Request::Add {
+        id: hidden.id,
+        text,
+        filed,
+    };
+    let import = Request::Import {
+        memories: vec![imported],
+    };
+
+    for (id, request) in [(1, add), (2, import)] {
+        window.send(FromWindow::Ask { id, request }).await;
+        let answer = window.next().await;
+        let ToWindow::Answer { reply, .. } = answer else {
+            panic!("{answer:?}");
+        };
+        assert!(matches!(reply, Reply::Refused(_)));
+    }
+
+    let mut again = Window::open(&network, &network.atlas).await;
+    again
+        .wait_for(|everything| !everything.memories.is_empty())
+        .await;
+    assert_eq!(again.everything.memories, before);
+}
+
+#[tokio::test]
+async fn a_phone_sees_the_groups_of_the_machine_it_is_connected_through() {
+    let network = Network::new();
+    let phone = network.runtime.add_machine("willow", Role::Viewer);
+    let saved = network.call(&network.atlas, "remember", new("The port is 4100."));
+    saved.await.unwrap();
+
+    for (through, seen) in [(&network.atlas, 1), (&network.orion, 0)] {
+        let connection = network.runtime.open_phone(&phone, through);
+        let mut window = Window::over(&network, connection, None).await;
+        assert_eq!(window.next().await, ToWindow::Store(Store::InReach));
+        assert_eq!(window.everything.memories.len(), seen);
+    }
 }
 
 #[tokio::test]

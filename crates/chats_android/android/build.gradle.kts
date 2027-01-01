@@ -1,3 +1,8 @@
 plugins {
-    id("com.android.application") version "9.5.3" apply false
+    id("com.android.application")
+}
+
+android {
+    namespace = "mycelium.chats"
+    defaultConfig.applicationId = "mycelium.chats"
 }

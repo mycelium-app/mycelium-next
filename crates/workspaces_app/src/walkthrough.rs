@@ -7,7 +7,6 @@ use gpui_kit::{
         Sizable, StyledExt, WindowExt,
         button::Button,
         input::{InputEvent, InputState},
-        menu::DropdownMenu,
         notification::Notification,
         spinner::Spinner,
     },
@@ -18,10 +17,8 @@ use runtime_protocol::{
     id::{ChatId, Timestamp},
     log::Status,
 };
-use ui_appearance::{
-    TextBox, icon_button, list_entry, main_button, palette, problem, quiet_button, row, text,
-};
-use ui_chat::images::Message;
+use ui_appearance::{palette, problem};
+use ui_chat::{images::Message, touch};
 use workspaces_protocol::{
     git::{FileDiff, Reply, Request},
     record::{Walkthrough, WalkthroughStep},
@@ -30,8 +27,10 @@ use workspaces_protocol::{
 use crate::{
     changes::{Leave, back_button},
     code::{Code, Place, Rows},
+    controls::{TextBox, icon_button, list_entry, main_button, quiet_button, row, text},
     git_panel::{empty, waiting},
     icons::{self, icon},
+    menu::MenuButton,
     reach::Reach,
     servers::ODD_ANSWER,
     widgets::{entry, heading, one_line, title},
@@ -69,8 +68,12 @@ impl EventEmitter<Leave> for WalkthroughPage {}
 impl WalkthroughPage {
     /// Asks the agent for a walkthrough if there is none.
     pub fn new(reach: Reach, chat: ChatId, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let answer =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Tell the agent what to change"));
+        let placeholder = if touch::is_on(cx) {
+            "Ask for a change"
+        } else {
+            "Tell the agent what to change"
+        };
+        let answer = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         cx.subscribe_in(
             &answer,
             window,
@@ -285,7 +288,7 @@ impl WalkthroughPage {
                 .p(px(14.))
                 .child(problem("walkthrough", message.clone(), cx))
                 .into_any_element(),
-            (_, Some(code)) => code.show(note).into_any_element(),
+            (_, Some(code)) => code.show(note, cx),
             _ => waiting().into_any_element(),
         };
         let key = step.is_key.then(|| {
@@ -447,15 +450,13 @@ impl Render for WalkthroughPage {
         let this = cx.entity();
         let menu = shown.is_some().then(|| {
             let label = "More for this walkthrough";
-            icon_button("walkthrough-menu", icons::MORE, label, cx).dropdown_menu_with_anchor(
-                Anchor::TopRight,
-                move |menu, _, _| {
-                    let this = this.clone();
-                    menu.item(entry("Write it again", icons::EDIT, move |_, cx| {
-                        this.update(cx, |this, cx| this.ask(cx));
-                    }))
-                },
-            )
+            let button = icon_button("walkthrough-menu", icons::MORE, label, cx);
+            MenuButton::new(button, label, Anchor::TopRight, move |menu, _| {
+                let this = this.clone();
+                menu.choice(entry("Write it again", icons::EDIT, move |_, cx| {
+                    this.update(cx, |this, cx| this.ask(cx));
+                }))
+            })
         });
         let head = div()
             .h_flex()

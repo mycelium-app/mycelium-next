@@ -293,13 +293,19 @@ fn markdown(place: Place, text: &str, cx: &App) -> AnyElement {
 
 /// Markdown that an agent wrote.
 pub fn document(id: ElementId, text: &str, cx: &App) -> TextView {
-    let code = StyleRefinement::default()
+    let mut code = StyleRefinement::default()
         .border_0()
         .rounded(px(10.))
         .px_4()
         .py(px(14.))
         .bg(palette(cx).code);
-    let table = StyleRefinement::default().border_0().rounded_none();
+    let mut table = StyleRefinement::default().border_0().rounded_none();
+    if touch::is_on(cx) {
+        code = code.whitespace_nowrap();
+        code.overflow.x = Some(Overflow::Scroll);
+        table.overflow.x = Some(Overflow::Scroll);
+    }
+
     TextView::markdown(id, text.to_owned())
         .style(TextViewStyle::default().code_block(code).table(table))
         .selectable(true)

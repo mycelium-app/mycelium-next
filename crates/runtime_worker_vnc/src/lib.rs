@@ -324,7 +324,7 @@ impl Desktop {
     /// Runtime authenticates the Workspaces app before opening a session.
     pub fn connect(&self, by: OpenedBy) -> io::Result<Session> {
         let window = match by {
-            OpenedBy::Window(_) => true,
+            OpenedBy::Window(_) | OpenedBy::Phone { .. } => true,
             OpenedBy::Server(_) => false,
             OpenedBy::Mcp => return Err(io::ErrorKind::PermissionDenied.into()),
         };

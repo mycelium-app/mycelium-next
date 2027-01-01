@@ -9,10 +9,12 @@ use gpui_kit::{
     prelude::FluentBuilder,
     *,
 };
-use ui_appearance::{list_entry, palette, row, text, typing_edge};
+use ui_appearance::{palette, typing_edge};
+use ui_chat::touch;
 use workspaces_protocol::git::{Branch, Request};
 
 use crate::{
+    controls::{list_entry, row, text},
     git::Git,
     icons::{self, icon},
     reach::Reach,
@@ -66,7 +68,7 @@ impl BranchMenu {
         self.is_open = is_open;
         self.search.update(cx, |search, cx| {
             search.set_value("", window, cx);
-            if is_open {
+            if is_open && !touch::is_on(cx) {
                 search.focus(window, cx);
             }
         });
@@ -157,6 +159,7 @@ impl BranchMenu {
 impl Render for BranchMenu {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colours = *palette(cx);
+        let is_touch = touch::is_on(cx);
         let is_read = self
             .git
             .upgrade()
@@ -198,14 +201,24 @@ impl Render for BranchMenu {
             );
         div()
             .v_flex()
-            .w(px(318.))
+            .map(|this| {
+                if is_touch {
+                    this.w_full().px(px(16.))
+                } else {
+                    this.w(px(318.))
+                }
+            })
             .text_size(text(px(14.), cx))
-            .child(typing_edge(search, is_typing, false, cx))
+            .child(if is_touch {
+                search.rounded(px(24.)).bg(colours.background)
+            } else {
+                typing_edge(search, is_typing, false, cx)
+            })
             .child(
                 div()
                     .id("branches")
                     .v_flex()
-                    .max_h(px(420.))
+                    .max_h((window.viewport_size().height * 0.5).min(px(420.)))
                     .overflow_y_scroll()
                     .when(!is_read, |this| {
                         this.child(div().p(px(12.)).child(Spinner::new().small()))

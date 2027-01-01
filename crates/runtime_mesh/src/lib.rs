@@ -19,7 +19,9 @@ pub use iroh::public_relays;
 pub use join::{Invitation, JoinCode, JoinError, Joining};
 pub use key::{InvalidRelay, RelayAddress, SecretKey};
 pub use memory::MemoryNetwork;
-pub use mesh::{Incoming, Links, Mesh, Network, OpenError, Route, Settings, StartError};
+pub use mesh::{
+    Incoming, Links, Mesh, Network, OpenError, Removals, Removed, Route, Settings, StartError,
+};
 pub use pictures::{Picture, Pictures};
 pub use resting::wait_for_call;
 pub use stream::{MAX_MESSAGE, Priority, RecvStream, SendStream, Stream};

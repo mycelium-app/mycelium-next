@@ -75,6 +75,14 @@ impl TouchTracker {
         events
     }
 
+    /// A touch that does nothing. GPUI shows no hover after one, as it would at the place of a
+    /// back gesture if the window was never touched.
+    pub(crate) fn empty(&mut self, position: Point<Pixels>) -> TouchEvent {
+        let id = TouchId(self.next_id);
+        self.next_id += 1;
+        touch(id, TouchPhase::Cancelled, position)
+    }
+
     /// Cancels every touch in flight, when the window goes away mid-gesture.
     pub(crate) fn cancel_all(&mut self, last_position: Point<Pixels>) -> Vec<TouchEvent> {
         self.active

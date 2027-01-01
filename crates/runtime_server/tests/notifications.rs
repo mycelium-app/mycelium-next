@@ -25,7 +25,9 @@ use runtime_protocol::{
 };
 use serde_json::{Value, json};
 use server::{
-    Client, Folders, Server, mock_agent,
+    Client, Folders, Server,
+    app::passes_on,
+    mock_agent,
     network::{
         are_online, change, create_network, finished_turns, join, join_as, prompt, reason,
         start_relay, wait_until,
@@ -544,6 +546,27 @@ fn a_phone_is_told_of_a_chat_until_a_person_opens_it() {
     notify(&mut client, Request::InFront { chat: Some(chat) }).unwrap();
     let asked = phone.next_notice(&json!({ "Ok": null }));
     assert_eq!(asked, json!({ "withdraw": chat }));
+}
+
+#[test]
+fn a_phone_is_told_of_the_chats_of_every_app() {
+    let folders = saying("All done.");
+    folders.install_app("notes", &passes_on());
+    let bus = PrivateBus::stopped();
+    let server = start_on(&folders, &bus);
+    let mut client = server.connect();
+    create_network(&mut client, "atlas");
+    let (phone, _) = Phone::join(&mut client, Role::Viewer);
+    let chat = start_chat(&mut client);
+    let tags = BTreeSet::from([Tag::new("notes")]);
+    client.ask(Command::SetTags { chat, tags }).unwrap();
+
+    run_turn(&mut client, chat, "go");
+
+    phone.next_notice(&json!({ "Ok": null }));
+    let asked = phone.next_notice(&json!({ "Ok": "shown" }));
+    assert_eq!(told_chat(&asked), Some(chat), "{asked}");
+    assert_eq!(asked["show"]["app"], "notes");
 }
 
 #[test]

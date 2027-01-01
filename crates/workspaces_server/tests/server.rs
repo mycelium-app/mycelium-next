@@ -5,13 +5,13 @@ mod support;
 #[path = "support/world.rs"]
 mod world;
 
-use std::{os::unix::fs::symlink, time::Duration};
+use std::{collections::BTreeSet, os::unix::fs::symlink, time::Duration};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use runtime_client::app::testing::group;
 use runtime_protocol::{
     command::ChatSummary,
-    id::{AccountId, AppId, ChatId, PromptId, Tag, Timestamp},
+    id::{AccountId, AppId, ChatId, GroupId, PromptId, Tag, Timestamp},
     log::{ChatFolder, Status, TurnOutcome},
     raw::RawJson,
     settings::{Percent, PlaceChoice, Role},
@@ -161,7 +161,7 @@ async fn a_machine_outside_the_group_sees_and_changes_nothing() {
     let world = World::new();
     let folder = Folder::repository();
     let chat = world.add_chat(folder.path());
-    let willow = world.runtime.add_machine("willow", Role::Viewer);
+    let willow = world.runtime.add_machine("willow", Role::Worker);
     let mut inside = world.window().await;
     let seen = What::Seen {
         chat,
@@ -660,6 +660,58 @@ async fn write_to(
         Reply::Started { chat } => Ok(chat),
         other => panic!("{other:?}"),
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_assistant_with_the_id_of_a_chat_in_another_group_cannot_reach_that_chat() {
+    for tags in [BTreeSet::from([Tag::new(TAG)]), BTreeSet::new()] {
+        let world = World::new();
+        let folder = Folder::empty();
+        let chat = ChatSummary {
+            group: Some(GroupId::generate()),
+            tags,
+            ..world.unheard_chat(folder.path())
+        };
+        world.add(chat.clone());
+        world.start_server(&world.atlas);
+        let mut window = world.window().await;
+        let assistant: AssistantId = chat.chat.to_string().parse().unwrap();
+
+        let delete = What::DeleteAssistant { assistant };
+        window.change(delete.clone()).await.unwrap();
+        assert!(world.has_chat(chat.chat), "{:?}", chat.tags);
+
+        let save = What::SaveAssistant {
+            assistant,
+            look: look("Release captain"),
+        };
+        window.change(save).await.unwrap();
+        write_to(&world, &mut window, assistant).await.unwrap_err();
+        assert!(world.prompts().is_empty(), "{:?}", chat.tags);
+
+        window.change(delete).await.unwrap();
+        assert!(world.has_chat(chat.chat), "{:?}", chat.tags);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn deleting_an_assistant_leaves_a_chat_alone_that_this_machine_has_no_copy_of() {
+    let world = World::new();
+    let orion = world.runtime.add_machine("orion", Role::Worker);
+    let folder = Folder::empty();
+    let chat = ChatSummary {
+        group: Some(GroupId::generate()),
+        machine: Some(orion),
+        ..world.unheard_chat(folder.path())
+    };
+    world.add_without_copy(chat.clone());
+    let mut window = world.window().await;
+    let assistant: AssistantId = chat.chat.to_string().parse().unwrap();
+
+    let delete = What::DeleteAssistant { assistant };
+    window.change(delete).await.unwrap();
+
+    assert!(world.has_chat(chat.chat));
 }
 
 #[tokio::test(start_paused = true)]

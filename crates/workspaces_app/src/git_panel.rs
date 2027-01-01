@@ -9,17 +9,14 @@ use gpui_kit::{
         button::{Button, ButtonVariants},
         checkbox::Checkbox,
         input::Textarea,
-        menu::{PopupMenu, PopupMenuItem},
         popover::Popover,
         spinner::Spinner,
     },
     prelude::FluentBuilder,
     *,
 };
-use ui_appearance::{
-    filled_button, icon_button, list_entry, main_button, palette, problem, quiet_button, row,
-    split_button, text, typing_edge, unavailable,
-};
+use ui_appearance::{palette, problem, typing_edge, unavailable};
+use ui_chat::touch;
 use workspaces_protocol::git::{
     ChangedFile, CommitSummary, FileChange, HistoryOf, OutOfReach, PullRequest, PullRequestState,
     Repository, Request, Side, StackBranch, State,
@@ -27,9 +24,11 @@ use workspaces_protocol::git::{
 
 use crate::{
     code::counts,
+    controls::{icon_button, list_entry, main_button, quiet_button, row, split_button, text},
     git::{Blocked, Git, Look, Open, files},
     icons::{self, icon},
     lanes,
+    menu::{Choice, Menu},
     widgets::{entry, heading, one_line, segments},
 };
 
@@ -39,7 +38,6 @@ const LOOKS: [(&str, Look); 4] = [
     ("Graph", Look::Graph),
     ("Stack", Look::Stack),
 ];
-const COMMIT_ROW: Pixels = px(46.);
 const FIRST_LANE: Pixels = px(12.);
 const LANE: Pixels = px(14.);
 /// The lanes further right are drawn on top of each other.
@@ -111,34 +109,49 @@ impl Git {
         let colours = *palette(cx);
         let menu = self.branch_menu.clone();
         let (is_open, focus) = (menu.read(cx).is_open, menu.read(cx).focus(cx));
-        let shown = menu.clone();
+        let (shown, pressed) = (menu.clone(), menu.clone());
+        let is_touch = touch::is_on(cx);
         let branch = repository.branch.clone();
         let name = branch.unwrap_or_else(|| "No branch".to_owned());
-        let branches = Popover::new("branches")
-            .anchor(Anchor::TopLeft)
-            .open(is_open)
-            .track_focus(&focus)
-            .on_open_change(move |is_open, window, cx| {
-                menu.update(cx, |menu, cx| menu.show(*is_open, window, cx));
-            })
-            .trigger(
-                Button::new("branch-menu")
-                    .ghost()
-                    .h(row(px(30.), cx))
-                    .px(px(8.))
-                    .max_w(px(190.))
-                    .accessibility_label(format!("Switch branch, now on {name}"))
-                    .child(
-                        div()
-                            .h_flex()
-                            .min_w_0()
-                            .gap(px(7.))
-                            .child(icon(icons::BRANCH).size(px(15.)).flex_none())
-                            .child(one_line(name).font_medium())
-                            .child(icon(icons::DOWN).size(px(13.)).flex_none()),
-                    ),
-            )
-            .content(move |_, _, _| shown.clone());
+        let trigger = Button::new("branch-menu")
+            .ghost()
+            .h(row(px(30.), cx))
+            .px(px(if is_touch { 6. } else { 8. }))
+            .when(!is_touch, |this| this.max_w(px(190.)))
+            .when(is_touch, |this| this.min_w_0().flex_shrink(1.))
+            .accessibility_label(format!("Switch branch, now on {name}"))
+            .child(
+                div()
+                    .h_flex()
+                    .min_w_0()
+                    .gap(px(7.))
+                    .child(icon(icons::BRANCH).size(px(15.)).flex_none())
+                    .child(one_line(name).map(|name| {
+                        if is_touch {
+                            name.font_semibold()
+                        } else {
+                            name.font_medium()
+                        }
+                    }))
+                    .child(icon(icons::DOWN).size(px(13.)).flex_none()),
+            );
+        let branches = if is_touch {
+            let open = move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                pressed.update(cx, |menu, cx| menu.show(true, window, cx));
+            };
+            trigger.on_click(open).into_any_element()
+        } else {
+            Popover::new("branches")
+                .anchor(Anchor::TopLeft)
+                .open(is_open)
+                .track_focus(&focus)
+                .on_open_change(move |is_open, window, cx| {
+                    menu.update(cx, |menu, cx| menu.show(*is_open, window, cx));
+                })
+                .trigger(trigger)
+                .content(move |_, _, _| shown.clone())
+                .into_any_element()
+        };
 
         let distance = distance(repository);
         let state = match self.doing {
@@ -154,7 +167,9 @@ impl Git {
                     .child(doing)
                     .into_any_element(),
             ),
-            None => distance.map(|distance| one_line(distance).into_any_element()),
+            None => distance
+                .filter(|_| !is_touch)
+                .map(|distance| one_line(distance).into_any_element()),
         };
         let request = |request: Request, cx: &mut Context<Self>| {
             let git = cx.entity();
@@ -178,16 +193,17 @@ impl Git {
         ];
         let pushes = push.clone();
         let force = request(Request::Push { force: true }, cx);
-        let more = move |menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
-            let menu = others
-                .iter()
-                .fold(menu.min_w(px(210.)), |menu, (name, picture, act)| {
-                    let act = act.clone();
-                    menu.item(entry(*name, picture, move |window, cx| act(window, cx)))
-                });
+        let more = move |menu: Menu, _: &App| {
+            let menu =
+                others
+                    .iter()
+                    .fold(menu.least_width(px(210.)), |menu, (name, picture, act)| {
+                        let act = act.clone();
+                        menu.choice(entry(*name, picture, move |window, cx| act(window, cx)))
+                    });
             menu.separator()
-                .item(entry("Push", icons::PUSH, pushes.clone()))
-                .item(entry("Force push", icons::PUSH, force.clone()).danger())
+                .choice(entry("Push", icons::PUSH, pushes.clone()))
+                .choice(entry("Force push", icons::PUSH, force.clone()).danger())
         };
         let button = quiet_button("push", "Push", cx)
             .icon(icon(icons::PUSH))
@@ -200,19 +216,18 @@ impl Git {
             .pr(px(10.))
             .pb(px(8.))
             .text_size(text(px(13.), cx))
+            .justify_between()
             .child(branches)
-            .child(div().flex_1())
+            .children((!is_touch).then(|| div().flex_1()))
             .children(state.map(|state| div().min_w_0().text_color(colours.muted).child(state)))
             .child(split_button(
                 button,
-                filled_button(
-                    "more-remote",
+                [
                     colours.dialog_button,
                     colours.dialog_button_hover,
                     colours.text,
-                    cx,
-                ),
-                "More remote actions",
+                ],
+                ("more-remote", "More remote actions"),
                 more,
                 cx,
             ))
@@ -256,15 +271,16 @@ impl Git {
                             })),
                     ),
             )
-            .child(quiet_button("open-policy", "Open its policy", cx).on_click(
-                move |_, window, cx| {
+            .children((!touch::is_on(cx)).then(|| {
+                quiet_button("open-policy", "Open its policy", cx).on_click(move |_, window, cx| {
                     view.update(cx, |view, cx| view.open_policy(chat, window, cx));
-                },
-            ))
+                })
+            }))
     }
 
     fn changes(&self, repository: &Repository, window: &Window, cx: &mut Context<Self>) -> Div {
         let whole = div().v_flex().flex_1().min_h_0();
+        let is_touch = touch::is_on(cx);
         let is_clean = repository.staged.is_empty() && repository.unstaged.is_empty();
         let body = if is_clean {
             whole.child(empty("No changes since the last commit", cx))
@@ -274,12 +290,17 @@ impl Git {
                     div()
                         .id("changed-files")
                         .v_flex()
-                        .flex_none()
-                        .max_h(relative(0.5))
+                        .map(|list| {
+                            if is_touch {
+                                list.flex_1().min_h_0()
+                            } else {
+                                list.flex_none().max_h(relative(0.5))
+                            }
+                        })
                         .overflow_y_scroll()
                         .children(self.file_list(repository, cx)),
                 )
-                .child(self.preview(cx))
+                .children((!is_touch).then(|| self.preview(cx)))
         };
         body.child(self.commit_box(repository, window, cx))
     }
@@ -290,6 +311,7 @@ impl Git {
         repository: &Repository,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
+        let is_touch = touch::is_on(cx);
         let mut rows = Vec::new();
         for side in [Side::Staged, Side::Unstaged] {
             let files = files(repository, side);
@@ -301,7 +323,7 @@ impl Git {
                 Side::Staged => ("Staged", None),
                 Side::Unstaged => (
                     "Not staged",
-                    Some(
+                    (!is_touch).then(|| {
                         Button::new("stage-all")
                             .ghost()
                             .h(row(px(22.), cx))
@@ -310,8 +332,8 @@ impl Git {
                             .label("Stage all")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.change(Request::StageAll, window, cx);
-                            })),
-                    ),
+                            }))
+                    }),
                 ),
             };
             let head = div()
@@ -335,7 +357,8 @@ impl Git {
 
     fn file(&self, file: &ChangedFile, side: Side, cx: &mut Context<Self>) -> Div {
         let colours = *palette(cx);
-        let shown = self.shown.as_ref();
+        let is_touch = touch::is_on(cx);
+        let shown = self.shown.as_ref().filter(|_| !is_touch);
         let is_shown = shown.is_some_and(|shown| shown.path == file.path && shown.side == side);
         let is_staged = side == Side::Staged;
         let key = |part: &str| {
@@ -348,7 +371,7 @@ impl Git {
         }
 
         let paths = vec![file.path.clone()];
-        let stage = cx.listener(move |this, is_staged: &bool, window, cx| {
+        let stage = cx.listener(move |this, is_staged: &bool, window: &mut Window, cx| {
             let paths = paths.clone();
             let request = if *is_staged {
                 Request::Stage { paths }
@@ -362,22 +385,33 @@ impl Git {
             .h_flex()
             .flex_none()
             .min_h(row(px(31.), cx))
-            .mx(px(6.))
-            .pl(px(10.))
-            .gap(px(4.))
+            .mx(px(if is_touch { 4. } else { 6. }))
+            .pl(px(if is_touch { 0. } else { 10. }))
+            .gap(px(if is_touch { 0. } else { 4. }))
             .rounded(px(7.))
             .when(is_shown, |this| this.bg(colours.raised))
-            .child(
+            .child(if is_touch {
+                touched_checkbox(
+                    key("stage"),
+                    format!("Stage {}", file.path),
+                    is_staged,
+                    stage,
+                    cx,
+                )
+                .into_any_element()
+            } else {
                 Checkbox::new(key("stage"))
                     .accessibility_label(format!("Stage {}", file.path))
                     .checked(is_staged)
-                    .on_change(stage),
-            )
+                    .on_change(stage)
+                    .into_any_element()
+            })
             .child(
                 list_entry(key("file"), label, is_shown, cx)
                     .flex_1()
                     .gap(px(9.))
                     .text_size(text(px(13.), cx))
+                    .when(is_touch, |this| this.pl(px(4.)).text_color(colours.text))
                     .child(one_line(file.path.clone()).flex_1())
                     .when(file.change == FileChange::Conflicted, |this| {
                         this.child(div().text_color(colours.warning).child("Conflict"))
@@ -385,6 +419,9 @@ impl Git {
                     .children(counts(file.added, file.removed, cx))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.show(path.clone(), side, cx);
+                        if touch::is_on(cx) {
+                            cx.emit(Open::File);
+                        }
                     })),
             )
     }
@@ -429,13 +466,15 @@ impl Git {
             (Some(message), _) => {
                 whole.child(div().p(px(14.)).child(problem("diff", message.clone(), cx)))
             }
-            (None, Some((_, code))) => whole.child(code.show(button)),
+            (None, Some((_, code))) => whole.child(code.show(button, cx)),
             (None, None) => whole.child(waiting()),
         }
     }
 
     fn commit_box(&self, repository: &Repository, window: &Window, cx: &mut Context<Self>) -> Div {
         let is_typing = self.message.focus_handle(cx).is_focused(window);
+        let is_touch = touch::is_on(cx);
+        let can_undo = repository.can_undo;
         let colours = *palette(cx);
         let last = repository.last_commit.as_ref().map(|title| {
             one_line(format!("Last: {title}"))
@@ -449,7 +488,7 @@ impl Git {
         });
         let git = cx.entity();
         let (signs_off, skips_hooks) = (self.signs_off, self.skips_hooks);
-        let options = move |menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
+        let options = move |menu: Menu, _: &App| {
             let commit = |amend: bool, push: bool| {
                 let git = git.clone();
                 move |window: &mut Window, cx: &mut App| {
@@ -458,39 +497,40 @@ impl Git {
             };
             let toggle = |name: &'static str, is_on: bool, change: fn(&mut Self)| {
                 let git = git.clone();
-                PopupMenuItem::new(name)
-                    .checked(is_on)
-                    .on_click(move |_, _, cx| {
-                        git.update(cx, |git, cx| {
-                            change(git);
-                            cx.notify();
-                        });
-                    })
+                Choice::new(name, move |_, cx| {
+                    git.update(cx, |git, cx| {
+                        change(git);
+                        cx.notify();
+                    });
+                })
+                .switch(is_on)
             };
-            menu.min_w(px(250.))
-                .item(entry("Commit and push", icons::PUSH, commit(false, true)))
-                .item(entry(
+            let (staging, undoing) = (git.clone(), git.clone());
+            let stage = entry("Stage all", icons::ADD, move |window, cx| {
+                staging.update(cx, |git, cx| git.change(Request::StageAll, window, cx));
+            });
+            let undo = entry("Undo the last commit", icons::RESTART, move |window, cx| {
+                undoing.update(cx, |git, cx| git.undo_commit(window, cx));
+            });
+            menu.least_width(px(250.))
+                .choices(is_touch.then_some(stage))
+                .choice(entry("Commit and push", icons::PUSH, commit(false, true)))
+                .choice(entry(
                     "Amend the last commit",
                     icons::EDIT,
                     commit(true, false),
                 ))
+                .choices((is_touch && can_undo).then_some(undo))
                 .separator()
-                .item(toggle("Add a sign-off", signs_off, |git| {
+                .choice(toggle("Add a sign-off", signs_off, |git| {
                     git.signs_off = !git.signs_off;
                 }))
-                .item(toggle("Skip hooks", skips_hooks, |git| {
+                .choice(toggle("Skip hooks", skips_hooks, |git| {
                     git.skips_hooks = !git.skips_hooks;
                 }))
         };
         let commit = main_button("commit", "Commit", cx)
             .on_click(cx.listener(|this, _, window, cx| this.commit(false, false, window, cx)));
-        let options_button = filled_button(
-            "commit-options",
-            colours.accent,
-            colours.accent_hover,
-            colours.on_accent,
-            cx,
-        );
         div()
             .v_flex()
             .flex_none()
@@ -499,36 +539,48 @@ impl Git {
             .pt(px(10.))
             .pb(px(12.))
             .text_size(text(px(13.), cx))
-            .child(typing_edge(
-                div().rounded(px(9.)).bg(colours.raised).child(
+            .child({
+                let message = div().bg(colours.raised).child(
                     Textarea::new(&self.message)
                         .appearance(false)
                         .accessibility_id("commit-message")
                         .aria_label("Commit message"),
-                ),
-                is_typing,
-                false,
-                cx,
-            ))
+                );
+                if is_touch {
+                    message
+                        .rounded(px(14.))
+                        .min_h(touch::PRESSED)
+                        .px_1()
+                        .py(px(5.))
+                } else {
+                    typing_edge(message.rounded(px(9.)), is_typing, false, cx)
+                }
+            })
             .children(
                 self.message_problem
                     .map(|message| problem("commit", message, cx)),
             )
-            .child(
-                div()
-                    .h_flex()
-                    .gap(px(10.))
-                    .children(last)
-                    .children(undo)
-                    .child(div().flex_1())
-                    .child(split_button(
-                        commit,
-                        options_button,
-                        "Commit options",
-                        options,
-                        cx,
-                    )),
-            )
+            .child({
+                let commit = if is_touch { commit.flex_1() } else { commit };
+                let commit = split_button(
+                    commit,
+                    [colours.accent, colours.accent_hover, colours.on_accent],
+                    ("commit-options", "Commit options"),
+                    options,
+                    cx,
+                );
+                if is_touch {
+                    commit.w_full()
+                } else {
+                    div()
+                        .h_flex()
+                        .gap(px(10.))
+                        .children(last)
+                        .children(undo)
+                        .child(div().flex_1())
+                        .child(commit)
+                }
+            })
     }
 
     fn history(&self, of: HistoryOf, cx: &mut Context<Self>) -> Div {
@@ -602,7 +654,7 @@ impl Git {
         let opened = commit.clone();
         let id = ElementId::Name(format!("commit-{}", commit.id).into());
         list_entry(id, format!("{}, {by}", commit.title), false, cx)
-            .min_h(COMMIT_ROW)
+            .min_h(commit_row(cx))
             .mx(px(4.))
             .pl(if has_picture { px(8.) } else { px(12.) })
             .pr(px(12.))
@@ -824,19 +876,17 @@ fn drawing(row: lanes::Row, width: Pixels, cx: &App) -> AnyElement {
         colours.syntax.number,
         colours.bad,
     ];
+    let height = commit_row(cx);
     let draw = move |bounds: Bounds<Pixels>, (): (), window: &mut Window, _: &mut App| {
         let at = |lane: usize, y: Pixels| bounds.origin + point(lane_place(lane), y);
-        let middle = COMMIT_ROW * 0.5;
-        let below = row
-            .to
-            .iter()
-            .map(|to| ((row.lane, middle), (*to, COMMIT_ROW)));
+        let middle = height * 0.5;
+        let below = row.to.iter().map(|to| ((row.lane, middle), (*to, height)));
         let above = row
             .from
             .iter()
             .map(|from| ((*from, px(0.)), (row.lane, middle)));
         let passing = row.passing.iter();
-        let passing = passing.map(|lane| ((*lane, px(0.)), (*lane, COMMIT_ROW)));
+        let passing = passing.map(|lane| ((*lane, px(0.)), (*lane, height)));
         for (from, to) in below.chain(above).chain(passing) {
             let mut path = PathBuilder::stroke(px(2.));
             let half = (from.1 + to.1) * 0.5;
@@ -856,9 +906,55 @@ fn drawing(row: lanes::Row, width: Pixels, cx: &App) -> AnyElement {
     };
     canvas(|_, _, _| (), draw)
         .w(width)
-        .h(COMMIT_ROW)
+        .h(height)
         .flex_none()
         .into_any_element()
+}
+
+/// A checkbox that a finger hits.
+fn touched_checkbox(
+    id: ElementId,
+    label: String,
+    is_checked: bool,
+    change: impl Fn(&bool, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> ObservedElement<Stateful<Div>> {
+    let colours = *palette(cx);
+    let square = div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(22.))
+        .rounded(px(6.))
+        .bg(if is_checked {
+            colours.accent
+        } else {
+            colours.empty_checkbox
+        })
+        .when(is_checked, |this| {
+            let check = icon(icons::CHECK).size(px(16.));
+            this.child(check.text_color(colours.on_accent))
+        });
+    div()
+        .id(id)
+        .test_support()
+        .role(Role::CheckBox)
+        .aria_label(label)
+        .aria_toggled(if is_checked {
+            Toggled::True
+        } else {
+            Toggled::False
+        })
+        .focusable()
+        .tab_index(0)
+        .cursor_pointer()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(touch::PRESSED)
+        .child(square)
+        .on_click(move |_, window, cx| change(&!is_checked, window, cx))
 }
 
 /// What a part of the panel says when there is nothing in it.
@@ -882,4 +978,12 @@ pub fn waiting() -> Div {
         .justify_center()
         .p(px(20.))
         .child(Spinner::new().small())
+}
+
+fn commit_row(cx: &App) -> Pixels {
+    if touch::is_on(cx) {
+        touch::ROW
+    } else {
+        px(46.)
+    }
 }

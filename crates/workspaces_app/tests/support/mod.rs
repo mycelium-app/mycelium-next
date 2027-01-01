@@ -10,6 +10,7 @@ use artefacts_client::{
     API, AccessRequest, Artefact, Collection, Comment, Connection as Matching, Page, Sharing,
     Version,
 };
+use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext, Decorations, ElementId, Pixels, TestAppContext, Tiling,
     VisualTestContext, Window,
@@ -23,8 +24,8 @@ use runtime_protocol::{
     app::{self, ChannelId},
     client::RequestError,
     command::{
-        ChatSummary, Command, CommandError, ErrorReason, FromServer, MachineSummary,
-        Reply as RuntimeReply, StartChat,
+        ChatSummary, Command, CommandError, ErrorReason, FromServer, HarnessSummary,
+        MachineSummary, Reply as RuntimeReply, StartChat,
     },
     git::{
         Forge, FoundRepository, GIT_TOOLS, GitRules, GitTool, GitTools, PushRule,
@@ -229,6 +230,8 @@ pub struct World {
     pub list: Vec<ChatSummary>,
     /// Empty if this machine is in no network.
     pub machines: Vec<MachineSummary>,
+    /// The agents that Runtime knows.
+    pub harnesses: Vec<HarnessSummary>,
     pub settings: Vec<(SettingId, RawJson)>,
     pub records: Vec<(Option<GroupId>, Key, Item)>,
     pub branches: Vec<(ChatId, String)>,
@@ -282,6 +285,7 @@ impl World {
         Self {
             list,
             machines: Vec::new(),
+            harnesses: Vec::new(),
             settings: Vec::new(),
             records: Vec::new(),
             branches: Vec::new(),
@@ -441,7 +445,7 @@ impl World {
     fn answer(&mut self, command: Command, answer: oneshot::Sender<Answer>) {
         let reply = match command {
             Command::FollowChats { .. } => RuntimeReply::Chats(self.list.clone()),
-            Command::ListHarnesses => RuntimeReply::Harnesses(Vec::new()),
+            Command::ListHarnesses => RuntimeReply::Harnesses(self.harnesses.clone()),
             Command::FollowNetwork => RuntimeReply::Done,
             Command::ListMachines => RuntimeReply::Machines(self.machines.clone()),
             Command::ReadSettings => RuntimeReply::Settings(self.settings.clone()),
@@ -688,7 +692,14 @@ impl World {
                 let is_cut = false;
                 Ok(files::Reply::Preview(files::Preview::Text { text, is_cut }))
             }
-            files::Request::Read { .. } => Err("The test does not answer this".to_owned()),
+            files::Request::Read { path, from } => {
+                let text = self.texts.get(&path).ok_or("It is gone")?;
+                let rest = text.as_bytes().get(usize::try_from(from).unwrap()..);
+                Ok(files::Reply::Part {
+                    bytes: BASE64.encode(rest.unwrap_or_default()),
+                    size: u64::try_from(text.len()).unwrap(),
+                })
+            }
         }
     }
 

@@ -16,9 +16,13 @@ use alacritty_terminal::{
 };
 use gpui_kit::{component::ActiveTheme, *};
 use ui_appearance::{Palette, code_size, palette};
+use ui_chat::touch;
 use workspaces_protocol::message::Size as Room;
 
-use crate::keys;
+use crate::{
+    keys,
+    typing::{Typed, Typing, heard},
+};
 
 const LINE: Pixels = px(19.);
 const AROUND: Point<Pixels> = point(px(16.), px(6.));
@@ -66,6 +70,9 @@ pub struct Terminal {
     /// Less than a line of scrolling.
     scrolled: Pixels,
     focus: FocusHandle,
+    typing: Entity<Typing>,
+    /// Held until the next key, for a keyboard that has no such keys.
+    held: Modifiers,
 }
 
 impl EventEmitter<Sent> for Terminal {}
@@ -119,6 +126,9 @@ struct Row {
 impl Terminal {
     pub fn new(name: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
         let answers = Answers::default();
+        let typing = cx.new(|_| Typing::default());
+        cx.subscribe(&typing, |this, _, typed: &Typed, cx| this.take(typed, cx))
+            .detach();
         Self {
             name: name.into(),
             term: Term::new(Config::default(), &Grid(FIRST_ROOM), answers.clone()),
@@ -129,6 +139,8 @@ impl Terminal {
             character: px(8.),
             scrolled: px(0.),
             focus: cx.focus_handle(),
+            typing,
+            held: Modifiers::default(),
         }
     }
 
@@ -159,9 +171,55 @@ impl Terminal {
     }
 
     fn press(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        if let Some(bytes) = keys::bytes(&event.keystroke, *self.term.mode()) {
-            self.type_in(bytes, cx);
+        if self.press_key(event.keystroke.clone(), cx) {
+            self.typing.update(cx, |typing, _| typing.end());
             cx.stop_propagation();
+        }
+    }
+
+    /// Says whether it types anything.
+    fn press_key(&mut self, mut key: Keystroke, cx: &mut Context<Self>) -> bool {
+        key.modifiers |= self.held;
+        let Some(bytes) = keys::bytes(&key, *self.term.mode()) else {
+            return false;
+        };
+
+        self.held = Modifiers::default();
+        self.type_in(bytes, cx);
+        true
+    }
+
+    /// Presses a key that a soft keyboard does not have.
+    pub fn press_named(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.press_key(named(name), cx);
+        self.typing.update(cx, |typing, _| typing.end());
+    }
+
+    pub fn held(&self) -> Modifiers {
+        self.held
+    }
+
+    /// Changes what goes with the next key.
+    pub fn hold(&mut self, held: Modifiers, cx: &mut Context<Self>) {
+        self.held = held;
+        cx.notify();
+    }
+
+    fn take(&mut self, typed: &Typed, cx: &mut Context<Self>) {
+        for _ in 0..typed.backspaces {
+            self.press_key(named("backspace"), cx);
+        }
+
+        for character in typed.text.chars() {
+            let key = match character {
+                '\n' => named("enter"),
+                ' ' => named("space"),
+                _ => Keystroke {
+                    key_char: Some(character.to_string()),
+                    ..named(&character.to_lowercase().to_string())
+                },
+            };
+            self.press_key(key, cx);
         }
     }
 
@@ -359,6 +417,13 @@ impl Row {
     }
 }
 
+fn named(key: &str) -> Keystroke {
+    Keystroke {
+        key: key.to_owned(),
+        ..Keystroke::default()
+    }
+}
+
 fn look(cell: &cell::Cell, colours: &Palette) -> Look {
     let flags = cell.flags;
     let is_plain = cell.bg == Color::Named(NamedColor::Background);
@@ -496,6 +561,7 @@ impl Render for Terminal {
             .on_mouse_move(cx.listener(|this, event, _, cx| this.extend_selection(event, cx)))
             .on_scroll(cx.listener(|this, event, _, cx| this.scroll(event, cx)))
             .child(measure)
+            .children(touch::is_on(cx).then(|| heard(&self.typing, &self.focus)))
             .children(rows)
     }
 }

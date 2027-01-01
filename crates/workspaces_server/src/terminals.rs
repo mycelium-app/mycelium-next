@@ -5,7 +5,7 @@ use std::{collections::HashMap, sync::Arc};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use pty_process::{OwnedReadPty, OwnedWritePty};
 use runtime_protocol::{
-    app::{ChannelId, Terminal},
+    app::{ChannelId, OpenedBy, Terminal},
     command::{Command, Reply},
     id::ChatId,
     settings::{Group, SettingId},
@@ -13,7 +13,7 @@ use runtime_protocol::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::Child,
-    sync::{Semaphore, mpsc, watch},
+    sync::{Semaphore, mpsc, oneshot, watch},
 };
 use workspaces_protocol::message::{MOST_OUTPUT_WAITING, Size, TerminalId, ToWindow};
 
@@ -31,6 +31,8 @@ pub struct Terminals {
 struct Open {
     input: mpsc::UnboundedSender<Input>,
     room: Arc<Semaphore>,
+    /// The terminal ends at once when this is dropped, with what was typed and not read.
+    _until: oneshot::Sender<()>,
 }
 
 enum Input {
@@ -43,6 +45,7 @@ impl Terminals {
         &mut self,
         server: &Server,
         channel: ChannelId,
+        by: &OpenedBy,
         chat: ChatId,
         size: Size,
     ) -> Result<TerminalId, Problem> {
@@ -52,6 +55,7 @@ impl Terminals {
         self.last += 1;
         let id = TerminalId(self.last);
         let (input, typed) = mpsc::unbounded_channel();
+        let (until, closed) = oneshot::channel::<()>();
         let room = usize::try_from(MOST_OUTPUT_WAITING).unwrap_or(READ_AT_ONCE);
         let room = Arc::new(Semaphore::new(room));
         self.open.insert(
@@ -59,6 +63,7 @@ impl Terminals {
             Open {
                 input,
                 room: room.clone(),
+                _until: until,
             },
         );
 
@@ -68,11 +73,14 @@ impl Terminals {
             terminal: id,
             room,
         };
+        let by = by.clone();
         tokio::spawn(async move {
             tokio::select! {
                 () = shown.pass_on(output) => {}
                 () = type_into(writer, typed) => {}
                 () = shown.server.rules_change(chat, rules) => {}
+                _ = closed => {}
+                () = shown.server.closed_to(&by, chat) => {}
             }
 
             end(child).await;
@@ -196,6 +204,16 @@ impl Server {
             match self.rules_now(chat).await {
                 Ok(now) if now == rules.then => {}
                 _ => return,
+            }
+        }
+    }
+
+    /// Ends once `by` may no longer see the chat.
+    async fn closed_to(&self, by: &OpenedBy, chat: ChatId) {
+        let mut changes = self.rules.subscribe();
+        while let Some(summary) = self.chat(chat) {
+            if !self.may_see(by, summary.group).await || changes.changed().await.is_err() {
+                return;
             }
         }
     }

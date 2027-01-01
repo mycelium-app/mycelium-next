@@ -2,7 +2,7 @@
 # verify.sh <version>: installs the newest published release into an empty Nix store, checks
 # that it is this version, and starts it. Without user namespaces it installs into the store
 # of this machine and builds it there once more. Then it installs the release with install.sh
-# in Ubuntu 22.04, and checks that the app for Android can be downloaded.
+# in Ubuntu 22.04, and checks that the apps for Android can be downloaded.
 # GITHUB_TOKEN    optional: Nix uses it for GitHub, which limits anonymous requests
 set -euo pipefail
 version=$1
@@ -62,7 +62,9 @@ for tool in "claude-agent-acp --cli --version" "codex-acp cli -V" "opencode --ve
 done
 EOF
 
-echo "Downloading the app for Android"
-curl -fsSL -o "$work/mycelium-chats.apk" \
-  https://github.com/mycelium-app/mycelium-next/releases/latest/download/mycelium-chats.apk
-unzip -tq "$work/mycelium-chats.apk"
+echo "Downloading the apps for Android"
+for app in mycelium-chats.apk mycelium-workspaces.apk; do
+  curl -fsSL -o "$work/$app" \
+    "https://github.com/mycelium-app/mycelium-next/releases/latest/download/$app"
+  unzip -tq "$work/$app"
+done

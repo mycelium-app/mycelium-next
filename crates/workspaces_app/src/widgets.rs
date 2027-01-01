@@ -5,30 +5,37 @@ use gpui_kit::{
     component::{
         Icon, StyledExt, TitleBar,
         button::{Button, ButtonVariants},
-        menu::{PopupMenu, PopupMenuItem},
     },
+    prelude::FluentBuilder,
     *,
 };
 use runtime_protocol::{id::GroupId, settings::Group};
-use ui_appearance::{filled_button, group_symbol, no_group_symbol, palette, row, text};
+use ui_appearance::{filled_button, group_symbol, no_group_symbol, palette};
+use ui_chat::touch;
 
 use crate::{
+    controls::{row, text},
     icons::{self, icon},
     listing::Stage,
+    menu::Choice,
 };
 
 pub const PAGE_WIDTH: Pixels = px(760.);
+/// What a finger presses in a row of parts that share the width.
+pub const SEGMENT: Pixels = px(44.);
 
 /// The bar at the top of a page or a panel. Its content never gets wider than the bar.
-pub fn title_bar(content: impl IntoElement, left: Pixels, colour: Hsla) -> TitleBar {
-    let content = div()
-        .absolute()
-        .inset_0()
-        .h_flex()
-        .pr(px(8.))
-        .child(content);
+pub fn title_bar(content: impl IntoElement, left: Pixels, colour: Hsla, cx: &App) -> TitleBar {
+    let is_touch = touch::is_on(cx);
+    let (left, right) = if is_touch {
+        (px(4.), px(4.))
+    } else {
+        (left, px(8.))
+    };
+    let content = div().absolute().inset_0().h_flex().pr(right).child(content);
     TitleBar::new()
-        .h(px(54.))
+        .window_controls(!is_touch)
+        .h(px(if is_touch { 56. } else { 54. }))
         .pl(left)
         .border_b_0()
         .bg(colour)
@@ -38,6 +45,7 @@ pub fn title_bar(content: impl IntoElement, left: Pixels, colour: Hsla) -> Title
 /// The title of the page, for screen readers too.
 pub fn title(title: impl Into<SharedString>, size: Pixels, cx: &App) -> Div {
     let title = title.into();
+    let size = if touch::is_on(cx) { px(17.) } else { size };
     div().min_w_0().child(
         div()
             .id("page-title")
@@ -61,10 +69,18 @@ pub fn heading(title: impl Into<SharedString>, cx: &App) -> ObservedElement<Stat
         .role(Role::Heading)
         .aria_level(2)
         .aria_label(title.clone())
-        .text_size(text(px(12.5), cx))
-        .font_medium()
-        .text_color(palette(cx).muted)
+        .map(|this| heading_text(this, cx))
         .child(title)
+}
+
+/// How the heading of a part looks.
+pub fn heading_text<T: Styled>(heading: T, cx: &App) -> T {
+    let heading = heading.text_color(palette(cx).muted);
+    if touch::is_on(cx) {
+        heading.text_size(text(px(12.), cx)).font_semibold()
+    } else {
+        heading.text_size(text(px(12.5), cx)).font_medium()
+    }
 }
 
 /// A page with one column that scrolls.
@@ -99,17 +115,21 @@ pub fn choice(
 ) -> Button {
     let colours = *palette(cx);
     let value = value.into();
+    let (edge, gap) = match touch::is_on(cx) {
+        true => (px(5.), px(5.)),
+        false => (px(9.), px(7.)),
+    };
     Button::new(id)
         .ghost()
         .h(row(px(32.), cx))
-        .px(px(9.))
+        .px(edge)
         .text_color(colours.soft)
         .accessibility_label(format!("{label}: {value}"))
         .child(
             div()
                 .h_flex()
                 .min_w_0()
-                .gap(px(7.))
+                .gap(gap)
                 .child(picture.size_4().flex_none())
                 .child(div().min_w_0().truncate().child(value))
                 .child(icon(icons::DOWN).size(px(14.)).text_color(colours.muted)),
@@ -121,10 +141,8 @@ pub fn entry(
     name: impl Into<SharedString>,
     picture: &[u8],
     act: impl Fn(&mut Window, &mut App) + 'static,
-) -> PopupMenuItem {
-    PopupMenuItem::new(name)
-        .icon(icon(picture))
-        .on_click(move |_, window, cx| act(window, cx))
+) -> Choice {
+    Choice::new(name, act).picture(icon(picture))
 }
 
 /// A few views of the same thing, of which one shows. All are equally wide.
@@ -136,11 +154,18 @@ pub fn segments<T: Copy + PartialEq + 'static>(
     cx: &App,
 ) -> Stateful<Div> {
     let colours = *palette(cx);
+    let is_touch = touch::is_on(cx);
+    let height = if is_touch { SEGMENT } else { row(px(26.), cx) };
+    let front = if is_touch {
+        colours.dialog_button
+    } else {
+        colours.selected
+    };
     let buttons = options.iter().map(|(name, value)| {
         let (name, value) = (*name, *value);
         let is_chosen = value == chosen;
         let (colour, hover, text_colour) = if is_chosen {
-            (colours.selected, colours.selected, colours.text)
+            (front, front, colours.text)
         } else {
             (colours.raised, colours.hover, colours.muted)
         };
@@ -149,9 +174,11 @@ pub fn segments<T: Copy + PartialEq + 'static>(
         div().flex_1().min_w_0().child(
             filled_button(id, colour, hover, text_colour, cx)
                 .w_full()
-                .h(row(px(26.), cx))
+                .h(height)
+                .when(is_touch, |this| this.rounded(px(10.)))
+                .when(is_touch && is_chosen, StyledExt::font_semibold)
                 .px(px(4.))
-                .text_size(text(px(12.5), cx))
+                .text_size(text(px(if is_touch { 11.5 } else { 12.5 }), cx))
                 .label(name)
                 .toggled(is_chosen)
                 .on_click(move |_, window, cx| choose(value, window, cx)),
@@ -165,7 +192,7 @@ pub fn segments<T: Copy + PartialEq + 'static>(
         .flex_none()
         .gap(px(2.))
         .p(px(3.))
-        .rounded(px(9.))
+        .rounded(px(if is_touch { 12. } else { 9. }))
         .bg(colours.raised)
         .children(buttons)
 }
@@ -237,9 +264,4 @@ pub fn folder_name(path: &str) -> &str {
     let path = path.trim_end_matches('/');
     let name = path.rsplit('/').next().unwrap_or_default();
     if name.is_empty() { "/" } else { name }
-}
-
-/// Adds the entries that there are.
-pub fn with_items(menu: PopupMenu, items: impl IntoIterator<Item = PopupMenuItem>) -> PopupMenu {
-    items.into_iter().fold(menu, PopupMenu::item)
 }

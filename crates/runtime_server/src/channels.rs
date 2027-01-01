@@ -36,6 +36,8 @@ pub struct Channels {
     network: Network,
     /// Set if the client is this app's server.
     app: Option<AppId>,
+    /// Set if the client is the app of this phone.
+    phone: Option<MachineId>,
 }
 
 struct OpenChannel {
@@ -57,18 +59,25 @@ impl OpenChannel {
 }
 
 impl Channels {
-    pub fn new(to_client: mpsc::Sender<FromServer>, network: Network, app: Option<AppId>) -> Self {
+    pub fn new(
+        to_client: mpsc::Sender<FromServer>,
+        network: Network,
+        app: Option<AppId>,
+        phone: Option<MachineId>,
+    ) -> Self {
         Self {
             open: Arc::default(),
             to_client,
             network,
             app,
+            phone,
         }
     }
 
     /// Opens a channel for request `id`, and answers it.
     pub async fn open(self, id: u64, app: AppId, machine: Option<MachineId>) {
-        let opened = self.network.open_channel(self.app.as_ref(), &app, machine);
+        let (server, phone) = (self.app.as_ref(), self.phone.as_ref());
+        let opened = self.network.open_channel(server, phone, &app, machine);
         let opened = opened.await;
         self.answer_opened(id, opened).await;
     }
@@ -76,7 +85,10 @@ impl Channels {
     /// Opens a channel on which the client uses an MCP server as a person, and answers
     /// request `id`.
     pub async fn open_person(self, id: u64, server: McpServerId) {
-        let opened = self.network.open_person_channel(server).await;
+        let opened = self
+            .network
+            .open_person_channel(self.phone.as_ref(), server)
+            .await;
         self.answer_opened(id, opened).await;
     }
 
@@ -252,7 +264,7 @@ fn is_window_here(by: &OpenedBy, here: Option<&MachineId>) -> bool {
     match by {
         OpenedBy::Window(None) => true,
         OpenedBy::Window(Some(machine)) => Some(machine) == here,
-        OpenedBy::Server(_) | OpenedBy::Mcp => false,
+        OpenedBy::Server(_) | OpenedBy::Phone { .. } | OpenedBy::Mcp => false,
     }
 }
 
@@ -277,6 +289,10 @@ mod tests {
         assert!(is_here(OpenedBy::Window(Some(atlas.clone()))));
         assert!(!is_here(OpenedBy::Window(Some(orion))));
         assert!(!is_here(OpenedBy::Server(atlas.clone())));
+        assert!(!is_here(OpenedBy::Phone {
+            phone: MachineId::new("willow"),
+            through: atlas.clone(),
+        }));
         assert!(!is_here(OpenedBy::Mcp));
         assert!(!is_window_here(
             &OpenedBy::Window(Some(atlas.clone())),

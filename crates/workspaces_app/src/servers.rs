@@ -407,9 +407,9 @@ pub fn running_machines(chats: &Chats) -> impl Iterator<Item = &MachineSummary> 
     })
 }
 
-/// This machine, or another one if this one only shows chats.
+/// The machine that the app is connected to, or another one if that one only shows chats.
 pub fn default_machine(chats: &Chats) -> Option<&MachineSummary> {
-    let own = running_machines(chats).find(|machine| machine.is_this_machine);
+    let own = running_machines(chats).find(|known| Some(&known.machine) == chats.answers());
     own.or_else(|| running_machines(chats).next())
 }
 
