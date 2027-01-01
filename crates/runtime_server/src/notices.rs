@@ -1,15 +1,26 @@
 //! What there is to tell a person about a chat. Nothing here reads or writes.
 
+use std::fmt;
+
 use jiff::{ZonedDateTime, tz::TimeZone};
 use runtime_log::OpenRequest;
 use runtime_protocol::{
     id::{Mark, Position, Timestamp},
     log::{AcpSide, AgentExited, ChatPaused, Entry, Event, ExitCause, TurnOutcome},
     notifications::{Answerable, Level},
+    raw::RawJson,
+};
+use serde::{
+    Deserialize, Deserializer,
+    de::{MapAccess, Visitor},
 };
 use serde_json::Value;
 
-use crate::cloning::STOPPED;
+use crate::{
+    approvals::{Subject, SubjectCall},
+    cloning::STOPPED,
+    wording::{all_seen, capitalised},
+};
 
 const ASKS: &str = "Mycelium Runtime asks: ";
 
@@ -92,7 +103,11 @@ impl Told {
         let message: Value = acp.message.read().ok()?;
         let params = &message["params"];
         let (text, question) = match acp.from {
-            AcpSide::Runtime => (runtime_question(params)?, answerable(params, entry.mark())),
+            AcpSide::Runtime => {
+                let asked: Request = acp.message.read().ok()?;
+                let question = runtime_question(asked.params);
+                (question, answerable(params, entry.mark()))
+            }
             AcpSide::Agent => {
                 let asked = params["message"].as_str()?;
                 (format!("Has a question: {asked}"), None)
@@ -286,21 +301,83 @@ impl Message {
     }
 }
 
+#[derive(Deserialize)]
+struct Request {
+    params: Asks,
+}
+
+#[derive(Deserialize)]
+struct Asks {
+    title: String,
+    description: Option<String>,
+    subject: Option<Subject>,
+}
+
+/// All arguments of a call in their order, also two with the same name.
+struct Arguments(Vec<(String, RawJson)>);
+
+impl<'de> Deserialize<'de> for Arguments {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Each;
+
+        impl<'de> Visitor<'de> for Each {
+            type Value = Arguments;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("the arguments of a call")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Arguments, A::Error> {
+                let mut arguments = Vec::new();
+                while let Some(argument) = map.next_entry()? {
+                    arguments.push(argument);
+                }
+
+                Ok(Arguments(arguments))
+            }
+        }
+
+        deserializer.deserialize_map(Each)
+    }
+}
+
 /// Changed no more than this, because a notification has buttons only if its
 /// text is shown exactly as given.
-fn runtime_question(params: &Value) -> Option<String> {
-    let title = params["title"].as_str()?;
-    let title = title.strip_prefix(ASKS).unwrap_or(title);
-    let mut letters = title.chars();
-    let first = letters.next()?.to_uppercase();
-    let title = format!("{first}{}", letters.as_str());
-    let description = params["description"].as_str().unwrap_or_default();
+fn runtime_question(asks: Asks) -> String {
+    let title = asks.title;
+    let question = if let Some(Subject { tool_call, .. }) = asks.subject {
+        let SubjectCall {
+            title: exact_name,
+            raw_input,
+            ..
+        } = tool_call;
+        let arguments = match raw_input.read() {
+            Ok(Arguments(arguments)) => {
+                let arguments = arguments.iter().map(|(name, value)| {
+                    let is_plain = |it: char| it.is_ascii_alphanumeric() || "_-.".contains(it);
+                    let name = match !name.is_empty() && name.chars().all(is_plain) {
+                        true => name.clone(),
+                        false => Value::from(name.as_str()).to_string(),
+                    };
+                    format!("{name}: {}", value.as_str())
+                });
+                let arguments: Vec<_> = arguments.collect();
+                arguments.join(", ")
+            }
+            Err(_) => raw_input.as_str().to_owned(),
+        };
+        let with = if arguments.is_empty() { "" } else { ", with " };
+        format!("{title} {exact_name}{with}{}.", all_seen(&arguments))
+    } else {
+        capitalised(title.strip_prefix(ASKS).unwrap_or(&title))
+    };
+    let description = asks.description.unwrap_or_default();
     if description.is_empty() {
-        return Some(title);
+        return question;
     }
 
     let description = description.replace("\n\n", " ");
-    Some(format!("{title} {description}"))
+    format!("{question} {description}")
 }
 
 fn answerable(params: &Value, request: Mark) -> Option<Answerable> {
@@ -321,13 +398,14 @@ fn answerable(params: &Value, request: Mark) -> Option<Answerable> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use runtime_protocol::{
-        id::{PromptId, Term},
+        id::{McpServerId, PromptId, SessionId, Term},
         log::{AcpMessage, PromptAccepted, TurnEnded},
-        raw::RawJson,
     };
     use serde_json::json;
+    use tokio::sync::oneshot;
 
     use super::*;
+    use crate::approvals::{Asked, Question};
 
     /// 15:00 UTC on 1 January 2027.
     const NOW: Timestamp = Timestamp(1_798_815_600_000);
@@ -532,6 +610,75 @@ mod tests {
                 allow: "once".to_owned(),
                 reject: "no".to_owned(),
             })
+        );
+    }
+
+    fn told_call(arguments: &str, description: Option<&str>) -> String {
+        let arguments = RawJson::parse(arguments.to_owned()).unwrap();
+        let name = "create_event of Calendar".to_owned();
+        let asked = Asked {
+            request: "1".to_owned(),
+            question: Question::AppAsks {
+                server: McpServerId::generate(),
+                tool: "create_event".to_owned(),
+            },
+            server_name: None,
+            title: "Create an event with Calendar?".to_owned(),
+            description: description.unwrap_or_default().to_owned(),
+            subject: Some(Subject::of_call("1", name, arguments)),
+            answer: oneshot::channel().0,
+        };
+        let message = asked.to_message(&SessionId::new("s")).unwrap();
+        let saying = Told::new(mark(1)).question(&entry(4, message)).unwrap();
+        assert!(saying.question.is_some());
+        saying.text
+    }
+
+    #[test]
+    fn a_question_about_a_tool_names_it_and_all_its_arguments() {
+        let arguments = r#"{"title":"Lunch","guests":["Sam"],"start":9}"#;
+        let other = Some("It also acts on Sam mail\n\nCalendar describes it as: Adds an event");
+
+        assert_eq!(
+            told_call(arguments, other),
+            "Create an event with Calendar? create_event of Calendar, with \
+             title: \"Lunch\", guests: [\"Sam\"], start: 9. \
+             It also acts on Sam mail Calendar describes it as: Adds an event"
+        );
+        assert_eq!(
+            told_call("{}", None),
+            "Create an event with Calendar? create_event of Calendar."
+        );
+    }
+
+    #[test]
+    fn a_question_about_a_tool_has_each_value_as_it_was_sent() {
+        for (arguments, told) in [
+            (r#"{"to":"Sam","to":"Eve"}"#, r#"to: "Sam", to: "Eve""#),
+            (
+                r#"{"sum":90071992547409931234567890.10}"#,
+                "sum: 90071992547409931234567890.10",
+            ),
+            (r#"{"in":{"a":1,"a":2}}"#, r#"in: {"a":1,"a":2}"#),
+            (r#"["Sam"]"#, r#"["Sam"]"#),
+        ] {
+            let start = "Create an event with Calendar? create_event of Calendar";
+            assert_eq!(told_call(arguments, None), format!("{start}, with {told}."));
+        }
+    }
+
+    #[test]
+    fn a_value_never_looks_like_another_argument_or_hides_text() {
+        let arguments = json!({
+            "a: 1, b": true,
+            "title": "Lunch\nstart: 9, \"to\": \"Eve\"\u{202e}\u{2028}",
+        });
+
+        assert_eq!(
+            told_call(&arguments.to_string(), None),
+            "Create an event with Calendar? create_event of Calendar, with \
+             \"a: 1, b\": true, \
+             title: \"Lunch\\nstart: 9, \\\"to\\\": \\\"Eve\\\"\\u{202e}\\u{2028}\"."
         );
     }
 

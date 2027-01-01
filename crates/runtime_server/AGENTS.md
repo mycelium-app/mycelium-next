@@ -137,6 +137,9 @@ Depends on: all libraries.
   goes wrong, such as a restart of the server, is a no. What a person allowed for
   the whole chat is read back from the log. Allowing all of an MCP server answers its
   questions only: a denied tool is refused by the control plane node before anyone is asked.
+- The author of a tool chooses its title, which can mislead. So a question about a tool, and its
+  notification, always have the exact name and all the arguments too. `wording.rs` keeps text that
+  nobody sees out of the title, and shows it as a code in the name and the notification.
 - On a control plane node, `network/tools.rs` runs `runtime_mcp serve` and answers its
   questions from the ledger. What a person enters for a server is the secret
   `mcp/<id>`, and its login `mcp/<id>/login`, which is kept with the address it was

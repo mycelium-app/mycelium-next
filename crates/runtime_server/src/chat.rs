@@ -1286,7 +1286,7 @@ impl Chat {
     /// anybody is denied, by dropping it.
     async fn hear_question(&mut self, asker: Asker, heard: FromAgent) {
         let result = match heard {
-            FromAgent::Asked(asked) => self.ask_person(asker, asked).await,
+            FromAgent::Asked(asked) => self.ask_person(asker, *asked).await,
             FromAgent::HungUp(request) => self.withdraw(&request).await,
             FromAgent::Noted(noted) => {
                 let noted = self.append(vec![noted.into()], None).await;

@@ -37,7 +37,7 @@ use crate::{
     steps::Summary,
     touch::{self, Entry, Sheet},
     transcript::{
-        Answer, Ask, Delivery, Detail, Item, Notice, Question, Tool, ToolState, WaitingPrompt,
+        Answer, Ask, Call, Delivery, Detail, Item, Notice, Question, Tool, ToolState, WaitingPrompt,
     },
     view::ChatView,
 };
@@ -108,7 +108,7 @@ pub fn item(
                 .into_any_element()
         }
         Item::Tool(tool) => tool_call(place, tool, open, cx),
-        Item::Question(question) => ask(place, question, form, cx),
+        Item::Question(question) => ask(place, question, open, form, cx),
         Item::Moved {
             machine,
             missing_files,
@@ -469,6 +469,7 @@ fn code(text: &str, cx: &App) -> Div {
 fn ask(
     place: Place,
     question: &Question,
+    open: bool,
     form: Option<Entity<Form>>,
     cx: &mut Context<ChatView>,
 ) -> AnyElement {
@@ -496,9 +497,70 @@ fn ask(
         .bg(cx.theme().muted)
         .child(div().font_semibold().child(question.title.clone()))
         .children(question.description.clone())
+        .children(question.call.as_ref().map(|it| call(place, it, open, cx)))
         .children(show_details(place, question.subject.iter(), cx))
         .child(body)
         .into_any_element()
+}
+
+fn call(place: Place, call: &Call, open: bool, cx: &mut Context<ChatView>) -> Div {
+    let muted = palette(cx).muted;
+    let title = call.title.clone();
+    let title = title.map(|title| div().text_color(muted).child(title));
+    let input = call.input.as_ref().map(|input| {
+        if input.fields.is_empty() {
+            return code(&input.raw, cx);
+        }
+
+        let fields = input.fields.iter().enumerate();
+        let fields = fields.map(|(number, (name, value))| {
+            div()
+                .id(place.id(&format!("field-{number}")))
+                .test_support()
+                .role(Role::Label)
+                .aria_label(SharedString::from(format!("{name}: {value}")))
+                .flex()
+                .items_start()
+                .gap_3()
+                .child(
+                    div()
+                        .flex_none()
+                        .w(text(px(112.), cx))
+                        .text_color(muted)
+                        .child(name.clone()),
+                )
+                .child(div().flex_1().min_w_0().child(value.clone()))
+        });
+        let fields = div()
+            .v_flex()
+            .gap_1()
+            .font_family(cx.theme().mono_font_family.clone())
+            .text_size(code_size(cx))
+            .children(fields);
+        let raw = FoldLine {
+            id: place.id("raw"),
+            icon: None,
+            title: "Raw details".to_owned(),
+            state: None,
+            label: "Raw details".to_owned(),
+            open,
+        };
+        div()
+            .v_flex()
+            .gap_2()
+            .child(fields)
+            .child(raw.draw(move |this, cx| this.fold(place, cx), cx))
+            .when(open, |this| {
+                let raw = div()
+                    .id(place.id("raw-text"))
+                    .test_support()
+                    .role(Role::Label)
+                    .aria_label(SharedString::from(input.raw.clone()))
+                    .child(code(&input.raw, cx));
+                this.child(raw)
+            })
+    });
+    div().v_flex().gap_3().children(title).children(input)
 }
 
 fn controls(

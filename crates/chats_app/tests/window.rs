@@ -583,6 +583,84 @@ fn a_tool_is_denied_with_the_keyboard(cx: &mut TestAppContext) {
     assert_answered_with(&mut screen, "4", cx);
 }
 
+/// Opens a chat whose agent wants to call a tool with this.
+fn asked_about_a_call(input: &Value, mut screen: Screen, cx: &mut TestAppContext) -> Screen {
+    let older = summary("Older");
+    let chat = older.chat;
+    screen.runtime.connect(vec![older], cx);
+    screen.click("Older", cx);
+    screen.runtime.asked();
+    screen.receive(acp(
+        chat,
+        AcpSide::Runtime,
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "session/request_permission",
+            "params": {
+                "sessionId": "s", "title": "Create an event with Calendar?",
+                "subject": { "type": "tool_call", "toolCall": {
+                    "toolCallId": "a", "title": "create_event of Calendar", "rawInput": input
+                } },
+                "options": [
+                    { "optionId": "1", "name": "Allow", "kind": "allow_once" },
+                    { "optionId": "2", "name": "Deny", "kind": "reject_once" }
+                ]
+            }
+        }),
+    ));
+    screen
+}
+
+#[gpui_kit::test]
+fn a_call_shows_names_and_values_and_its_raw_text_on_request(cx: &mut TestAppContext) {
+    let input = json!({ "start_time": "08:00", "place": { "room": 2 } });
+    let screen = Screen::new(px(1120.), cx);
+    let screen = asked_about_a_call(&input, screen, cx);
+    assert!(screen.sees("Start time: 08:00", cx));
+    assert!(screen.sees("Place: {\"room\":2}", cx));
+    let raw = input.to_string();
+    assert!(!screen.sees(&raw, cx));
+
+    screen.tab_to("Allow", cx);
+    for key in ["shift-tab", "enter"] {
+        screen.act(cx, |window, cx| window.press(key, cx));
+    }
+
+    assert!(screen.sees(&raw, cx));
+
+    screen.click("Raw details", cx);
+    assert!(!screen.sees(&raw, cx));
+}
+
+#[gpui_kit::test]
+fn a_call_fits_a_phone_whatever_it_gets(cx: &mut TestAppContext) {
+    let input = json!({
+        "a_name_that_is_much_longer_than_its_column": "x".repeat(400),
+        "note": "Bring flour\nAmount: 5"
+    });
+    let screen = Screen::on_phone(cx);
+    let screen = asked_about_a_call(&input, screen, cx);
+    screen.click("Raw details", cx);
+
+    let long = format!(
+        "A name that is much longer than its column: {}",
+        "x".repeat(400)
+    );
+    for label in [&long, "Note: Bring flour\\n\nAmount: 5", &input.to_string()] {
+        let place = screen.act(cx, |window, _| window.find_by_label(label).bounds());
+        assert!(
+            place.left() >= px(0.) && place.right() <= px(360.),
+            "{place:?}"
+        );
+    }
+
+    let lines = |label: &str, cx: &mut TestAppContext| {
+        screen.act(cx, |window, _| {
+            window.find_by_label(label).bounds().size.height
+        })
+    };
+    assert!(lines(&long, cx) > lines("Note: Bring flour\\n\nAmount: 5", cx) * 3.);
+}
+
 #[gpui_kit::test]
 fn without_other_answers_there_is_no_menu(cx: &mut TestAppContext) {
     let screen = asked_to_allow(&[FOR_A_TOOL[3], FOR_A_TOOL[0]], cx);

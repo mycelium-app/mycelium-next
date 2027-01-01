@@ -3,6 +3,8 @@
 
 #[cfg(target_os = "android")]
 mod app;
+#[cfg(any(target_os = "android", test))]
+mod buttons;
 #[cfg(target_os = "android")]
 mod join;
 #[cfg(target_os = "android")]

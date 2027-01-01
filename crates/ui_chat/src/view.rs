@@ -372,7 +372,8 @@ impl ChatView {
             .map(|(index, item)| {
                 let form = self.form(chat, &item, window, cx);
                 let place = Place { chat, index };
-                rows::item(place, &item, false, form, &self.chats.clone(), cx)
+                let open = self.unfolded.contains(&place);
+                rows::item(place, &item, open, form, &self.chats.clone(), cx)
             })
             .collect()
     }

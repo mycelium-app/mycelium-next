@@ -504,15 +504,16 @@ impl Chats {
 
             let (answer, answered) = oneshot::channel();
             let id = new_request();
-            let asked = FromAgent::Asked(Asked {
+            let asked = Asked {
                 request: id.clone(),
                 question: approvals::Question::Git(asks),
                 server_name: None,
                 title,
                 description,
+                subject: None,
                 answer,
-            });
-            self.tell_chat(chat, asked).await;
+            };
+            self.tell_chat(chat, FromAgent::Asked(asked.into())).await;
             let is_allowed = select! {
                 answer = answered => answer.unwrap_or(false),
                 _ = stream.fill_buf() => {

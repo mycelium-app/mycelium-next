@@ -11,7 +11,10 @@ use runtime_protocol::{
     raw::RawJson,
 };
 use serde_json::{Value, json};
-use ui_chat::transcript::{Answer, Ask, Delivery, Detail, Item, Notice, ToolState, Transcript};
+use ui_chat::input::Input;
+use ui_chat::transcript::{
+    Answer, Ask, Call, Delivery, Detail, Item, Notice, ToolState, Transcript,
+};
 
 #[derive(Default)]
 struct Log {
@@ -350,6 +353,38 @@ fn a_question_shows_the_command_it_is_about() {
             Detail::Text("In /work".into())
         ]
     );
+}
+
+#[test]
+fn a_question_about_a_tool_has_its_title_and_what_it_gets() {
+    let mut log = Log::default();
+    log.message(
+        AcpSide::Runtime,
+        json!({ "jsonrpc": "2.0", "id": 7, "method": "session/request_permission", "params": {
+            "sessionId": "s", "title": "Create an event with Calendar?",
+            "subject": { "type": "tool_call", "toolCall": {
+                "toolCallId": "a", "title": "create_event of Calendar\u{202e}",
+                "rawInput": { "start_time": "08:00" }
+            } },
+            "options": [{ "optionId": "yes", "name": "Allow", "kind": "allow_once" }]
+        } }),
+    );
+
+    let Item::Question(question) = &log.transcript.items()[0] else {
+        panic!("not a question");
+    };
+    let input = Input {
+        fields: vec![("Start time".into(), "08:00".into())],
+        raw: r#"{"start_time":"08:00"}"#.into(),
+    };
+    assert_eq!(
+        question.call,
+        Some(Call {
+            title: Some("create_event of Calendar\\u202e".into()),
+            input: Some(input),
+        })
+    );
+    assert!(question.subject.is_empty());
 }
 
 #[test]

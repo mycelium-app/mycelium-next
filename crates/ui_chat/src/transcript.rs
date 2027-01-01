@@ -29,7 +29,10 @@ use runtime_protocol::{
 };
 use serde_json::{Value, value::RawValue};
 
-use crate::images::{Message, Picture, picture_in, text_of};
+use crate::{
+    images::{Message, Picture, picture_in, text_of},
+    input::{Input, plain},
+};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Item {
@@ -86,10 +89,18 @@ pub struct Question {
     pub request: Mark,
     pub title: String,
     pub description: Option<String>,
-    /// What the agent wants to do.
+    /// The call of a tool that it is about.
+    pub call: Option<Call>,
+    /// What the agent wants to do, after `call`.
     pub subject: Vec<Detail>,
     pub ask: Ask,
     pub answer: Answer,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Call {
+    pub title: Option<String>,
+    pub input: Option<Input>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -676,7 +687,7 @@ impl Transcript {
             (AcpSide::Runtime, Some("session/request_permission")) => {
                 let request = read::<RequestPermissionRequest>(envelope.params);
                 if let (Some(id), Some(request)) = (envelope.id, request) {
-                    self.ask(id, permission(mark, request));
+                    self.ask(id, permission(mark, request, read(envelope.params)));
                 }
             }
             (AcpSide::Agent, Some("elicitation/create")) => {
@@ -880,11 +891,51 @@ fn prompts_of(entries: &[Entry]) -> Vec<WaitingPrompt> {
     prompts
 }
 
-fn permission(request: Mark, asked: RequestPermissionRequest) -> Question {
+/// The text of what a tool gets, before it was read as values.
+#[derive(serde::Deserialize)]
+struct AskedInput<'a> {
+    #[serde(borrow)]
+    subject: InputSubject<'a>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InputSubject<'a> {
+    #[serde(borrow)]
+    tool_call: InputCall<'a>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InputCall<'a> {
+    #[serde(borrow)]
+    raw_input: Option<&'a RawValue>,
+}
+
+fn permission(
+    request: Mark,
+    asked: RequestPermissionRequest,
+    input: Option<AskedInput>,
+) -> Question {
+    let call = match &asked.subject {
+        Some(RequestPermissionSubject::ToolCall(subject)) => Some(Call {
+            title: subject
+                .tool_call
+                .title
+                .clone()
+                .take()
+                .map(|title| plain(&title)),
+            input: input
+                .and_then(|asked| asked.subject.tool_call.raw_input)
+                .map(Input::of),
+        }),
+        _ => None,
+    };
     Question {
         request,
         title: asked.title,
         description: asked.description,
+        call,
         subject: asked.subject.map(subject).unwrap_or_default(),
         ask: Ask::Choice(asked.options),
         answer: Answer::Open,
@@ -898,17 +949,8 @@ fn subject(subject: RequestPermissionSubject) -> Vec<Detail> {
             Detail::Text(format!("In {}", command.cwd.0.display())),
         ],
         RequestPermissionSubject::ToolCall(subject) => {
-            let call = subject.tool_call;
-            let title = call.title.take().map(Detail::Text);
-            let input = call.raw_input.take();
-            let input = input.and_then(|input| serde_json::to_string_pretty(&input).ok());
-            let content = call.content.take().unwrap_or_default();
-            let content = content.into_iter().filter_map(detail);
-            title
-                .into_iter()
-                .chain(input.map(Detail::Text))
-                .chain(content)
-                .collect()
+            let content = subject.tool_call.content.take().unwrap_or_default();
+            content.into_iter().filter_map(detail).collect()
         }
         RequestPermissionSubject::Other(other) => {
             let fields = serde_json::to_string_pretty(&other.fields);
@@ -931,6 +973,7 @@ fn elicitation(request: Mark, asked: CreateElicitationRequest) -> Question {
         request,
         title: asked.message,
         description,
+        call: None,
         subject: Vec::new(),
         ask,
         answer: Answer::Open,
@@ -944,6 +987,7 @@ fn unreadable(request: Mark, asked: Option<Unreadable>) -> Question {
         request,
         title: message.unwrap_or_else(|| "The agent has a question".to_owned()),
         description: None,
+        call: None,
         subject: Vec::new(),
         ask: Ask::Unknown,
         answer: Answer::Open,

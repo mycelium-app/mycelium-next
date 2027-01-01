@@ -72,7 +72,7 @@ pub enum SandboxQuestion {
 }
 
 pub enum FromAgent {
-    Asked(Asked),
+    Asked(Box<Asked>),
     /// Nobody waits for the answer to this request any more.
     HungUp(String),
     /// For the person to read. Nobody waits for an answer.
@@ -88,8 +88,41 @@ pub struct Asked {
     pub server_name: Option<String>,
     pub title: String,
     pub description: String,
+    pub subject: Option<Subject>,
     /// Dropping it is a no.
     pub answer: oneshot::Sender<bool>,
+}
+
+/// What ACP calls the subject of a permission request, here always a call of a tool.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Subject {
+    #[serde(rename = "type")]
+    kind: String,
+    pub tool_call: SubjectCall,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubjectCall {
+    tool_call_id: String,
+    /// The exact name of the tool.
+    pub title: String,
+    /// The arguments, byte for byte.
+    pub raw_input: RawJson,
+}
+
+impl Subject {
+    pub fn of_call(request: &str, exact_name: String, arguments: RawJson) -> Self {
+        Self {
+            kind: "tool_call".to_owned(),
+            tool_call: SubjectCall {
+                tool_call_id: request.to_owned(),
+                title: exact_name,
+                raw_input: arguments,
+            },
+        }
+    }
 }
 
 /// Listens until it is dropped, which denies whatever is still open.
@@ -172,9 +205,10 @@ async fn ask(mut stream: UnixStream, to_chat: mpsc::Sender<FromAgent>, within: D
         server_name: None,
         title,
         description,
+        subject: None,
         answer,
     };
-    if to_chat.send(FromAgent::Asked(asked)).await.is_err() {
+    if to_chat.send(FromAgent::Asked(asked.into())).await.is_err() {
         return;
     }
 
@@ -227,6 +261,26 @@ impl Question {
 impl Asked {
     /// The request that apps show to a person.
     pub fn to_message(&self, session: &SessionId) -> serde_json::Result<AcpMessage> {
+        #[derive(Serialize)]
+        struct Message<'a> {
+            jsonrpc: &'a str,
+            id: &'a str,
+            method: &'a str,
+            params: Params<'a>,
+        }
+
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Params<'a> {
+            session_id: &'a SessionId,
+            title: &'a str,
+            description: Option<&'a String>,
+            subject: Option<&'a Subject>,
+            options: Vec<Value>,
+            #[serde(rename = "_meta")]
+            meta: Value,
+        }
+
         let mut options =
             vec![json!({ "optionId": ALLOW_ONCE, "name": "Allow", "kind": "allow_once" })];
         if self.question.can_be_allowed_for_chat() {
@@ -243,18 +297,20 @@ impl Asked {
         }
 
         options.push(json!({ "optionId": REJECT, "name": "Deny", "kind": "reject_once" }));
-        let message = json!({
-            "jsonrpc": "2.0",
-            "id": self.request,
-            "method": "session/request_permission",
-            "params": {
-                "sessionId": session,
-                "title": self.title,
-                "description": self.description,
-                "options": options,
-                "_meta": { QUESTION: self.question },
+        let description = Some(&self.description).filter(|it| !it.is_empty());
+        let message = Message {
+            jsonrpc: "2.0",
+            id: &self.request,
+            method: "session/request_permission",
+            params: Params {
+                session_id: session,
+                title: &self.title,
+                description,
+                subject: self.subject.as_ref(),
+                options,
+                meta: json!({ QUESTION: self.question }),
             },
-        });
+        };
 
         Ok(AcpMessage {
             from: AcpSide::Runtime,

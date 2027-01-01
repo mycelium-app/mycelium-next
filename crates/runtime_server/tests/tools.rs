@@ -1,5 +1,8 @@
 #![allow(clippy::unwrap_used)]
 
+#[allow(dead_code)]
+#[path = "../../runtime_notify/tests/bus/mod.rs"]
+mod bus;
 mod server;
 
 use std::{
@@ -211,12 +214,14 @@ fn asked(transcript: &Transcript) -> Vec<(Mark, Value)> {
     messages.collect()
 }
 
-/// The question whose title has these words.
+/// The question whose title, or the exact name of its tool, has these words.
 fn question_about(transcript: &Transcript, words: &str) -> (Mark, Value) {
     let mut questions = asked(transcript).into_iter();
     let found = questions.find(|(_, question)| {
-        let title = question["params"]["title"].as_str().unwrap();
-        title.contains(words)
+        let params = &question["params"];
+        let titles = [&params["title"], &params["subject"]["toolCall"]["title"]];
+        let mut titles = titles.into_iter().filter_map(Value::as_str);
+        titles.any(|title| title.contains(words))
     });
     found.unwrap()
 }
@@ -607,11 +612,22 @@ fn a_tool_waits_for_a_person_and_is_not_asked_about_again_once_allowed_for_the_c
     prompt(&mut client, chat, "post__send");
     let waiting = client.follow_until(chat, |it| asked(it).len() == 1);
     let (request, question) = asked(&waiting).remove(0);
-    let title = question["params"]["title"].as_str().unwrap();
-    assert!(title.contains("send of post"), "{title}");
-    let description = question["params"]["description"].as_str().unwrap();
-    assert!(description.contains(r#"{"to":"Sam"}"#), "{description}");
-    assert!(description.contains("Sends a letter"), "{description}");
+    assert_eq!(question["params"]["title"], "Send with post?");
+    assert_eq!(
+        question["params"]["description"],
+        "post describes it as: Sends a letter"
+    );
+    assert_eq!(
+        question["params"]["subject"],
+        json!({
+            "type": "tool_call",
+            "toolCall": {
+                "toolCallId": question["id"],
+                "title": "send of post",
+                "rawInput": { "to": "Sam" },
+            },
+        })
+    );
     assert_eq!(calls(&mut client)[0].outcome, Outcome::Unfinished);
     answer(&mut client, chat, request, "reject");
     let rejected = said(&mut client, chat, 1);
@@ -641,6 +657,65 @@ fn a_tool_waits_for_a_person_and_is_not_asked_about_again_once_allowed_for_the_c
     prompt(&mut client, chat, "post__send");
     let denied = said(&mut client, chat, 5);
     assert!(!denied.ends_with("/2;"), "{denied}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_notification_names_the_whole_call_and_has_buttons_only_if_it_can_show_it() {
+    let folders = folders();
+    folders.install("chats_app", "#!/bin/sh\n");
+    let bus = bus::PrivateBus::started();
+    let mut desktop = bus::Server::start(&bus, &["actions", "body"]).await;
+    let programs = folders.home().join("bin");
+    let server = Server::start_with_variables(
+        &folders,
+        &[
+            ("DBUS_SESSION_BUS_ADDRESS", &bus.address()),
+            ("MYCELIUM_RUNTIME_APP_PROGRAMS", programs.to_str().unwrap()),
+        ],
+    );
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    create_network(&mut client, "atlas");
+    free_throwaway_chats(&mut client);
+    let post = add_server(&mut client);
+    allow(&mut client, post, &[("send", Rule::Ask)]);
+    let titled = TOOLS.replace(
+        r#""description":"Sends a letter""#,
+        &format!(
+            r#""title":"Send a card","description":"{}""#,
+            "a".repeat(240)
+        ),
+    );
+    let cards = add_program(&mut client, "cards", &titled);
+    allow(&mut client, cards, &[("send", Rule::Ask)]);
+
+    for (call, text, can_answer) in [
+        (
+            "post__send",
+            r#"Send with post? send of post, with to: "Sam". post describes it as: Sends a letter"#,
+            true,
+        ),
+        (
+            "cards__send",
+            r#"Send a card with cards? send of cards, with to: "Sam". cards describes it as: aaa"#,
+            false,
+        ),
+    ] {
+        let start = StartChat {
+            folder: ChatFolder::Throwaway,
+            tags: BTreeSet::from([Tag::new("chat")]),
+            ..start_in(Path::new("/"))
+        };
+        let chat = start.chat;
+        client.ask(Command::StartChat(start)).unwrap();
+        prompt(&mut client, chat, call);
+
+        let shown = desktop.notification().await;
+
+        assert!(shown.text.starts_with(text), "{}", shown.text);
+        let has_allow = shown.actions.iter().any(|it| it == "allow_once");
+        assert_eq!(has_allow, can_answer, "{:?}", shown.actions);
+    }
 }
 
 #[test]

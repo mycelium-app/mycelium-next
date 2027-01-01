@@ -15,6 +15,8 @@ use jni::{
 };
 use runtime_protocol::{id::ChatId, notifications::Show};
 
+use crate::buttons::answerable;
+
 pub struct System {
     system: Global<JObject<'static>>,
     camera: Mutex<Option<Frame>>,
@@ -103,7 +105,7 @@ impl System {
 
     /// Returns whether a person can see it.
     pub fn show(&self, show: &Show) -> bool {
-        let question = show.question.as_ref();
+        let question = answerable(show);
         let question = question.and_then(|question| serde_json::to_string(question).ok());
 
         let shown = self.ask("showing a notification", |env, system| {

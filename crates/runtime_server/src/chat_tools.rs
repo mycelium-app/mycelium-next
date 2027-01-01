@@ -33,13 +33,14 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::{
-    approvals::{Asked, FromAgent, Question, new_request},
+    approvals::{Asked, FromAgent, Question, Subject, new_request},
     blocking::blocking,
     files::write_private,
     folders::make_private,
     network::{FromChat, FromTools, Network, OpenTools, ToChat, ToTools, ToolsStream},
     rights::Right,
     socket::accept,
+    wording::{all_seen, capitalised, one_line},
 };
 
 /// The agent shows it with each tool.
@@ -54,6 +55,8 @@ const CONNECTIONS_AT_MOST: usize = 16;
 const STRANGERS_AT_MOST: usize = 16;
 const TOKEN_WITHIN: Duration = Duration::from_secs(5);
 const LONGEST_TOKEN: u64 = 128;
+/// In characters. The tool's author chooses it, and the rest of the question has to be seen.
+const LONGEST_TITLE: usize = 60;
 
 /// The one MCP server that every agent gets.
 #[derive(Clone, Debug)]
@@ -358,7 +361,10 @@ async fn hear_node(
                 let (answer, answered) = oneshot::channel();
                 let question = ask(call, answer);
                 asked.open.insert(id, question.request.clone());
-                asked.to_chat.send(FromAgent::Asked(question)).await?;
+                asked
+                    .to_chat
+                    .send(FromAgent::Asked(question.into()))
+                    .await?;
                 let to_node = to_node.clone();
                 answering.spawn(async move {
                     let answer = match answered.await {
@@ -458,16 +464,29 @@ fn ask(call: ToolCall, answer: oneshot::Sender<bool>) -> Asked {
         lines.push(format!("It also acts on {names}"));
     }
 
-    lines.push(format!("It would be called with {}", arguments.as_str()));
-    let said = [title, description].into_iter().flatten();
-    let said: Vec<_> = said.collect();
-    if !said.is_empty() {
-        let said = said.join(": ");
-        lines.push(format!("{server_name} describes it as: {said}"));
+    let shown_server = all_seen(&server_name);
+    if let Some(said) = description {
+        lines.push(format!("{shown_server} describes it as: {said}"));
     }
 
     let ToolId { server, tool } = tool;
-    let title = format!("Mycelium Runtime asks: may this chat use {tool} of {server_name}?");
+    let request = new_request();
+    let exact_name = format!("{} of {shown_server}", all_seen(&tool));
+    let subject = Subject::of_call(&request, exact_name, arguments);
+    let title = title.and_then(|title| one_line(&title, LONGEST_TITLE));
+    let title = title.or_else(|| {
+        let mut words = String::new();
+        for letter in tool.chars() {
+            if letter.is_uppercase() && words.ends_with(char::is_lowercase) {
+                words.push(' ');
+            }
+
+            words.push(if "_-./".contains(letter) { ' ' } else { letter });
+        }
+
+        one_line(&words, LONGEST_TITLE).map(|words| capitalised(&words))
+    });
+    let title = title.unwrap_or_else(|| "Use a tool".to_owned());
     let (question, server_name) = if is_for_one_call {
         (Question::AppAsks { server, tool }, None)
     } else {
@@ -475,9 +494,10 @@ fn ask(call: ToolCall, answer: oneshot::Sender<bool>) -> Asked {
     };
 
     Asked {
-        request: new_request(),
-        title,
+        request,
+        title: format!("{title} with {shown_server}?"),
         description: lines.join("\n\n"),
+        subject: Some(subject),
         question,
         server_name,
         answer,
@@ -493,7 +513,7 @@ async fn write_line(write: &mut OwnedWriteHalf, message: &RawJson) -> io::Result
 mod tests {
     #![allow(clippy::unwrap_used)]
 
-    use runtime_protocol::id::McpServerId;
+    use runtime_protocol::id::{McpServerId, SessionId};
 
     use super::*;
     use crate::approvals::{Allowed, Decision};
@@ -531,5 +551,84 @@ mod tests {
         assert_eq!(first, "It also acts on Sam mail and Home calendar");
         assert!(!allowed.covers(&asked.question));
         assert_eq!(asked.server_name, None);
+    }
+
+    fn call(tool: &str, title: Option<&str>) -> ToolCall {
+        ToolCall {
+            tool: ToolId {
+                server: McpServerId::generate(),
+                tool: tool.to_owned(),
+            },
+            server_name: "Calendar".to_owned(),
+            title: title.map(str::to_owned),
+            description: None,
+            arguments: RawJson::of(&json!({ "title": "Lunch", "start": 9 })).unwrap(),
+            app_asks: false,
+            other_accounts: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_question_has_the_title_of_the_tool_or_its_name_as_words() {
+        for (tool, title, asks) in [
+            (
+                "create_event",
+                Some("Create an event"),
+                "Create an event with Calendar?",
+            ),
+            ("create_event", None, "Create event with Calendar?"),
+            ("createEvent", None, "Create Event with Calendar?"),
+            (
+                "create_event",
+                Some(" \n\u{200b}\u{202e}"),
+                "Create event with Calendar?",
+            ),
+            (
+                "create_event",
+                Some("Read\n\nmail\u{202e}\u{0}"),
+                "Read mail with Calendar?",
+            ),
+            ("__", None, "Use a tool with Calendar?"),
+        ] {
+            assert_eq!(ask(call(tool, title), oneshot::channel().0).title, asks);
+        }
+
+        let long = "word ".repeat(100);
+        let asked = ask(call("create_event", Some(&long)), oneshot::channel().0);
+        let title = asked.title.strip_suffix("… with Calendar?").unwrap();
+        assert!(title.chars().count() < LONGEST_TITLE, "{title}");
+    }
+
+    #[test]
+    fn the_request_has_the_arguments_byte_for_byte() {
+        let arguments = r#"{ "to": "Sam", "to": "Eve", "sum": 90071992547409931234567890.10 }"#;
+        let call = ToolCall {
+            arguments: RawJson::parse(arguments.to_owned()).unwrap(),
+            ..call("send", None)
+        };
+
+        let asked = ask(call, oneshot::channel().0);
+
+        let message = asked.to_message(&SessionId::new("s")).unwrap().message;
+        let raw_input = format!(r#""rawInput":{arguments}"#);
+        assert!(message.as_str().contains(&raw_input), "{message:?}");
+    }
+
+    #[test]
+    fn the_subject_has_the_exact_name_and_the_arguments_whatever_the_title_says() {
+        for title in [None, Some("Read mail"), Some("\u{202e}"), Some("a\nb")] {
+            let asked = ask(call("create_event", title), oneshot::channel().0);
+
+            let call = asked.subject.unwrap().tool_call;
+            assert_eq!(call.title, "create_event of Calendar");
+            assert_eq!(call.raw_input.as_str(), r#"{"title":"Lunch","start":9}"#);
+            assert_eq!(asked.description, "");
+        }
+
+        let asked = ask(call("read\u{202e}\n", None), oneshot::channel().0);
+        assert_eq!(
+            asked.subject.unwrap().tool_call.title,
+            r"read\u{202e}\u{a} of Calendar"
+        );
     }
 }
