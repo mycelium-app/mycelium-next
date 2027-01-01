@@ -584,7 +584,22 @@ fn a_tool_is_denied_with_the_keyboard(cx: &mut TestAppContext) {
 }
 
 /// Opens a chat whose agent wants to call a tool with this.
-fn asked_about_a_call(input: &Value, mut screen: Screen, cx: &mut TestAppContext) -> Screen {
+fn asked_about_a_call(input: &Value, screen: Screen, cx: &mut TestAppContext) -> Screen {
+    let question = json!({
+        "sessionId": "s", "title": "Create an event with Calendar?",
+        "subject": { "type": "tool_call", "toolCall": {
+            "toolCallId": "a", "title": "create_event of Calendar", "rawInput": input
+        } },
+        "options": [
+            { "optionId": "1", "name": "Allow", "kind": "allow_once" },
+            { "optionId": "2", "name": "Deny", "kind": "reject_once" }
+        ]
+    });
+    asked(&question, screen, cx)
+}
+
+/// Opens a chat whose agent asks this.
+fn asked(question: &Value, mut screen: Screen, cx: &mut TestAppContext) -> Screen {
     let older = summary("Older");
     let chat = older.chat;
     screen.runtime.connect(vec![older], cx);
@@ -595,16 +610,7 @@ fn asked_about_a_call(input: &Value, mut screen: Screen, cx: &mut TestAppContext
         AcpSide::Runtime,
         json!({
             "jsonrpc": "2.0", "id": 1, "method": "session/request_permission",
-            "params": {
-                "sessionId": "s", "title": "Create an event with Calendar?",
-                "subject": { "type": "tool_call", "toolCall": {
-                    "toolCallId": "a", "title": "create_event of Calendar", "rawInput": input
-                } },
-                "options": [
-                    { "optionId": "1", "name": "Allow", "kind": "allow_once" },
-                    { "optionId": "2", "name": "Deny", "kind": "reject_once" }
-                ]
-            }
+            "params": question
         }),
     ));
     screen
@@ -629,6 +635,31 @@ fn a_call_shows_names_and_values_and_its_raw_text_on_request(cx: &mut TestAppCon
 
     screen.click("Raw details", cx);
     assert!(!screen.sees(&raw, cx));
+}
+
+#[gpui_kit::test]
+fn a_screen_reader_gets_the_exact_name_and_input_of_a_call(cx: &mut TestAppContext) {
+    let input = json!(["08:00", 2]);
+    let screen = Screen::new(px(1120.), cx);
+    let screen = asked_about_a_call(&input, screen, cx);
+    for line in ["create_event of Calendar", "[\n  \"08:00\",\n  2\n]"] {
+        assert!(screen.sees(line, cx), "{line}");
+    }
+}
+
+#[gpui_kit::test]
+fn a_screen_reader_gets_the_command_it_is_asked_about(cx: &mut TestAppContext) {
+    let question = json!({
+        "sessionId": "s", "title": "Run this command?",
+        "description": "It removes the build folder",
+        "subject": { "type": "command", "command": "rm -r build", "cwd": "/work" },
+        "options": [{ "optionId": "1", "name": "Allow", "kind": "allow_once" }]
+    });
+    let screen = Screen::new(px(1120.), cx);
+    let screen = asked(&question, screen, cx);
+    for line in ["It removes the build folder", "rm -r build", "In /work"] {
+        assert!(screen.sees(line, cx), "{line}");
+    }
 }
 
 #[gpui_kit::test]

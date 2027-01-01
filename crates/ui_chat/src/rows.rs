@@ -445,12 +445,20 @@ fn tool_call(place: Place, tool: &Tool, open: bool, cx: &mut Context<ChatView>) 
         .into_any_element()
 }
 
-fn show_details<'a>(place: Place, details: impl Iterator<Item = &'a Detail>, cx: &App) -> Vec<Div> {
-    let shown = details.enumerate().map(|(number, detail)| match detail {
-        Detail::Text(text) | Detail::Patch(text) => code(text, cx),
-        Detail::Picture(picture) => {
-            let id = place.id(&format!("detail-{number}"));
-            pictures(&id, std::slice::from_ref(picture), cx)
+fn show_details<'a>(
+    place: Place,
+    details: impl Iterator<Item = &'a Detail>,
+    cx: &App,
+) -> Vec<AnyElement> {
+    let shown = details.enumerate().map(|(number, detail)| {
+        let id = place.id(&format!("detail-{number}"));
+        match detail {
+            Detail::Text(text) | Detail::Patch(text) => {
+                spoken(code(text, cx), id, Role::Label, text.clone()).into_any_element()
+            }
+            Detail::Picture(picture) => {
+                pictures(&id, std::slice::from_ref(picture), cx).into_any_element()
+            }
         }
     });
     shown.collect()
@@ -485,6 +493,10 @@ fn ask(
             .into_any_element(),
         None => controls(place, question, form, cx).into_any_element(),
     };
+    let description = question.description.clone().map(|text| {
+        let id = place.id("description");
+        spoken(div().child(text.clone()), id, Role::Label, text)
+    });
     div()
         .id(place.id("question"))
         .test_support()
@@ -496,7 +508,7 @@ fn ask(
         .rounded(px(14.))
         .bg(cx.theme().muted)
         .child(div().font_semibold().child(question.title.clone()))
-        .children(question.description.clone())
+        .children(description)
         .children(question.call.as_ref().map(|it| call(place, it, open, cx)))
         .children(show_details(place, question.subject.iter(), cx))
         .child(body)
@@ -506,10 +518,19 @@ fn ask(
 fn call(place: Place, call: &Call, open: bool, cx: &mut Context<ChatView>) -> Div {
     let muted = palette(cx).muted;
     let title = call.title.clone();
-    let title = title.map(|title| div().text_color(muted).child(title));
+    let title = title.map(|title| {
+        let shown = div().text_color(muted).child(title.clone());
+        spoken(shown, place.id("call"), Role::Label, title)
+    });
     let input = call.input.as_ref().map(|input| {
         if input.fields.is_empty() {
-            return code(&input.raw, cx);
+            return spoken(
+                code(&input.raw, cx),
+                place.id("raw-text"),
+                Role::Label,
+                input.raw.clone(),
+            )
+            .into_any_element();
         }
 
         let fields = input.fields.iter().enumerate();
@@ -551,14 +572,15 @@ fn call(place: Place, call: &Call, open: bool, cx: &mut Context<ChatView>) -> Di
             .child(fields)
             .child(raw.draw(move |this, cx| this.fold(place, cx), cx))
             .when(open, |this| {
-                let raw = div()
-                    .id(place.id("raw-text"))
-                    .test_support()
-                    .role(Role::Label)
-                    .aria_label(SharedString::from(input.raw.clone()))
-                    .child(code(&input.raw, cx));
-                this.child(raw)
+                let id = place.id("raw-text");
+                this.child(spoken(
+                    code(&input.raw, cx),
+                    id,
+                    Role::Label,
+                    input.raw.clone(),
+                ))
             })
+            .into_any_element()
     });
     div().v_flex().gap_3().children(title).children(input)
 }
