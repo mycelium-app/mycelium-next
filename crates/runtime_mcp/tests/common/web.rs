@@ -60,6 +60,7 @@ pub struct WebState {
     pub ran: Vec<String>,
     /// The parameters of each call.
     pub calls: Vec<Value>,
+    pub call_headers: Vec<HeaderMap>,
     pub handshakes: u32,
     /// `/old` is an MCP server too, instead of redirecting to `/mcp`.
     pub is_back_at_old: bool,
@@ -170,6 +171,7 @@ impl WebServer {
             tools,
             ran: Vec::new(),
             calls: Vec::new(),
+            call_headers: Vec::new(),
             handshakes: 0,
             is_back_at_old: false,
             headers: HeaderMap::new(),
@@ -620,6 +622,7 @@ fn respond(shared: &Shared, headers: HeaderMap, body: &str) -> Option<Response> 
             let name = message["params"]["name"].as_str().unwrap().to_owned();
             state.ran.push(name.clone());
             state.calls.push(message["params"].clone());
+            state.call_headers.push(headers);
             match name.as_str() {
                 "never_ends" => return None,
                 "breaks" => {

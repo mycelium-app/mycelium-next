@@ -129,6 +129,19 @@ fn an_agent_is_shown_as_it_was_at_the_moment() {
 }
 
 #[test]
+fn an_archived_agent_is_on_the_map_of_the_history_until_it_was_archived() {
+    let mut day = Day::default();
+    let agent = day.start("Disk keeper", None, at(8, 0));
+    day.act(Actor::Person, Action::Archive { agent }, at(11, 0));
+
+    assert_eq!(day.doing(agent, at(10, 59)), Some(Doing::Waiting));
+    assert_eq!(day.doing(agent, at(11, 0)), None);
+
+    day.act(Actor::Person, Action::Restore { agent }, at(12, 0));
+    assert_eq!(day.doing(agent, at(12, 0)), Some(Doing::Paused));
+}
+
+#[test]
 fn a_failed_round_and_a_pause_show_until_something_else_happens() {
     let mut day = Day::default();
     let agent = day.start("Disk keeper", None, at(8, 0));

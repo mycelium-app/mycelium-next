@@ -242,10 +242,14 @@ It needs Sway 1.9 and WayVNC 0.9 or later, and the error says why a desktop did 
   agent's own accounts. With `bubblewrap` the program for those can also change no file
   that the chat may not. Never start a program there from the caller's folder: many
   load files from it by themselves, and the agent can write them.
-- If an agent cannot open the person's Git settings, `GIT_CONFIG_GLOBAL` leads it to a
-  file with only their name and email address, because Git stops at settings that it
-  may not read. The Git in `programs` is asked for both, outside the sandbox. Neither
-  is taken from settings that hold only for some folders.
+- Git stops at a file with settings that is there and that it may not read. If an agent
+  cannot open the person's, `GIT_CONFIG_GLOBAL` leads it to a file with only their name
+  and email address. The Git in `programs` is asked for both, outside the sandbox. Neither
+  is taken from settings that hold only for some folders. That file also leads Git past a
+  list of ignored files or attributes that is closed, such as `~/.config/git/ignore`, and
+  includes the person's settings if they are open. If `/etc/gitconfig` is closed,
+  `GIT_CONFIG_NOSYSTEM` has Git leave it out, and `GIT_ATTR_NOSYSTEM` does so for
+  `/etc/gitattributes`.
 - `nono` gets a home folder of its own. It refuses to run if the agent may reach
   the one it uses.
 - `nono` adds access nobody asked for, such as writing to `/tmp`. The profile

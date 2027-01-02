@@ -38,7 +38,7 @@ pub fn due(book: &Book, id: AgentId, is_still: bool, now: Timestamp) -> Vec<Wake
     };
 
     let agent = &kept.value;
-    let is_free = is_still && agent.claim.is_none() && !agent.stopping;
+    let is_free = is_still && agent.claim.is_none() && !agent.stopping && !agent.is_archived();
     let is_held_back = agent.paused || book.rests_until(id, now).is_some();
     let is_allowed = book.choices(kept.group()).on
         && agent.may_use_more(now)

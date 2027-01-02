@@ -322,6 +322,9 @@ pub struct GroupConnection {
     audience: Audience,
     peer: Peer<RoleClient>,
     progress: ProgressRoutes,
+    sent: SentToken,
+    /// The tools when they were last listed on this connection.
+    listed: tokio::sync::Mutex<Option<Arc<Vec<KnownTool>>>>,
     close: CancellationToken,
 }
 
@@ -980,6 +983,10 @@ impl Server {
         progress: mpsc::UnboundedSender<ProgressNotificationParam>,
         cancelled: &CancellationToken,
     ) -> CallEnd {
+        if let Err(state) = self.learn_headers(connection, tool).await {
+            return CallEnd::Failed(why_unusable(&state));
+        }
+
         let peer = &connection.peer;
         let mut params = CallToolRequestParams::new(tool.to_owned());
         params.arguments = arguments;
@@ -1092,6 +1099,28 @@ impl Server {
         }
     }
 
+    /// `rmcp` takes the inputs that belong in headers from a list of tools that came over
+    /// the same connection, and a server refuses a call without them.
+    async fn learn_headers(
+        &self,
+        connection: &GroupConnection,
+        tool: &str,
+    ) -> Result<(), ServerState> {
+        let tools = Arc::clone(&self.now.borrow().tools);
+        let mut named = tools.iter().filter(|known| known.offered_name == tool);
+        if !named.any(KnownTool::has_inputs_in_headers) {
+            return Ok(());
+        }
+
+        let mut listed = connection.listed.lock().await;
+        if listed.as_ref() != Some(&tools) {
+            self.read_tools(&connection.peer, &connection.sent).await?;
+            *listed = Some(tools);
+        }
+
+        Ok(())
+    }
+
     fn slot_of(&self, group: Option<GroupId>) -> Arc<GroupSlot> {
         let mut groups = self.groups();
         let slot = groups.entry(group).or_insert_with(|| {
@@ -1109,6 +1138,8 @@ impl Server {
             audience: connected.service().audience.clone(),
             peer: connected.peer().clone(),
             progress: Arc::clone(&connected.service().progress),
+            sent: connected.service().sent.clone(),
+            listed: tokio::sync::Mutex::default(),
             close: close.clone(),
         };
         self.tasks.spawn(async move {

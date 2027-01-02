@@ -282,6 +282,46 @@ fn a_paused_agent_only_runs_when_a_person_asks() {
 }
 
 #[test]
+fn an_archived_agent_starts_no_round_for_any_reason() {
+    let mut world = World::default();
+    let (lead, reviewer) = lead_and_reviewer(&mut world);
+    let by = Actor::Agent(lead);
+    let wake_up = WakeUp {
+        id: WakeUpId::generate(),
+        at: after(HOUR),
+        note: "Look again.".into(),
+    };
+    world.act(by, &Action::WakeMe(wake_up), NOW);
+    world.person(&Action::Archive { agent: lead });
+    world.person(&Action::Restore { agent: reviewer });
+    world.person(&Action::Resume { agent: reviewer });
+    world.round(reviewer, Ending::Finished, NOW);
+
+    let see = |world: &mut World, commit: &str| {
+        let heads = Heads::from([("main".to_owned(), commit.to_owned())]);
+        let changes = see_heads(&world.book, lead, heads);
+        world.write(&changes);
+    };
+    see(&mut world, "a");
+    see(&mut world, "b");
+
+    assert!(world.agent(lead).is_archived());
+    assert!(world.agent(lead).waiting.is_empty());
+    assert!(world.due(lead, after(DAY)).is_empty());
+}
+
+#[test]
+fn a_round_that_an_older_version_was_asked_for_does_not_start_while_archived() {
+    let mut world = World::default();
+    let agent = world.start("Disk keeper", duty());
+    world.person(&Action::Archive { agent });
+    let kept = world.book.agents.get_mut(&agent).unwrap();
+    kept.value.waiting.push(Wake::RunNow);
+
+    assert!(world.due(agent, NOW).is_empty());
+}
+
+#[test]
 fn an_agent_rests_once_its_tokens_are_used_until_the_next_day() {
     let mut world = World::default();
     let agent = world.start("Disk keeper", duty());

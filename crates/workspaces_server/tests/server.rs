@@ -1509,6 +1509,60 @@ async fn an_assistant_starts_a_workspace_in_a_folder_of_its_group() {
     assert_eq!(started.folder, wanted);
 }
 
+/// The chat of an assistant that nobody gave a folder, and the one that Runtime made.
+async fn assistant_without_folder(world: &World) -> (ChatId, Folder) {
+    let mut window = world.window().await;
+    window.ask(Request::Follow).await.unwrap();
+    let (_, chat) = assistant_with_chat(world, &mut window).await;
+    let folder = Folder::empty();
+    let summary = ChatSummary {
+        chat,
+        folder: ChatFolder::Throwaway,
+        tags: world.started()[0].tags.clone(),
+        ..world.unheard_chat(folder.path())
+    };
+    world.add(summary);
+    (chat, folder)
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_assistant_without_a_folder_starts_a_workspace_with_a_new_one() {
+    let world = World::new();
+    let (chat, _own) = assistant_without_folder(&world).await;
+
+    let start = json!({ "message": "Compare the prices" });
+    world.call(chat, "start_workspace", start).await.unwrap();
+
+    let started = world.started().pop().unwrap();
+    assert_ne!(started.chat, chat);
+    assert_eq!(started.folder, ChatFolder::Throwaway);
+}
+
+#[tokio::test(start_paused = true)]
+async fn nobody_starts_a_workspace_in_the_folder_that_runtime_made_for_another() {
+    let world = World::new();
+    let (chat, own) = assistant_without_folder(&world).await;
+    own.write("inner/one.txt", "one");
+    let shared = Folder::empty();
+    let other = world.add_chat(shared.path());
+    let before = world.started().len();
+
+    for folder in [own.path().to_owned(), own.path().join("inner")] {
+        for caller in [chat, other] {
+            let start = json!({ "message": "Fix the timer", "folder": folder });
+            let refused = world.call(caller, "start_workspace", start).await;
+            assert!(refused.unwrap_err().contains("No workspace of this group"));
+        }
+    }
+
+    let steps = json!({ "title": "Compare tablets", "steps": [
+        { "key": "prices", "title": "Prices", "prompt": "Compare them", "folder": "inner" },
+    ] });
+    let refused = world.call(chat, "propose_workflow", steps).await;
+    assert!(refused.unwrap_err().contains("Leave out the folder"));
+    assert_eq!(world.started().len(), before);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_chat_of_another_app_cannot_use_what_only_workspaces_shows() {
     let world = World::new();

@@ -433,6 +433,203 @@ fn has_chat(world: &mut World, agent: AgentId) {
 }
 
 #[test]
+fn archiving_an_agent_stops_and_archives_all_that_came_from_it_and_undo_brings_back_the_same() {
+    let mut world = world();
+    let lead = world.start("Project lead", None, may_start(5));
+    let by = Actor::Agent(lead);
+    let captain = world.start_by(by, "Release captain", None, may_start(1));
+    let captain = captain.unwrap();
+    let by = Actor::Agent(captain);
+    let reviewer = world.start_by(by, "Reviewer", None, duty()).unwrap();
+    let gardener = world.start_by(Actor::Agent(lead), "Gardener", None, duty());
+    let gardener = gardener.unwrap();
+    let other = world.start("Disk keeper", None, duty());
+    for agent in [lead, captain, reviewer] {
+        has_chat(&mut world, agent);
+    }
+
+    world.person(Action::Archive { agent: gardener });
+    let archived_with_lead = world.book.with_all_it_started(lead);
+    assert_eq!(archived_with_lead, [lead, captain, reviewer].into());
+    world.person(Action::Archive { agent: lead });
+
+    for agent in [lead, captain, reviewer] {
+        let agent = world.agent(agent);
+        assert!(agent.is_archived() && agent.stopping && agent.waiting.is_empty());
+    }
+
+    let active: Vec<_> = world.book.active().map(|(id, _)| id).collect();
+    assert_eq!(active, [other]);
+
+    world.person(Action::UndoArchive {
+        agents: archived_with_lead,
+    });
+    for agent in [lead, captain, reviewer] {
+        assert!(!world.agent(agent).is_archived());
+    }
+
+    assert!(world.agent(gardener).is_archived());
+}
+
+#[test]
+fn undo_puts_each_archived_agent_back_as_it_was() {
+    let mut world = world();
+    let every_two_hours = Duty {
+        timer: Some(Timer::Every { minutes: 120 }),
+        ..may_start(2)
+    };
+    let lead = world.start("Project lead", None, every_two_hours);
+    let by = Actor::Agent(lead);
+    let paused = world.start_by(by, "Reviewer", None, duty()).unwrap();
+    let new = world.start_by(by, "Gardener", None, duty()).unwrap();
+    world.rest(lead);
+    has_chat(&mut world, lead);
+    world.act(by, Action::Stop { agent: paused }).unwrap();
+    let before = world.agent(lead).clone();
+
+    world.person(Action::Archive { agent: lead });
+    let agents = [lead, paused, new].into();
+    world.person(Action::UndoArchive { agents });
+
+    let went_on = world.agent(lead);
+    assert!(!went_on.paused && !went_on.held && went_on.waiting.is_empty());
+    assert_eq!(went_on.next_at, before.next_at);
+    assert!(went_on.stopping, "its round stays stopped");
+    assert_eq!(world.agent(new).waiting, [Wake::Started]);
+    assert!(world.agent(paused).paused);
+    world.act(by, Action::Resume { agent: paused }).unwrap();
+
+    let agents = [paused].into();
+    assert!(world.act(by, Action::UndoArchive { agents }).is_err());
+}
+
+#[test]
+fn restoring_one_agent_leaves_those_it_started_archived() {
+    let mut world = world();
+    let lead = world.start("Project lead", None, may_start(1));
+    let reviewer = world.start_by(Actor::Agent(lead), "Reviewer", None, duty());
+    let reviewer = reviewer.unwrap();
+    world.person(Action::Archive { agent: lead });
+
+    world.person(Action::Restore { agent: lead });
+
+    let back = world.agent(lead);
+    assert!(back.paused && back.waiting.is_empty() && !back.is_archived());
+    assert!(world.agent(reviewer).is_archived());
+    world.person(Action::Resume { agent: lead });
+    assert_eq!(world.agent(lead).waiting, [Wake::Resumed]);
+}
+
+#[test]
+fn an_archived_agent_gets_no_messages_and_is_not_let_go_on() {
+    let mut world = world();
+    let lead = world.start("Project lead", None, may_start(1));
+    let reviewer = world.start("Reviewer", None, duty());
+    let keeper = world.start("Disk keeper", None, duty());
+    let by = Actor::Agent(lead);
+    let pair = world.talk(by, &[reviewer]).unwrap();
+    let all = world.talk(by, &[reviewer, keeper]).unwrap();
+    world.person(Action::Archive { agent: reviewer });
+    world.rest(keeper);
+
+    assert!(world.say(by, pair, "Ready?").is_err());
+    assert!(world.say(Actor::Agent(reviewer), pair, "Yes.").is_err());
+    assert!(world.talk(by, &[reviewer]).is_err());
+    world.say(by, all, "Ready?").unwrap();
+    assert!(world.agent(reviewer).waiting.is_empty());
+    assert_eq!(world.agent(keeper).waiting.len(), 1);
+    assert_eq!(world.book.messages[&pair].len(), 1);
+
+    for action in [
+        Action::Resume { agent: reviewer },
+        run_now(reviewer),
+        Action::BringIn {
+            talk: pair,
+            agent: reviewer,
+        },
+    ] {
+        let _ = world.act(Actor::Person, action);
+        let agent = world.agent(reviewer);
+        assert!(agent.is_archived() && agent.waiting.is_empty());
+    }
+
+    world.person(Action::Delete { agent: reviewer });
+    assert!(world.book.agent(reviewer).is_none());
+}
+
+#[test]
+fn an_archived_agent_makes_room_for_another_and_comes_back_only_if_there_is_room() {
+    let mut world = world();
+    let lead = world.start("Project lead", None, may_start(1));
+    let by = Actor::Agent(lead);
+    let first = world.start_by(by, "Reviewer", None, duty()).unwrap();
+    assert!(world.start_by(by, "Gardener", None, duty()).is_err());
+
+    world.act(by, Action::Archive { agent: first }).unwrap();
+    let second = world.start_by(by, "Gardener", None, duty()).unwrap();
+    assert!(world.act(by, Action::Restore { agent: first }).is_err());
+
+    world.act(by, Action::Archive { agent: second }).unwrap();
+    world.act(by, Action::Restore { agent: first }).unwrap();
+    assert!(!world.agent(first).is_archived());
+}
+
+#[test]
+fn an_agent_archives_and_restores_only_what_it_started() {
+    let mut world = world();
+    let lead = world.start("Project lead", None, may_start(1));
+    let by = Actor::Agent(lead);
+    let own = world.start_by(by, "Reviewer", None, duty()).unwrap();
+    let foreign = world.start("Gardener", None, duty());
+
+    for agent in [foreign, lead] {
+        let refusal = world.refusal(by, Action::Archive { agent });
+        assert_eq!(refusal, "You can only archive an agent that you started.");
+    }
+
+    world.person(Action::Archive { agent: foreign });
+    assert!(world.act(by, Action::Restore { agent: foreign }).is_err());
+
+    world.act(by, Action::Archive { agent: own }).unwrap();
+    world.act(by, Action::Restore { agent: own }).unwrap();
+    world.act(by, Action::Resume { agent: own }).unwrap();
+    assert!(!world.agent(own).paused);
+}
+
+#[test]
+fn archiving_does_not_undo_the_pause_of_a_person() {
+    let mut world = world();
+    let lead = world.start("Project lead", None, may_start(1));
+    let by = Actor::Agent(lead);
+    let own = world.start_by(by, "Reviewer", None, duty()).unwrap();
+    world.person(Action::Pause { agent: own });
+
+    world.act(by, Action::Archive { agent: own }).unwrap();
+    world.act(by, Action::Restore { agent: own }).unwrap();
+
+    assert!(world.act(by, Action::Resume { agent: own }).is_err());
+}
+
+#[test]
+fn a_chat_without_a_duty_archives_and_restores_what_it_started() {
+    let mut world = world();
+    let assistant = assistant(None);
+    let by = Actor::Chat(&assistant);
+    let own = world.start_by(by, "Disk keeper", None, on("orion"));
+    let own = own.unwrap();
+    let foreign = world.start("Gardener", None, duty());
+
+    assert!(world.act(by, Action::Archive { agent: foreign }).is_err());
+    world.act(by, Action::Archive { agent: own }).unwrap();
+    assert!(world.agent(own).is_archived());
+    world.act(by, Action::Restore { agent: own }).unwrap();
+    assert!(!world.agent(own).is_archived());
+
+    world.person(Action::Archive { agent: foreign });
+    assert!(world.act(by, Action::Restore { agent: foreign }).is_err());
+}
+
+#[test]
 fn an_agent_that_never_began_has_nothing_to_stop() {
     let mut world = world();
     let agent = world.start("Disk keeper", None, duty());

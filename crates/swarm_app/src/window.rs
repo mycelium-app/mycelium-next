@@ -16,10 +16,13 @@ use gpui_kit::{
 use jiff::ZonedDateTime;
 use runtime_client::Remedy;
 use runtime_protocol::id::ChatId;
-use swarm_protocol::{action::Action, id::AgentId, window::Reach};
-use ui_appearance::{failure_notice, icon_button, main_button, palette, problem, sidebar, text};
+use swarm_protocol::{action::Action, agent::Agent, id::AgentId, window::Reach};
+use ui_appearance::{
+    failure_notice, icon_button, main_button, palette, problem, quiet_button, sidebar, text,
+};
 use ui_chat::{
     chats::{Chats, Link},
+    rows,
     transcript::Delivery,
     view::{ChatView, TEXT},
 };
@@ -329,6 +332,7 @@ impl SwarmWindow {
             ];
         }
 
+        let is_archived = swarm.book().agent(agent).is_some_and(Agent::is_archived);
         let (acts, shown) = (self.swarm.clone(), self.shown.clone());
         let more = icon_button("more", icons::MORE, format!("More for {name}"), cx)
             .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
@@ -341,6 +345,16 @@ impl SwarmWindow {
             title(name, px(16.), cx).flex_1().into_any_element(),
         ];
         header.extend(saving);
+        if is_archived {
+            let acts = self.swarm.clone();
+            let restore = quiet_button("restore", "Restore", cx)
+                .icon(icon(rows::RESTORE))
+                .on_click(move |_, _, cx| {
+                    acts.update(cx, |swarm, cx| swarm.act(Action::Restore { agent }, cx));
+                });
+            header.push(restore.into_any_element());
+        }
+
         header.push(more.into_any_element());
         header
     }
@@ -505,7 +519,10 @@ fn is_about(action: &Action, agent: AgentId) -> bool {
         | Action::Pause { agent: of }
         | Action::Resume { agent: of }
         | Action::RunNow { agent: of, .. }
-        | Action::Stop { agent: of } => *of == agent,
+        | Action::Stop { agent: of }
+        | Action::Archive { agent: of }
+        | Action::Restore { agent: of } => *of == agent,
+        Action::UndoArchive { agents } => agents.contains(&agent),
         Action::PauseEveryAgent => true,
         _ => false,
     }
@@ -529,6 +546,9 @@ fn refusal_title(action: &Action) -> &'static str {
         Action::Resume { .. } => "The agent was not resumed",
         Action::RunNow { .. } => "No round was started",
         Action::Stop { .. } => "The agent was not stopped",
+        Action::Archive { .. } => "The agent was not archived",
+        Action::UndoArchive { .. } => "The agents were not brought back",
+        Action::Restore { .. } => "The agent was not restored",
         Action::Delete { .. } => "The agent was not deleted",
         Action::Say(_) => "The message was not sent",
         Action::BringIn { .. } => "The agent was not brought in",
@@ -565,11 +585,12 @@ impl Render for SwarmWindow {
         };
 
         let swarm = self.swarm.read(cx);
-        let has_agents = !swarm.book().agents.is_empty();
-        let is_first_start = swarm.has_arrived()
-            && swarm.reach() == Some(Reach::Store)
-            && !has_agents
-            && matches!(page, Page::Map | Page::Agent(_));
+        let is_bare = match page {
+            Page::Map => swarm.book().active().next().is_none(),
+            Page::Agent(_) => swarm.book().agents.is_empty(),
+            _ => false,
+        };
+        let is_first_start = swarm.has_arrived() && swarm.reach() == Some(Reach::Store) && is_bare;
         let main = (!list_only && !side_only).then(|| {
             let header = self.header(
                 page,

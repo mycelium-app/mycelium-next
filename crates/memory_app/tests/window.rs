@@ -456,20 +456,22 @@ impl Screen {
     }
 }
 
-const QUEUE: &str = "The tests need the queue. Start it with mise run queue.";
 const PORT: &str = "The test server uses port 4100.";
+/// What a screen reader hears in the list of a subject.
+const QUEUE_ENTRY: &str = "The tests need the queue. Start it with mise run queue. 20 Dec";
+const PORT_ENTRY: &str = "The test server uses port 4100. 27 Dec";
 const LEARNED: &str = "12 December, in Speed up image uploads";
 
 #[gpui_kit::test]
 fn the_first_subject_is_shown_and_a_memory_opens_beside_it(cx: &mut TestAppContext) {
     let screen = Screen::full(1280., cx);
-    assert!(screen.sees("Write dates as day, month, year.", cx));
+    assert!(screen.sees("Write dates as day, month, year. 2 Oct", cx));
     assert!(!screen.sees("allotment, 1", cx));
 
     screen.click("harbour, 2", cx);
-    screen.click(QUEUE, cx);
+    screen.click(QUEUE_ENTRY, cx);
 
-    assert!(screen.sees(PORT, cx));
+    assert!(screen.sees(PORT_ENTRY, cx));
     assert!(screen.sees("harbour, Testing", cx));
     assert!(screen.sees(LEARNED, cx));
     assert!(screen.sees(
@@ -486,6 +488,38 @@ fn the_first_subject_is_shown_and_a_memory_opens_beside_it(cx: &mut TestAppConte
 
     screen.press("escape", cx);
     assert!(!screen.sees("Close side panel", cx));
+}
+
+#[gpui_kit::test]
+fn each_memory_ends_with_the_date_of_its_last_change(cx: &mut TestAppContext) {
+    let mut screen = Screen::full(1280., cx);
+    let place = Place::Group(screen.world.work);
+    let learned = "2025-11-06T09:00:00Z";
+    let old = memory(
+        "Every table has a date.",
+        place,
+        "harbour",
+        "Tables",
+        learned,
+    );
+    let mut brought = memory("Uploads have parts.", place, "harbour", "Tables", learned);
+    brought.imported_text_from = Some(at("2026-08-11T09:00:00Z"));
+    let update = Update {
+        memories: [old, brought].map(|it| (it.id, Some(it))).into(),
+        ..Update::default()
+    };
+    screen.send(ToWindow::Update(update), cx);
+
+    screen.click("harbour, 4", cx);
+
+    for entry in [
+        QUEUE_ENTRY,
+        PORT_ENTRY,
+        "Every table has a date. 6 Nov 2025",
+        "Uploads have parts. 11 Aug",
+    ] {
+        assert!(screen.sees(entry, cx), "{entry}");
+    }
 }
 
 #[gpui_kit::test]
@@ -513,7 +547,7 @@ fn the_buttons_of_a_bar_keep_away_from_the_edge_of_the_window(cx: &mut TestAppCo
         };
         screen.click("harbour, 2", cx);
         assert!(is_apart("More for harbour", cx), "{width}");
-        screen.click(QUEUE, cx);
+        screen.click(QUEUE_ENTRY, cx);
         assert!(is_apart("Close side panel", cx), "{width}");
     }
 }
@@ -536,7 +570,7 @@ fn the_longest_name_of_a_subject_leaves_its_buttons_and_menus_in_the_window(
         screen.assert_fits(width, "the subject", cx);
         let more = format!("More for {name}");
         if width >= 940. {
-            screen.click(PORT, cx);
+            screen.click(PORT_ENTRY, cx);
             let [more, close] = [more.as_str(), "Close side panel"]
                 .map(|button| screen.act(cx, |window, _| window.find_by_label(button).bounds()));
             assert!(more.right() <= close.left(), "{width}");
@@ -569,7 +603,7 @@ fn what_an_agent_says_the_person_said_is_shown_as_its_note(cx: &mut TestAppConte
     };
     screen.send(ToWindow::Update(update), cx);
     screen.click("harbour, 2", cx);
-    screen.click(QUEUE, cx);
+    screen.click(QUEUE_ENTRY, cx);
 
     assert!(screen.sees(
         "An agent noted that you said this on 12 December, in Speed up image uploads",
@@ -670,12 +704,12 @@ fn what_may_have_been_saved_is_not_called_unsaved_and_can_be_repeated(cx: &mut T
 fn each_memory_is_edited_from_its_own_values(cx: &mut TestAppContext) {
     let mut screen = Screen::full(1280., cx);
     screen.click("harbour, 2", cx);
-    screen.click(QUEUE, cx);
+    screen.click(QUEUE_ENTRY, cx);
     screen.click("Edit", cx);
     screen.write("Thrown away. ", cx);
     screen.click("Cancel", cx);
 
-    screen.click(PORT, cx);
+    screen.click(PORT_ENTRY, cx);
     screen.click("Edit", cx);
     screen.press("end", cx);
     screen.write(" It is fixed.", cx);
@@ -699,7 +733,7 @@ fn an_edit_that_somebody_else_forestalled_opens_again_with_what_was_typed(cx: &m
     const THEIRS: &str = "The test server uses port 4200.";
     let mut screen = Screen::full(1280., cx);
     screen.click("harbour, 2", cx);
-    screen.click(PORT, cx);
+    screen.click(PORT_ENTRY, cx);
     screen.click("Edit", cx);
     screen.press("end", cx);
     screen.write(" It is fixed.", cx);
@@ -736,9 +770,9 @@ fn an_edit_that_somebody_else_forestalled_opens_again_with_what_was_typed(cx: &m
 fn a_new_channel_brings_everything_again_and_gets_what_was_not_answered(cx: &mut TestAppContext) {
     let mut screen = Screen::full(1280., cx);
     screen.click("harbour, 2", cx);
-    screen.click(PORT, cx);
+    screen.click(PORT_ENTRY, cx);
     screen.click("Forget", cx);
-    assert!(!screen.sees(PORT, cx));
+    assert!(!screen.sees(PORT_ENTRY, cx));
     let first = screen.asked(cx);
 
     let lost = Lost {
@@ -752,7 +786,7 @@ fn a_new_channel_brings_everything_again_and_gets_what_was_not_answered(cx: &mut
         .unwrap();
     assert!(screen.sees(&reason, cx));
     assert!(screen.sees("Start Runtime", cx));
-    assert!(screen.sees(QUEUE, cx));
+    assert!(screen.sees(QUEUE_ENTRY, cx));
 
     screen.channel = ChannelId(2);
     screen.connect(cx);
@@ -760,12 +794,12 @@ fn a_new_channel_brings_everything_again_and_gets_what_was_not_answered(cx: &mut
     let mut sent = screen.world.sent.clone();
     sent.memories.remove(&screen.world.queue.id);
     screen.send(ToWindow::Update(sent), cx);
-    assert!(screen.sees(QUEUE, cx));
+    assert!(screen.sees(QUEUE_ENTRY, cx));
     assert!(screen.asked.is_empty());
 
     screen.send(ToWindow::Store(Store::InReach), cx);
-    assert!(!screen.sees(QUEUE, cx));
-    assert!(!screen.sees(PORT, cx));
+    assert!(!screen.sees(QUEUE_ENTRY, cx));
+    assert!(!screen.sees(PORT_ENTRY, cx));
     assert_eq!(screen.asked(cx), first);
 }
 
@@ -776,7 +810,7 @@ fn a_server_that_goes_away_shows_why_and_gets_what_was_not_answered_once_it_is_b
     const STOPPED: &str = "Memories does not run on this computer";
     let mut screen = Screen::full(1280., cx);
     screen.click("harbour, 2", cx);
-    screen.click(PORT, cx);
+    screen.click(PORT_ENTRY, cx);
     screen.click("Forget", cx);
     let first = screen.asked(cx);
 
@@ -784,7 +818,7 @@ fn a_server_that_goes_away_shows_why_and_gets_what_was_not_answered_once_it_is_b
     let (channel, reason) = (screen.channel, None);
     screen.event(app::Event::ChannelClosed { channel, reason }, cx);
     assert!(screen.sees(STOPPED, cx));
-    assert!(screen.sees(QUEUE, cx));
+    assert!(screen.sees(QUEUE_ENTRY, cx));
 
     screen.closed_for = None;
     screen.channel = ChannelId(2);
@@ -794,7 +828,7 @@ fn a_server_that_goes_away_shows_why_and_gets_what_was_not_answered_once_it_is_b
     let sent = screen.world.sent.clone();
     screen.send(ToWindow::Update(sent), cx);
     screen.send(ToWindow::Store(Store::InReach), cx);
-    assert!(!screen.sees(PORT, cx));
+    assert!(!screen.sees(PORT_ENTRY, cx));
     assert_eq!(screen.asked(cx), first);
 }
 
@@ -803,7 +837,7 @@ fn a_refused_request_brings_back_a_server_that_runs_again_without_waiting(cx: &m
     const STOPPED: &str = "Memories does not run on this computer";
     let mut screen = Screen::full(1280., cx);
     screen.click("harbour, 2", cx);
-    screen.click(PORT, cx);
+    screen.click(PORT_ENTRY, cx);
     screen.closed_for = Some(STOPPED);
     let (channel, reason) = (screen.channel, None);
     screen.event(app::Event::ChannelClosed { channel, reason }, cx);
@@ -1006,7 +1040,7 @@ fn a_subject_is_renamed_joined_and_forgotten_from_its_menu(cx: &mut TestAppConte
     screen.write(" wall", cx);
     screen.press("enter", cx);
     assert!(screen.sees("harbour wall, 2", cx));
-    assert!(screen.sees(PORT, cx));
+    assert!(screen.sees(PORT_ENTRY, cx));
     let asked = screen.asked(cx);
     let place = Place::Group(screen.world.work);
     let expected = Request::RenameSubject {
@@ -1021,7 +1055,7 @@ fn a_subject_is_renamed_joined_and_forgotten_from_its_menu(cx: &mut TestAppConte
     screen.click("Join with another subject", cx);
     screen.click("Join", cx);
     assert!(screen.sees("ledger, 3", cx));
-    assert!(screen.sees(PORT, cx));
+    assert!(screen.sees(PORT_ENTRY, cx));
     let asked = screen.asked(cx);
     screen.save(asked, cx);
 
@@ -1237,9 +1271,9 @@ fn nothing_is_wider_than_the_window(cx: &mut TestAppContext) {
         }
 
         screen.click("harbour, 2", cx);
-        screen.click(QUEUE, cx);
+        screen.click(QUEUE_ENTRY, cx);
         assert!(screen.sees(LEARNED, cx));
-        assert_eq!(screen.sees(PORT, cx), width >= 940., "{width}");
+        assert_eq!(screen.sees(PORT_ENTRY, cx), width >= 940., "{width}");
         screen.assert_fits(width, "the open memory", cx);
         screen.click("Edit", cx);
         screen.assert_fits(width, "the form", cx);
@@ -1394,7 +1428,7 @@ fn a_form_starts_in_its_first_field_and_only_escape_leaves_it(cx: &mut TestAppCo
     screen.press("ctrl-n", cx);
     screen.press("escape", cx);
     assert!(!screen.has_dialog(cx));
-    assert!(screen.sees("Write dates as day, month, year.", cx));
+    assert!(screen.sees("Write dates as day, month, year. 2 Oct", cx));
 }
 
 #[gpui_kit::test]

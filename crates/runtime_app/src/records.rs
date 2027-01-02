@@ -11,11 +11,14 @@ use runtime_protocol::{
     settings,
 };
 
-use ui_appearance::{palette, pick, problem, quiet_button, select, spoken, times::exact};
+use ui_appearance::{
+    palette, pick, pick_pictured, problem, quiet_button, select, spoken, times::exact,
+};
 
 use crate::{
     groups,
     icons::{self, icon},
+    looks::symbol_of,
     network::Network,
     theme,
     widgets::{header_with, listed, now, row},
@@ -323,7 +326,9 @@ impl<R: Recorded> RecordsPage<R> {
                 let group = known.find(|(id, _)| *id == facts.group);
                 let group_name = group.map_or("Deleted group", |(_, group)| group.name.as_str());
                 let picture = group.map(|(id, group)| groups::picture(*id, group, px(20.), cx));
-                let machine = network.machine_name(facts.worker).unwrap_or("Removed node");
+                let machine = network.machine_name(facts.worker);
+                let is_known = machine.is_some();
+                let machine = machine.unwrap_or("Removed node");
                 let time = exact(facts.at.0, &now());
                 let (picture_of_result, colour, result) = outcome(facts.outcome, cx);
                 let (own, said): (Vec<_>, Vec<_>) = record.cells(network, cx).into_iter().unzip();
@@ -340,7 +345,11 @@ impl<R: Recorded> RecordsPage<R> {
                     .text_color(colour)
                     .children(picture_of_result.map(|it| icon(it).size_4().flex_none()))
                     .child(result);
-                let machine = div().truncate().child(machine.to_owned());
+                let machine = div()
+                    .h_flex()
+                    .gap(px(7.))
+                    .children(is_known.then(|| symbol_of(network, facts.worker, cx).flex_none()))
+                    .child(div().truncate().child(machine.to_owned()));
                 let id = match facts.node {
                     Some(node) => format!("record-{node}-{}", facts.id),
                     None => format!("record-{}", facts.id),
@@ -404,12 +413,13 @@ impl<R: Recorded> RecordsPage<R> {
         });
         let page = cx.entity();
         let chosen = self.worker.clone();
-        let node = select("node", "Node", None, name_of(&nodes, &chosen), cx);
-        let options: Vec<(SharedString, Option<MachineId>, bool)> = nodes
-            .iter()
-            .map(|(name, worker)| (name.clone(), worker.clone(), *worker == chosen))
-            .collect();
-        let node = pick(node, options, move |worker, _, cx| {
+        let picture = chosen.as_ref().map(|node| symbol_of(network, node, cx));
+        let node = select("node", "Node", picture, name_of(&nodes, &chosen), cx);
+        let options = nodes.iter().map(|(name, worker)| {
+            let picture = worker.as_ref().map(|node| symbol_of(network, node, cx));
+            (picture, name.clone(), worker.clone(), *worker == chosen)
+        });
+        let node = pick_pictured(node, options.collect(), move |worker, _, cx| {
             page.update(cx, |page, cx| {
                 page.worker = worker;
                 page.read_filtered(cx);

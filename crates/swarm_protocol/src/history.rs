@@ -57,6 +57,8 @@ pub enum What {
     Paused,
     Resumed,
     Stopped,
+    Archived,
+    Restored,
     DutyChanged,
     RouteChanged {
         from: Option<RouteId>,

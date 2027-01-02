@@ -288,6 +288,196 @@ fn a_file_above_the_limit_is_left_out_and_named() {
     assert!(!restored.folder.join("video").exists());
 }
 
+/// Makes a repository in a folder of the chat, with one commit.
+fn repository_in(machines: &Machines, name: &str) -> PathBuf {
+    let folder = machines.folder.join(name);
+    machines.write(&format!("{name}/committed"), name);
+    git(&folder, &["init", "-q", "-b", "main"]);
+    git(&folder, &["add", "-A"]);
+    git(&folder, &["commit", "-q", "-m", "work"]);
+    folder
+}
+
+#[test]
+fn repositories_inside_the_folder_arrive_with_their_uncommitted_work() {
+    for machines in [Machines::new(), Machines::with_repository()] {
+        machines.write("notes", "three tablets");
+        let first = repository_in(&machines, "first");
+        let deep = repository_in(&machines, "first/deep/second");
+        machines.write("first/committed", "changed since");
+        machines.write("first/deep/second/new", "new");
+        machines.write("first/.gitignore", "built/\n");
+        machines.write("first/built/output", "large");
+
+        let restored = machines.move_folder();
+
+        let mut expected = files(&machines.folder);
+        expected.remove(Path::new("first/built/output"));
+        assert_eq!(files(&restored.folder), expected);
+        assert_eq!(restored.description.ignored, ["first/built/"]);
+        for (name, folder) in [("first", &first), ("first/deep/second", &deep)] {
+            let moved = restored.folder.join(name);
+            for question in [
+                &["rev-parse", "HEAD"][..],
+                &["branch", "--show-current"],
+                &["status", "--porcelain"],
+            ] {
+                assert_eq!(git(&moved, question), git(folder, question), "{name}");
+            }
+
+            git(&moved, &["fsck", "--full"]);
+        }
+    }
+}
+
+#[test]
+fn a_copy_follows_what_changes_in_a_repository_inside() {
+    let machines = Machines::new();
+    machines.write("project/one", "one");
+    machines.atlas.take(&machines.folder, "entry 1").unwrap();
+    machines.send();
+    let project = repository_in(&machines, "project");
+    machines.atlas.take(&machines.folder, "entry 2").unwrap();
+    machines.send();
+    machines.write("project/two", "two");
+    git(&project, &["add", "-A"]);
+    git(&project, &["commit", "-q", "-m", "more"]);
+
+    let moved = machines.move_folder().folder;
+
+    assert_eq!(files(&moved), files(&machines.folder));
+    let newest = ["rev-parse", "HEAD"];
+    assert_eq!(git(&moved.join("project"), &newest), git(&project, &newest));
+}
+
+#[test]
+fn a_submodule_arrives_with_its_uncommitted_work() {
+    let machines = Machines::with_repository();
+    let library = Machines::with_repository();
+    let from = library.folder.to_str().unwrap();
+    let allowed = "protocol.file.allow=always";
+    machines.git(&["-c", allowed, "submodule", "add", "-q", from, "library"]);
+    machines.commit();
+    machines.write("library/changed", "two");
+
+    let moved = machines.move_folder().folder;
+
+    assert_eq!(files(&moved), files(&machines.folder));
+    let status = git(&moved.join("library"), &["status", "--porcelain"]);
+    assert_eq!(status, " M changed\n");
+    assert_eq!(git(&moved, &["status", "--porcelain"]), " M library\n");
+}
+
+#[test]
+fn branches_that_were_not_pushed_and_stashes_arrive() {
+    let machines = Machines::with_repository();
+    let at = |name: &str| machines.git(&["rev-parse", name]);
+    machines.git(&["update-ref", "refs/remotes/origin/pushed", "HEAD"]);
+    machines.git(&["branch", "pushed"]);
+    machines.git(&["switch", "-q", "-c", "other"]);
+    machines.write("idea", "one");
+    machines.commit();
+    machines.git(&["switch", "-q", "feature"]);
+    for stashed in ["first", "second"] {
+        machines.write("changed", stashed);
+        machines.git(&["stash", "push", "-q", "-m", stashed]);
+    }
+
+    let moved = machines.move_folder().folder;
+
+    assert_eq!(git(&moved, &["rev-parse", "other"]), at("other"));
+    let branches = git(&moved, &["branch", "--format=%(refname:short)"]);
+    assert_eq!(branches, "feature\nother\n");
+    let stashes = ["stash", "list", "--format=%H %gs"];
+    assert_eq!(git(&moved, &stashes), machines.git(&stashes));
+}
+
+#[test]
+fn a_copy_can_be_sent_after_the_next_one_could_not_be_taken() {
+    let machines = Machines::with_repository();
+    let project = repository_in(&machines, "project");
+    let copy = machines.atlas.take(&machines.folder, "entry 1").unwrap();
+    for unfinished in [project.join(".git"), machines.folder.join(".git")] {
+        fs::write(unfinished.join("MERGE_HEAD"), "").unwrap();
+
+        assert!(machines.atlas.take(&machines.folder, "entry 2").is_err());
+
+        machines.atlas.send(&copy, None, &mut Vec::new()).unwrap();
+    }
+}
+
+#[test]
+fn an_empty_git_folder_is_not_a_repository() {
+    let machines = Machines::new();
+    fs::create_dir(machines.root.path().join(".git")).unwrap();
+    machines.write("plain/notes", "three tablets");
+    fs::create_dir(machines.folder.join("plain/.git")).unwrap();
+
+    let moved = machines.move_folder().folder;
+
+    assert_eq!(files(&moved), files(&machines.folder));
+}
+
+#[test]
+fn a_repository_inside_that_cannot_be_copied_is_named() {
+    let machines = Machines::new();
+    let project = repository_in(&machines, "project");
+    fs::write(project.join(".git/MERGE_HEAD"), "").unwrap();
+
+    assert!(
+        machines
+            .refusal()
+            .starts_with("the repository in project: a merge")
+    );
+}
+
+#[test]
+fn a_copy_cannot_put_a_repository_outside_itself() {
+    let machines = Machines::with_repository();
+    symlink("/tmp", machines.folder.join("link")).unwrap();
+    repository_in(&machines, "project");
+    let copy = machines.atlas.take(&machines.folder, "entry 1").unwrap();
+    let store = machines.root.path().join("atlas/store");
+    let message = git(&store, &["log", "-1", "--format=%B", &copy]);
+    for outside in [
+        "../..",
+        "/tmp/x",
+        "link",
+        "link/inside",
+        ".git",
+        ".GIT/modules",
+    ] {
+        let changed = message.replace(r#""path":"project""#, &format!(r#""path":"{outside}""#));
+        assert_ne!(changed, message);
+        let tree = format!("{copy}^{{tree}}");
+        let parents = [format!("{copy}^1"), format!("{copy}^2")];
+        let forged = git(
+            &store,
+            &[
+                "commit-tree",
+                &tree,
+                "-p",
+                &parents[0],
+                "-p",
+                &parents[1],
+                "-m",
+                &changed,
+            ],
+        );
+        git(&store, &["update-ref", "refs/runtime/copy", forged.trim()]);
+        machines.send();
+        let target = machines.root.path().join("moved");
+
+        let refused = machines.orion.restore(&target);
+
+        assert!(
+            matches!(refused, Err(CopyError::OutsideFolder)),
+            "{outside}"
+        );
+        assert!(!target.exists());
+    }
+}
+
 #[test]
 fn a_repository_in_the_middle_of_a_merge_waits() {
     let machines = Machines::with_repository();

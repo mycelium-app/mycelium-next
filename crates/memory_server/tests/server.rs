@@ -32,11 +32,11 @@ struct Network {
 }
 
 impl Network {
-    /// Work may be used on atlas only.
+    /// Atlas is a control plane node, and the worker orion is not ticked for Work.
     fn new() -> Self {
         let runtime = pretend();
         let atlas = runtime.add_machine("atlas", Role::ControlPlane);
-        let orion = runtime.add_machine("orion", Role::ControlPlane);
+        let orion = runtime.add_machine("orion", Role::Worker);
         let work = GroupId::generate();
         runtime.set_group(Some(work), group("Work", [&atlas]));
         let network = Self {
@@ -180,13 +180,13 @@ async fn what_an_agent_remembers_on_one_machine_is_recalled_on_another_and_shown
 #[tokio::test]
 async fn two_machines_that_change_the_same_memory_at_once_both_succeed() {
     let network = Network::new();
-    let both = group("Work", [&network.atlas, &network.orion]);
-    network.runtime.set_group(Some(network.work), both);
+    let willow = network.runtime.add_machine("willow", Role::ControlPlane);
+    network.start(&willow);
     let saved = network.call(&network.atlas, "remember", new("The port is 4100."));
     saved.await.unwrap();
     let mut windows = [
         Window::open(&network, &network.atlas).await,
-        Window::open(&network, &network.orion).await,
+        Window::open(&network, &willow).await,
     ];
     for window in &mut windows {
         window
@@ -207,7 +207,7 @@ async fn two_machines_that_change_the_same_memory_at_once_both_succeed() {
     let heading = change(json!({ "heading": "Ports" }));
     let (one, other) = tokio::join!(
         network.call(&network.atlas, "change_memory", text),
-        network.call(&network.orion, "change_memory", heading),
+        network.call(&willow, "change_memory", heading),
     );
     one.unwrap();
     other.unwrap();
@@ -227,25 +227,41 @@ async fn a_machine_that_loses_a_group_forgets_its_memories_until_it_may_use_it_a
     let network = Network::new();
     let saved = network.call(&network.atlas, "remember", new("The port is 4100."));
     saved.await.unwrap();
-    let mut window = Window::open(&network, &network.atlas).await;
+    let here = || group("Work", [&network.atlas, &network.orion]);
+    network.runtime.set_group(Some(network.work), here());
+    let mut window = Window::open(&network, &network.orion).await;
     window
         .wait_for(|everything| everything.memories.len() == 1)
         .await;
 
-    let elsewhere = group("Work", [&network.orion]);
+    let elsewhere = group("Work", [&network.atlas]);
     network.runtime.set_group(Some(network.work), elsewhere);
     window
         .wait_for(|everything| everything.memories.is_empty())
         .await;
-    let query = json!({ "query": "port" });
-    let found = network.call(&network.atlas, "recall", query).await.unwrap();
-    let here = group("Work", [&network.atlas]);
-    network.runtime.set_group(Some(network.work), here);
+    network.runtime.set_group(Some(network.work), here());
     window
         .wait_for(|everything| everything.memories.len() == 1)
         .await;
+}
 
-    assert!(!found.text.contains("4100"), "{}", found.text);
+#[tokio::test]
+async fn a_control_plane_node_that_is_not_ticked_shows_and_keeps_the_memories_of_a_group() {
+    let network = Network::new();
+    let elsewhere = group("Work", [&network.orion]);
+    network.runtime.set_group(Some(network.work), elsewhere);
+
+    let saved = network.call(&network.atlas, "remember", new("The port is 4100."));
+    saved.await.unwrap();
+
+    let mut window = Window::open(&network, &network.atlas).await;
+    window
+        .wait_for(|everything| everything.memories.len() == 1)
+        .await;
+    let query = json!({ "query": "port" });
+    let found = network.call(&network.atlas, "recall", query).await.unwrap();
+    assert!(found.text.contains("4100"), "{}", found.text);
+    assert!(!found.text.contains("Not included"), "{}", found.text);
 }
 
 #[tokio::test]

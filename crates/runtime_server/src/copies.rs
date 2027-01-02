@@ -32,6 +32,9 @@ const COPY: &str = "refs/runtime/copy";
 const BORROWED: &str = "objects/info/alternates";
 /// Where that list is while a store is used without it.
 const SET_ASIDE: &str = "objects/info/alternates-set-aside";
+const NEXT_BORROWED: &str = "objects/info/alternates-next";
+/// Has Git leave out the machine's settings. A sandbox sets them where those are closed.
+const WITHOUT_THE_MACHINE: [&str; 2] = ["GIT_CONFIG_NOSYSTEM", "GIT_ATTR_NOSYSTEM"];
 /// Holds the path of the folder that was copied last.
 const TAKEN_FROM: &str = "taken-from";
 const LARGEST_FILE: u64 = 50 << 20;
@@ -80,6 +83,10 @@ pub enum CopyError {
     Malformed,
     #[error("the copy names a folder outside itself")]
     OutsideFolder,
+    #[error("the repository in {0}: {1}")]
+    Inside(String, Box<CopyError>),
+    #[error("Git could not read everything that the folder's repository refers to")]
+    Incomplete,
     #[error("git {command} failed: {message}")]
     Git { command: String, message: String },
     #[error("the copy's description could not be read")]
@@ -89,6 +96,17 @@ pub enum CopyError {
 }
 
 type Result<T> = std::result::Result<T, CopyError>;
+
+impl CopyError {
+    /// Git's own words can name the folder of another chat, which an agent had its
+    /// repository refer to.
+    fn of_history(self) -> Self {
+        match self {
+            Self::Git { .. } => Self::Incomplete,
+            other => other,
+        }
+    }
+}
 
 /// What a copy says about the folder it was made from.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,6 +126,45 @@ pub struct Description {
     pub unreadable: Vec<String>,
     /// What else is missing, in Git's own words.
     pub warnings: Vec<String>,
+    /// The repositories inside the folder. What they lack is in the lists above too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inside: Vec<Inside>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Inside {
+    /// Within the folder that was copied.
+    pub path: PathBuf,
+    /// A copy like that of the whole folder, and one of its parents.
+    pub copy: String,
+}
+
+/// A machine with a version before 0.14.9 would leave repositories inside a folder out
+/// without a word, so it gets a description that it cannot read.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum Written {
+    WithRepositories { with_repositories: Description },
+    Plain(Description),
+}
+
+impl Written {
+    fn new(description: Description) -> Self {
+        if description.inside.is_empty() {
+            Self::Plain(description)
+        } else {
+            Self::WithRepositories {
+                with_repositories: description,
+            }
+        }
+    }
+
+    fn description(self) -> Description {
+        match self {
+            Self::WithRepositories { with_repositories } => with_repositories,
+            Self::Plain(description) => description,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,6 +175,13 @@ pub struct Repository {
     pub branch: Option<String>,
     /// Names and addresses, without any login in them.
     pub remotes: Vec<(String, String)>,
+    /// The other branches with commits that no remote has, as far as the repository knows,
+    /// and the newest commit of each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unpushed: Vec<(String, String)>,
+    /// What was stashed, oldest first: the description and the commit of each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stashed: Vec<(String, String)>,
 }
 
 /// Where a restored folder is, and what it lacks.
@@ -140,6 +204,8 @@ struct Source {
     top: PathBuf,
     subfolder: PathBuf,
     git: Option<GitData>,
+    /// The store's list of these files.
+    index: PathBuf,
 }
 
 struct GitData {
@@ -204,28 +270,46 @@ impl Copies {
         let _in_use = self.open()?;
         fs::write(self.store.join(TAKEN_FROM), folder.as_os_str().as_bytes())?;
         let data_folder = canonical(&self.data_folder)?;
-        let source = Source::find(folder, &data_folder)?;
+        let source = Source::find(folder, &data_folder, self.store.join("index"))?;
+        let mut borrowed = Vec::new();
+        let (copy, _, _) = self.take_source(&source, &data_folder, note, 0, &mut borrowed)?;
+        self.keep(&copy)?;
+        self.borrow_only(&borrowed)?;
+        Ok(copy)
+    }
+
+    /// Copies one repository or plain folder, and those inside it. `total` is the size of
+    /// the files that were copied before, and `borrowed` names what the store borrows for it.
+    fn take_source(
+        &self,
+        source: &Source,
+        data_folder: &Path,
+        note: &str,
+        mut total: u64,
+        borrowed: &mut Vec<u8>,
+    ) -> Result<(String, Description, u64)> {
         refuse_pipes(&source.top)?;
         let ignored_everywhere = source.lists_for_every_folder()?;
         let repository = source.git.as_ref().map(GitData::describe).transpose()?;
         let tracked = source.git.as_ref().map(GitData::tracked).transpose()?;
         let tracked = tracked.unwrap_or_default();
-        self.borrow_from(&source, &data_folder, ignored_everywhere)?;
+        self.borrow_from(source, data_folder, ignored_everywhere, borrowed)?;
 
         let commit = repository.as_ref().and_then(|it| it.commit.as_deref());
         if let Some(commit) = commit {
-            self.within(&source, &["read-tree", "--reset", commit])?;
+            self.within(source, &["read-tree", "--reset", commit])?;
         }
 
-        self.overlook(&source, &tracked)?;
+        self.overlook(source, &tracked)?;
+        self.make_way_for_inside(source)?;
 
         let listing = ["ls-files", "-ci", "--exclude-standard", "-z"];
-        let mut ignored_since = self.within(&source, &listing)?;
+        let mut ignored_since = self.within(source, &listing)?;
         ignored_since = split(&ignored_since)
             .filter(|file| !tracked.files.contains(*file))
             .flat_map(|file| [file, b"\0"].concat())
             .collect();
-        self.remove(&source, &ignored_since)?;
+        self.remove(source, &ignored_since)?;
 
         let mut description = Description {
             note: note.to_owned(),
@@ -235,33 +319,66 @@ impl Copies {
             unreadable: Vec::new(),
             warnings: Vec::new(),
             repository: repository.clone(),
+            inside: Vec::new(),
         };
-        self.add_changes(&source, &data_folder, &tracked, &mut description)?;
-        let staged = self.within(&source, &["ls-files", "-s", "-z"])?;
-        if split(&staged).any(|line| line.starts_with(b"160000 ")) {
-            return Err(CopyError::NotCovered("submodules"));
-        }
+        let mut inside =
+            self.add_changes(source, data_folder, &tracked, &mut description, &mut total)?;
+        let staged = self.within(source, &["ls-files", "-s", "-z"])?;
+        inside.extend(submodules(&source.top, &staged));
 
         let listing = ["ls-files", "-oi", "--exclude-standard", "--directory", "-z"];
-        let ignored = self.within(&source, &listing)?;
+        let ignored = self.within(source, &listing)?;
         let is_around_chat = |ignored: &[u8]| source.subfolder.starts_with(path(ignored));
         if split(&ignored).any(is_around_chat) {
             return Err(CopyError::NotCovered("their place on Git's ignore list"));
         }
 
-        let ignored = split(&ignored).filter(|file| !source.is_runtimes(file, &data_folder));
+        let ignored = split(&ignored).filter(|file| !source.is_runtimes(file, data_folder));
         description.ignored.extend(ignored.map(name));
-        description.ignored.truncate(NAMED_AT_MOST);
-        let tree = text(self.within(&source, &["write-tree"])?);
-        let mut arguments = vec!["commit-tree", &tree];
-        if let Some(commit) = commit {
-            arguments.extend(["-p", commit]);
+        let tree = text(self.within(source, &["write-tree"])?);
+        for path in inside {
+            let taken = self.take_inside(source, data_folder, &path, total, borrowed);
+            let (copy, its, with_it) = taken.map_err(|error| {
+                CopyError::Inside(path.to_string_lossy().into_owned(), Box::new(error))
+            })?;
+            total = with_it;
+            description.add_missing(&path, its);
+            description.inside.push(Inside { path, copy });
         }
 
-        let message = serde_json::to_vec(&description)?;
+        description.keep_few_names();
+        let mut arguments = vec!["commit-tree", &tree];
+        let parents = repository.iter().flat_map(Repository::commits);
+        let inside = description.inside.iter().map(|inside| inside.copy.as_str());
+        let mut named = BTreeSet::new();
+        for parent in parents.chain(inside) {
+            if named.insert(parent) {
+                arguments.extend(["-p", parent]);
+            }
+        }
+
+        let message = serde_json::to_vec(&Written::new(description.clone()))?;
         let copy = text(run(self.git().args(arguments), &message)?);
-        self.keep(&copy)?;
-        Ok(copy)
+        Ok((copy, description, total))
+    }
+
+    fn take_inside(
+        &self,
+        around: &Source,
+        data_folder: &Path,
+        path: &Path,
+        total: u64,
+        borrowed: &mut Vec<u8>,
+    ) -> Result<(String, Description, u64)> {
+        let lists = around.index.with_extension("inside").join(path);
+        fs::create_dir_all(&lists)?;
+        match fs::remove_file(lists.join("index.lock")) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
+            _ => {}
+        }
+
+        let source = Source::find(&around.top.join(path), data_folder, lists.join("index"))?;
+        self.take_source(&source, data_folder, "", total, borrowed)
     }
 
     pub fn store(&self) -> &Path {
@@ -445,9 +562,14 @@ impl Copies {
         let message = run(self.git().args(["cat-file", "commit", copy]), &[])?;
         let start = message.windows(2).position(|two| two == b"\n\n");
         let message = start.map_or(&[][..], |start| &message[start + 2..]);
-        let description: Description = serde_json::from_slice(message)?;
+        let written: Written = serde_json::from_slice(message)?;
+        let description = written.description();
+        for inside in &description.inside {
+            check_id(&inside.copy)?;
+        }
+
         if let Some(repository) = &description.repository {
-            repository.commit.as_deref().map(check_id).transpose()?;
+            repository.commits().try_for_each(check_id)?;
             if repository.remotes.iter().any(|(_, at)| at.starts_with('-')) {
                 return Err(CopyError::Malformed);
             }
@@ -472,20 +594,13 @@ impl Copies {
             self.restore_repository(folder, repository)?;
         }
 
-        let mut chat_folder = folder.to_owned();
-        for part in description.subfolder.components() {
-            let Component::Normal(name) = part else {
-                return Err(CopyError::OutsideFolder);
-            };
-            chat_folder.push(name);
-            match about(&chat_folder)? {
-                Some(found) if found.is_dir() => {}
-                Some(_) => return Err(CopyError::OutsideFolder),
-                None => fs::create_dir(&chat_folder)?,
-            }
+        for inside in &description.inside {
+            let folder = folder_within(folder, &inside.path)?;
+            let description = self.description(&inside.copy)?;
+            self.fill(&folder, &inside.copy, &description)?;
         }
 
-        Ok(chat_folder)
+        folder_within(folder, &description.subfolder)
     }
 
     fn restore_repository(&self, folder: &Path, repository: &Repository) -> Result<()> {
@@ -502,15 +617,29 @@ impl Copies {
         }
 
         if let Some(commit) = &repository.commit {
-            let store = self.store.as_os_str();
-            let fetch = ["fetch", "-q", "--no-tags"].map(OsStr::new);
-            git(&[&fetch[..], &[store, OsStr::new(COPY)]].concat())?;
+            self.fetch_into(folder, commit)?;
             let deref = match repository.branch {
                 Some(_) => "--deref",
                 None => "--no-deref",
             };
             git(&["update-ref", deref, "HEAD", commit].map(OsStr::new))?;
             git(&["read-tree", commit].map(OsStr::new))?;
+        }
+
+        for (branch, commit) in &repository.unpushed {
+            self.fetch_into(folder, commit)?;
+            let branch = format!("refs/heads/{branch}");
+            git(&["update-ref", &branch, commit].map(OsStr::new))?;
+        }
+
+        for (message, commit) in &repository.stashed {
+            self.fetch_into(folder, commit)?;
+            let mut command = quiet_git();
+            command
+                .env_remove("GIT_COMMITTER_DATE")
+                .current_dir(folder)
+                .args(["stash", "store", "-q", "-m", message, commit]);
+            run(&mut command, &[])?;
         }
 
         let mut named = BTreeSet::new();
@@ -525,6 +654,18 @@ impl Copies {
         }
 
         Ok(())
+    }
+
+    /// Brings a commit and what came before it, and nothing else of the store.
+    fn fetch_into(&self, folder: &Path, commit: &str) -> Result<()> {
+        let mut command = quiet_git();
+        command
+            .env("GIT_ALLOW_PROTOCOL", "file")
+            .current_dir(folder)
+            .args(["-c", "protocol.version=2", "fetch", "-q", "--no-tags"])
+            .arg(&self.store)
+            .arg(commit);
+        run(&mut command, &[]).map(drop)
     }
 
     /// Makes the store if there is none, and keeps others out while the result
@@ -553,7 +694,13 @@ impl Copies {
 
     /// Uses the repository's commits without copying them, and ignores the same
     /// files as it does.
-    fn borrow_from(&self, source: &Source, data_folder: &Path, mut ignored: Vec<u8>) -> Result<()> {
+    fn borrow_from(
+        &self,
+        source: &Source,
+        data_folder: &Path,
+        mut ignored: Vec<u8>,
+        borrowed: &mut Vec<u8>,
+    ) -> Result<()> {
         let ignores_case = match &source.git {
             Some(git) => git.setting("core.ignoreCase")?,
             None => "false".to_owned(),
@@ -563,14 +710,14 @@ impl Copies {
                 .args(["config", "core.ignoreCase", &ignores_case]),
             &[],
         )?;
-        let mut objects = Vec::new();
         if let Some(git) = &source.git {
-            objects = git.shared.join("objects").into_os_string().into_vec();
-            objects.push(b'\n');
+            borrowed.extend(git.shared.join("objects").into_os_string().into_vec());
+            borrowed.push(b'\n');
             ignored.push(b'\n');
             ignored.extend(read_if_there(&git.shared.join("info/exclude"))?);
         }
 
+        self.borrow_also(borrowed)?;
         if let Ok(own_files) = data_folder.strip_prefix(&source.top) {
             ignored.extend(b"\n/");
             for byte in own_files.as_os_str().as_bytes() {
@@ -584,19 +731,40 @@ impl Copies {
             ignored.extend(b"/\n");
         }
 
-        fs::write(self.store.join(BORROWED), objects)?;
         fs::write(self.store.join("info/exclude"), ignored)?;
         Ok(())
     }
 
-    /// Brings the store's list of files up to date, and notes what was left out.
+    /// Keeps what the store borrowed before, because an earlier copy can be read at the same
+    /// time. What this process may not open is left out, as Git would complain about it.
+    fn borrow_also(&self, borrowed: &[u8]) -> Result<()> {
+        let before = read_if_there(&self.store.join(BORROWED))?;
+        let now: BTreeSet<&[u8]> = borrowed.split(|byte| *byte == b'\n').collect();
+        let before = before.split(|byte| *byte == b'\n');
+        let kept =
+            before.filter(|objects| !now.contains(objects) && File::open(path(objects)).is_ok());
+        let kept = kept.flat_map(|objects| [objects, b"\n"].concat());
+        self.borrow_only(&borrowed.iter().copied().chain(kept).collect::<Vec<_>>())
+    }
+
+    /// Replaces the list at once, so that nobody reads half of it.
+    fn borrow_only(&self, borrowed: &[u8]) -> Result<()> {
+        let new = self.store.join(NEXT_BORROWED);
+        fs::write(&new, borrowed)?;
+        fs::rename(new, self.store.join(BORROWED))?;
+        Ok(())
+    }
+
+    /// Brings the store's list of files up to date, and notes what was left out. Returns
+    /// the repositories among them.
     fn add_changes(
         &self,
         source: &Source,
         data_folder: &Path,
         tracked: &Tracked,
         description: &mut Description,
-    ) -> Result<()> {
+        total: &mut u64,
+    ) -> Result<Vec<PathBuf>> {
         for file in tracked.overlooked.keys() {
             match about(&source.top.join(path(file))) {
                 Ok(Some(_)) => description.ignored.push(name(file)),
@@ -617,13 +785,13 @@ impl Copies {
             .repository
             .as_ref()
             .is_some_and(|repository| repository.commit.is_some());
-        let mut total = 0;
+        let mut inside = Vec::new();
         if !has_commit {
             for file in split(&self.within(source, &["ls-files", "-z"])?) {
                 if !changed.contains(file)
                     && let Ok(Some(about)) = about(&source.top.join(path(file)))
                 {
-                    total += about.len();
+                    *total += about.len();
                 }
             }
         }
@@ -636,8 +804,9 @@ impl Copies {
                 continue;
             }
 
-            if file.ends_with(b"/") {
-                return Err(CopyError::NotCovered("a repository inside them"));
+            if let Some(repository) = file.strip_suffix(b"/") {
+                inside.push(path(repository));
+                continue;
             }
 
             let found = readable(&full);
@@ -651,7 +820,7 @@ impl Copies {
                     let is_behind_link = is_behind_link(&source.top, &full);
                     let list = match found {
                         Some(about) if !is_behind_link => {
-                            total += about.len();
+                            *total += about.len();
                             &mut added
                         }
                         _ => &mut removed,
@@ -668,7 +837,7 @@ impl Copies {
             }
         }
 
-        if total > LARGEST_FOLDER {
+        if *total > LARGEST_FOLDER {
             return Err(CopyError::TooLarge);
         }
 
@@ -677,8 +846,7 @@ impl Copies {
         command.args(["update-index", "--add", "--remove", "--replace"]);
         let (_, warnings) = run_noting(command.args(["-z", "--stdin"]), &added)?;
         description.warnings.extend(warnings);
-        description.warnings.truncate(NAMED_AT_MOST);
-        Ok(())
+        Ok(inside)
     }
 
     /// Has Git overlook the same files here as in the repository, with what is
@@ -708,6 +876,31 @@ impl Copies {
         }
 
         Ok(())
+    }
+
+    /// Git takes a repository for ordinary files while some of them are on its list, such
+    /// as after `git init` in a folder that was copied before.
+    fn make_way_for_inside(&self, source: &Source) -> Result<()> {
+        let listing = self.within(source, &["ls-files", "-z"])?;
+        let mut looked_at = BTreeMap::new();
+        let mut inside = Vec::new();
+        for file in split(&listing) {
+            let name = path(file);
+            let around = name.ancestors().skip(1);
+            let is_inside = around
+                .filter(|around| !around.as_os_str().is_empty())
+                .any(|around| {
+                    *looked_at
+                        .entry(around.to_owned())
+                        .or_insert_with(|| is_repository(&source.top.join(around)))
+                });
+            if is_inside {
+                inside.extend_from_slice(file);
+                inside.push(0);
+            }
+        }
+
+        self.remove(source, &inside)
     }
 
     fn remove(&self, source: &Source, files: &[u8]) -> Result<()> {
@@ -740,7 +933,7 @@ impl Copies {
         let mut command = self.git();
         command
             .env("GIT_WORK_TREE", &source.top)
-            .env("GIT_INDEX_FILE", self.store.join("index"))
+            .env("GIT_INDEX_FILE", &source.index)
             .current_dir(&source.top);
         command
     }
@@ -760,17 +953,18 @@ impl Copies {
 impl Source {
     /// A folder inside `data_folder` is Runtime's own, and never part of a
     /// repository around it.
-    fn find(folder: &Path, data_folder: &Path) -> Result<Self> {
+    fn find(folder: &Path, data_folder: &Path, index: PathBuf) -> Result<Self> {
         let folder = fs::canonicalize(folder)?;
         let is_own = folder.starts_with(data_folder);
         let mut around = folder
             .ancestors()
             .take_while(|around| !is_own || *around != data_folder);
-        let Some(top) = around.find(|around| File::open(around.join(".git")).is_ok()) else {
+        let Some(top) = around.find(|around| is_repository(around)) else {
             return Ok(Self {
                 top: folder,
                 subfolder: PathBuf::new(),
                 git: None,
+                index,
             });
         };
         let ask = |question: &str| {
@@ -792,6 +986,7 @@ impl Source {
                 shared: ask("--git-common-dir")?,
             }),
             top: top.to_owned(),
+            index,
         })
     }
 
@@ -915,12 +1110,50 @@ impl GitData {
                 None
             }
         };
+        let unpushed = self.unpushed(branch.as_deref(), commit.as_deref())?;
+        let stashed = text(
+            ask(&["reflog", "show", "--format=%H %gs", "refs/stash", "--"]).or_else(|error| {
+                match ask(&["show-ref", "-q", "--verify", "refs/stash"]) {
+                    Ok(_) => Err(error.of_history()),
+                    Err(_) => Ok(Vec::new()),
+                }
+            })?,
+        );
+        let stashed = stashed
+            .lines()
+            .rev()
+            .filter_map(|line| line.split_once(' '));
         let remotes = self.settings(quiet_git(), r"^remote\..*\.url$");
         Ok(Repository {
             commit,
             branch,
+            unpushed,
+            stashed: stashed
+                .map(|(commit, message)| (message.to_owned(), commit.to_owned()))
+                .collect(),
             remotes: split(&remotes).filter_map(remote).collect(),
         })
+    }
+
+    /// The branches with commits that neither a remote nor the checked out commit has.
+    fn unpushed(
+        &self,
+        branch: Option<&str>,
+        commit: Option<&str>,
+    ) -> Result<Vec<(String, String)>> {
+        let ask = |arguments: &[&str]| run(self.command(quiet_git()).args(arguments), &[]);
+        let mut listing = vec!["rev-list", "--branches", "--not", "--remotes"];
+        listing.extend(commit);
+        let only_here = text(ask(&listing).map_err(CopyError::of_history)?);
+        let only_here: BTreeSet<&str> = only_here.lines().collect();
+        let format = "--format=%(objectname) %(refname:lstrip=2)";
+        let branches = text(ask(&["for-each-ref", format, "refs/heads"])?);
+        let branches = branches.lines().filter_map(|line| line.split_once(' '));
+
+        Ok(branches
+            .filter(|(commit, name)| only_here.contains(commit) && branch != Some(*name))
+            .map(|(commit, name)| (name.to_owned(), commit.to_owned()))
+            .collect())
     }
 
     /// A filter such as Git LFS or git-crypt makes the files differ from what
@@ -979,6 +1212,78 @@ impl GitData {
             .current_dir(&self.top);
         git
     }
+}
+
+impl Repository {
+    /// Every commit that the copy brings, apart from those before them.
+    fn commits(&self) -> impl Iterator<Item = &str> {
+        let others = self.unpushed.iter().chain(&self.stashed);
+        let others = others.map(|(_, commit)| commit.as_str());
+        self.commit.as_deref().into_iter().chain(others)
+    }
+}
+
+impl Description {
+    /// Also names what a repository inside the folder lacks.
+    fn add_missing(&mut self, inside: &Path, its: Description) {
+        let named = |names: Vec<String>| {
+            let inside = inside.display();
+            let names = names.into_iter();
+            names
+                .map(|name| format!("{inside}/{name}"))
+                .collect::<Vec<_>>()
+        };
+        self.ignored.extend(named(its.ignored));
+        self.too_large.extend(named(its.too_large));
+        self.unreadable.extend(named(its.unreadable));
+        self.warnings.extend(its.warnings);
+    }
+
+    fn keep_few_names(&mut self) {
+        self.ignored.truncate(NAMED_AT_MOST);
+        self.warnings.truncate(NAMED_AT_MOST);
+    }
+}
+
+/// Git overlooks an empty `.git` folder. One that is damaged still counts, so that its
+/// files are not copied as if they had no history.
+fn is_repository(folder: &Path) -> bool {
+    let git = folder.join(".git");
+    let is_empty = fs::read_dir(&git).is_ok_and(|mut files| files.next().is_none());
+    File::open(git).is_ok() && !is_empty
+}
+
+/// The submodules that are checked out, from the output of `git ls-files -s -z`.
+fn submodules(top: &Path, staged: &[u8]) -> Vec<PathBuf> {
+    let linked = split(staged).filter(|line| line.starts_with(b"160000 "));
+    let files = linked.filter_map(|line| line.splitn(2, |byte| *byte == b'\t').nth(1));
+    files
+        .map(path)
+        .filter(|file| is_repository(&top.join(file)))
+        .collect()
+}
+
+/// A folder inside another one, which is made if it is missing. What was copied can
+/// name a place outside it, or behind a link.
+fn folder_within(folder: &Path, inside: &Path) -> Result<PathBuf> {
+    let mut found = folder.to_owned();
+    for part in inside.components() {
+        let Component::Normal(name) = part else {
+            return Err(CopyError::OutsideFolder);
+        };
+        if name.eq_ignore_ascii_case(".git") {
+            return Err(CopyError::OutsideFolder);
+        }
+
+        found.push(name);
+        match about(&found)? {
+            Some(about) if about.is_dir() => {}
+            Some(_) => return Err(CopyError::OutsideFolder),
+            None => fs::create_dir(&found)?,
+        }
+    }
+
+    Ok(found)
 }
 
 /// Git takes anything that starts with a dash for an option.
@@ -1156,7 +1461,8 @@ pub fn git_program(chosen: Option<PathBuf>) -> &'static Path {
 fn git() -> Command {
     let mut command = Command::new(git_program(None));
     for (name, _) in env::vars_os() {
-        if name.as_bytes().starts_with(b"GIT_") {
+        let is_kept = WITHOUT_THE_MACHINE.iter().any(|kept| name == *kept);
+        if name.as_bytes().starts_with(b"GIT_") && !is_kept {
             command.env_remove(name);
         }
     }

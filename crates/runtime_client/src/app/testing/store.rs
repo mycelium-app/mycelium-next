@@ -306,7 +306,8 @@ impl State {
             Scope::Network => true,
             Scope::Group(group) => {
                 let group = self.groups_of(machine).get(&group);
-                group.is_some_and(|group| group.machines.contains(machine))
+                let sees_all = self.machine(machine).role == Role::ControlPlane;
+                group.is_some_and(|group| sees_all || group.machines.contains(machine))
             }
         }
     }

@@ -836,3 +836,39 @@ async fn calls_are_signed_or_not_without_connecting_again() {
     assert_eq!(is_signed.collect::<Vec<_>>(), [false, true, false]);
     assert_eq!(web.state().handshakes, handshakes);
 }
+
+#[tokio::test]
+async fn inputs_that_a_server_marks_go_into_the_headers_of_a_call_too() {
+    let folder = tempfile::tempdir().unwrap();
+    let marked = |header: &str| {
+        let mut read = tool("read");
+        read["inputSchema"]["properties"]["path"]["x-mcp-header"] = json!(header);
+        vec![read]
+    };
+    let web = WebServer::start(marked("path")).await;
+    web.state().subscription_retry = Some(Default::default());
+    let servers = vec![http_server("docs", &web.mcp_address())];
+    let mut runtime = Runtime::start(&folder.path().join("calls.db"), servers).await;
+    runtime.rules.insert("read".to_owned(), Rule::Allow);
+    runtime.open_chat().await;
+    runtime.ready("docs").await;
+
+    web.state().tools_after_call = Some(marked("place"));
+    assert_eq!(runtime.call("docs__read").await.0, "read ran");
+    let path = web.state().calls[0]["arguments"]["path"].clone();
+    assert!(path.is_string());
+    assert_eq!(
+        web.state().call_headers[0]["mcp-param-path"],
+        *path.as_str().unwrap()
+    );
+
+    while !web
+        .state()
+        .call_headers
+        .last()
+        .unwrap()
+        .contains_key("mcp-param-place")
+    {
+        runtime.call("docs__read").await;
+    }
+}

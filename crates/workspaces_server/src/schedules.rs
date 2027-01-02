@@ -5,7 +5,7 @@ use std::time::Duration;
 use jiff::{Timestamp as Instant, civil::Weekday, tz::TimeZone};
 use runtime_protocol::{
     app::Change,
-    command::{Command, ErrorReason},
+    command::{Command, ErrorReason, Reply},
     id::{ChatId, GroupId, MachineId, PromptId, Timestamp},
     raw::RawJson,
 };
@@ -35,6 +35,8 @@ struct Due {
     schedule: ScheduleId,
     message: String,
     is_last: bool,
+    /// Whether the chat of the assistant has to be started first.
+    needs_chat: bool,
     at: Timestamp,
 }
 
@@ -82,6 +84,7 @@ impl Server {
                 schedule: *id,
                 message: schedule.message.clone(),
                 is_last: matches!(schedule.repeats, Repeats::Once(_)),
+                needs_chat: is_new,
                 at,
             })
         });
@@ -104,6 +107,10 @@ impl Server {
     }
 
     async fn run_schedule(&self, due: &Due, now: Timestamp) -> Result<(), Problem> {
+        if due.needs_chat && !self.runtime.may_run(due.group).await? {
+            return Ok(());
+        }
+
         let key = Key::Run(due.schedule, due.at);
         let run = self.claim(due, &key, now).await?;
         let text = format!(
@@ -180,7 +187,7 @@ impl Server {
         phone: Option<&MachineId>,
     ) -> Result<ChatId, Problem> {
         let assistant: Assistant = self.read_record(group, &Key::Assistant(id)).await?;
-        let Some(machine) = self.other_home(id, &assistant) else {
+        let Some(machine) = self.other_home(group, id, &assistant).await? else {
             return self.chat_of(group, id, &assistant).await;
         };
         let request = message::Request::StartAssistant {
@@ -191,10 +198,33 @@ impl Server {
     }
 
     /// The machine that has to start the chat of the assistant, if it is not this one.
-    fn other_home(&self, id: AssistantId, assistant: &Assistant) -> Option<MachineId> {
-        let is_new = self.chat(assistant.chat(id)).is_none();
-        let machine = assistant.machine.clone().filter(|_| is_new)?;
-        (Some(&machine) != self.state().machine.as_ref()).then_some(machine)
+    /// One that no machine was chosen for starts on any that runs agents of the group.
+    async fn other_home(
+        &self,
+        group: Option<GroupId>,
+        id: AssistantId,
+        assistant: &Assistant,
+    ) -> Result<Option<MachineId>, Problem> {
+        if self.chat(assistant.chat(id)).is_some() {
+            return Ok(None);
+        }
+
+        if let Some(machine) = assistant.machine.clone() {
+            let is_here = Some(&machine) == self.state().machine.as_ref();
+            return Ok((!is_here).then_some(machine));
+        }
+
+        if self.runtime.may_run(group).await? {
+            return Ok(None);
+        }
+
+        let Reply::Machines(machines) = self.command(Command::ListMachines).await? else {
+            return Err(Problem::other("Mycelium Runtime gave an odd answer"));
+        };
+        let allowed = self.runtime.machines_of(group).await?;
+        let mut others = machines.into_iter();
+        let found = others.find(|it| it.is_online && allowed.contains(&it.machine));
+        Ok(found.map(|it| it.machine))
     }
 
     /// Sends a message to an assistant from the machine it works on, and starts
@@ -209,7 +239,7 @@ impl Server {
         phone: Option<&MachineId>,
     ) -> Result<ChatId, Problem> {
         let assistant: Assistant = self.read_record(group, &Key::Assistant(id)).await?;
-        if let Some(machine) = self.other_home(id, &assistant) {
+        if let Some(machine) = self.other_home(group, id, &assistant).await? {
             let request = message::Request::WriteToAssistant {
                 group,
                 assistant: id,

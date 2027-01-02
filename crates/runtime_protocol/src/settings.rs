@@ -44,8 +44,9 @@ pub enum SettingId {
     /// A setting there is one of: `bao_tools`, a [`BaoTools`](crate::bao::BaoTools),
     /// `git_tools`, a [`GitTools`](crate::git::GitTools),
     /// `git_tool_names`, a [`GitToolNames`](crate::git::GitToolNames),
-    /// `handover`, a [`Handover`], `notifications`, a
-    /// [`Notifications`](crate::notifications::Notifications), `relays`, a [`Relays`],
+    /// `handover`, a [`Handover`], `node_looks`, a [`NodeLooks`](crate::node_looks::NodeLooks),
+    /// `notifications`, a [`Notifications`](crate::notifications::Notifications),
+    /// `relays`, a [`Relays`],
     /// or `updates`, an [`Updates`](crate::updates::Updates).
     Named(String),
 }

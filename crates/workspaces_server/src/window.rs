@@ -300,11 +300,15 @@ async fn chat_here(
     Ok((summary, folder))
 }
 
+/// Whether its folder is one that Runtime made for it, which no other chat can use.
+pub fn has_own_folder(chat: &ChatSummary) -> bool {
+    chat.folder == ChatFolder::Throwaway
+}
+
 /// Whether it is a workspace that was started without a folder. Those its agent starts
 /// have to be the same, or they would follow the rules for chats with a folder.
 pub fn starts_only_own_folders(chat: &ChatSummary) -> bool {
-    let is_assistant = chat.tags.contains(&Tag::new(ASSISTANT_TAG));
-    chat.folder == ChatFolder::Throwaway && !is_assistant
+    has_own_folder(chat) && !chat.tags.contains(&Tag::new(ASSISTANT_TAG))
 }
 
 pub fn folder_of(chat: &ChatSummary) -> Option<PathBuf> {

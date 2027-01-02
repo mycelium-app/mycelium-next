@@ -28,7 +28,7 @@ use crate::{
     desktop::{self, LONGEST_TEXT, LONGEST_WAIT, MOST_ACTIONS},
     problem::Problem,
     server::Server,
-    window::{folder_of, starts_only_own_folders},
+    window::{folder_of, has_own_folder, starts_only_own_folders},
     workflows::shorten,
 };
 
@@ -634,7 +634,7 @@ impl AgentTools {
         }
 
         let own = self.server.chat(caller.chat);
-        if own.as_ref().is_some_and(starts_only_own_folders)
+        if own.as_ref().is_some_and(has_own_folder)
             && proposed.steps.iter().any(|step| step.folder.is_some())
         {
             return Err(Problem::OnlyOwnFolders);
@@ -771,7 +771,7 @@ impl AgentTools {
             (Some(_), Some(own)) if starts_only_own_folders(&own) => {
                 return Err(Problem::OnlyOwnFolders);
             }
-            (None, Some(own)) if starts_only_own_folders(&own) => (None, own.machine),
+            (None, Some(own)) if has_own_folder(&own) => (None, own.machine),
             (Some(folder), _) => {
                 let near = self.workspace_with(caller.group, &folder);
                 let near = near.ok_or_else(|| {
@@ -823,7 +823,9 @@ impl AgentTools {
         let mut chats = state.chats.values();
         let near = chats.find(|chat| {
             let around = folder_of(chat);
-            chat.group == group && around.is_some_and(|around| folder.starts_with(around))
+            chat.group == group
+                && !has_own_folder(chat)
+                && around.is_some_and(|around| folder.starts_with(around))
         });
         near.cloned()
     }

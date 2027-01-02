@@ -492,6 +492,8 @@ fn says(happening: &Happening, swarm: &Swarm, cx: &App) -> String {
             What::Paused => by("Paused", actor),
             What::Resumed => by("Resumed", actor),
             What::Stopped => by("Stopped", actor),
+            What::Archived => by("Archived", actor),
+            What::Restored => by("Restored", actor),
             What::DutyChanged => by("Duty changed", actor),
             What::RouteChanged { from, to } => {
                 format!("Moved from {} to {}", route(from), route(to))

@@ -307,6 +307,10 @@ impl Server {
 
     /// Does the next thing there is to do for an agent. Whatever it changes brings
     /// an event, and with it another look.
+    ///
+    /// Runtime cannot always say which machine runs a chat, such as right after it was
+    /// out of contact. What was noted for the agent counts then, or its next round would
+    /// begin in a chat of another machine.
     async fn look_at(&mut self, id: AgentId) {
         if self.reach != Reach::Store {
             return;
@@ -321,8 +325,9 @@ impl Server {
         };
 
         let summary = self.keeper.chats().get(&agent.chat).cloned();
+        let runs_on = |summary: &ChatSummary| summary.machine.clone().or(agent.chat_on.clone());
         match (summary, &agent.chat_on) {
-            (Some(summary), on) if summary.machine.as_ref().is_none_or(|on| *on == me) => {
+            (Some(summary), on) if runs_on(&summary).is_none_or(|on| on == me) => {
                 if on.as_ref() == Some(&me) {
                     self.look_at_own_chat(id, &agent, &summary, &me).await;
                 } else {
@@ -483,6 +488,16 @@ impl Server {
         }
     }
 
+    /// Every control plane node knows the agents of every group, and only the machines of
+    /// a group run them. A chat that there is already moves to one of those by itself.
+    async fn may_start_chat(&self, id: AgentId) -> bool {
+        let group = self.keeper.book().group_of(id);
+        match group {
+            Some(group) => self.keeper.runtime.may_run(group).await.unwrap_or(false),
+            None => false,
+        }
+    }
+
     /// Claims a round that is due, and starts a round that is claimed.
     async fn start_round(
         &mut self,
@@ -503,6 +518,10 @@ impl Server {
                 self.leave_machine(id, agent.chat).await;
             }
 
+            return;
+        }
+
+        if summary.is_none() && !agent.stopping && !self.may_start_chat(id).await {
             return;
         }
 

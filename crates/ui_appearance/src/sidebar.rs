@@ -2,7 +2,7 @@
 
 use gpui_kit::{
     base::ObservedElement,
-    component::{Icon, StyledExt, TitleBar},
+    component::{Icon, StyledExt, TitleBar, button::Button},
     prelude::FluentBuilder,
     *,
 };
@@ -43,29 +43,46 @@ pub fn name_row(
     is_alone: bool,
     cx: &App,
 ) -> TitleBar {
-    let colours = *palette(cx);
+    let picture = picture.size(px(22.)).text_color(palette(cx).accent);
+    top_row(px(16.), is_alone, cx).child(
+        div()
+            .h_flex()
+            .w_full()
+            .gap(px(9.))
+            .child(picture)
+            .child(heading(name, cx))
+            .children(buttons),
+    )
+}
+
+/// The name of a list that stands in for the usual one, behind the way back.
+pub fn back_row(back: Button, name: impl Into<SharedString>, is_alone: bool, cx: &App) -> TitleBar {
+    top_row(px(8.), is_alone, cx).child(
+        div()
+            .h_flex()
+            .w_full()
+            .gap(px(4.))
+            .child(back)
+            .child(heading(name, cx)),
+    )
+}
+
+fn top_row(left: Pixels, is_alone: bool, cx: &App) -> TitleBar {
     TitleBar::new()
         .window_controls(is_alone)
         .h(NAME_ROW)
-        .pl(px(16.))
+        .pl(left)
         .pr_2()
         .border_b_0()
-        .bg(colours.side)
-        .child(
-            div()
-                .h_flex()
-                .w_full()
-                .gap(px(9.))
-                .child(picture.size(px(22.)).text_color(colours.accent))
-                .child(
-                    div()
-                        .flex_1()
-                        .text_size(text(px(15.), cx))
-                        .font_semibold()
-                        .child(name.into()),
-                )
-                .children(buttons),
-        )
+        .bg(palette(cx).side)
+}
+
+fn heading(name: impl Into<SharedString>, cx: &App) -> Div {
+    div()
+        .flex_1()
+        .text_size(text(px(15.), cx))
+        .font_semibold()
+        .child(name.into())
 }
 
 /// The part that scrolls.

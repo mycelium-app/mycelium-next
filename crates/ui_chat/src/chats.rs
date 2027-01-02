@@ -9,7 +9,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use gpui_kit::{Context, EventEmitter};
+use gpui_kit::{App, Context, EventEmitter, component::Icon};
 use runtime_client::{Answer, Connection, Lost, Remedy, Update};
 use runtime_protocol::{
     account::Login,
@@ -25,10 +25,12 @@ use runtime_protocol::{
         Timestamp,
     },
     log::{AgentChoice, ChatFolder, Entry, RouteChanged, Status},
+    node_looks::NodeLooks,
     raw::RawJson,
     settings::{GroupPolicy, LimitChoices, PlaceChoice},
 };
 use tokio::sync::{mpsc, watch};
+use ui_appearance::node_symbol;
 
 use crate::{
     images::Message,
@@ -527,6 +529,15 @@ impl Chats {
         let mut known = self.machines.iter();
         let known = known.find(|known| known.machine == *machine)?;
         Some(&known.name)
+    }
+
+    /// The icon of a machine in its colour. It has no name of its own.
+    pub fn machine_symbol(&self, machine: &MachineId, cx: &App) -> Icon {
+        let look = match &self.network {
+            Membership::In(network) => network.node_look(machine),
+            Membership::Unknown | Membership::Alone => NodeLooks::default().of(machine, None),
+        };
+        node_symbol(&look.icon, &look.colour, cx)
     }
 
     /// The machine whose Runtime answers. A phone is connected through it, and is itself the

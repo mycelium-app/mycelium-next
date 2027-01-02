@@ -4,14 +4,6 @@ use gpui_kit::*;
 
 use ui_appearance::palette;
 
-const TOP: f32 = 16.;
-const WIDEST_BOX: f32 = 198.;
-const WIDEST_MAP: f32 = 1200.;
-/// The least room beside a box, in which the time of a connection still shows.
-const BETWEEN_BOXES: f32 = 40.;
-const BETWEEN_ROWS: f32 = 184.;
-/// How far a box steps out of its row, so that lines within the row show.
-const STEP_UP: f32 = 80.;
 const LINK: Pixels = px(1.5);
 /// From the tip of an arrow to where its line ends.
 const TIP: Pixels = px(2.);
@@ -20,132 +12,48 @@ const HALF_ARROW: Pixels = px(4.);
 /// How far a link to the same column goes around.
 const AROUND: Pixels = px(26.);
 
-/// Where a box belongs. Those of one layer keep their order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Layer {
-    Top,
-    Middle,
-    Bottom,
-    /// At the bottom, with lines to boxes beside it.
-    BottomBetween,
-}
-
 #[derive(Clone, Debug, PartialEq)]
-pub struct Arrangement {
-    /// The top left corner of each box, in the order they were given.
-    pub places: Vec<Point<Pixels>>,
-    pub box_width: Pixels,
-    pub height: Pixels,
-}
-
-struct Row {
-    /// The box, and its column from 0 at the left to 2 at the right.
-    boxes: Vec<(usize, f32)>,
-}
-
-/// Finds a place for each box in a map of this width. `box_height` is that of
-/// the tallest.
-pub fn arrange(layers: &[Layer], width: Pixels, box_height: Pixels) -> Arrangement {
-    let width = width.as_f32();
-    let map = width.min(WIDEST_MAP);
-    let margin = ((map - 3. * WIDEST_BOX - 2. * BETWEEN_BOXES) / 2.).clamp(12., 56.);
-    let box_width = ((map - 2. * margin - 2. * BETWEEN_BOXES) / 3.).clamp(120., WIDEST_BOX);
-    let left = (width - map) / 2. + margin;
-    let step = (map - 2. * margin - box_width) / 2.;
-
-    let mut places = vec![point(px(0.), px(0.)); layers.len()];
-    let mut top = TOP;
-    let mut bottom = TOP;
-    for row in rows(layers) {
-        let steps_up = |id: usize, column: f32| {
-            row.boxes.len() == 3 && column != 1. && layers[id] == Layer::BottomBetween
-        };
-        if row.boxes.iter().any(|(id, column)| steps_up(*id, *column)) {
-            top += STEP_UP;
-        }
-
-        for (id, column) in &row.boxes {
-            let up = if steps_up(*id, *column) { STEP_UP } else { 0. };
-            places[*id] = point(px(left + column * step), px(top - up));
-        }
-
-        bottom = top + box_height.as_f32() + TOP;
-        top += BETWEEN_ROWS;
-    }
-
-    Arrangement {
-        places,
-        box_width: px(box_width),
-        height: px(bottom),
-    }
-}
-
-fn rows(layers: &[Layer]) -> Vec<Row> {
-    let of = |wanted: &[Layer]| -> Vec<usize> {
-        let ids = 0..layers.len();
-        ids.filter(|id| wanted.contains(&layers[*id])).collect()
-    };
-    let mut rows = Vec::new();
-    for layer in [Layer::Top, Layer::Middle] {
-        for boxes in of(&[layer]).chunks(3) {
-            rows.push(full_row(boxes, [0., 1., 2.]));
-        }
-    }
-
-    let bottom = of(&[Layer::Bottom, Layer::BottomBetween]);
-    let mut rest = bottom.as_slice();
-    let mut is_shifted = false;
-    while !rest.is_empty() {
-        let most = if is_shifted { 2 } else { 3 };
-        let (boxes, others) = rest.split_at(most.min(rest.len()));
-        rows.push(if is_shifted {
-            let columns = [0.5, 1.5];
-            let boxes = boxes.iter().copied().zip(columns).collect();
-            Row { boxes }
-        } else {
-            full_row(boxes, [1., 2., 0.])
-        });
-        rest = others;
-        is_shifted = !is_shifted;
-    }
-
-    rows
-}
-
-/// One box is in the middle and two are at the sides. `columns` is for three.
-fn full_row(boxes: &[usize], columns: [f32; 3]) -> Row {
-    let columns = match boxes.len() {
-        1 => [1.; 3],
-        2 => [0., 2., 2.],
-        _ => columns,
-    };
-    Row {
-        boxes: boxes.iter().copied().zip(columns).collect(),
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Line {
-    pub from: Point<Pixels>,
-    pub to: Point<Pixels>,
+    /// From one end to the other, with every bend.
+    pub points: Vec<Point<Pixels>>,
     pub colour: Hsla,
     pub width: Pixels,
 }
 
 /// Draws the lines over the whole of its parent, whose top left corner they
-/// are measured from.
-pub fn lines(lines: Vec<Line>) -> impl IntoElement {
+/// are measured from. `point_at` hears where the pointer is, measured in the same way,
+/// or that it is elsewhere.
+pub fn lines(
+    lines: Vec<Line>,
+    point_at: impl Fn(Option<Point<Pixels>>, &mut App) + 'static,
+) -> impl IntoElement {
     canvas(
         |_, _, _| {},
         move |bounds, (), window, _| {
             for line in lines {
+                let mut points = line.points.into_iter().map(|point| bounds.origin + point);
+                let Some(start) = points.next() else {
+                    continue;
+                };
+
                 let mut path = PathBuilder::stroke(line.width);
-                path.move_to(bounds.origin + line.from);
-                path.line_to(bounds.origin + line.to);
+                path.move_to(start);
+                for point in points {
+                    path.line_to(point);
+                }
+
                 if let Ok(path) = path.build() {
                     window.paint_path(path, line.colour);
                 }
             }
+
+            let seen = window.content_mask().bounds.intersect(&bounds);
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                if phase == DispatchPhase::Bubble {
+                    let at = event.position - bounds.origin;
+                    point_at(seen.contains(&event.position).then_some(at), cx);
+                }
+            });
         },
     )
     .absolute()

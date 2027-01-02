@@ -44,11 +44,11 @@ struct Network {
 }
 
 impl Network {
-    /// Work may be used on atlas only.
+    /// Atlas is a control plane node, and the worker orion is not ticked for Work.
     fn new() -> Self {
         let runtime = pretend();
         let atlas = runtime.add_machine("atlas", Role::ControlPlane);
-        let orion = runtime.add_machine("orion", Role::ControlPlane);
+        let orion = runtime.add_machine("orion", Role::Worker);
         let work = GroupId::generate();
         runtime.set_group(Some(work), group("Work", [&atlas]));
         let network = Self {
@@ -750,24 +750,27 @@ async fn an_app_that_waits_can_withdraw_and_nothing_else() {
 #[tokio::test(start_paused = true)]
 async fn a_group_that_leaves_the_machine_takes_its_memories_and_brings_them_back() {
     let network = Network::new();
+    let here = || group("Work", [&network.atlas, &network.orion]);
+    network.runtime.set_group(Some(network.work), here());
     network.remember("The port is 4100.").await;
     let mut window = Window::open(&network, &network.atlas).await;
-    let (mut app, _) = allowed(&network, &mut window).await;
-    app.until(ToApp::InReach(true)).await;
+    allowed(&network, &mut window).await;
+    let mut app = App::connect(&network, &network.orion, TOKEN, false).await;
+    app.until(ToApp::Complete).await;
     let work = Place::Group(network.work);
     let is_readable = |app: &App| {
         let rules = app.rules.as_ref().unwrap();
         rules.agents.iter().any(|rule| rule.read.contains(&work))
     };
 
-    let elsewhere = group("Work", [&network.orion]);
+    assert!(is_readable(&app));
+    let elsewhere = group("Work", [&network.atlas]);
     network.runtime.set_group(Some(network.work), elsewhere);
     while !app.texts().is_empty() {
         app.next().await.unwrap();
     }
 
-    let here = group("Work", [&network.atlas]);
-    network.runtime.set_group(Some(network.work), here);
+    network.runtime.set_group(Some(network.work), here());
     while app.texts().is_empty() {
         app.next().await.unwrap();
     }

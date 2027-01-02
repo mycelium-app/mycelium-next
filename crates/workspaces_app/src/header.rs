@@ -29,7 +29,6 @@ use crate::{
     menu::{Choice, Menu, MenuButton},
     servers::{Servers, running_machines},
     shelf::NotDone,
-    sidebar::machine_colour,
     widgets::{entry as item, one_line, title},
     window::{Main, WorkspacesWindow},
 };
@@ -139,10 +138,8 @@ impl WorkspacesWindow {
             }
             None => None,
         };
-        let machine = self.machine(entry, cx).map(|(picture, name)| {
-            let picture = icon(picture).text_color(machine_colour(&name));
-            detail("machine", picture, name)
-        });
+        let machine = self.machine(entry, cx);
+        let machine = machine.map(|(picture, name)| detail("machine", picture, name));
         div()
             .h_flex()
             .min_w_0()
@@ -163,16 +160,11 @@ impl WorkspacesWindow {
     }
 
     /// The picture and name of the machine a chat is on.
-    pub(crate) fn machine(&self, entry: &Entry, cx: &App) -> Option<(&'static [u8], String)> {
+    pub(crate) fn machine(&self, entry: &Entry, cx: &App) -> Option<(Icon, String)> {
         let chats = self.chats.read(cx);
-        let mut machines = chats.machines().iter();
-        let machine = machines.find(|known| Some(&known.machine) == entry.machine.as_ref())?;
-        let picture = if machine.is_this_machine {
-            icons::LAPTOP
-        } else {
-            icons::SERVER
-        };
-        Some((picture, machine.name.clone()))
+        let machine = entry.machine.as_ref()?;
+        let name = chats.machine_name(machine)?.to_owned();
+        Some((chats.machine_symbol(machine, cx), name))
     }
 
     pub(crate) fn workspace_menu(
@@ -231,7 +223,7 @@ impl WorkspacesWindow {
             } else {
                 let (machines, window_) = (machines.clone(), this.clone());
                 menu.inside("Move to another machine", icon(icons::MOVE), move || {
-                    let choices = machines.iter().map(|(machine, name)| {
+                    let choices = machines.iter().map(|(picture, machine, name)| {
                         let (window_, machine) = (window_.clone(), machine.clone());
                         Choice::new(name.clone(), move |window, cx| {
                             let machine = machine.clone();
@@ -239,6 +231,7 @@ impl WorkspacesWindow {
                                 this.move_to(chat, machine, window, cx);
                             });
                         })
+                        .picture(picture.clone())
                     });
                     choices.collect()
                 })
@@ -267,17 +260,24 @@ impl WorkspacesWindow {
     }
 
     /// The machines that the chat could go on, by name.
-    fn other_machines(&self, entry: &Entry, cx: &App) -> Vec<(MachineId, SharedString)> {
+    fn other_machines(&self, entry: &Entry, cx: &App) -> Vec<(Icon, MachineId, SharedString)> {
         let group = self.group(entry.group, cx);
         let chats = self.chats.read(cx);
-        let mut machines: Vec<(MachineId, SharedString)> = running_machines(chats)
+        let mut machines: Vec<(Icon, MachineId, SharedString)> = running_machines(chats)
             .filter(|machine| Some(&machine.machine) != entry.machine.as_ref())
             .filter(|machine| {
                 group.is_none_or(|(_, group)| group.machines.contains(&machine.machine))
             })
-            .map(|machine| (machine.machine.clone(), machine.name.clone().into()))
+            .map(|machine| {
+                let picture = chats.machine_symbol(&machine.machine, cx);
+                (
+                    picture,
+                    machine.machine.clone(),
+                    machine.name.clone().into(),
+                )
+            })
             .collect();
-        machines.sort_by_key(|(_, name)| name.to_lowercase());
+        machines.sort_by_key(|(_, _, name)| name.to_lowercase());
         machines
     }
 

@@ -18,7 +18,7 @@ use crate::{
     answers::Talk,
     problem::Problem,
     server::{LONGEST_WAIT, Server, wait},
-    window::{folder_of, starts_only_own_folders},
+    window::{folder_of, has_own_folder},
 };
 
 /// How much of one step's answer goes to the steps after it.
@@ -70,7 +70,13 @@ impl Server {
         workflows.collect()
     }
 
+    /// Waits while this machine may not run agents of the group, until the chat that
+    /// proposed the workflow has moved to one that may.
     async fn go_on(&self, running: &Running) -> Result<(), Problem> {
+        if !self.runtime.may_run(running.group).await? {
+            return Ok(());
+        }
+
         let steps = &running.workflow.steps;
         for step in steps {
             if let StepState::Running {
@@ -174,10 +180,10 @@ impl Server {
             return Ok(());
         };
         let folder = match folder {
-            Some(_) if starts_only_own_folders(&running.proposed_by) => {
+            Some(_) if has_own_folder(&running.proposed_by) => {
                 return Err(Problem::OnlyOwnFolders);
             }
-            None if starts_only_own_folders(&running.proposed_by) => None,
+            None if has_own_folder(&running.proposed_by) => None,
             named => {
                 let own = folder_of(&running.proposed_by).ok_or(Problem::NoFolder)?;
                 let folder = match named {

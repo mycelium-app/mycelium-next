@@ -128,7 +128,7 @@ pub struct Address {
 pub enum Scope {
     /// Every machine of the network that runs the app's server can read it.
     Network,
-    /// Only machines that may use the group. `None` is No Group.
+    /// Every control plane node, and the workers that may run the group. `None` is No Group.
     Group(Option<GroupId>),
 }
 
@@ -236,7 +236,8 @@ pub enum OpenedBy {
 - Messages arrive in order. A channel closes when either end or the connection between the machines is lost, and does not reopen by itself. The window opens it again and asks for the current state.
 - `Unavailable`: the machine is offline, or the app does not run there.
 - A message is at most 1 MiB. Bytes, such as of a terminal or a file, are base64. Each message counts as at least 1 KiB of what waits. If more than 4 MiB waits for a slow reader, the channel closes, so send a large file in parts and wait for the other side to confirm each.
-- **Check the machine.** Before a server sends or does anything about a group, that group's `machines` has to list the machine in `OpenedBy`. The rule is the same for No Group. `Runtime::may_open` in the library answers it.
+- **Check the machine.** Before a server sends or does anything about a group, the machine in `OpenedBy` has to be allowed to open it: a control plane node and a viewer may open every group, and a worker only those whose `machines` list it. The rule is the same for No Group. `Runtime::may_open` in the library answers it.
+- **Opening is not running.** Unticking a machine for a group only means that it runs no agents of it. A server on a control plane node therefore knows groups that it may not run. Before it takes on work that starts a chat on its own machine, ask `Runtime::may_run`, and leave the work to another machine if the answer is no.
 
 ## Tools for agents
 
@@ -329,6 +330,7 @@ impl Runtime {
     pub async fn write(&self, changes: Vec<Change>) -> Result<u64, RequestError>;
     /// Whether windows and servers on that machine may see the group's data.
     pub async fn may_open(&self, machine: Option<&MachineId>, group: Option<GroupId>) -> Result<bool, RequestError>;
+    pub async fn may_run(&self, group: Option<GroupId>) -> Result<bool, RequestError>;
     /// Speaks MCP on a channel opened by `OpenedBy::Mcp`, until it closes.
     pub async fn serve_tools(&self, channel: ChannelId, tools: Arc<dyn Tools>);
 }

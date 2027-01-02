@@ -47,6 +47,7 @@ impl Logins {
             name: network.read(cx).harness_name(&harness).into(),
             harness: harness.clone(),
             machine: machine.name.clone().into(),
+            look: network.read(cx).node_look(&machine.machine),
         };
         let view = cx.new(|cx: &mut Context<Self>| {
             cx.observe(&network, |_, _, cx| cx.notify()).detach();

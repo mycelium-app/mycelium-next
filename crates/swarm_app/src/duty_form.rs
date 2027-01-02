@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use gpui_kit::{
     component::{
-        StyledExt, WindowExt,
+        Icon, StyledExt, WindowExt,
         button::Button,
         input::{InputState, TextareaState},
         menu::{DropdownMenu, PopupMenuItem},
@@ -21,8 +21,8 @@ use swarm_protocol::{
 };
 
 use ui_appearance::{
-    FormDialog, TextBox, dialog_footer, field, link, main_button, pick, problem, select, text,
-    text_field,
+    FormDialog, TextBox, dialog_footer, field, link, main_button, pick, pick_pictured, problem,
+    select, text, text_field,
 };
 
 use crate::{
@@ -449,7 +449,7 @@ impl DutyForm {
         let swarm = self.swarm.read(cx);
         let name = |machine: &MachineId| swarm.machine_name(machine, cx);
         let value = words::places(&self.works_on, name);
-        let options: Vec<(String, Place, bool)> = self
+        let options: Vec<(Icon, String, Place, bool)> = self
             .places(cx)
             .into_iter()
             .map(|place| {
@@ -459,7 +459,8 @@ impl DutyForm {
                     None => machine,
                 };
                 let is_chosen = self.works_on.contains(&place);
-                (name, place, is_chosen)
+                let picture = swarm.machine_symbol(&place.machine, cx);
+                (picture, name, place, is_chosen)
             })
             .collect();
         let first = self.machines_of(self.group, cx).into_iter().next();
@@ -467,10 +468,11 @@ impl DutyForm {
         select("works-on", "Works on", None, value, cx).dropdown_menu(move |menu, _, _| {
             let menu = options.iter().fold(
                 menu.max_w(MENU).scrollable(true),
-                |menu, (name, place, is_chosen)| {
+                |menu, (picture, name, place, is_chosen)| {
                     let (form, place, is_chosen) = (form.clone(), place.clone(), *is_chosen);
                     menu.item(
                         PopupMenuItem::new(name.clone())
+                            .icon(picture.clone())
                             .checked(is_chosen)
                             .on_click(move |_, _, cx| {
                                 let place = place.clone();
@@ -517,16 +519,25 @@ impl DutyForm {
         let machines = self.machines_of(self.group, cx);
         let named = machines.iter().find(|(id, _)| *id == machine);
         let name = named.map(|(_, name)| name.clone()).unwrap_or_default();
+        let swarm = self.swarm.read(cx);
         let options = machines
             .into_iter()
             .map(|(id, name)| {
                 let is_chosen = id == machine;
-                (name.into(), id, is_chosen)
+                let picture = swarm.machine_symbol(&id, cx);
+                (Some(picture), name.into(), id, is_chosen)
             })
             .collect();
         let (form, folder_wrong) = (cx.entity(), folder_wrong.cloned());
-        let machines = pick(
-            select("folder-machine", "Machine of the folder", None, name, cx),
+        let picture = swarm.machine_symbol(&machine, cx);
+        let machines = pick_pictured(
+            select(
+                "folder-machine",
+                "Machine of the folder",
+                Some(picture),
+                name,
+                cx,
+            ),
             options,
             move |machine, _, cx| {
                 form.update(cx, |form, cx| {

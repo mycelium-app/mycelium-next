@@ -19,6 +19,7 @@ use crate::{
     icons::{self, icon},
     inline,
     window::{Layout, MemoriesWindow},
+    words,
 };
 
 const WIDEST: Pixels = px(700.);
@@ -107,9 +108,11 @@ impl MemoriesWindow {
         let id = memory.id;
         let (shown, code) = inline::split_code(&memory.text);
         let is_open = self.selected == Some(id);
+        let changed = words::last_changed(memory, &self.now());
+        let colours = palette(cx);
         list_entry(
             ElementId::Name(format!("memory-{id}").into()),
-            shown.clone(),
+            format!("{shown} {changed}"),
             is_open,
             cx,
         )
@@ -133,6 +136,14 @@ impl MemoriesWindow {
                 .flex_1()
                 .min_w_0()
                 .child(inline::show(shown, code, Vec::new(), cx)),
+        )
+        .child(
+            div()
+                .flex_none()
+                .ml(px(15.))
+                .text_size(text(px(12.5), cx))
+                .text_color(if is_open { colours.soft } else { colours.muted })
+                .child(changed),
         )
         .on_click(cx.listener(move |this, _, window, cx| this.open(id, window, cx)))
         .into_any_element()

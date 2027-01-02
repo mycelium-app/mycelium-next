@@ -10,7 +10,7 @@ use gpui_kit::{
 };
 use runtime_protocol::id::GroupId;
 use ui_appearance::{
-    agent_picture, group_colour, palette,
+    agent_picture, palette,
     sidebar::{self, WIDTH},
 };
 use ui_chat::{network::Network, touch};
@@ -22,7 +22,7 @@ use crate::{
     import::open_import,
     listing::{Entry, Stage, short_age},
     menu::{Choice, MenuButton},
-    widgets::{heading_text, one_line, sign, symbol, title_bar},
+    widgets::{heading_text, one_line, sign, sign_of, symbol, title_bar},
     window::{Page, WorkspacesWindow},
 };
 
@@ -371,8 +371,7 @@ impl WorkspacesWindow {
             })
             .into_iter()
             .chain(machine.filter(|_| !is_touch).map(|(picture, name)| {
-                let colour = machine_colour(&name);
-                sign("machine", picture, px(15.), colour, name).into_any_element()
+                sign_of("machine", picture.size(px(15.)), name).into_any_element()
             }));
         list_entry(
             ElementId::Name(format!("workspace-{chat}").into()),
@@ -416,11 +415,4 @@ impl WorkspacesWindow {
         .on_click(cx.listener(move |this, _, window, cx| this.open(chat, window, cx)))
         .into_any_element()
     }
-}
-
-/// The colour that stands for a machine wherever it shows.
-pub fn machine_colour(name: &str) -> Hsla {
-    const COLOURS: [&str; 6] = ["purple", "green", "teal", "yellow", "pink", "blue"];
-    let sum = name.bytes().map(usize::from).sum::<usize>();
-    group_colour(COLOURS[sum % COLOURS.len()])
 }

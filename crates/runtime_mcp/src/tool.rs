@@ -27,6 +27,9 @@ const ACCOUNT_KEY: &str = "mycelium/account";
 /// In the `_meta` of a router's tool: the inputs that hold another account's ID.
 const ACCOUNTS_KEY: &str = "mycelium/accounts";
 
+/// In the definition of an input: the header that it goes into as well.
+const IN_HEADER_KEY: &str = "x-mcp-header";
+
 /// A tool whose definition every agent can load.
 #[derive(Clone, Debug, PartialEq)]
 pub struct KnownTool {
@@ -220,6 +223,17 @@ impl KnownTool {
             tool: self.id.clone(),
             kind: self.kind,
         }
+    }
+
+    /// Whether the server wants some of its inputs in the headers of a call too.
+    pub fn has_inputs_in_headers(&self) -> bool {
+        fn is_marked(schema: &Value) -> bool {
+            let properties = schema.get("properties").and_then(Value::as_object);
+            let mut inputs = properties.into_iter().flat_map(|inputs| inputs.values());
+            inputs.any(|input| input.get(IN_HEADER_KEY).is_some() || is_marked(input))
+        }
+
+        is_marked(&Value::Object((*self.definition.input_schema).clone()))
     }
 
     pub fn summary(&self) -> ToolSummary {

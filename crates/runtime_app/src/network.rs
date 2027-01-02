@@ -28,6 +28,7 @@ use runtime_protocol::{
         ModelId, PolicyId, RouteId,
     },
     mcp::{self, AccountStatus as RouterAccount, McpSecrets, PersonAccess, Secret, ServerStatus},
+    node_looks::{NodeLook, NodeLooks},
     notifications::Notifications,
     raw::RawJson,
     settings::{
@@ -269,6 +270,17 @@ impl Network {
 
     pub fn machine(&self, machine: &MachineId) -> Option<Machine> {
         self.setting(&SettingId::Machine(machine.clone()))
+    }
+
+    /// The icons and colours that people gave to nodes.
+    pub fn node_looks(&self) -> NodeLooks {
+        self.setting(&NodeLooks::setting_id()).unwrap_or_default()
+    }
+
+    /// What a machine is shown as.
+    pub fn node_look(&self, machine: &MachineId) -> NodeLook {
+        let role = self.machine(machine).map(|machine| machine.role);
+        self.node_looks().of(machine, role)
     }
 
     /// What a machine says about new versions. It counts as updating from the moment it
@@ -1518,6 +1530,7 @@ fn is_readable(id: &SettingId, value: &RawJson) -> bool {
         SettingId::Named(_) if *id == git_tool_names_id() => value.read::<GitToolNames>().is_ok(),
         SettingId::Named(_) if *id == bao_tools_id() => value.read::<BaoTools>().is_ok(),
         SettingId::Named(_) if *id == handover_id() => value.read::<Handover>().is_ok(),
+        SettingId::Named(_) if *id == NodeLooks::setting_id() => value.read::<NodeLooks>().is_ok(),
         SettingId::Named(_) if *id == Notifications::setting_id() => {
             value.read::<Notifications>().is_ok()
         }
@@ -1615,7 +1628,7 @@ pub fn handover_id() -> SettingId {
     SettingId::Named("handover".to_owned())
 }
 
-/// Removes a machine, its place in every group, and how it updates.
+/// Removes a machine, its place in every group, how it updates, and its look.
 pub fn without_machine(network: &Network, machine: &MachineId) -> Changes {
     let mut changes: Changes = vec![(SettingId::Machine(machine.clone()), None)];
     for (id, mut group) in network.groups() {
@@ -1628,6 +1641,11 @@ pub fn without_machine(network: &Network, machine: &MachineId) -> Changes {
     let mut updates: Updates = network.setting(&id).unwrap_or_default();
     if updates.by_hand.remove(machine) {
         changes.push(set(id, &updates));
+    }
+
+    let mut looks = network.node_looks();
+    if looks.0.remove(machine).is_some() {
+        changes.push(set(NodeLooks::setting_id(), &looks));
     }
 
     changes

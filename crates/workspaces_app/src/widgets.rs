@@ -205,13 +205,22 @@ pub fn sign(
     colour: Hsla,
     label: impl Into<SharedString>,
 ) -> ObservedElement<Stateful<Div>> {
+    sign_of(id, icon(picture).size(size).text_color(colour), label)
+}
+
+/// As [`sign`], for a picture that has its size and colour.
+pub fn sign_of(
+    id: impl Into<ElementId>,
+    picture: Icon,
+    label: impl Into<SharedString>,
+) -> ObservedElement<Stateful<Div>> {
     div()
         .id(id)
         .test_support()
         .role(Role::Image)
         .aria_label(label.into())
         .flex_none()
-        .child(icon(picture).size(size).text_color(colour))
+        .child(picture)
 }
 
 /// The symbol of a group, also of chats that are in none.

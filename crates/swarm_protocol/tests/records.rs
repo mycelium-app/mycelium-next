@@ -7,9 +7,11 @@ use runtime_protocol::{
     id::{ChatId, GroupId, PromptId},
     raw::RawJson,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use swarm_protocol::{
     action::{Action, Actor, act},
+    agent::Wake,
     book::Book,
     id::{AgentId, EventId, MessageId, TalkId},
     key::Key,
@@ -131,6 +133,53 @@ fn a_changed_agent_keeps_what_a_newer_version_added() {
         (&moved["newer"], &moved["duty"]["newer"]),
         (&json!(7), &json!(8))
     );
+}
+
+/// The fields of an agent that decide in Swarm of Mycelium Runtime 0.14.8 whether it
+/// runs and who may resume it.
+#[derive(Serialize, Deserialize)]
+struct OlderAgent {
+    paused: bool,
+    held: bool,
+    waiting: Vec<Wake>,
+}
+
+#[test]
+fn an_older_version_keeps_an_archived_agent_paused_and_archived() {
+    let mut world = world();
+    let agent = world.start("Disk keeper", None, duty());
+    let key = Key::Agent(agent);
+    world.person(Action::Archive { agent });
+
+    let mut record = stored(&world, key);
+    let mut older: OlderAgent = record.value.read().unwrap();
+    assert!(older.paused && older.held);
+
+    older.waiting.push(Wake::Resumed);
+    record.value = RawJson::keeping_unknown(&older, &record.value).unwrap();
+    world.book.put(&record);
+    assert!(world.agent(agent).is_archived());
+
+    world.person(Action::Restore { agent });
+    assert!(world.agent(agent).paused && world.agent(agent).waiting.is_empty());
+}
+
+#[test]
+fn an_agent_that_a_person_resumed_with_an_older_version_is_not_archived() {
+    let mut world = world();
+    let agent = world.start("Disk keeper", None, duty());
+    world.person(Action::Archive { agent });
+
+    let mut record = stored(&world, Key::Agent(agent));
+    let mut older: OlderAgent = record.value.read().unwrap();
+    older.paused = false;
+    older.held = false;
+    record.value = RawJson::keeping_unknown(&older, &record.value).unwrap();
+    world.book.put(&record);
+    assert!(!world.agent(agent).is_archived());
+
+    world.person(Action::Pause { agent });
+    assert!(!world.agent(agent).is_archived());
 }
 
 #[test]

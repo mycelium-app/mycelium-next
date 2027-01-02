@@ -1,11 +1,9 @@
 //! The machines of the network, how they reach each other, and a page for each.
 
+use std::collections::HashMap;
+
 use gpui_kit::{
-    component::{
-        Disableable, StyledExt,
-        button::Button,
-        input::{InputEvent, InputState},
-    },
+    component::{Disableable, StyledExt, button::Button},
     prelude::FluentBuilder,
     *,
 };
@@ -13,27 +11,29 @@ use runtime_protocol::{
     command::{MachineChat, MachineSummary},
     id::MachineId,
     log::Status,
+    node_looks::NodeLook,
     settings::{Machine, Role as NodeRole, SettingId},
     updates::{Installed, UpdateState, UpdateStatus, Updates},
 };
 
 use ui_appearance::{
-    TextBox, Times, agent_icon, appearance, confirm, field, focus_line_inside, icon_button,
-    main_button, palette, pick, problem, quiet_button, spoken,
+    Times, agent_icon, appearance, confirm, field, focus_line_inside, icon_button, main_button,
+    node_tile, palette, pick, quiet_button, spoken,
     times::{absolute, date_and_time, distance, has_passed},
 };
 
 use crate::{
     accounts::{Signed, only, signed},
     add_node::{AddNode, role_name},
+    arrange::{self, Arrangement, Layer, Link, Plan, Pointed, Route, arrange},
     change_role::ChangeRole,
+    edit_node::EditNode,
     groups::picture,
     icons::{self, icon},
     logins::Logins,
-    map::{Layer, Line, arrange, lines},
+    map::{Line, lines},
     network::{Network, set, subscription, without_machine},
     relays::{ConnectionOrder, confirm_remove, host, relay_state},
-    storage_form::typed,
     theme,
     widgets::{
         after_menu, banner, banner_button, cell, header, now, page_title, row, section, state,
@@ -43,7 +43,10 @@ use crate::{
 };
 
 const BOX_HEIGHT: Pixels = px(108.);
-const LABEL_WIDTH: Pixels = px(140.);
+const LABEL_HEIGHT: Pixels = px(18.);
+const BESIDE_LABEL: Pixels = px(6.);
+/// How wide a character is on average, as a share of the size of the text.
+const CHARACTER: f32 = 0.56;
 
 /// Two machines that are connected, both online.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,7 +72,8 @@ impl Connected {
     }
 }
 
-/// Both ends tell of a connection. The better of the two is kept.
+/// Both ends tell of a connection. The better of the two is kept, and its ends are in the
+/// order of their IDs.
 pub fn connections(machines: &[MachineSummary]) -> Vec<Connected> {
     let place = |id: &MachineId| {
         let mut online = machines.iter();
@@ -83,8 +87,10 @@ pub fn connections(machines: &[MachineSummary]) -> Vec<Connected> {
             };
 
             let places = [from.min(to), from.max(to)];
+            let mut ends = places.map(|place| machines[place].machine.clone());
+            ends.sort();
             let connected = Connected {
-                ends: places.map(|place| machines[place].machine.clone()),
+                ends,
                 relay: link.relay.clone(),
                 took_ms: link.took_ms,
             };
@@ -99,7 +105,7 @@ pub fn connections(machines: &[MachineSummary]) -> Vec<Connected> {
     known.into_iter().map(|(_, connected)| connected).collect()
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 enum Shown {
     Machine(MachineId),
     Relay(String),
@@ -109,24 +115,39 @@ pub struct MachinesPage {
     network: Entity<Network>,
     /// `None` is the map.
     shown: Option<Shown>,
-    /// Set while the name of the shown machine is a field.
-    renaming: Option<Renaming>,
-    rename: FocusHandle,
-}
-
-struct Renaming {
-    name: Entity<InputState>,
-    error: Option<SharedString>,
+    /// Those that the map has room for, also some of machines that are offline.
+    connections: Vec<Connected>,
+    /// The map, with what it was made for.
+    map: Option<(Plan, Arrangement)>,
+    pointed: Option<Pointed>,
+    /// The keyboard focus of each box.
+    boxes: HashMap<Shown, FocusHandle>,
+    edit: FocusHandle,
 }
 
 /// A box of the map.
 struct Node {
     shown: Shown,
     name: String,
+    /// A relay has none.
+    look: Option<NodeLook>,
     kind: &'static str,
     state: Option<(&'static [u8], Hsla, String)>,
     last: Option<String>,
     layer: Layer,
+}
+
+impl Node {
+    fn planned(&self) -> arrange::Node {
+        let key = match &self.shown {
+            Shown::Machine(id) => id.to_string(),
+            Shown::Relay(address) => address.clone(),
+        };
+        arrange::Node {
+            layer: self.layer,
+            key,
+        }
+    }
 }
 
 impl MachinesPage {
@@ -135,88 +156,129 @@ impl MachinesPage {
         Self {
             network,
             shown: None,
-            renaming: None,
-            rename: cx.focus_handle(),
+            connections: Vec::new(),
+            map: None,
+            pointed: None,
+            boxes: HashMap::new(),
+            edit: cx.focus_handle(),
         }
     }
 
     fn show(&mut self, shown: Option<Shown>, cx: &mut Context<Self>) {
         self.shown = shown;
-        self.renaming = None;
+        self.pointed = None;
         cx.notify();
     }
 
-    fn start_renaming(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
-        let name = cx.new(|cx| InputState::new(window, cx).default_value(name));
-        cx.subscribe_in(&name, window, |this, _, event: &InputEvent, window, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
-                this.save_name(window, cx);
-            }
-        })
-        .detach();
-        name.update(cx, |name, cx| name.focus(window, cx));
-        self.renaming = Some(Renaming { name, error: None });
-        cx.notify();
+    /// Keeps the connections of machines that are offline now, so that the map stays as
+    /// it is until they are back.
+    fn remember(&mut self, machines: &[MachineSummary], now: &[Connected]) {
+        let machine = |id: &MachineId| machines.iter().find(|machine| machine.machine == *id);
+        self.connections.retain(|known| {
+            let ends = known.ends.each_ref().map(machine);
+            let is_known = ends.iter().all(Option::is_some);
+            is_known && ends.iter().flatten().any(|end| !end.is_online)
+        });
+        self.connections.extend(now.iter().cloned());
     }
 
-    fn save_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(Shown::Machine(id)), Some(renaming)) = (&self.shown, &mut self.renaming) else {
-            return;
-        };
-
-        let name = typed(&renaming.name, cx);
-        if name.is_empty() {
-            renaming.error = Some("Enter a name for the machine".into());
+    fn point_at(&mut self, at: Option<Point<Pixels>>, cx: &mut Context<Self>) {
+        let map = self.map.as_ref();
+        let pointed = at.and_then(|at| map?.1.at(at));
+        if self.pointed != pointed {
+            self.pointed = pointed;
             cx.notify();
-            return;
         }
-
-        let setting = SettingId::Machine(id.clone());
-        let change = move |machine: &mut Machine| machine.name.clone_from(&name);
-        self.network
-            .update(cx, |network, cx| network.change(setting, change, cx));
-        self.stop_renaming(window, cx);
     }
 
-    fn stop_renaming(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.renaming = None;
-        self.rename.focus(window, cx);
-        cx.notify();
-    }
-
-    fn map(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn map(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let network = self.network.read(cx);
         let can_change = network.use_instead().is_none();
         let machines = network.machines().unwrap_or_default();
-        let connections = connections(machines);
-        let nodes = nodes(network, machines, &connections, cx);
-        let layers: Vec<Layer> = nodes.iter().map(|node| node.layer).collect();
-        let width = window.viewport_size().width - side_width(window);
-        let box_height = ui_appearance::text(BOX_HEIGHT, cx);
-        let map = arrange(&layers, width, box_height);
-        let middle = |shown: &Shown| {
-            let place = nodes.iter().position(|node| match (&node.shown, shown) {
-                (Shown::Relay(one), Shown::Relay(other)) => host(one) == host(other),
-                (one, other) => one == other,
-            })?;
-            let half = point(map.box_width / 2., box_height / 2.);
-            Some(map.places[place] + half)
+        let now = connections(machines);
+        let nodes = nodes(network, machines, cx);
+        self.remember(machines, &now);
+
+        let size = theme::small_text(cx);
+        let linked = self.connections.iter();
+        let linked: Vec<(&Connected, Link)> = linked
+            .filter_map(|connected| Some((connected, link(connected, &nodes, size)?)))
+            .collect();
+        let plan = Plan {
+            nodes: nodes.iter().map(Node::planned).collect(),
+            links: linked.iter().map(|(_, link)| link.clone()).collect(),
+            width: window.viewport_size().width - side_width(window),
+            box_height: ui_appearance::text(BOX_HEIGHT, cx),
+            label_height: ui_appearance::text(LABEL_HEIGHT, cx),
         };
-        let (drawn, labels) = draw(&connections, middle, cx);
+        let map = match self.map.take() {
+            Some((known, map)) if known == plan => map,
+            _ => {
+                self.pointed = None;
+                arrange(&plan)
+            }
+        };
+
+        let focused = nodes.iter().position(|node| {
+            let handle = self.boxes.get(&node.shown);
+            handle.is_some_and(|handle| handle.is_focused(window))
+        });
+        let focused = focused.map(Pointed::Node);
+        let mut drawn = Vec::new();
+        let (mut labels, mut above) = (Vec::new(), Vec::new());
+        for (place, (connected, link)) in linked.iter().enumerate() {
+            if !now.contains(connected) {
+                continue;
+            }
+
+            let route = &map.links[place];
+            drawn.push(line(connected, route, cx));
+            let is_meant = |pointed: Option<Pointed>| match pointed {
+                Some(Pointed::Node(node)) => {
+                    link.ends.contains(&node) || link.through == Some(node)
+                }
+                Some(Pointed::Link(pointed)) => pointed == place,
+                None => false,
+            };
+            let is_shown = route.has_room || is_meant(self.pointed) || is_meant(focused);
+            let ends = link.ends.map(|end| nodes[end].name.as_str());
+            let label = label(connected, link, ends, route, is_shown, cx);
+            if route.has_room {
+                labels.push(label);
+            } else {
+                above.push(label);
+            }
+        }
+
         let boxes: Vec<_> = nodes
             .iter()
-            .zip(&map.places)
+            .zip(&map.boxes)
             .map(|(node, place)| {
                 let shown = node.shown.clone();
-                node_box(node, cx)
-                    .left(place.x)
-                    .top(place.y)
-                    .w(map.box_width)
+                let handle = self.boxes.entry(shown.clone());
+                let handle = handle.or_insert_with(|| cx.focus_handle());
+                node_box(node, handle, cx)
+                    .left(place.origin.x)
+                    .top(place.origin.y)
+                    .w(place.size.width)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.show(Some(shown.clone()), cx);
                     }))
             })
             .collect();
+        let page = cx.weak_entity();
+        let point_at = move |at: Option<Point<Pixels>>, cx: &mut App| {
+            let _ = page.update(cx, |page, cx| page.point_at(at, cx));
+        };
+        let content = div()
+            .relative()
+            .w_full()
+            .h(map.height)
+            .child(lines(drawn, point_at))
+            .children(labels)
+            .children(boxes)
+            .children(above);
+        self.map = Some((plan, map));
         div()
             .v_flex()
             .size_full()
@@ -242,15 +304,7 @@ impl MachinesPage {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .child(
-                        div()
-                            .relative()
-                            .w_full()
-                            .h(map.height)
-                            .child(lines(drawn))
-                            .children(labels)
-                            .children(boxes),
-                    ),
+                    .child(content),
             )
             .into_any_element()
     }
@@ -276,7 +330,6 @@ impl MachinesPage {
             .child(
                 div()
                     .h_flex()
-                    .when(self.renaming.is_some(), |this| this.items_start())
                     .min_w_0()
                     .gap(px(10.))
                     .child(back)
@@ -287,50 +340,27 @@ impl MachinesPage {
             .children(actions)
     }
 
-    /// The name of a machine with a way to change it, or the field that does.
-    fn machine_name(&self, name: &str, can_change: bool, cx: &mut Context<Self>) -> Div {
-        let Some(renaming) = self.renaming.as_ref().filter(|_| can_change) else {
-            let shown = name.to_owned();
-            let rename = icon_button("rename", icons::EDIT, format!("Rename {name}"), cx)
+    /// The picture and name of a machine, with a way to change them.
+    fn machine_name(&self, summary: &MachineSummary, can_change: bool, cx: &App) -> Div {
+        let NodeLook { icon, colour } = self.network.read(cx).node_look(&summary.machine);
+        let edit = can_change.then(|| {
+            let (network, node) = (self.network.clone(), summary.machine.clone());
+            let keyboard = self.edit.clone();
+            icon_button("edit", icons::EDIT, format!("Edit {}", summary.name), cx)
                 .flex_none()
-                .track_focus(&self.rename)
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.start_renaming(shown.clone(), window, cx);
-                }));
-            return div()
-                .h_flex()
-                .min_w_0()
-                .gap(px(10.))
-                .child(page_title(name.to_owned(), cx).truncate())
-                .children(can_change.then_some(rename));
-        };
-
-        let error = renaming.error.clone();
-        let field = div()
-            .v_flex()
-            .w(px(260.))
-            .min_w_0()
-            .gap(px(5.))
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" {
-                    this.stop_renaming(window, cx);
-                }
-            }))
-            .child(TextBox::new("Name", &renaming.name).wrong(error.is_some()))
-            .children(error.map(|error| problem("name", error, cx)));
-        let save = main_button("save-name", "Save", cx)
-            .on_click(cx.listener(|this, _, window, cx| this.save_name(window, cx)));
-        let cancel = quiet_button("cancel-name", "Cancel", cx)
-            .on_click(cx.listener(|this, _, window, cx| this.stop_renaming(window, cx)));
+                .track_focus(&self.edit)
+                .on_click(move |_, window, cx| {
+                    keyboard.focus(window, cx);
+                    EditNode::open(network.clone(), node.clone(), window, cx);
+                })
+        });
         div()
-            .flex()
-            .flex_wrap()
-            .items_start()
+            .h_flex()
             .min_w_0()
             .gap(px(10.))
-            .child(field)
-            .child(save)
-            .child(cancel)
+            .child(node_tile(&icon, &colour, px(24.), cx))
+            .child(page_title(summary.name.clone(), cx).truncate())
+            .children(edit)
     }
 
     /// The role of a machine as a menu of the two that it can change between.
@@ -502,7 +532,7 @@ impl MachinesPage {
             .size_full()
             .children(failed)
             .child(self.heading(
-                self.machine_name(&summary.name, can_change, cx),
+                self.machine_name(summary, can_change, cx),
                 Some(state),
                 update.into_iter().chain(remove),
                 cx,
@@ -793,14 +823,10 @@ impl Render for MachinesPage {
 }
 
 /// Every machine, and every relay of the network's own.
-fn nodes(
-    network: &Network,
-    machines: &[MachineSummary],
-    connections: &[Connected],
-    cx: &App,
-) -> Vec<Node> {
+fn nodes(network: &Network, machines: &[MachineSummary], cx: &App) -> Vec<Node> {
     let colours = *palette(cx);
     let is_stopped = network.voting_stopped().is_some();
+    let looks = network.node_looks();
     let machines = machines.iter().filter_map(|machine| {
         let Machine { name, role, .. } = network.machine(&machine.machine)?;
         let state = if machine.is_online && is_stopped && role == NodeRole::Worker {
@@ -822,6 +848,7 @@ fn nodes(
         Some(Node {
             shown: Shown::Machine(machine.machine.clone()),
             name,
+            look: Some(looks.of(&machine.machine, Some(role))),
             kind: role_name(role),
             state: Some(state),
             last,
@@ -833,8 +860,6 @@ fn nodes(
         })
     });
     let relays = network.relays().addresses.into_iter().map(|address| {
-        let mut relays = connections.iter().filter_map(|link| link.relay.as_ref());
-        let is_used = relays.any(|relay| host(relay) == host(&address));
         let state = network.reaches_relay(&address).map(|reaches| {
             if reaches {
                 (icons::CHECK, colours.good, "Online".to_owned())
@@ -845,18 +870,13 @@ fn nodes(
         Node {
             name: host(&address).to_owned(),
             shown: Shown::Relay(address),
+            look: None,
             kind: "Relay",
             state,
             last: None,
-            layer: if is_used {
-                Layer::BottomBetween
-            } else {
-                Layer::Bottom
-            },
+            layer: Layer::Bottom,
         }
     });
-    let mut relays: Vec<Node> = relays.collect();
-    relays.sort_by_key(|relay| relay.layer != Layer::BottomBetween);
     machines.chain(relays).collect()
 }
 
@@ -950,7 +970,11 @@ fn count_of_chats(chats: Option<&[MachineChat]>, is_stopped: bool) -> String {
     }
 }
 
-fn node_box(node: &Node, cx: &App) -> gpui_kit::base::ObservedElement<Stateful<Div>> {
+fn node_box(
+    node: &Node,
+    focus: &FocusHandle,
+    cx: &App,
+) -> gpui_kit::base::ObservedElement<Stateful<Div>> {
     let colours = *palette(cx);
     let is_relay = matches!(node.shown, Shown::Relay(_));
     let id = match &node.shown {
@@ -971,16 +995,19 @@ fn node_box(node: &Node, cx: &App) -> gpui_kit::base::ObservedElement<Stateful<D
     };
     let shown_state = node.state.as_ref();
     let shown_state = shown_state.map(|(picture, colour, text)| state(picture, *colour, text));
+    let tile = node.look.as_ref();
+    let tile = tile.map(|look| node_tile(&look.icon, &look.colour, px(34.), cx));
     let box_of_node = div()
         .id(ElementId::Name(id.into()))
         .test_support()
         .role(Role::Link)
         .aria_label(SharedString::from(parts.join(", ")))
-        .focusable()
+        .track_focus(focus)
         .tab_index(0)
         .absolute()
-        .v_flex()
-        .gap_1()
+        .flex()
+        .items_start()
+        .gap(px(12.))
         .pl(px(14.))
         .pr(px(6.))
         .py_3()
@@ -989,92 +1016,121 @@ fn node_box(node: &Node, cx: &App) -> gpui_kit::base::ObservedElement<Stateful<D
         .bg(colour)
         .cursor_pointer()
         .hover(|style| style.bg(colours.hover))
+        .children(tile.map(|tile| div().flex_none().mt(px(3.)).child(tile)))
         .child(
             div()
+                .v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_1()
                 .truncate()
-                .text_size(ui_appearance::text(px(14.), cx))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(node.name.clone()),
-        )
-        .child(div().text_color(colours.muted).child(node.kind))
-        .children(shown_state)
-        .children(node.last.clone());
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(ui_appearance::text(px(14.), cx))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(node.name.clone()),
+                )
+                .child(div().text_color(colours.muted).child(node.kind))
+                .children(shown_state)
+                .children(node.last.clone()),
+        );
     focus_line_inside(box_of_node, cx)
 }
 
-/// The lines between the boxes, and what stands on them.
-fn draw(
-    connections: &[Connected],
-    middle: impl Fn(&Shown) -> Option<Point<Pixels>>,
-    cx: &App,
-) -> (Vec<Line>, Vec<Div>) {
-    let colours = *palette(cx);
-    let mut lines = Vec::new();
-    let mut labels = Vec::new();
-    for connected in connections {
-        let ends = connected.ends.clone().map(Shown::Machine);
-        let [Some(from), Some(to)] = ends.map(|end| middle(&end)) else {
-            continue;
-        };
-
-        let took = connected.took_ms.map(|took| format!("{took} ms"));
-        let described = |how: &str| match &took {
-            Some(took) => format!("{how}, {took}"),
-            None => how.to_owned(),
-        };
-        let through = |from, to| Line {
-            from,
-            to,
-            colour: colours.accent,
-            width: px(2.),
-        };
-        let relay = connected.relay.as_ref();
-        let relay = relay.map(|relay| middle(&Shown::Relay(relay.clone())));
-        let (from, text) = match relay {
-            None => {
-                lines.push(Line {
-                    from,
-                    to,
-                    colour: colours.control,
-                    width: px(1.5),
-                });
-                (from, Some(described("Direct")))
-            }
-            Some(None) => {
-                lines.push(through(from, to));
-                (from, Some(described("Public relay")))
-            }
-            Some(Some(relay)) => {
-                lines.push(through(from, relay));
-                lines.push(through(relay, to));
-                (relay, took)
-            }
-        };
-        let at = point((from.x + to.x) / 2., (from.y + to.y) / 2.);
-        labels.extend(text.map(|text| label(at, text, cx)));
-    }
-
-    (lines, labels)
+/// Where a connection runs between the boxes. `None` if one of its ends has no box.
+fn link(connected: &Connected, nodes: &[Node], text: Pixels) -> Option<Link> {
+    let place = |wanted: &Shown| {
+        nodes.iter().position(|node| match (&node.shown, wanted) {
+            (Shown::Relay(one), Shown::Relay(other)) => host(one) == host(other),
+            (one, other) => one == other,
+        })
+    };
+    let [from, to] = connected.ends.each_ref();
+    let ends = [
+        place(&Shown::Machine(from.clone()))?,
+        place(&Shown::Machine(to.clone()))?,
+    ];
+    let relay = connected.relay.as_ref();
+    let through = relay.and_then(|relay| place(&Shown::Relay(relay.clone())));
+    let widest = written(connected, through, Some("0000"));
+    let widest = widest.map_or(0, |text| u16::try_from(text.len()).unwrap_or(u16::MAX));
+    Some(Link {
+        ends,
+        through,
+        label: text * CHARACTER * f32::from(widest) + BESIDE_LABEL * 2.,
+    })
 }
 
-fn label(at: Point<Pixels>, text: String, cx: &App) -> Div {
+/// What stands on the line of a connection that takes this many milliseconds.
+fn written(connected: &Connected, through: Option<usize>, took: Option<&str>) -> Option<String> {
+    let took = took.map(|took| format!("{took} ms"));
+    let how = match (&connected.relay, through) {
+        (None, _) => "Direct",
+        (Some(_), None) => "Public relay",
+        (Some(_), Some(_)) => return took,
+    };
+    Some(match took {
+        Some(took) => format!("{how}, {took}"),
+        None => how.to_owned(),
+    })
+}
+
+fn line(connected: &Connected, route: &Route, cx: &App) -> Line {
     let colours = *palette(cx);
-    div()
+    let (colour, width) = match connected.relay {
+        None => (colours.control, px(1.5)),
+        Some(_) => (colours.accent, px(2.)),
+    };
+    Line {
+        points: route.points.clone(),
+        colour,
+        width,
+    }
+}
+
+/// What stands on the line of a connection. A screen reader gets it also while it is not
+/// shown.
+fn label(
+    connected: &Connected,
+    link: &Link,
+    ends: [&str; 2],
+    route: &Route,
+    is_shown: bool,
+    cx: &App,
+) -> AnyElement {
+    let colours = *palette(cx);
+    let took = connected.took_ms.map(|took| took.to_string());
+    let text = written(connected, link.through, took.as_deref());
+    let [from, to] = ends;
+    let relay = connected
+        .relay
+        .as_deref()
+        .filter(|_| link.through.is_some());
+    let relay = relay.map(|relay| format!("through {}", host(relay)));
+    let said: Vec<String> = relay.into_iter().chain(text.clone()).collect();
+    let said = format!("{from} to {to}: {}", said.join(", "));
+    let text = text.filter(|_| is_shown).map(|text| {
+        div()
+            .px(BESIDE_LABEL)
+            .line_height(route.label.size.height)
+            .whitespace_nowrap()
+            .bg(colours.background)
+            .text_size(theme::small_text(cx))
+            .text_color(colours.muted)
+            .child(text)
+    });
+    let place = div()
         .absolute()
-        .left(at.x - LABEL_WIDTH / 2.)
-        .top(at.y - px(9.))
-        .w(LABEL_WIDTH)
+        .left(route.label.origin.x)
+        .top(route.label.origin.y)
+        .w(route.label.size.width)
+        .h(route.label.size.height)
         .flex()
         .justify_center()
-        .child(
-            div()
-                .px(px(6.))
-                .line_height(ui_appearance::text(px(18.), cx))
-                .bg(colours.background)
-                .text_size(theme::small_text(cx))
-                .text_color(colours.muted)
-                .child(text),
-        )
+        .children(text);
+    let id = format!("connection-{}-{}", connected.ends[0], connected.ends[1]);
+    spoken(place, ElementId::Name(id.into()), Role::Label, said).into_any_element()
 }
 
 fn fact(name: &'static str, value: String, cx: &App) -> AnyElement {

@@ -29,6 +29,8 @@ pub struct Shown {
     pub panel: Option<bool>,
     /// Whether the list is in front of the page, when only one fits.
     pub list_in_front: bool,
+    /// Whether the list has the archived agents, and nothing else.
+    pub lists_archived: bool,
 }
 
 impl Default for Shown {
@@ -40,6 +42,7 @@ impl Default for Shown {
             picked: None,
             panel: None,
             list_in_front: false,
+            lists_archived: false,
         }
     }
 }
@@ -61,6 +64,11 @@ impl Shown {
     pub fn pick(&mut self, agent: Option<AgentId>, cx: &mut Context<Self>) {
         self.picked = agent;
         self.panel = agent.map(|_| true).or(self.panel);
+        cx.notify();
+    }
+
+    pub fn list_archived(&mut self, archived: bool, cx: &mut Context<Self>) {
+        self.lists_archived = archived;
         cx.notify();
     }
 

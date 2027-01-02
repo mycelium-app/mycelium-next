@@ -8,7 +8,7 @@ use runtime_protocol::{
 use swarm_app::words::{self, Mark};
 use swarm_protocol::{
     action::{Action, Actor, Start, act},
-    agent::{Agent, Claim, Duty, Place},
+    agent::{Agent, Archived, Claim, Duty, Place},
     book::Book,
     id::AgentId,
     time::{DAY, HOUR, MINUTE},
@@ -168,6 +168,26 @@ fn an_agent_that_needs_an_answer_says_so_before_anything_else() {
         (waiting.mark, waiting.text.as_str()),
         (Mark::NeedsYou, "Needs you")
     );
+}
+
+#[test]
+fn an_archived_agent_says_since_when() {
+    let (book, agent, mut known) = disk_keeper(duty());
+    known.paused = true;
+    for (at, expected) in [
+        (before(5 * MINUTE), "Archived 5 min ago"),
+        (before(16 * DAY), "Archived 12 December"),
+    ] {
+        known.archived = Some(Archived {
+            at,
+            by_person: true,
+            was_paused: false,
+            was_held: false,
+            waiting: Vec::new(),
+        });
+        let state = words::state(&book, agent, &known, None, None, &[], NOW);
+        assert_eq!(state.text, expected);
+    }
 }
 
 #[test]

@@ -8,12 +8,13 @@ use std::{
 };
 
 use gpui_kit::{
-    Role as ElementRole, TestAppContext, VisualTestContext, point, px, size,
+    Bounds, Pixels, Role as ElementRole, TestAppContext, VisualTestContext,
+    component::WindowExt,
+    px, size,
     test::{TestQueryExt, TestWindowExt},
 };
 use runtime_app::{
     machines::connections,
-    map::{Layer, arrange},
     network::{Changes, relays_id, set},
     relays::reorder,
     window::Page,
@@ -28,6 +29,7 @@ use runtime_protocol::{
     },
     id::{ChatId, HarnessId, MachineId, Timestamp},
     log::Status,
+    node_looks::{NodeLook, NodeLooks},
     raw::RawJson,
     settings::{Group, Machine, Relays, Role, SettingId},
     updates::{Installed, UpdateState, UpdateStatus, Updates},
@@ -209,6 +211,43 @@ fn the_map_says_how_each_machine_and_relay_is_doing(cx: &mut TestAppContext) {
     assert!(screen.sees("willow, Worker, Offline, Chats unknown", cx));
 }
 
+/// Where the boxes and the labels of the map are.
+fn map_of_three(
+    screen: &Screen,
+    labels: [&str; 5],
+    cx: &mut TestAppContext,
+) -> Vec<Bounds<Pixels>> {
+    screen.act(cx, |window, _| {
+        let places = labels.map(|label| window.find_by_label(label).bounds());
+        places.to_vec()
+    })
+}
+
+#[gpui_kit::test]
+fn a_map_moves_nothing_for_a_delay_or_a_node_that_goes_offline(cx: &mut TestAppContext) {
+    let mut screen = three_machines(cx);
+    let relay = "relay.example.com, Relay, Online";
+    let orion = "orion, Arbiter, Online, Votes only";
+    let direct = "atlas to orion: Direct, 9 ms";
+    let relayed = "atlas to willow: through relay.example.com, 31 ms";
+    assert!(screen.sees(relayed, cx));
+    let before = map_of_three(&screen, [ATLAS, WILLOW, relay, orion, direct], cx);
+
+    screen.runtime.machines[0].links[0].took_ms = Some(1250);
+    screen.runtime.machines.reverse();
+    screen.read_again(cx);
+    let direct = "atlas to orion: Direct, 1250 ms";
+    let after = map_of_three(&screen, [ATLAS, WILLOW, relay, orion, direct], cx);
+    assert_eq!(after, before);
+
+    screen.runtime.machines[0].is_online = false;
+    screen.read_again(cx);
+    assert!(!screen.sees(relayed, cx));
+    let willow = "willow, Worker, Offline, No chats";
+    let after = map_of_three(&screen, [ATLAS, willow, relay, orion, direct], cx);
+    assert_eq!(after, before);
+}
+
 #[gpui_kit::test]
 fn a_node_page_shows_what_the_node_runs(cx: &mut TestAppContext) {
     let mut screen = three_machines(cx);
@@ -376,9 +415,13 @@ const ATLAS: &str = "atlas, Control plane, Online, No chats";
 const MAKE_WORKER: &str = "Make it a worker";
 const MAKE_CONTROL_PLANE: &str = "Make it a control plane node";
 
-/// What the field for the name of a node holds. `None` if there is no such field.
+/// What the field for the name of a node holds. `None` if no form is open.
 fn name_in_field(screen: &Screen, cx: &mut TestAppContext) -> Option<String> {
-    screen.act(cx, |window, _| {
+    screen.act(cx, |window, cx| {
+        if !window.has_active_dialog(cx) {
+            return None;
+        }
+
         let fields = window.find_all_by_label("Name");
         fields.first()?.value().map(str::to_owned)
     })
@@ -398,7 +441,7 @@ fn a_node_is_renamed_on_its_page(cx: &mut TestAppContext) {
     for save in ["Save", "enter"] {
         let mut screen = three_machines(cx);
         screen.click(WILLOW, cx);
-        screen.click("Rename willow", cx);
+        screen.click("Edit willow", cx);
         assert_eq!(name_in_field(&screen, cx).as_deref(), Some("willow"));
         screen.press("ctrl-a", cx);
         screen.write("willow-agents", cx);
@@ -409,10 +452,11 @@ fn a_node_is_renamed_on_its_page(cx: &mut TestAppContext) {
         }
 
         assert_eq!(name_in_field(&screen, cx), None);
-        assert!(screen.sees("Rename willow-agents", cx));
+        assert!(screen.sees("Edit willow-agents", cx));
         let (before, saved) = saved_machine(&mut screen, "willow", cx);
         let name = "willow-agents".to_owned();
         assert_eq!(saved, Machine { name, ..before });
+        cx.executor().advance_clock(Duration::from_secs(1));
         screen.click("Back to Network", cx);
         assert!(screen.sees("willow-agents, Worker, Online, No chats", cx));
     }
@@ -423,7 +467,7 @@ fn a_name_that_is_not_saved_stays_as_it_was(cx: &mut TestAppContext) {
     for cancel in ["Cancel", "escape"] {
         let mut screen = three_machines(cx);
         screen.click(WILLOW, cx);
-        screen.click("Rename willow", cx);
+        screen.click("Edit willow", cx);
         screen.write("other", cx);
         if cancel == "escape" {
             screen.press("escape", cx);
@@ -434,10 +478,11 @@ fn a_name_that_is_not_saved_stays_as_it_was(cx: &mut TestAppContext) {
         assert_eq!(name_in_field(&screen, cx), None);
         assert!(screen.asked(cx).is_empty());
         let has_keyboard = screen.act(cx, |window, _| {
-            window.find_by_label("Rename willow").focused()
+            window.find_by_label("Edit willow").focused()
         });
         assert_eq!(has_keyboard, Some(true));
-        screen.click("Rename willow", cx);
+        cx.executor().advance_clock(Duration::from_secs(1));
+        screen.click("Edit willow", cx);
         assert_eq!(name_in_field(&screen, cx).as_deref(), Some("willow"));
     }
 }
@@ -446,7 +491,7 @@ fn a_name_that_is_not_saved_stays_as_it_was(cx: &mut TestAppContext) {
 fn a_node_needs_a_name(cx: &mut TestAppContext) {
     let mut screen = three_machines(cx);
     screen.click(WILLOW, cx);
-    screen.click("Rename willow", cx);
+    screen.click("Edit willow", cx);
     screen.press("ctrl-a", cx);
     screen.write(" ", cx);
     screen.click("Save", cx);
@@ -459,15 +504,91 @@ fn a_node_needs_a_name(cx: &mut TestAppContext) {
 fn each_node_is_renamed_from_its_own_name(cx: &mut TestAppContext) {
     let mut screen = three_machines(cx);
     screen.click(WILLOW, cx);
-    screen.click("Rename willow", cx);
+    screen.click("Edit willow", cx);
     screen.write("other", cx);
+    screen.click("Laptop", cx);
+    screen.click("Cancel", cx);
+    cx.executor().advance_clock(Duration::from_secs(1));
     screen.click("Back to Network", cx);
     screen.click(ATLAS, cx);
-    assert_eq!(name_in_field(&screen, cx), None);
 
-    screen.click("Rename atlas", cx);
+    screen.click("Edit atlas", cx);
     assert_eq!(name_in_field(&screen, cx).as_deref(), Some("atlas"));
+    screen.click("Save", cx);
     assert!(screen.asked(cx).is_empty());
+}
+
+fn look(icon: &str, colour: &str) -> NodeLook {
+    NodeLook {
+        icon: icon.to_owned(),
+        colour: colour.to_owned(),
+    }
+}
+
+#[gpui_kit::test]
+fn a_node_gets_an_icon_and_a_colour(cx: &mut TestAppContext) {
+    let mut screen = three_machines(cx);
+    let known = NodeLooks([(id("orion"), look("shield", "purple"))].into());
+    screen.change_elsewhere(NodeLooks::setting_id(), &known);
+    screen.read_again(cx);
+    screen.click(WILLOW, cx);
+    screen.click("Edit willow", cx);
+    screen.click("Laptop", cx);
+    screen.click("Blue", cx);
+    screen.click("Save", cx);
+
+    let changes = screen.saved(cx);
+    assert_eq!(
+        changes.len(),
+        1,
+        "the node itself stays as older versions know it"
+    );
+    let saved: NodeLooks = read(&changes, &NodeLooks::setting_id());
+    assert_eq!(saved.0[&id("willow")], look("laptop", "blue"));
+    assert_eq!(saved.0[&id("orion")], look("shield", "purple"));
+
+    cx.executor().advance_clock(Duration::from_secs(1));
+    screen.click("Edit willow", cx);
+    screen.click("Green", cx);
+    screen.click("Save", cx);
+    let saved: NodeLooks = read(&screen.saved(cx), &NodeLooks::setting_id());
+    assert_eq!(saved.0[&id("willow")], look("laptop", "green"));
+}
+
+#[gpui_kit::test]
+fn a_name_and_a_look_are_saved_together(cx: &mut TestAppContext) {
+    let mut screen = three_machines(cx);
+    screen.click(WILLOW, cx);
+    screen.click("Edit willow", cx);
+    screen.press("ctrl-a", cx);
+    screen.write("elm", cx);
+    screen.click("Box", cx);
+    screen.click("Save", cx);
+
+    let changes = screen.saved(cx);
+    assert_eq!(changes.len(), 2);
+    let node: Machine = read(&changes, &SettingId::Machine(id("willow")));
+    assert_eq!(node.name, "elm");
+    let looks: NodeLooks = read(&changes, &NodeLooks::setting_id());
+    assert_eq!(looks.0[&id("willow")], look("box", "grey"));
+}
+
+#[gpui_kit::test]
+fn a_removed_node_leaves_no_look(cx: &mut TestAppContext) {
+    let mut screen = three_machines(cx);
+    let known = [("orion", "shield"), ("willow", "box")];
+    let known = known.map(|(name, icon)| (id(name), look(icon, "teal")));
+    screen.change_elsewhere(NodeLooks::setting_id(), &NodeLooks(known.into()));
+    screen.read_again(cx);
+
+    screen.click(WILLOW, cx);
+    screen.click("Remove node", cx);
+    screen.click("Remove willow", cx);
+    let saved: NodeLooks = read(&screen.saved(cx), &NodeLooks::setting_id());
+    assert_eq!(
+        saved,
+        NodeLooks([(id("orion"), look("shield", "teal"))].into())
+    );
 }
 
 #[gpui_kit::test]
@@ -475,14 +596,14 @@ fn a_refused_name_or_role_goes_back_and_says_why(cx: &mut TestAppContext) {
     let reason = "A node cannot change this yet";
     let mut screen = three_machines(cx);
     screen.click(WILLOW, cx);
-    screen.click("Rename willow", cx);
+    screen.click("Edit willow", cx);
     screen.press("ctrl-a", cx);
     screen.write("elm", cx);
     screen.press("enter", cx);
     let (_, answer) = screen.asked_one(cx);
-    assert!(screen.sees("Rename elm", cx));
+    assert!(screen.sees("Edit elm", cx));
     answer.send(refused(reason)).unwrap();
-    assert!(screen.sees("Rename willow", cx));
+    assert!(screen.sees("Edit willow", cx));
     assert!(screen.is_described(reason, cx));
 
     let mut screen = three_machines(cx);
@@ -586,7 +707,7 @@ fn the_role_is_text_where_it_cannot_change(cx: &mut TestAppContext) {
     ] {
         screen.click(node, cx);
         assert!(!has_role_menu(&screen, role, cx), "{role}");
-        assert!(screen.sees(&format!("Rename {name}"), cx));
+        assert!(screen.sees(&format!("Edit {name}"), cx));
         screen.click("Back to Network", cx);
     }
 
@@ -598,7 +719,7 @@ fn the_role_is_text_where_it_cannot_change(cx: &mut TestAppContext) {
     screen.change_elsewhere(own, &atlas);
     screen.read_again(cx);
     assert!(!has_role_menu(&screen, "Role: Worker", cx));
-    assert!(!screen.sees("Rename willow", cx));
+    assert!(!screen.sees("Edit willow", cx));
 }
 
 #[gpui_kit::test]
@@ -626,10 +747,12 @@ fn a_narrow_window_cuts_off_nothing_of_a_name_or_a_role(cx: &mut TestAppContext)
                 }
             });
         };
-        fit(&["Rename willow", "Role: Worker", "Remove node"], cx);
-        screen.click("Rename willow", cx);
-        fit(&["Name", "Save", "Cancel", "Online", "Remove node"], cx);
+        fit(&["Edit willow", "Role: Worker", "Remove node"], cx);
+        screen.click("Edit willow", cx);
+        let form = ["Name", "Laptop", "Shield", "Pink", "Grey", "Save", "Cancel"];
+        fit(&form, cx);
         screen.click("Cancel", cx);
+        cx.executor().advance_clock(Duration::from_secs(1));
         screen.click("Role: Worker", cx);
         fit(&["Control plane", "Worker"], cx);
         screen.click("Control plane", cx);
@@ -1269,42 +1392,6 @@ fn of_what_both_ends_tell_the_better_connection_counts() {
 
     other.is_online = false;
     assert!(connections(&[one, other]).is_empty());
-}
-
-#[test]
-fn the_time_of_a_connection_fits_between_two_boxes() {
-    for width in [588., 948., 1108.] {
-        let map = arrange(&[Layer::Bottom; 3], px(width), px(108.));
-        let [middle, right, left] = map.places[..] else {
-            panic!("not three boxes");
-        };
-        for (one, next) in [(left, middle), (middle, right)] {
-            let room = next.x - one.x - map.box_width;
-            assert!(room > px(39.), "{width}: {room}");
-        }
-    }
-}
-
-#[test]
-fn boxes_of_the_map_never_overlap() {
-    let layers = [Layer::Top, Layer::Middle, Layer::BottomBetween];
-    for width in [520., 900., 1600.] {
-        for count in 1..=8_usize {
-            let layers = layers.map(|layer| vec![layer; count]).concat();
-            let height = px(108.);
-            let map = arrange(&layers, px(width), height);
-            for (number, one) in map.places.iter().enumerate() {
-                let end = *one + point(map.box_width, height);
-                assert!(one.x >= px(0.) && end.x <= px(width), "{width} {count}");
-                assert!(one.y >= px(0.) && end.y <= map.height, "{width} {count}");
-                for other in &map.places[number + 1..] {
-                    let apart_x = (one.x - other.x).abs() >= map.box_width;
-                    let apart_y = (one.y - other.y).abs() >= height;
-                    assert!(apart_x || apart_y, "{width} {count}: {one:?} {other:?}");
-                }
-            }
-        }
-    }
 }
 
 #[test]

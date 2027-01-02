@@ -13,7 +13,8 @@ use memory_protocol::{
     person,
 };
 use runtime_client::app::{
-    BoxFuture, Caller, RequestError, Runtime, Tool, ToolError, ToolOutput, Tools, refuse_unread,
+    BoxFuture, Caller, RequestError, Runtime, Tool, ToolError, ToolOutput, Tools, is_open_to,
+    refuse_unread,
 };
 use runtime_protocol::{
     app::{self, Change, ChannelId, Event, OpenedBy},
@@ -1079,12 +1080,12 @@ fn output(called: Called) -> ToolOutput {
 }
 
 fn groups(settings: Vec<(SettingId, RawJson)>, machine: Option<&MachineId>) -> Groups {
-    let groups = settings.into_iter().filter_map(|(id, value)| match id {
+    let groups = settings.iter().filter_map(|(id, value)| match id {
         SettingId::Group(Some(id)) => {
             let group: Group = value.read().ok()?;
-            let is_here = machine.is_some_and(|machine| group.machines.contains(machine));
+            let is_here = machine.is_some_and(|machine| is_open_to(&settings, machine, &group));
             let name = group.name;
-            Some((id, KnownGroup { name, is_here }))
+            Some((*id, KnownGroup { name, is_here }))
         }
         _ => None,
     });

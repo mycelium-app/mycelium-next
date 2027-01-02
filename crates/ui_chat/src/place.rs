@@ -35,10 +35,10 @@ pub struct Setup {
     /// `None` for new chats.
     pub chat: Option<ChatId>,
     pub place: PlaceChoice,
-    /// The name of the machine that it is to run on.
-    pub machine: Option<String>,
-    /// Those to choose from. `None` if the app has chosen one itself.
-    pub machines: Option<Vec<MachineSummary>>,
+    /// The machine that it is to run on, by its icon and name.
+    pub machine: Option<(Icon, String)>,
+    /// Those to choose from, each with its icon. `None` if the app has chosen one itself.
+    pub machines: Option<Vec<(Icon, MachineSummary)>>,
     /// The name of its group.
     pub group: String,
     /// `None` while the kind of folder is not known.
@@ -102,17 +102,14 @@ impl Setup {
             Some(_) => Anchor::BottomLeft,
             None => Anchor::TopLeft,
         };
-        let control = |id: &'static str, icon: &[u8], name: &str| {
-            Button::new(id)
-                .ghost()
-                .icon(rows::icon(icon))
-                .label(name.to_owned())
+        let control = |id: &'static str, icon: Icon, name: &str| {
+            Button::new(id).ghost().icon(icon).label(name.to_owned())
         };
         let mut controls = Vec::new();
         let machine = self.machine.as_ref().filter(|_| self.machines.is_some());
-        if let Some(name) = machine {
+        if let Some((icon, name)) = machine {
             let (setup, view) = (self.clone(), view.clone());
-            let machine = control("machine", rows::MACHINE, name)
+            let machine = control("machine", icon.clone(), name)
                 .accessibility_label(format!("Machine: {name}"))
                 .dropdown_caret(true)
                 .dropdown_menu_with_anchor(anchor, move |menu, window, _| {
@@ -128,7 +125,7 @@ impl Setup {
         if sandbox.is_changed() {
             let (setup, view) = (self.clone(), view.clone());
             let name = sandbox.name();
-            let sandbox = control("sandbox", rows::SANDBOX, &name)
+            let sandbox = control("sandbox", rows::icon(rows::SANDBOX), &name)
                 .accessibility_label(format!("Sandbox: {name}"))
                 .dropdown_caret(true)
                 .dropdown_menu_with_anchor(anchor, move |menu, window, cx| {
@@ -140,7 +137,7 @@ impl Setup {
         let web = limits::web_search(&sandbox.limits, &sandbox.choices);
         if let Some(web) = web.filter(|web| web.is_on == Some(false)) {
             let name = "No web search";
-            let turn_on = control("no-web-search", rows::NO_WEB, name)
+            let turn_on = control("no-web-search", rows::icon(rows::NO_WEB), name)
                 .accessibility_label(format!("{name}. Turn it on again"))
                 .child(
                     Icon::new(IconName::Close)
@@ -174,10 +171,10 @@ impl Setup {
         let sheet = match &self.machines {
             Some(machines) => {
                 let any = self.place.machine.is_none();
-                let machines = machines.iter().map(|machine| {
+                let machines = machines.iter().map(|(icon, machine)| {
                     let id = Some(machine.machine.clone());
                     let is_chosen = self.place.machine == id;
-                    let entry = place(machine.name.clone(), on(id), is_chosen);
+                    let entry = place(machine.name.clone(), on(id), is_chosen).icon(icon.clone());
                     if machine.is_online {
                         entry
                     } else {
@@ -237,7 +234,7 @@ impl Setup {
             None,
         );
         let machines = self.machines.iter().flatten();
-        machines.fold(menu.item(any), |menu, machine| {
+        machines.fold(menu.item(any), |menu, (icon, machine)| {
             let name = &machine.name;
             let item = if !machine.is_online {
                 two_part_item(MACHINE, name, "Offline", true, window)
@@ -246,7 +243,10 @@ impl Setup {
             } else {
                 menus::entry(name.clone(), menus::label_in(MACHINE, name, window))
             };
-            menu.item(choose(item, Some(machine.machine.clone())))
+            menu.item(choose(
+                item.icon(icon.clone()),
+                Some(machine.machine.clone()),
+            ))
         })
     }
 

@@ -72,16 +72,39 @@ pub struct Agent {
     /// they were first looked at.
     #[serde(default)]
     pub heads: Option<Heads>,
+    /// See [`Agent::is_archived`].
+    #[serde(default)]
+    pub archived: Option<Archived>,
+}
+
+/// An older version does not know this. To it, a person paused the agent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Archived {
+    pub at: Timestamp,
+    pub by_person: bool,
+    /// What [`Agent::paused`] was before.
+    pub was_paused: bool,
+    /// What [`Agent::held`] was before.
+    pub was_held: bool,
+    /// What [`Agent::waiting`] was before.
+    pub waiting: Vec<Wake>,
 }
 
 pub type Heads = BTreeMap<String, String>;
 
 impl Agent {
-    /// Gives it a round for this. If too much waits already, the oldest round of
-    /// another agent is left out.
+    /// Whether it is out of the way until somebody restores it. It starts no round
+    /// for any reason and gets no messages. One that a person resumed with an older
+    /// version is not archived any more.
+    pub fn is_archived(&self) -> bool {
+        self.paused && self.archived.is_some()
+    }
+
+    /// Gives it a round for this, unless it is archived. If too much waits already,
+    /// the oldest round of another agent is left out.
     pub fn wake(&mut self, wake: Wake) {
         let known = self.waiting.iter().any(|waiting| waiting.covers(&wake));
-        if known {
+        if known || self.is_archived() {
             return;
         }
 

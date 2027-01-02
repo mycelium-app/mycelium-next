@@ -7,6 +7,7 @@ use runtime_protocol::{
     git::{Forge, GIT_TOOL_NAMES, GIT_TOOLS, GitTool, GitToolNames, GitTools, Repository},
     id::{AccountId, GitToolId, GroupId, MachineId, McpServerId, ModelId, PolicyId, RouteId},
     log::{AgentChoice, ChatFolder},
+    node_looks::{NodeLook, NodeLooks},
     raw::RawJson,
     settings::{
         Group, GroupPolicy, Limit, LimitChoices, Limits, Machine, McpServer, PlaceChoice, Policy,
@@ -57,6 +58,7 @@ pub struct Network {
     routes: BTreeMap<RouteId, Route>,
     policies: BTreeMap<PolicyId, Policy>,
     machines: BTreeMap<MachineId, Machine>,
+    node_looks: NodeLooks,
     mcp_servers: BTreeMap<McpServerId, McpServer>,
     git_tools: GitTools,
     git_tool_names: GitToolNames,
@@ -98,6 +100,9 @@ impl Network {
                 SettingId::Named(name) if name == GIT_TOOL_NAMES => {
                     network.git_tool_names = value.read().unwrap_or_default();
                 }
+                id if id == NodeLooks::setting_id() => {
+                    network.node_looks = value.read().unwrap_or_default();
+                }
                 _ => {}
             }
         }
@@ -122,6 +127,11 @@ impl Network {
     /// `None` if Runtime does not know the machine.
     pub fn role(&self, machine: &MachineId) -> Option<Role> {
         self.machines.get(machine).map(|machine| machine.role)
+    }
+
+    /// What a machine is shown as.
+    pub fn node_look(&self, machine: &MachineId) -> NodeLook {
+        self.node_looks.of(machine, self.role(machine))
     }
 
     pub fn may_change_settings(&self, machine: &MachineId) -> bool {
@@ -352,7 +362,13 @@ impl ModelNames {
 
 #[cfg(test)]
 mod tests {
-    use runtime_protocol::{git::GIT_TOOLS, id::GroupId, raw::RawJson, settings::SettingId};
+    use runtime_protocol::{
+        git::GIT_TOOLS,
+        id::{GroupId, MachineId},
+        node_looks::{NodeLook, NodeLooks},
+        raw::RawJson,
+        settings::SettingId,
+    };
     use serde_json::json;
 
     use super::Network;
@@ -423,6 +439,27 @@ mod tests {
         assert_eq!(addresses(&network, home), [""; 0], "a group without rules");
         let no_group = addresses(&network, None);
         assert_eq!(no_group, ["https://git.test"], "No Group");
+    }
+
+    #[test]
+    fn a_node_is_shown_as_a_person_chose_or_by_its_role() {
+        let [atlas, orion, willow] = ["atlas", "orion", "willow"].map(MachineId::new);
+        let node = |role: &str| {
+            let node = json!({ "name": "node", "role": role, "can_change_settings": false });
+            RawJson::of(&node).unwrap()
+        };
+        let looks = json!({ "atlas": { "icon": "laptop", "colour": "blue" } });
+        let network = Network::new(vec![
+            (SettingId::Machine(atlas.clone()), node("worker")),
+            (SettingId::Machine(orion.clone()), node("worker")),
+            (SettingId::Machine(willow.clone()), node("viewer")),
+            (NodeLooks::setting_id(), RawJson::of(&looks).unwrap()),
+        ]);
+        let shown = [&atlas, &orion, &willow].map(|node| {
+            let NodeLook { icon, colour } = network.node_look(node);
+            format!("{colour} {icon}")
+        });
+        assert_eq!(shown, ["blue laptop", "grey server", "grey phone"]);
     }
 
     fn link(network: &Network, group: Option<&str>, text: &str) -> Option<String> {

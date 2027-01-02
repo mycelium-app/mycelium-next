@@ -8,7 +8,7 @@ use runtime_protocol::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    agent::{Agent, Duty, Place, Report, Used, Wake, WakeUp},
+    agent::{Agent, Archived, Duty, Place, Report, Used, Wake, WakeUp},
     book::Book,
     draft::Draft,
     history::{Event, Gone, What},
@@ -26,7 +26,7 @@ const LONGEST_INSTRUCTIONS: usize = 16_000;
 const MOST_WAKE_UPS: usize = 20;
 const WITHOUT_A_DUTY: &str = "Without a duty in Swarm, you can start agents, and act only on \
      those that you started yourself: say something to them, read the talk, change their duty, \
-     stop and resume them.";
+     stop, resume, archive, restore and delete them.";
 
 /// Who does something.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,6 +99,20 @@ pub enum Action {
     Stop {
         agent: AgentId,
     },
+    /// Stops the agent and every agent it started, and puts them out of the way
+    /// until they are restored.
+    Archive {
+        agent: AgentId,
+    },
+    /// Brings back these agents and no others, each as it was before. A round that
+    /// was stopped stays stopped.
+    UndoArchive {
+        agents: BTreeSet<AgentId>,
+    },
+    /// Brings back this agent and no other, paused.
+    Restore {
+        agent: AgentId,
+    },
     /// Its chats go with it, and the agents it started stay.
     Delete {
         agent: AgentId,
@@ -146,10 +160,13 @@ impl Action {
             | Self::Resume { agent }
             | Self::RunNow { agent, .. }
             | Self::Stop { agent }
+            | Self::Archive { agent }
+            | Self::Restore { agent }
             | Self::Delete { agent }
             | Self::BringIn { agent, .. }
             | Self::Watch { agent }
             | Self::Unwatch { agent } => vec![*agent],
+            Self::UndoArchive { agents } => agents.iter().copied().collect(),
             Self::Say(say) => {
                 let start = say.start.iter();
                 start.flat_map(|new| new.members.iter().copied()).collect()
@@ -250,6 +267,12 @@ impl Acting<'_> {
             self.without_a_duty(starter, action)?;
         }
 
+        let by = self.by.agent().and_then(|agent| self.book.agent(agent));
+        let may_only_report = by.is_some_and(Agent::is_archived);
+        if may_only_report && !matches!(action, Action::Report(_)) {
+            return refuse("You were archived. End your turn now.");
+        }
+
         match action {
             Action::Start(start) => self.start(start),
             Action::Import(start) => self.import(start),
@@ -275,6 +298,9 @@ impl Acting<'_> {
             }
             Action::RunNow { agent, id } => self.run_now(*agent, *id),
             Action::Stop { agent } => self.stop(*agent),
+            Action::Archive { agent } => self.archive(*agent),
+            Action::UndoArchive { agents } => self.undo_archive(agents),
+            Action::Restore { agent } => self.restore(*agent),
             Action::Delete { agent } => self.delete(*agent),
             Action::Say(say) => self.say(say),
             Action::BringIn { talk, agent } => self.bring_in(*talk, *agent),
@@ -393,6 +419,7 @@ impl Acting<'_> {
             used: Used::default(),
             accounted: None,
             heads: None,
+            archived: None,
         };
         let scope = Scope::Group(group);
         self.draft.put_agent(scope, start.agent, agent);
@@ -414,8 +441,8 @@ impl Acting<'_> {
 
         if has >= most as usize {
             return refuse(format!(
-                "You may have started {most} at one time, and have {has}. Ask a person to delete \
-                 one that is done."
+                "You may have started {most} at one time, and have {has}. Archive one that is \
+                 done first."
             ));
         }
 
@@ -439,6 +466,9 @@ impl Acting<'_> {
                 | Action::ChangeDuty { .. }
                 | Action::Stop { .. }
                 | Action::Resume { .. }
+                | Action::Archive { .. }
+                | Action::Restore { .. }
+                | Action::Delete { .. }
                 | Action::Say(_)
         );
         if self.book.is_of_an_agent(starter.chat) {
@@ -606,6 +636,7 @@ impl Acting<'_> {
         agent.held = true;
         if !agent.paused {
             agent.paused = true;
+            agent.archived = None;
             let group = self.group_of(id)?;
             self.note(id, group, What::Paused);
         }
@@ -615,12 +646,8 @@ impl Acting<'_> {
 
     fn resume(&mut self, id: AgentId) -> Result<(), Refusal> {
         self.reach(id)?;
-        if let Actor::Agent(by) = self.by
-            && !self.book.all_started_by(by).contains(&id)
-        {
-            return refuse("You can only resume an agent that you started.");
-        }
-
+        self.has_started(id, "resume")?;
+        self.is_not_archived(id)?;
         let now = self.now;
         let by_agent = self.by != Actor::Person;
         let agent = self.agent(id)?;
@@ -648,6 +675,7 @@ impl Acting<'_> {
             return Ok(());
         }
 
+        self.is_not_archived(id)?;
         if !self.book.choices(group).on {
             return refuse("Agents are off for this group. Switch them on in Groups.");
         }
@@ -673,22 +701,127 @@ impl Acting<'_> {
     }
 
     fn stop(&mut self, id: AgentId) -> Result<(), Refusal> {
-        self.reach(id)?;
-        let by_person = self.by == Actor::Person;
-        let group = self.group_of(id)?;
-        let mut agents = self.book.all_started_by(id);
-        agents.retain(|started| by_person || self.book.group_of(*started) == Some(group));
-        agents.insert(id);
-        for id in agents {
-            let agent = self.agent(id)?;
-            let was_paused = std::mem::replace(&mut agent.paused, true);
-            agent.held |= by_person;
-            agent.stopping = agent.has_begun();
-            agent.waiting.clear();
+        for id in self.with_all_it_started(id)? {
+            let was_paused = self.halt(id)?;
             if !was_paused {
+                self.agent(id)?.archived = None;
                 let group = self.group_of(id)?;
                 self.note(id, group, What::Stopped);
             }
+        }
+
+        Ok(())
+    }
+
+    fn archive(&mut self, id: AgentId) -> Result<(), Refusal> {
+        let agents = self.with_all_it_started(id)?;
+        self.has_started(id, "archive")?;
+        let (at, by_person) = (self.now, self.by == Actor::Person);
+        for id in agents {
+            let agent = self.agent(id)?;
+            let archived = Archived {
+                at,
+                by_person,
+                was_paused: agent.paused,
+                was_held: agent.held,
+                waiting: agent.waiting.clone(),
+            };
+            self.halt(id)?;
+            let agent = self.agent(id)?;
+            agent.archived = Some(archived);
+            agent.held = true;
+            let group = self.group_of(id)?;
+            self.note(id, group, What::Archived);
+        }
+
+        Ok(())
+    }
+
+    /// An agent or a chat does not get at those that are in another group by now.
+    fn with_all_it_started(&self, id: AgentId) -> Result<BTreeSet<AgentId>, Refusal> {
+        self.reach(id)?;
+        let group = self.group_of(id)?;
+        let by_person = self.by == Actor::Person;
+        let mut agents = self.book.with_all_it_started(id);
+        agents.retain(|started| by_person || self.book.group_of(*started) == Some(group));
+        Ok(agents)
+    }
+
+    /// Pauses the agent and stops its turn. Returns whether it was paused before.
+    fn halt(&mut self, id: AgentId) -> Result<bool, Refusal> {
+        let by_person = self.by == Actor::Person;
+        let agent = self.agent(id)?;
+        agent.held |= by_person;
+        agent.stopping = agent.has_begun();
+        agent.waiting.clear();
+        Ok(std::mem::replace(&mut agent.paused, true))
+    }
+
+    fn undo_archive(&mut self, agents: &BTreeSet<AgentId>) -> Result<(), Refusal> {
+        self.only_a_person()?;
+        for id in agents {
+            let Some(archived) = self.take_out_of_archive(*id)? else {
+                continue;
+            };
+
+            let what = if archived.was_paused {
+                What::Restored
+            } else {
+                What::Resumed
+            };
+            let agent = self.agent(*id)?;
+            agent.paused = archived.was_paused;
+            agent.held = archived.was_held;
+            agent.waiting = archived.waiting;
+            let group = self.group_of(*id)?;
+            self.note(*id, group, what);
+        }
+
+        Ok(())
+    }
+
+    fn restore(&mut self, id: AgentId) -> Result<(), Refusal> {
+        self.reach(id)?;
+        self.has_started(id, "restore")?;
+        let Some(archived) = self.take_out_of_archive(id)? else {
+            return Ok(());
+        };
+
+        self.has_room_for_restored(id)?;
+        let agent = self.agent(id)?;
+        agent.held = archived.was_held || archived.by_person;
+        agent.waiting.clear();
+        let group = self.group_of(id)?;
+        self.note(id, group, What::Restored);
+        Ok(())
+    }
+
+    /// `None` if it is not archived.
+    fn take_out_of_archive(&mut self, id: AgentId) -> Result<Option<Archived>, Refusal> {
+        let agent = self.agent(id)?;
+        if agent.is_archived() {
+            Ok(agent.archived.take())
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Otherwise an agent could have more than it may: it archives some, starts
+    /// others and restores the first.
+    fn has_room_for_restored(&self, id: AgentId) -> Result<(), Refusal> {
+        let starter = self.book.agent(id).and_then(|agent| agent.started_by);
+        let Some(starter) = starter.filter(|_| self.by != Actor::Person) else {
+            return Ok(());
+        };
+
+        let Some(most) = self.book.agent(starter).map(|agent| agent.duty.may_start) else {
+            return Ok(());
+        };
+
+        if self.book.started_by(starter).len() >= most as usize {
+            return refuse(format!(
+                "Its starter may have {most} agents at one time. Archive one that is done first."
+            ));
         }
 
         Ok(())
@@ -734,6 +867,7 @@ impl Acting<'_> {
             (None, Some(new)) => self.new_talk(new)?,
             (None, None) => return refuse("There is no such talk. It may have been deleted."),
         };
+        self.somebody_hears(&talk)?;
 
         if let Actor::Agent(by) = self.by {
             if !talk.members.contains(&by) {
@@ -780,6 +914,20 @@ impl Acting<'_> {
         Ok(())
     }
 
+    fn somebody_hears(&self, talk: &Talk) -> Result<(), Refusal> {
+        let others = talk
+            .members
+            .iter()
+            .filter(|member| self.by.agent() != Some(**member))
+            .filter_map(|member| self.book.agent(*member));
+        let (archived, active): (Vec<_>, Vec<_>) = others.partition(|agent| agent.is_archived());
+        if active.is_empty() && !archived.is_empty() {
+            return refuse("Everyone else in this talk is archived, so nobody would read it.");
+        }
+
+        Ok(())
+    }
+
     /// A chat without a duty says something only where it started the talk, and only
     /// while nobody hears it but agents that it started.
     fn is_talk_of(&self, starter: &WithoutDuty, talk: &Talk) -> Result<(), Refusal> {
@@ -802,6 +950,7 @@ impl Acting<'_> {
         members.extend(self.by.agent());
         for member in &members {
             self.group_of(*member)?;
+            self.is_not_archived(*member)?;
         }
 
         let others = members
@@ -858,6 +1007,7 @@ impl Acting<'_> {
         }
 
         self.may_all_talk(agent, &talk.members)?;
+        self.is_not_archived(agent)?;
         self.agent(agent)?.wake(Wake::Talk {
             talk: id,
             since: None,
@@ -999,6 +1149,23 @@ impl Acting<'_> {
         }
 
         Ok(())
+    }
+
+    /// `what` is something that an agent may do only with those that came from it.
+    fn has_started(&self, id: AgentId, what: &str) -> Result<(), Refusal> {
+        match self.by {
+            Actor::Agent(by) if !self.book.all_started_by(by).contains(&id) => {
+                refuse(format!("You can only {what} an agent that you started."))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn is_not_archived(&self, id: AgentId) -> Result<(), Refusal> {
+        match self.book.agent(id).filter(|agent| agent.is_archived()) {
+            Some(agent) => refuse(format!("{} is archived. Restore it first.", agent.name)),
+            None => Ok(()),
+        }
     }
 
     fn group_of(&self, agent: AgentId) -> Result<Option<GroupId>, Refusal> {

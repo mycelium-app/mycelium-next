@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use gpui_kit::{App, AppContext, Context, Entity, EventEmitter, Hsla, rgb};
+use gpui_kit::{App, AppContext, Context, Entity, EventEmitter, Hsla, component::Icon, rgb};
 use runtime_client::Connection;
 use runtime_protocol::{
     app::Kind,
@@ -305,13 +305,28 @@ impl Swarm {
         Some(settled)
     }
 
-    /// The agents to list: first those that need the person, then those at work,
-    /// then by when they go on, with the paused ones last.
-    pub fn agents(&self, filter: Filter, cx: &App) -> Vec<(AgentId, &Kept<Agent>, State)> {
+    /// The archived agents, with the latest first.
+    pub fn archived(&self, cx: &App) -> Vec<(AgentId, &Kept<Agent>, State)> {
         let agents = self.book().agents.iter();
         let mut agents: Vec<_> = agents
-            .filter(|(_, kept)| shows(filter, kept.scope))
+            .filter(|(_, kept)| kept.value.is_archived())
             .map(|(id, kept)| (*id, kept, self.state(*id, &kept.value, cx)))
+            .collect();
+        agents.sort_by_cached_key(|(_, kept, _)| {
+            let at = kept.value.archived.as_ref().map(|archived| archived.at);
+            (std::cmp::Reverse(at), kept.value.name.to_lowercase())
+        });
+        agents
+    }
+
+    /// The agents to list, without those that are archived: first those that need the
+    /// person, then those at work, then by when they go on, with the paused ones last.
+    pub fn agents(&self, filter: Filter, cx: &App) -> Vec<(AgentId, &Kept<Agent>, State)> {
+        let mut agents: Vec<_> = self
+            .book()
+            .active()
+            .filter(|(_, kept)| shows(filter, kept.scope))
+            .map(|(id, kept)| (id, kept, self.state(id, &kept.value, cx)))
             .collect();
         agents.sort_by_cached_key(|(_, kept, state)| {
             let next_at = kept.value.next_at.unwrap_or(Timestamp(u64::MAX));
@@ -446,6 +461,11 @@ impl Swarm {
     pub fn colour(&self, group: Option<GroupId>, cx: &App) -> Hsla {
         let known = group.and_then(|group| self.network(cx)?.group(Some(group)));
         known.map_or_else(|| rgb(NO_GROUP).into(), |group| group_colour(&group.colour))
+    }
+
+    /// The icon of a machine in its colour.
+    pub fn machine_symbol(&self, machine: &MachineId, cx: &App) -> Icon {
+        self.chats.read(cx).machine_symbol(machine, cx)
     }
 
     pub fn machine_name(&self, machine: &MachineId, cx: &App) -> String {

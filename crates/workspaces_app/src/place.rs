@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use gpui_kit::{
     component::{
-        Sizable, StyledExt, WindowExt,
+        Icon, Sizable, StyledExt, WindowExt,
         input::{InputEvent, InputState},
         popover::Popover,
         spinner::Spinner,
@@ -29,7 +29,7 @@ use crate::{
     controls::{TextBox, icon_button, list_entry, main_button, text},
     folder_menu::{self, FolderMenu},
     icons::{self, icon},
-    menu::pick,
+    menu::pick_pictured,
     servers::{On, Servers, default_machine, running_machines},
     widgets::{choice, folder_name, one_line},
 };
@@ -219,15 +219,22 @@ pub fn choices(
     let machine = on.map(|on| {
         let place = place.clone();
         let name = this.machine_name(cx);
-        let options: Vec<(SharedString, MachineId, bool)> = machines
+        let options: Vec<(Option<Icon>, SharedString, MachineId, bool)> = machines
             .into_iter()
             .map(|machine| {
                 let is_chosen = machine.machine == on;
-                (machine.name.into(), machine.machine, is_chosen)
+                let picture = chats.machine_symbol(&machine.machine, cx);
+                (
+                    Some(picture),
+                    machine.name.into(),
+                    machine.machine,
+                    is_chosen,
+                )
             })
             .collect();
-        let button = choice("machine", icon(icons::LAPTOP), "Machine", name, cx);
-        pick("Machine", button, options, move |machine, _, cx| {
+        let picture = chats.machine_symbol(&on, cx);
+        let button = choice("machine", picture, "Machine", name, cx);
+        pick_pictured("Machine", button, options, move |machine, _, cx| {
             place.update(cx, |this, cx| this.choose_machine(machine, cx));
         })
         .into_any_element()

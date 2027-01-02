@@ -730,6 +730,81 @@ fn an_agent_is_deleted_only_after_a_question(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn an_agent_is_archived_with_the_one_it_started_and_undo_puts_both_back_as_they_were(
+    cx: &mut TestAppContext,
+) {
+    let mut screen = Screen::new(WIDE, cx);
+    let (captain, reviewer, _) = with_a_talk(&mut screen, cx);
+    screen.happen(Actor::Person, &Action::Pause { agent: reviewer });
+    screen.tell(cx);
+    screen.click("Release captain, Waits for a message", cx);
+
+    screen.click("More for Release captain", cx);
+    screen.click("Archive it and the one it started", cx);
+    assert!(screen.sees("2 agents archived", cx));
+    assert!(screen.sees("Restore", cx));
+    assert!(screen.starting_with("Reviewer, ", cx).is_empty());
+    let archived = screen.confirm(cx);
+    assert_eq!(archived, Action::Archive { agent: captain });
+
+    cx.executor().advance_clock(Duration::from_secs(1));
+    screen.click("Undo", cx);
+    let agents = [captain, reviewer].into();
+    assert_eq!(screen.confirm(cx), Action::UndoArchive { agents });
+    assert!(screen.sees("Release captain, Waits for a message", cx));
+    assert!(screen.sees("Reviewer, Paused", cx));
+}
+
+#[gpui_kit::test]
+fn an_archived_agent_keeps_its_rounds_and_is_restored_from_the_list(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(WIDE, cx);
+    let keeper = screen.start("Disk keeper", Actor::Person, None);
+    screen.start("Gardener", Actor::Person, None);
+    add_round(&mut screen, keeper, "Freed 4 GB.", Timestamp(NOW.0 - HOUR));
+    screen.has_chat(keeper, Status::Idle);
+    screen.happen(Actor::Person, &Action::Archive { agent: keeper });
+    screen.connect(cx);
+    assert!(screen.starting_with("Disk keeper, ", cx).is_empty());
+
+    let in_list_and_map = screen.starting_with("Gardener, ", cx);
+    assert_eq!(in_list_and_map.len(), 2);
+
+    screen.click("Archived", cx);
+    let in_map = screen.starting_with("Gardener, ", cx);
+    assert_eq!(in_map.len(), 1);
+    screen.click("Disk keeper, Archived just now", cx);
+    assert!(!screen.starting_with("Done, ", cx).is_empty());
+    assert!(!screen.sees("Message Disk keeper", cx));
+    assert!(!screen.sees("Resume", cx));
+
+    screen.click("Restore", cx);
+    assert_eq!(screen.confirm(cx), Action::Restore { agent: keeper });
+    assert!(screen.sees("No archived agents", cx));
+    screen.click("Back to agents", cx);
+    assert!(screen.sees("Disk keeper, Paused", cx));
+}
+
+#[gpui_kit::test]
+fn an_archived_agent_is_deleted_only_after_a_question(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(NARROW, cx);
+    let agent = screen.start(LONG_NAME, Actor::Person, None);
+    screen.happen(Actor::Person, &Action::Archive { agent });
+    screen.connect(cx);
+    screen.click("Agents and talks", cx);
+    screen.click("Archived", cx);
+    screen.click(&format!("{LONG_NAME}, Archived just now"), cx);
+    assert!(screen.place("Restore", cx).right() <= NARROW);
+
+    screen.click(&format!("More for {LONG_NAME}"), cx);
+    screen.click("Delete", cx);
+    screen.settle(cx);
+    assert!(screen.asked.is_empty());
+
+    screen.click("Delete", cx);
+    assert_eq!(screen.confirm(cx), Action::Delete { agent });
+}
+
+#[gpui_kit::test]
 fn an_agent_moves_only_when_a_route_is_clicked(cx: &mut TestAppContext) {
     let mut screen = Screen::new(NARROW, cx);
     let name = "Everything that may take the whole night to do";

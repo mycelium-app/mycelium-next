@@ -36,6 +36,7 @@ use ui_appearance::{
 use crate::{
     icons::{self, icon},
     logins::Logins,
+    looks::symbol_of,
     network::{
         Edit, Network, changing, is_free, load_missing_models, set, subscription, without_account,
     },
@@ -283,10 +284,17 @@ impl AccountsPage {
         let colours = *palette(cx);
         let id = ElementId::Name(format!("login-{account}-{}", machine.machine).into());
         let name = &machine.name;
+        let named = |text: String| {
+            div()
+                .h_flex()
+                .gap(px(6.))
+                .child(symbol_of(self.network.read(cx), &machine.machine, cx))
+                .child(text)
+        };
         let chip = |picture: &[u8], colour: Hsla, text: String, label: String| {
             filled_button(id.clone(), colours.chip, colours.hover, colours.text, cx)
                 .icon(icon(picture).text_color(colour))
-                .label(text)
+                .child(named(text))
                 .accessibility_label(label)
         };
         let still = |text: String| {
@@ -301,7 +309,7 @@ impl AccountsPage {
                 .rounded_md()
                 .bg(colours.chip)
                 .text_color(colours.muted)
-                .child(text)
+                .child(named(text))
                 .into_any_element()
         };
         let network = self.network.read(cx);

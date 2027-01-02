@@ -10,7 +10,7 @@ pub mod testing;
 mod tools;
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     io,
     os::fd::AsFd,
     pin::Pin,
@@ -183,10 +183,13 @@ impl Runtime {
         }
     }
 
-    /// Whether windows and servers on that machine may see the group's data.
+    /// Whether windows and servers on that machine may see and change the group's data.
     /// `machine` is the one in [`OpenedBy`], and `group` is `None` for No Group. A
-    /// viewer may see every group that exists. A group that does not exist or cannot
-    /// be read is closed to every machine. Of a phone, ask about both machines.
+    /// control plane node and a viewer may do so for every group that exists, any other
+    /// machine only for the groups that list it. A group that does not exist or cannot be
+    /// read is closed to every machine. Of a phone, ask about both machines.
+    ///
+    /// This is no leave to start an agent: see [`Runtime::may_run`].
     pub async fn may_open(
         &self,
         machine: Option<&MachineId>,
@@ -198,22 +201,37 @@ impl Runtime {
         let Some(network) = started.network else {
             return Ok(machine.is_none());
         };
-        let Reply::Settings(settings) = self.request(Command::ReadSettings).await? else {
-            return Err(unexpected_answer());
-        };
         let machine = machine.unwrap_or(&network.machine);
-        let setting = settings
-            .iter()
-            .find(|(setting, _)| *setting == SettingId::Group(group));
-        let group = setting.and_then(|(_, group)| group.read::<Group>().ok());
+        let settings = self.settings().await?;
+        let found = group_in(&settings, group);
+        Ok(found.is_some_and(|group| is_open_to(&settings, machine, &group)))
+    }
 
-        let is_viewer = settings
-            .iter()
-            .find(|(setting, _)| *setting == SettingId::Machine(machine.clone()))
-            .and_then(|(_, machine)| machine.read::<Machine>().ok())
-            .is_some_and(|machine| machine.role == Role::Viewer);
+    /// Whether this machine may start agents of the group, and run them.
+    pub async fn may_run(&self, group: Option<GroupId>) -> Result<bool, RequestError> {
+        let Some(started) = lock(&self.shared.started).clone() else {
+            return Ok(false);
+        };
+        let Some(network) = started.network else {
+            return Ok(true);
+        };
+        Ok(self.machines_of(group).await?.contains(&network.machine))
+    }
 
-        Ok(group.is_some_and(|group| is_viewer || group.machines.contains(machine)))
+    /// The machines that run agents of the group. None if it does not exist.
+    pub async fn machines_of(
+        &self,
+        group: Option<GroupId>,
+    ) -> Result<BTreeSet<MachineId>, RequestError> {
+        let found = group_in(&self.settings().await?, group);
+        Ok(found.map(|group| group.machines).unwrap_or_default())
+    }
+
+    async fn settings(&self) -> Result<Vec<(SettingId, RawJson)>, RequestError> {
+        match self.request(Command::ReadSettings).await? {
+            Reply::Settings(settings) => Ok(settings),
+            _ => Err(unexpected_answer()),
+        }
     }
 
     /// Speaks MCP on a channel opened by [`OpenedBy::Mcp`], until it closes. Give
@@ -303,6 +321,21 @@ impl Drop for Delivery {
         lock(&self.shared.tool_channels).clear();
         self.shared.started_or_lost.notify_one();
     }
+}
+
+/// As [`Runtime::may_open`], by settings that were read before.
+pub fn is_open_to(settings: &[(SettingId, RawJson)], machine: &MachineId, group: &Group) -> bool {
+    let id = SettingId::Machine(machine.clone());
+    let known = settings.iter().find(|(setting, _)| *setting == id);
+    let known = known.and_then(|(_, machine)| machine.read::<Machine>().ok());
+    let sees_all = known.is_some_and(|it| matches!(it.role, Role::ControlPlane | Role::Viewer));
+    sees_all || group.machines.contains(machine)
+}
+
+fn group_in(settings: &[(SettingId, RawJson)], group: Option<GroupId>) -> Option<Group> {
+    let id = SettingId::Group(group);
+    let found = settings.iter().find(|(setting, _)| *setting == id);
+    found.and_then(|(_, group)| group.read().ok())
 }
 
 fn unexpected_answer() -> RequestError {

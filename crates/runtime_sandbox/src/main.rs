@@ -340,11 +340,9 @@ fn become_nono(mut settings: Settings, command: &[OsString]) -> anyhow::Result<(
     let open = translator.open()?;
     write_json(&private.found, &open.found)?;
     fs::write(&private.started, "")?;
-    if open.read.contains(&private.git) {
-        let mut programs = settings.programs.iter();
-        let git = programs.find(|program| program.ends_with("git"));
-        git::write_identity(git.map(PathBuf::as_path), &private.git)
-            .context("cannot write Git's settings")?;
+    if open.git.needs_settings() {
+        let written = open.git.write(translator.git(), &private.git);
+        written.context("cannot write Git's settings")?;
     }
 
     let rules = private.of(&Runner::Agent).join(GUARD);

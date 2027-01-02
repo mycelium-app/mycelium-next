@@ -2,7 +2,8 @@
 
 use gpui_kit::{base::ObservedElement, prelude::FluentBuilder, *};
 use swarm_protocol::{id::TalkId, talk::Talk};
-use ui_appearance::{icon_button, list_entry, palette, pick, row, select, sidebar};
+use ui_appearance::{icon_button, list_entry, palette, pick, row, select, sidebar, spoken};
+use ui_chat::rows;
 
 use crate::{
     duty_form::DutyForm,
@@ -23,7 +24,11 @@ pub fn sidebar(
     shown: &Entity<Shown>,
     alone: bool,
     cx: &App,
-) -> impl IntoElement + use<> {
+) -> ObservedElement<Stateful<Div>> {
+    if shown.read(cx).lists_archived {
+        return archived_agents(swarm, shown, alone, cx);
+    }
+
     let colours = *palette(cx);
     let (form, list) = (swarm.clone(), shown.clone());
     let new = icon_button("new-agent", icons::ADD, "New agent", cx)
@@ -47,7 +52,7 @@ pub fn sidebar(
             shown.update(cx, |shown, cx| shown.go(Page::Agent(id), cx));
         })
     });
-    let has_agents = !state.book().agents.is_empty();
+    let has_agents = state.book().active().next().is_some();
     let talks = talks(state, shown, cx);
     let has_talks = !talks.is_empty();
     let recent = talks.into_iter().take(MOST_TALKS);
@@ -82,11 +87,15 @@ pub fn sidebar(
                     .child("All talks"),
                 )
         });
+    let archive = shown.clone();
+    let archived = sidebar::link("archived", icon(rows::ARCHIVE), "Archived", false, cx)
+        .on_click(move |_, _, cx| archive.update(cx, |shown, cx| shown.list_archived(true, cx)));
     sidebar::frame("Swarm", alone, cx)
         .child(brand)
         .child(list)
         .child(
             sidebar::foot()
+                .child(archived)
                 .child(link(
                     "usage",
                     icons::USAGE,
@@ -104,6 +113,34 @@ pub fn sidebar(
                     cx,
                 )),
         )
+}
+
+fn archived_agents(
+    swarm: &Entity<Swarm>,
+    shown: &Entity<Shown>,
+    alone: bool,
+    cx: &App,
+) -> ObservedElement<Stateful<Div>> {
+    let list = shown.clone();
+    let back = icon_button("back-to-agents", icons::BACK, "Back to agents", cx)
+        .on_click(move |_, _, cx| list.update(cx, |shown, cx| shown.list_archived(false, cx)));
+    let state = swarm.read(cx);
+    let page = shown.read(cx).page;
+    let agents = state.archived(cx);
+    let is_bare = agents.is_empty() && state.has_arrived();
+    let agents = agents.iter().map(|(id, kept, how)| {
+        let is_open = page == Page::Agent(*id);
+        let entry = agent_entry("archived", *id, kept, how, is_open, state, cx);
+        to(entry, Page::Agent(*id), shown)
+    });
+    let words = "No archived agents";
+    let nothing = is_bare.then(|| {
+        let content = div().px_2().text_color(palette(cx).muted).child(words);
+        spoken(content, "nothing-archived", Role::Status, words)
+    });
+    sidebar::frame("Archived agents", alone, cx)
+        .child(sidebar::back_row(back, "Archived", alone, cx))
+        .child(sidebar::list().children(agents).children(nothing))
 }
 
 fn to(

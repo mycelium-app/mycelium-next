@@ -17,6 +17,7 @@ pub mod log;
 pub mod mcp;
 pub mod mentions;
 pub mod mycelium;
+pub mod node_looks;
 pub mod notifications;
 pub mod person;
 pub mod providers;

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use gpui_kit::{
     component::{
-        Disableable, Selectable, StyledExt, WindowExt,
+        Disableable, StyledExt, WindowExt,
         button::{Button, ButtonVariants},
         checkbox::Checkbox,
         input::InputState,
@@ -19,12 +19,13 @@ use runtime_protocol::{
     settings::{Group, GroupPolicy, Policy, Route, SettingId},
 };
 use ui_appearance::{
-    GROUP_COLOURS, GROUP_ICONS, dialog_footer, field, group_colour, group_icon, group_tile,
-    icon_button, main_button, no_group_tile, palette, pick, select, text_field, unavailable,
+    dialog_footer, field, group_tile, icon_button, main_button, no_group_tile, palette, pick,
+    select, text_field, unavailable,
 };
 
 use crate::{
-    icons::{self, icon},
+    icons,
+    looks::{Looks, symbol_of},
     network::{Network, bao_tools_id, changing, git_tools_id, set, without_group},
     origin::Origin,
     tool_access::{self, set_rules},
@@ -34,9 +35,6 @@ use crate::{
         whole,
     },
 };
-
-/// The tick on a group's colour, which is light in both themes.
-const ON_DOT: u32 = 0x17181c;
 
 /// The group's own picture, or the one of No Group.
 pub fn picture(id: Option<GroupId>, group: &Group, size: Pixels, cx: &App) -> AnyElement {
@@ -138,8 +136,16 @@ impl GroupsPage {
             let machine_id = machine.machine.clone();
             let key = format!("machine-{machine_id}");
             runs_on.push(
-                check(key, machine.name.clone(), allowed).on_change(cx.listener(
-                    move |this, allow: &bool, _, cx| {
+                check(key, String::new(), allowed)
+                    .accessibility_label(machine.name.clone())
+                    .child(
+                        div()
+                            .h_flex()
+                            .gap(px(7.))
+                            .child(symbol_of(network, &machine.machine, cx))
+                            .child(machine.name.clone()),
+                    )
+                    .on_change(cx.listener(move |this, allow: &bool, _, cx| {
                         let (allow, machine) = (*allow, machine_id.clone());
                         this.change(
                             id,
@@ -152,8 +158,7 @@ impl GroupsPage {
                             },
                             cx,
                         );
-                    },
-                )),
+                    })),
             );
         }
 
@@ -458,8 +463,7 @@ struct GroupForm {
     group: Option<(GroupId, Group)>,
     name: Entity<InputState>,
     error: Option<SharedString>,
-    icon: &'static str,
-    colour: &'static str,
+    looks: Looks,
     copied: Option<Option<GroupId>>,
     is_done: bool,
 }
@@ -488,22 +492,17 @@ impl GroupForm {
         };
         let origin = Origin::new(&network, load, cx);
         let name = group.as_ref().map(|(_, group)| group.name.clone());
-        let icon = group.as_ref().and_then(|(_, group)| {
-            let mut icons = GROUP_ICONS.iter();
-            icons.find(|(name, _)| *name == group.icon)
-        });
-        let colour = group.as_ref().and_then(|(_, group)| {
-            let mut colours = GROUP_COLOURS.iter();
-            colours.find(|(name, _)| *name == group.colour)
-        });
+        let looks = match &group {
+            Some((_, group)) => Looks::of_group(&group.icon, &group.colour),
+            None => Looks::of_group("", ""),
+        };
         let view = cx.new(|cx| Self {
             network,
             origin,
             page,
             name: cx.new(|cx| InputState::new(window, cx).default_value(name.unwrap_or_default())),
             error: None,
-            icon: icon.map_or(GROUP_ICONS[0].0, |(name, _)| name),
-            colour: colour.map_or(GROUP_COLOURS[0].0, |(name, _)| name),
+            looks,
             copied: None,
             is_done: false,
             group,
@@ -539,7 +538,7 @@ impl GroupForm {
         }
 
         self.is_done = true;
-        let (icon, colour) = (self.icon, self.colour);
+        let Looks { icon, colour, .. } = self.looks;
         if let Some((id, _)) = self.group {
             let change = move |group: &mut Group| {
                 group.name.clone_from(&name);
@@ -610,58 +609,6 @@ impl GroupForm {
         }
     }
 
-    fn looks(&self, cx: &mut Context<Self>) -> [Div; 2] {
-        let colours = *palette(cx);
-        let box_of = |id: &'static str, label: &'static str, chosen: bool| {
-            Button::new(id)
-                .ghost()
-                .size(px(36.))
-                .selected(chosen)
-                .accessibility_label(label)
-                .tooltip(label)
-                .when(chosen, |this| this.bg(colours.selected))
-        };
-        let pictures = GROUP_ICONS.map(|(id, label)| {
-            let chosen = self.icon == id;
-            let picture = if chosen {
-                group_tile(id, self.colour, px(26.), cx).into_any_element()
-            } else {
-                group_icon(id).size_4().into_any_element()
-            };
-            box_of(id, label, chosen)
-                .when(!chosen, |this| this.bg(colours.dialog_button))
-                .child(picture)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.icon = id;
-                    cx.notify();
-                }))
-        });
-        let dots = GROUP_COLOURS.map(|(id, label)| {
-            let chosen = self.colour == id;
-            let mark = icon(icons::CHECK).size_4().text_color(rgb(ON_DOT));
-            box_of(id, label, chosen)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(22.))
-                        .rounded_full()
-                        .bg(group_colour(id))
-                        .when(chosen, |this| this.child(mark)),
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.colour = id;
-                    cx.notify();
-                }))
-        });
-        let line = || div().h_flex().flex_wrap().gap(px(6.));
-        [
-            field("Icon", line().children(pictures), cx),
-            field("Colour", line().children(dots), cx),
-        ]
-    }
-
     fn copy_from(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let groups = self.network.read(cx).groups();
         let chosen = groups.iter().find(|(id, _)| self.copied == Some(*id));
@@ -700,7 +647,7 @@ impl Render for GroupForm {
             .v_flex()
             .gap(px(14.))
             .child(text_field("Name", &self.name, self.error.as_ref(), cx))
-            .children(self.looks(cx))
+            .children(self.looks.fields(|form: &mut Self| &mut form.looks, cx))
             .children(copy)
             .children(self.origin.read(cx).problem(cx))
             .child(dialog_footer(self.origin.read(cx).button(save, cx), cx))

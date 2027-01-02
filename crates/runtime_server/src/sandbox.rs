@@ -37,7 +37,7 @@ use uuid::Uuid;
 use crate::{
     blocking::blocking,
     chat_tools::Attach,
-    copies::{Copies, SETTINGS_FOLDER, git_program, make_home_for_git},
+    copies::{Copies, CopyError, SETTINGS_FOLDER, git_program, make_home_for_git},
     files::{find_on_path, write_private},
     folders::make_private,
     git_requests::CERTIFICATE,
@@ -559,8 +559,8 @@ impl Sandbox {
         };
         let sent = async {
             let command = self.copying(&sandbox, policy, folder, store).await?;
-            let unreadable = "Git could not read everything that the folder's repository refers to";
-            run_copying(command, SEND_COPY, &wanted, to, unreadable).await
+            let unreadable = CopyError::Incomplete.to_string();
+            run_copying(command, SEND_COPY, &wanted, to, &unreadable).await
         };
         let sent = sent.await;
         delete(sandbox, fs::remove_dir_all).await;
@@ -936,7 +936,7 @@ async fn run_copying(
     action: &str,
     wanted: &impl Serialize,
     to: &mut (impl AsyncWrite + Unpin),
-    unreadable: &'static str,
+    unreadable: &str,
 ) -> Result<()> {
     command
         .arg(action)
@@ -963,7 +963,7 @@ async fn run_copying(
 
     let problem = String::from_utf8_lossy(&problem);
     eprintln!("A sandbox could not {action}: {}", problem.trim());
-    bail!(unreadable)
+    bail!("{unreadable}")
 }
 
 /// The sandboxes of programs of apps that have ended, or were never started.

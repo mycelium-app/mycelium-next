@@ -35,8 +35,8 @@ pub fn usage(
         words::tokens_of(used, limit)
     );
     let (changer, pauser) = (swarm.clone(), swarm.clone());
-    let unknown = state.book().agents.keys();
-    let unknown = unknown.filter(|agent| !state.book().reports_tokens(**agent));
+    let unknown = state.book().active();
+    let unknown = unknown.filter(|(agent, _)| !state.book().reports_tokens(*agent));
     let unknown = words::unknown_tokens(unknown.count());
     let can_pause = state.book().agents.values().any(|kept| !kept.value.paused);
     let summary =

@@ -586,3 +586,70 @@ fn git_settings_that_a_chat_may_read_stay_in_use() {
 
     assert_eq!(output, "status\n");
 }
+
+/// A folder of the person with settings for every repository that the chat cannot open.
+fn with_closed_lists(chat: &Chat) {
+    let folder = chat.path("home/.config/git");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("ignore"), "made-up token\n").unwrap();
+    fs::write(folder.join("attributes"), "made-up token\n").unwrap();
+}
+
+const WORK: &str = "git init -q . && git add inside.txt && git commit -q -m work && \
+                    git status --short && git log --format='%an <%ae>'";
+
+#[test]
+fn git_works_beside_a_list_of_ignored_files_that_the_chat_cannot_open() {
+    let mut chat = Chat::new(&isolated());
+    with_closed_lists(&chat);
+    let settings = "[user]\n    name = Sam\n    email = sam@example.com\n";
+    let script = format!("{WORK}; cat \"$HOME/.config/git/ignore\"");
+
+    let output = with_git_settings(&mut chat, settings, &script);
+
+    assert!(output.starts_with("Sam <sam@example.com>\n"), "{output}");
+    assert!(output.contains("Permission denied"), "{output}");
+    assert!(!output.contains("made-up token"), "{output}");
+}
+
+#[test]
+fn a_closed_list_takes_nothing_from_settings_that_a_chat_may_read() {
+    let mut chat = Chat::new(&isolated());
+    with_closed_lists(&chat);
+    chat.settings["harness"] = json!({ "read": [chat.path("home/.gitconfig")] });
+    let settings = "[user]\n    name = Sam\n    email = sam@example.com\n\
+                    [alias]\n    orion = status --short\n";
+    fs::write(chat.path("home/.gitconfig"), settings).unwrap();
+
+    let output = with_git_settings(&mut chat, settings, &format!("{WORK}; git orion"));
+
+    assert_eq!(output, "Sam <sam@example.com>\n");
+}
+
+#[test]
+fn a_list_of_ignored_files_that_a_chat_may_read_stays_in_use() {
+    let mut chat = Chat::new(&isolated());
+    let list = chat.path("home/shared-ignore");
+    with_closed_lists(&chat);
+    fs::write(&list, "*.txt\n").unwrap();
+    chat.settings["harness"] = json!({ "read": [chat.path("home")] });
+    let settings = format!("[core]\n    excludesFile = {}\n", list.display());
+
+    let output = with_git_settings(&mut chat, &settings, "git init -q . && git status --short");
+
+    assert_eq!(output, "");
+}
+
+#[test]
+#[ignore = "needs an /etc/gitconfig and an /etc/gitattributes with a made-up token, such as in a container"]
+fn git_works_beside_settings_of_the_machine_that_the_chat_cannot_open() {
+    let mut chat = Chat::new(&isolated());
+    let settings = "[user]\n    name = Sam\n    email = sam@example.com\n";
+    let script = format!("{WORK}; git config --list; cat /etc/gitconfig /etc/gitattributes");
+
+    let output = with_git_settings(&mut chat, settings, &script);
+
+    assert!(output.starts_with("Sam <sam@example.com>\n"), "{output}");
+    assert!(output.contains("Permission denied"), "{output}");
+    assert!(!output.contains("made-up token"), "{output}");
+}

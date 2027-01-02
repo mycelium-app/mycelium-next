@@ -223,15 +223,28 @@ pub fn pick<T: Clone + 'static>(
     options: Vec<(SharedString, T, bool)>,
     choose: impl Fn(T, &mut Window, &mut App) + 'static,
 ) -> impl gpui_kit::IntoElement {
+    let options = options.into_iter();
+    let options = options.map(|(name, value, is_chosen)| (None, name, value, is_chosen));
+    pick_pictured(button, options.collect(), choose)
+}
+
+/// As [`pick`], with a picture before the options that have one. The chosen one has its
+/// tick there.
+pub fn pick_pictured<T: Clone + 'static>(
+    button: Button,
+    options: Vec<(Option<Icon>, SharedString, T, bool)>,
+    choose: impl Fn(T, &mut Window, &mut App) + 'static,
+) -> impl gpui_kit::IntoElement {
     let choose = Rc::new(choose);
     button.dropdown_menu(move |menu, window, _| {
         let widest = MENU.min(window.viewport_size().width - px(32.));
         options.iter().fold(
             menu.max_w(widest).scrollable(true),
-            |menu, (name, value, is_chosen)| {
+            |menu, (picture, name, value, is_chosen)| {
                 let (choose, value) = (choose.clone(), value.clone());
                 menu.item(
                     PopupMenuItem::new(name.clone())
+                        .when_some(picture.clone(), PopupMenuItem::icon)
                         .checked(*is_chosen)
                         .on_click(move |_, window, cx| choose(value.clone(), window, cx)),
                 )

@@ -15,6 +15,7 @@ use memory_protocol::{
 };
 use runtime_client::{
     Connection, Lost, Remedy, Update,
+    app::is_open_to,
     channel::{Channel, Heard},
 };
 use runtime_protocol::{
@@ -55,6 +56,8 @@ pub struct Memories {
     other_server: Option<Lost>,
     /// With its name.
     this_machine: Option<(MachineId, String)>,
+    /// As Runtime last told them.
+    settings: Vec<(SettingId, RawJson)>,
     /// By name. `None` until they were read.
     groups: Option<Vec<(GroupId, Group)>>,
     chats: BTreeMap<ChatId, String>,
@@ -103,6 +106,7 @@ impl Memories {
             link: Link::Connecting,
             other_server: None,
             this_machine: None,
+            settings: Vec::new(),
             groups: None,
             chats: BTreeMap::new(),
             channel,
@@ -144,12 +148,12 @@ impl Memories {
         machine.map_or("this computer", |(_, name)| name)
     }
 
-    /// Those that this machine may use, by name.
+    /// Those whose memories this machine may show, by name.
     pub fn groups(&self) -> impl Iterator<Item = &(GroupId, Group)> {
         let groups = self.groups.iter().flatten();
         groups.filter(|(_, group)| {
             let machine = self.this_machine.as_ref();
-            machine.is_some_and(|(machine, _)| group.machines.contains(machine))
+            machine.is_some_and(|(machine, _)| is_open_to(&self.settings, machine, group))
         })
     }
 
@@ -327,7 +331,8 @@ impl Memories {
                 }
 
                 if let Ok(command::Reply::Settings(settings)) = settings {
-                    this.groups = Some(groups(settings));
+                    this.groups = Some(groups(&settings));
+                    this.settings = settings;
                 }
 
                 cx.notify();
@@ -452,9 +457,9 @@ impl Names for Memories {
     }
 }
 
-fn groups(settings: Vec<(SettingId, RawJson)>) -> Vec<(GroupId, Group)> {
-    let groups = settings.into_iter().filter_map(|(id, value)| match id {
-        SettingId::Group(Some(id)) => Some((id, value.read::<Group>().ok()?)),
+fn groups(settings: &[(SettingId, RawJson)]) -> Vec<(GroupId, Group)> {
+    let groups = settings.iter().filter_map(|(id, value)| match id {
+        SettingId::Group(Some(id)) => Some((*id, value.read::<Group>().ok()?)),
         _ => None,
     });
     let mut groups: Vec<_> = groups.collect();

@@ -12,6 +12,7 @@ mod form;
 mod group;
 mod makers;
 mod names;
+mod node;
 mod notice;
 mod palette;
 pub mod sidebar;
@@ -26,8 +27,8 @@ pub use choice::{
 };
 pub use controls::{
     busy, delete_button, filled_button, focus_line, focus_line_inside, icon_button, link,
-    list_entry, main_button, pick, quiet_button, select, small_icon_button, split_button,
-    unavailable,
+    list_entry, main_button, pick, pick_pictured, quiet_button, select, small_icon_button,
+    split_button, unavailable,
 };
 pub use dialog::{
     FormDialog, TWO_PANE_DIALOG, USUAL_DIALOG, WIDE_DIALOG, confirm, confirm_or, dialog_footer,
@@ -44,7 +45,8 @@ pub use makers::{
     AGENT_PICTURE, agent_colours, agent_icon, agent_picture, provider_colour, provider_icon,
 };
 pub use names::short_model_name;
-pub use notice::failure_notice;
+pub use node::{NODE_ICONS, node_icon, node_symbol, node_tile};
+pub use notice::{done_notice, failure_notice};
 pub use palette::{Palette, Syntax};
 pub use sign_in::{sign_in_steps, working};
 pub use spoken::spoken;

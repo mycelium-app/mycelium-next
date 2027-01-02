@@ -55,7 +55,8 @@ Agreed: large files, such as videos, are not copied. The details are proposed.
 ## Limits
 
 - **Total size:** many small files can still add up, such as in a whole home folder. Above 1 GiB (proposed) no copy is sent, the last one that fitted is kept, and the chat waits for its machine.
-- **Not covered yet:** submodules, Git LFS files, repositories with only part of their history and folders on network drives. A chat in one of these does not move by itself until each is tested.
+- **Repositories inside the folder,** also submodules that are checked out, come along as copies of their own: with their uncommitted work, the branches with commits that no remote has, and what was stashed. So do those branches and stashes of the folder's own repository. Other branches, tags and what is staged as such do not. A machine with a version before 0.14.9 refuses a copy with a repository inside, rather than leave it out.
+- **Not covered yet:** Git LFS files, repositories with only part of their history and folders on network drives. A chat in one of these does not move by itself until each is tested.
 
 ## Tools
 
@@ -64,6 +65,7 @@ The `git` program, not a Rust library. Agents need it on each machine anyway, an
 ## Tests
 
 - Changed, staged, deleted, renamed, executable and linked files come back the same.
+- Repositories inside the folder, inside each other and as submodules arrive with their uncommitted and unpushed work.
 - A repository in the middle of a merge or rebase. Moving by itself waits until it is finished.
 - A machine lost while sending a copy leaves the last complete one.
 - Two chats in one folder do not mix their copies.

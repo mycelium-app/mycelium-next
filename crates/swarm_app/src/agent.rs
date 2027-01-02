@@ -2,7 +2,7 @@
 
 use gpui_kit::{
     component::{
-        Icon,
+        Icon, WindowExt,
         menu::{PopupMenu, PopupMenuItem},
         spinner::Spinner,
     },
@@ -15,13 +15,15 @@ use runtime_protocol::{
 };
 use swarm_protocol::{
     action::Action,
+    agent::Agent,
     history::{Outcome, Round},
     id::{AgentId, WakeUpId},
 };
-use ui_appearance::{confirm, list_entry, palette, text};
+use ui_appearance::{confirm, done_notice, list_entry, palette, quiet_button, text};
 use ui_chat::{
     chats::NewPlace,
     menus::{entry as menu_entry, ticked, with_submenu},
+    rows,
     view::{ChatView, Host},
 };
 
@@ -92,6 +94,12 @@ impl Host for AgentChat {
 
     fn only_turn(&self, _: ChatId, cx: &App) -> Option<PromptId> {
         self.shown.read(cx).round
+    }
+
+    fn takes_messages(&self, chat: ChatId, cx: &App) -> bool {
+        let book = self.swarm.read(cx).book();
+        let agent = book.agent_of(chat).and_then(|agent| book.agent(agent));
+        !agent.is_some_and(Agent::is_archived)
     }
 
     fn in_front(&self, chat: Option<ChatId>, cx: &App) -> Option<ChatId> {
@@ -318,6 +326,31 @@ pub fn needs_you(agent: AgentId, swarm: &Swarm, cx: &App) -> bool {
     summary.is_some_and(|summary| summary.status == Status::Waiting)
 }
 
+/// Archives the agent and every agent it started, and offers to put the same back as
+/// they were.
+fn archive(agent: AgentId, swarm: &Entity<Swarm>, window: &mut Window, cx: &mut App) {
+    let agents = swarm.read(cx).book().with_all_it_started(agent);
+    let says = match agents.len() {
+        1 => "Agent archived".to_owned(),
+        count => format!("{count} agents archived"),
+    };
+    swarm.update(cx, |swarm, cx| swarm.act(Action::Archive { agent }, cx));
+    let swarm = swarm.clone();
+    let notice = done_notice(says).action(move |_, _, cx| {
+        let (swarm, agents) = (swarm.clone(), agents.clone());
+        quiet_button("undo", "Undo", cx).on_click(cx.listener(
+            move |notification, _, window, cx| {
+                let agents = agents.clone();
+                swarm.update(cx, |swarm, cx| {
+                    swarm.act(Action::UndoArchive { agents }, cx);
+                });
+                notification.dismiss(window, cx);
+            },
+        ))
+    });
+    window.push_notification(notice, cx);
+}
+
 /// What can be done with an agent.
 pub fn agent_menu(
     menu: PopupMenu,
@@ -332,12 +365,39 @@ pub fn agent_menu(
         return menu;
     };
 
+    let name = kept.value.name.clone();
+    let (deleter, list) = (swarm.clone(), shown.clone());
+    let delete = PopupMenuItem::new("Delete")
+        .danger()
+        .icon(icon(icons::DELETE))
+        .on_click(move |_, window, cx| {
+            let (swarm, shown) = (deleter.clone(), list.clone());
+            confirm(
+                format!("Delete “{name}”?"),
+                "Its conversations are deleted with it, from all your machines. Agents \
+                 that it started stay. This cannot be undone.",
+                "Delete",
+                window,
+                cx,
+                move |_, cx| {
+                    swarm.update(cx, |swarm, cx| swarm.act(Action::Delete { agent }, cx));
+                    shown.update(cx, |shown, cx| shown.go(Page::Map, cx));
+                },
+            );
+        });
     let act = |action: Action| {
         let swarm = swarm.clone();
         move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
             swarm.update(cx, |swarm, cx| swarm.act(action.clone(), cx));
         }
     };
+    if kept.value.is_archived() {
+        let back = PopupMenuItem::new("Restore")
+            .icon(icon(rows::RESTORE))
+            .on_click(act(Action::Restore { agent }));
+        return menu.item(back).item(delete);
+    }
+
     let pause = if kept.value.paused {
         PopupMenuItem::new("Resume")
             .icon(icon(icons::PLAY))
@@ -347,11 +407,16 @@ pub fn agent_menu(
             .icon(icon(icons::PAUSE))
             .on_click(act(Action::Pause { agent }))
     };
-    let stop = match state.book().all_started_by(agent).len() {
-        0 => "Stop it".to_owned(),
-        1 => "Stop it and the one it started".to_owned(),
-        count => format!("Stop it and the {count} it started"),
+    let with_others = match state.book().with_all_it_started(agent).len() {
+        0 | 1 => None,
+        2 => Some("it and the one it started".to_owned()),
+        count => Some(format!("it and the {} it started", count - 1)),
     };
+    let stop = format!("Stop {}", with_others.as_deref().unwrap_or("it"));
+    let archives = with_others.map_or_else(
+        || "Archive".to_owned(),
+        |with_others| format!("Archive {with_others}"),
+    );
     let (group, duty) = (kept.group(), kept.value.duty.clone());
     let chosen = state.route(agent, cx);
     let routes: Vec<(RouteId, String)> = state
@@ -361,9 +426,7 @@ pub fn agent_menu(
         .into_iter()
         .map(|(id, route)| (id, route.name.clone()))
         .collect();
-    let name = kept.value.name.clone();
-    let mover = swarm.clone();
-    let (deleter, list) = (swarm.clone(), shown.clone());
+    let (mover, archiver) = (swarm.clone(), swarm.clone());
     let menu = menu
         .item(
             PopupMenuItem::new("Run a round now")
@@ -401,33 +464,19 @@ pub fn agent_menu(
             })
         },
     );
-    menu.separator()
-        .item(
-            PopupMenuItem::new(stop)
-                .danger()
-                .icon(icon(icons::CLOSE))
-                .on_click(act(Action::Stop { agent })),
-        )
-        .item(
-            PopupMenuItem::new("Delete")
-                .danger()
-                .icon(icon(icons::DELETE))
-                .on_click(move |_, window, cx| {
-                    let (swarm, shown) = (deleter.clone(), list.clone());
-                    confirm(
-                        format!("Delete “{name}”?"),
-                        "Its conversations are deleted with it, from all your machines. Agents \
-                         that it started stay. This cannot be undone.",
-                        "Delete",
-                        window,
-                        cx,
-                        move |_, cx| {
-                            swarm.update(cx, |swarm, cx| swarm.act(Action::Delete { agent }, cx));
-                            shown.update(cx, |shown, cx| shown.go(Page::Map, cx));
-                        },
-                    );
-                }),
-        )
+    menu.item(
+        PopupMenuItem::new(archives)
+            .icon(icon(rows::ARCHIVE))
+            .on_click(move |_, window, cx| archive(agent, &archiver, window, cx)),
+    )
+    .separator()
+    .item(
+        PopupMenuItem::new(stop)
+            .danger()
+            .icon(icon(icons::CLOSE))
+            .on_click(act(Action::Stop { agent })),
+    )
+    .item(delete)
 }
 
 /// Shows a chat in Mycelium Chats.

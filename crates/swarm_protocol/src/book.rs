@@ -267,26 +267,45 @@ impl Book {
         self.talks.get(&talk).map(|kept| &kept.value)
     }
 
-    /// The agents that this one started itself, oldest first.
+    /// The agents that are not archived, oldest first.
+    pub fn active(&self) -> impl Iterator<Item = (AgentId, &Kept<Agent>)> {
+        let agents = self.agents.iter().map(|(id, kept)| (*id, kept));
+        agents.filter(|(_, kept)| !kept.value.is_archived())
+    }
+
+    /// The agents that this one started itself and that are not archived, oldest
+    /// first.
     pub fn started_by(&self, agent: AgentId) -> Vec<AgentId> {
-        let children = self.agents.iter();
-        children
+        self.active()
             .filter(|(_, kept)| kept.value.started_by == Some(agent))
-            .map(|(child, _)| *child)
+            .map(|(child, _)| child)
             .collect()
     }
 
-    /// The agents that this one started, and those that they started.
+    /// The agents that this one started, and those that they started, also archived
+    /// ones.
     pub fn all_started_by(&self, agent: AgentId) -> BTreeSet<AgentId> {
         let mut found = BTreeSet::new();
-        let mut open = self.started_by(agent);
+        let mut open = vec![agent];
         while let Some(next) = open.pop() {
-            if next != agent && found.insert(next) {
-                open.extend(self.started_by(next));
+            for (child, kept) in &self.agents {
+                let is_child = kept.value.started_by == Some(next) && *child != agent;
+                if is_child && found.insert(*child) {
+                    open.push(*child);
+                }
             }
         }
 
         found
+    }
+
+    /// The agents that are stopped or archived with this one: itself and all that
+    /// came from it, without those that are archived.
+    pub fn with_all_it_started(&self, agent: AgentId) -> BTreeSet<AgentId> {
+        let mut agents = self.all_started_by(agent);
+        agents.insert(agent);
+        agents.retain(|id| self.agent(*id).is_some_and(|agent| !agent.is_archived()));
+        agents
     }
 
     pub fn choices(&self, group: Option<GroupId>) -> GroupChoices {

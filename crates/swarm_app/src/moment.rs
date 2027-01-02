@@ -225,7 +225,12 @@ pub fn agents_at(book: &Book, moment: Timestamp, filter: Filter) -> Vec<Seen> {
     let there = book
         .agents
         .iter()
-        .filter(|(_, kept)| shows(filter, kept.scope) && kept.value.started_at <= moment)
+        .filter(|(_, kept)| {
+            let agent = &kept.value;
+            let archived = agent.archived.as_ref().filter(|_| agent.is_archived());
+            let was_archived = archived.is_some_and(|archived| archived.at <= moment);
+            shows(filter, kept.scope) && agent.started_at <= moment && !was_archived
+        })
         .map(|(id, kept)| {
             let agent = &kept.value;
             (*id, agent.name.clone(), kept.group(), agent.started_by)
@@ -269,7 +274,7 @@ fn doing(book: &Book, agent: AgentId, moment: Timestamp) -> Doing {
     let events = book.events.values().map(|kept| &kept.value);
     let switched = events
         .filter(|event| event.agent == agent && event.at <= moment)
-        .filter(|event| matches!(event.what, What::Paused | What::Stopped | What::Resumed))
+        .filter(|event| !matches!(event.what, What::DutyChanged | What::RouteChanged { .. }))
         .max_by_key(|event| event.at);
     if switched.is_some_and(|event| event.what != What::Resumed) {
         return Doing::Paused;

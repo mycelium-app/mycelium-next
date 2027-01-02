@@ -141,7 +141,7 @@ pub struct PrivateFolders {
     pub started: PathBuf,
     /// Where the supervisor of the agent's sockets waits.
     pub supervisor: PathBuf,
-    /// Git settings with nothing but who the person is.
+    /// What the agent's Git gets as the person's settings.
     pub git: PathBuf,
     /// What only the agent sees, and what only each command sees.
     agent: PathBuf,
@@ -181,6 +181,7 @@ pub struct Open {
     pub change: BTreeSet<PathBuf>,
     /// What of this no rule names. It was only found on the machine.
     pub found: Vec<PathBuf>,
+    pub git: git::Closed,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -663,13 +664,13 @@ impl<'a> Translator<'a> {
             chosen.insert(folder.clone());
         }
 
-        let is_open = |file: &PathBuf| {
+        let is_open = |file: &Path| {
             read.iter()
                 .chain(&change)
                 .any(|open| file.starts_with(open))
         };
-        let is_closed = git::settings().any(|file| !is_open(&file));
-        if is_closed {
+        let git = git::Closed::new(self.git(), is_open);
+        if git.needs_settings() {
             read.insert(self.private.git.clone());
         }
 
@@ -677,7 +678,16 @@ impl<'a> Translator<'a> {
             read,
             change,
             found,
+            git,
         })
+    }
+
+    /// The Git that Runtime itself uses, which no agent can replace.
+    pub fn git(&self) -> Option<&Path> {
+        let mut programs = self.settings.programs.iter();
+        programs
+            .find(|program| program.ends_with("git"))
+            .map(PathBuf::as_path)
     }
 
     /// What the agent and its commands may change without a rule for it.
@@ -820,8 +830,12 @@ impl<'a> Translator<'a> {
 
         let mut environment = self.environment_of(&names);
         environment["deny_vars"] = json!(self.login_variables());
-        if open.read.contains(&self.private.git) {
+        if open.git.needs_settings() {
             environment["set_vars"]["GIT_CONFIG_GLOBAL"] = json!(self.private.git);
+        }
+
+        for (name, value) in open.git.variables() {
+            environment["set_vars"][name] = json!(value);
         }
 
         environment
@@ -885,6 +899,7 @@ impl<'a> Translator<'a> {
             read,
             change,
             found: Vec::new(),
+            git: git::Closed::default(),
         }
     }
 

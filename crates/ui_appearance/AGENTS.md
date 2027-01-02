@@ -1,6 +1,6 @@
 # ui_appearance
 
-- **Owns:** how the desktop apps look: the appearance options, the person's saved choice, the theme, the form that shows the options, the dialogs, questions, notices of what did not work, fields, buttons, links and entries of lists that every app uses, with their focus line and busy state, the steps of a sign-in with the browser, the pictures of groups, the pictures and colours of agents and providers, the words for a point in time, and the short name of a model.
+- **Owns:** how the desktop apps look: the appearance options, the person's saved choice, the theme, the form that shows the options, the dialogs, questions, notices of what did not work, fields, buttons, links and entries of lists that every app uses, with their focus line and busy state, the steps of a sign-in with the browser, the pictures of groups and nodes, the pictures and colours of agents and providers, the words for a point in time, and the short name of a model.
 - **Refuses:** anything about Runtime or a chat, except the pictures and colours of agents and providers, and any option that only one app has.
 - **May use:** none of our crates.
 - `gpui-kit` pins the matching `gpui` and `gpui-component`. Update them only through it, in every app at once.

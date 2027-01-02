@@ -255,23 +255,25 @@ impl Panel {
         } else {
             ("Pause", Action::Pause { agent })
         };
-        let buttons = div()
-            .h_flex()
-            .flex_wrap()
-            .gap_2()
-            .px_4()
-            .pt_5()
-            .child(
-                quiet_button("edit-duty", "Edit duty", cx).on_click(move |_, window, cx| {
-                    DutyForm::open_known(form.clone(), list.clone(), agent, window, cx);
-                }),
-            )
-            .child(quiet_button("pause", pause.0, cx).on_click(cx.listener(
-                move |this, _, _, cx| {
-                    let action = pause.1.clone();
-                    this.swarm.update(cx, |swarm, cx| swarm.act(action, cx));
-                },
-            )));
+        let buttons = (!kept.value.is_archived()).then(|| {
+            div()
+                .h_flex()
+                .flex_wrap()
+                .gap_2()
+                .px_4()
+                .pt_5()
+                .child(
+                    quiet_button("edit-duty", "Edit duty", cx).on_click(move |_, window, cx| {
+                        DutyForm::open_known(form.clone(), list.clone(), agent, window, cx);
+                    }),
+                )
+                .child(quiet_button("pause", pause.0, cx).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        let action = pause.1.clone();
+                        this.swarm.update(cx, |swarm, cx| swarm.act(action, cx));
+                    },
+                )))
+        });
         let open = is_picked.then(|| {
             div().flex().px_4().pt_4().child(
                 main_button("open-agent", open_name, cx)
@@ -288,7 +290,7 @@ impl Panel {
                 .overflow_y_scroll()
                 .pb_4()
                 .child(lines)
-                .child(buttons)
+                .children(buttons)
                 .children(open)
                 .into_any_element(),
         )

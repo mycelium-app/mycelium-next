@@ -4,3 +4,5 @@ CLAUDE.md
 .claude/
 .env
 AGENTS.local.md
+/test-results
+__pycache__

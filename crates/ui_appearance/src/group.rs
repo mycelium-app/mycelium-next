@@ -61,8 +61,13 @@ pub fn group_colour(name: &str) -> Hsla {
 /// A group's icon in its colour, for a row on the side of a window. It has no
 /// name of its own.
 pub fn group_symbol(icon: &str, colour: &str, cx: &App) -> Icon {
+    coloured_symbol(group_icon(icon), colour, cx)
+}
+
+/// `colour` is the name of one of [`GROUP_COLOURS`].
+pub(crate) fn coloured_symbol(icon: Icon, colour: &str, cx: &App) -> Icon {
     let colour = symbol_colour(group_colour(colour), palette(cx).dark);
-    symbol(group_icon(icon), colour, cx)
+    symbol(icon, colour, cx)
 }
 
 /// The icon of the chats that are in no group.
@@ -85,8 +90,18 @@ fn no_group_icon() -> Icon {
 /// A group's picture, `size` across at the default text size. It has no name
 /// of its own: show the group's name beside it.
 pub fn group_tile(icon: &str, colour: &str, size: Pixels, cx: &App) -> impl IntoElement + use<> {
+    coloured_tile(group_icon(icon), colour, size, cx)
+}
+
+/// `colour` is the name of one of [`GROUP_COLOURS`].
+pub(crate) fn coloured_tile(
+    picture: Icon,
+    colour: &str,
+    size: Pixels,
+    cx: &App,
+) -> impl IntoElement + use<> {
     let (behind, front) = tile_colours(group_colour(colour));
-    tile(group_icon(icon), behind, front, size, cx)
+    tile(picture, behind, front, size, cx)
 }
 
 /// The picture of the chats that are in no group.

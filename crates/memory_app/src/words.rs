@@ -107,15 +107,30 @@ fn on_day(at: Timestamp, now: &ZonedDateTime) -> String {
 
 /// "Today", "Yesterday" or "12 Dec", for the end of a row.
 pub fn short_day(at: Timestamp, now: &ZonedDateTime) -> String {
-    let Some(shown) = local(at, now) else {
-        return String::new();
-    };
     match long_ago(at, now) {
         Some(0) => "Today".to_owned(),
         Some(1) => "Yesterday".to_owned(),
-        _ if shown.year() == now.year() => shown.strftime("%-d %b").to_string(),
-        _ => shown.strftime("%-d %b %Y").to_string(),
+        _ => short_date(at, now),
     }
+}
+
+/// "12 Dec", with the year if it is another one.
+fn short_date(at: Timestamp, now: &ZonedDateTime) -> String {
+    let Some(shown) = local(at, now) else {
+        return String::new();
+    };
+    let format = if shown.year() == now.year() {
+        "%-d %b"
+    } else {
+        "%-d %b %Y"
+    };
+    shown.strftime(format).to_string()
+}
+
+/// The date on which its text was last changed, here or in the app it came from.
+pub fn last_changed(memory: &Memory, now: &ZonedDateTime) -> String {
+    let changed = memory.imported_text_from;
+    short_date(changed.unwrap_or_else(|| memory.text_from()), now)
 }
 
 /// What happened to a memory, newest first.

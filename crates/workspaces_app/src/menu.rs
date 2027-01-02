@@ -298,14 +298,30 @@ pub fn pick<T: Clone + 'static>(
     options: Vec<(SharedString, T, bool)>,
     choose: impl Fn(T, &mut Window, &mut App) + 'static,
 ) -> MenuButton {
+    let options = options.into_iter();
+    let options = options.map(|(name, value, is_chosen)| (None, name, value, is_chosen));
+    pick_pictured(name, button, options.collect(), choose)
+}
+
+/// As [`pick`], with a picture before the options that have one.
+pub fn pick_pictured<T: Clone + 'static>(
+    name: &'static str,
+    button: Button,
+    options: Vec<(Option<Icon>, SharedString, T, bool)>,
+    choose: impl Fn(T, &mut Window, &mut App) + 'static,
+) -> MenuButton {
     let choose = Rc::new(choose);
     MenuButton::new(button, name, Anchor::TopLeft, move |menu, _| {
-        let options = options.iter().map(|(name, value, is_chosen)| {
+        let options = options.iter().map(|(picture, name, value, is_chosen)| {
             let (choose, value) = (choose.clone(), value.clone());
-            Choice::new(name.clone(), move |window, cx| {
+            let choice = Choice::new(name.clone(), move |window, cx| {
                 choose(value.clone(), window, cx);
-            })
-            .chosen(*is_chosen)
+            });
+            let choice = choice.chosen(*is_chosen);
+            match picture {
+                Some(picture) => choice.picture(picture.clone()),
+                None => choice,
+            }
         });
         menu.scrolls().choices(options)
     })

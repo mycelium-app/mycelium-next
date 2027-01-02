@@ -126,6 +126,11 @@ pub trait Host: 'static {
         None
     }
 
+    /// Whether the person can write in the chat.
+    fn takes_messages(&self, _: ChatId, _: &App) -> bool {
+        true
+    }
+
     /// The chat this window has in front, which is none while the app shows
     /// something that is no chat.
     fn in_front(&self, chat: Option<ChatId>, _: &App) -> Option<ChatId> {
@@ -1959,14 +1964,15 @@ impl ChatView {
             let machines = chats.machines().iter();
             let mut machines: Vec<_> = machines
                 .filter(|known| network.may_run_on(group, &known.machine))
-                .cloned()
+                .map(|known| (chats.machine_symbol(&known.machine, cx), known.clone()))
                 .collect();
-            machines.sort_by_key(|machine| machine.name.to_lowercase());
+            machines.sort_by_key(|(_, machine)| machine.name.to_lowercase());
             machines
         });
         let machine = place.machine.as_ref().map(|machine| {
             let name = chats.machine_name(machine);
-            name.map_or_else(|| machine.to_string(), ToOwned::to_owned)
+            let name = name.map_or_else(|| machine.to_string(), ToOwned::to_owned);
+            (chats.machine_symbol(machine, cx), name)
         });
         Some(Setup {
             chat,
@@ -2441,6 +2447,8 @@ impl Render for ChatView {
         };
         let host = self.host.clone();
         let added = current.map(|chat| host.above_message_box(chat, window, cx));
+        let takes_messages = current.is_none_or(|chat| host.takes_messages(chat, cx));
+        let message_box = takes_messages.then(|| self.message_box(window, cx));
         let dock = div()
             .v_flex()
             .gap_2()
@@ -2452,7 +2460,7 @@ impl Render for ChatView {
             .children(current_routes)
             .child(self.progress(cx))
             .children(added.into_iter().flatten())
-            .child(self.message_box(window, cx));
+            .children(message_box);
         if let Some(chat) = current {
             self.list_rows(cx);
             let instead = host.instead_of_messages(chat, window, cx);

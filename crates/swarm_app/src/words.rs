@@ -51,6 +51,7 @@ pub fn state(
     let (mark, text) = match (chat, rests_until) {
         (Some(log::Status::Waiting), _) => (Mark::NeedsYou, "Needs you".to_owned()),
         _ if agent.stopping => (Mark::Working, "Stopping".to_owned()),
+        _ if agent.is_archived() => (Mark::Still, archived(agent, now)),
         (Some(log::Status::Working | log::Status::Starting), _) => {
             (Mark::Working, doing.unwrap_or("Working").to_owned())
         }
@@ -71,6 +72,16 @@ pub fn state(
         _ => (Mark::Still, waits_for(agent, now)),
     };
     State { mark, text }
+}
+
+/// "Archived 5 min ago" or "Archived 12 December".
+fn archived(agent: &Agent, now: Timestamp) -> String {
+    let at = agent.archived.as_ref().map_or(now, |archived| archived.at);
+    if now.0.saturating_sub(at.0) < DAY {
+        format!("Archived {}", ago(at, now))
+    } else {
+        format!("Archived {}", utc(at).strftime("%-d %B"))
+    }
 }
 
 /// `None` if its next round can start on a machine that is online.

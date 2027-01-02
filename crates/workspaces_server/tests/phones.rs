@@ -71,13 +71,6 @@ fn rename(chat: ChatId) -> What {
     }
 }
 
-async fn sees_records(phone: &mut Window) -> bool {
-    let messages = phone.everything().await;
-    messages
-        .iter()
-        .any(|message| matches!(message, ToWindow::Item { .. }))
-}
-
 #[tokio::test]
 async fn a_phone_does_what_a_window_does() {
     let world = World::new();
@@ -101,7 +94,7 @@ async fn a_phone_does_what_a_window_does() {
 }
 
 #[tokio::test]
-async fn a_terminal_ends_once_the_group_is_closed() {
+async fn a_terminal_ends_once_the_group_is_removed() {
     let world = World::new();
     let folder = Folder::empty();
     let chat = world.add_chat(folder.path());
@@ -110,16 +103,13 @@ async fn a_terminal_ends_once_the_group_is_closed() {
     let open = Request::OpenTerminal { chat, size: size() };
     phone.ask(open).await.unwrap();
 
-    let orion = world.runtime.add_machine("orion", Role::Worker);
-    world
-        .runtime
-        .set_group(world.group, group("Work", [&orion]));
+    world.runtime.remove_group(world.group.unwrap());
 
     while !matches!(phone.next().await, ToWindow::TerminalEnded { .. }) {}
 }
 
 #[tokio::test]
-async fn a_folder_is_watched_only_while_the_group_is_open() {
+async fn a_folder_is_watched_only_while_the_group_exists() {
     let world = World::new();
     let folder = Folder::empty();
     let chat = world.add_chat(folder.path());
@@ -144,10 +134,7 @@ async fn a_folder_is_watched_only_while_the_group_is_open() {
         () = writing => {}
     }
 
-    let orion = world.runtime.add_machine("orion", Role::Worker);
-    world
-        .runtime
-        .set_group(world.group, group("Work", [&orion]));
+    world.runtime.remove_group(world.group.unwrap());
     folder.write("plan.txt", "hidden");
     let hears = async { while !is_changed(&phone.next().await) {} };
     timeout(Duration::from_secs(8), hears).await.unwrap_err();
@@ -196,34 +183,20 @@ async fn a_terminal_takes_no_more_input_once_the_channel_of_the_phone_is_closed(
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_phone_sees_a_group_while_the_machine_it_goes_through_is_in_it() {
+async fn a_phone_sees_and_changes_a_group_that_runs_on_other_machines_only() {
     let world = World::new();
     let orion = world.runtime.add_machine("orion", Role::Worker);
     let chat = world.add_chat(Folder::empty().path());
     let willow = add_phone(&world);
-    let mut inside = world.window().await;
-    inside.change(rename(chat)).await.unwrap();
     world
         .runtime
         .set_group(world.group, group("Work", [&orion]));
     let mut phone = world.phone(&willow).await;
     phone.ask(Request::Follow).await.unwrap();
 
-    assert!(!sees_records(&mut phone).await);
-    phone.change(rename(chat)).await.unwrap_err();
-    let request = files::Request::List {
-        path: String::new(),
-    };
-    let listed = phone.ask(Request::Files { chat, request }).await;
-    listed.unwrap_err();
+    phone.change(rename(chat)).await.unwrap();
 
-    let open = group("Work", [&world.atlas]);
-    world.runtime.set_group(world.group, open);
     phone.item(&Key::Workspace(chat), |_| true).await;
-    world
-        .runtime
-        .set_group(world.group, group("Work", [&orion]));
-    while !matches!(phone.next().await, ToWindow::Gone { .. }) {}
 }
 
 #[tokio::test(start_paused = true)]
@@ -281,7 +254,7 @@ async fn an_assistant_on_another_machine_answers_a_phone() {
 async fn another_machine_hears_which_phone_asks() {
     let world = World::new();
     let willow = add_phone(&world);
-    let orion = world.runtime.add_machine("orion", Role::ControlPlane);
+    let orion = world.runtime.add_machine("orion", Role::Worker);
     let all = group("Work", [&world.atlas, &orion]);
     world.runtime.set_group(world.group, all.clone());
     let mut window = world.window().await;

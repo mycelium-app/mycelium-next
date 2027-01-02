@@ -28,6 +28,8 @@ Depends on: no other runtime crate.
 - `bao` holds the OpenBao tools in the same way, as the setting `bao_tools`. They are not in
   `git_tools`, because an older machine could not read that any more. An action there is
   only in a list that was asked for it with `with_bao`.
+- `node_looks` holds the icon and colour of each node, as the setting `node_looks`. They are
+  not in `Machine`, because an older machine could not read that any more.
 - `variables` is the one list of names that an app may not give an agent. A new
   agent or a new variable that Runtime sets goes there.
 - `providers` is the one table of what is fixed about a provider of models: its hosts,

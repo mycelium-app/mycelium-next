@@ -2,7 +2,7 @@
 
 use gpui_kit::{
     component::{
-        StyledExt, WindowExt,
+        Icon, StyledExt, WindowExt,
         button::{Button, ButtonVariants},
         input::{InputEvent, InputState, TextareaState},
         popover::Popover,
@@ -13,7 +13,7 @@ use gpui_kit::{
 use runtime_protocol::id::{GroupId, MachineId, RouteId};
 use ui_appearance::{
     FormDialog, GROUP_COLOURS, GROUP_ICONS, dialog_footer, field, footer, group_colour, group_icon,
-    palette,
+    node_icon, palette,
 };
 use ui_chat::{
     chats::{Chats, Membership},
@@ -28,7 +28,7 @@ use workspaces_protocol::{
 use crate::{
     controls::{TextBox, main_button, quiet_button, select, text_field},
     icons::{self, icon},
-    menu::pick,
+    menu::{pick, pick_pictured},
     servers::{Servers, running_machines},
     widgets::{assistant_picture, symbol},
 };
@@ -226,14 +226,25 @@ impl AssistantForm {
         let machines = running_machines(self.chats.read(cx))
             .filter(|machine| group.is_none_or(|group| group.machines.contains(&machine.machine)));
         let chosen = self.machine.clone();
-        let mut options: Vec<(SharedString, Option<MachineId>, bool)> = machines
+        let chats = self.chats.read(cx);
+        let mut options: Vec<(Option<Icon>, SharedString, Option<MachineId>, bool)> = machines
             .map(|machine| {
+                let picture = chats.machine_symbol(&machine.machine, cx);
                 let id = Some(machine.machine.clone());
-                (machine.name.clone().into(), id.clone(), id == chosen)
+                (
+                    Some(picture),
+                    machine.name.clone().into(),
+                    id.clone(),
+                    id == chosen,
+                )
             })
             .collect();
-        options.sort_by_key(|(name, _, _)| name.to_lowercase());
-        options.insert(0, ("Any".into(), None, chosen.is_none()));
+        options.sort_by_key(|(_, name, _, _)| name.to_lowercase());
+        options.insert(0, (None, "Any".into(), None, chosen.is_none()));
+        let picture = match &self.machine {
+            Some(machine) => chats.machine_symbol(machine, cx),
+            None => node_icon("server"),
+        };
         let name = match &self.machine {
             Some(machine) => {
                 let name = self.chats.read(cx).machine_name(machine);
@@ -241,9 +252,9 @@ impl AssistantForm {
             }
             None => "Any".to_owned(),
         };
-        let button = select("machine", "Machine", Some(icon(icons::LAPTOP)), name, cx);
+        let button = select("machine", "Machine", Some(picture), name, cx);
         let this = cx.entity();
-        let machines = pick("Machine", button, options, move |machine, _, cx| {
+        let machines = pick_pictured("Machine", button, options, move |machine, _, cx| {
             this.update(cx, |this, cx| {
                 this.machine = machine;
                 cx.notify();

@@ -10,13 +10,15 @@ use crate::settings::Settings;
 pub const PREFIX: &str = "MYCELIUM_RUNTIME_GIVEN_";
 
 /// What the sandbox sets itself, whatever the case of the name.
-const OWN: [&str; 17] = [
+const OWN: [&str; 19] = [
     "ALL_PROXY",
     "AWS_CA_BUNDLE",
     "BROWSER",
     "CODEX_CA_CERTIFICATE",
     "CURL_CA_BUNDLE",
+    "GIT_ATTR_NOSYSTEM",
     "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_NOSYSTEM",
     "GIT_SSL_CAINFO",
     "HOME",
     "HTTPS_PROXY",

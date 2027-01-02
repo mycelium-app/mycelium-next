@@ -711,7 +711,8 @@ fn check_store(app: &AppId) -> Answer<()> {
 }
 
 /// The scopes in which this machine may read and write, or only `scope`, which is refused
-/// if it is not one of them.
+/// if it is not one of them. Those of every group for a control plane node, which shows
+/// all of them, and those of the groups that it may run for a worker.
 fn readable(facts: &Facts, machine: &MachineId, scope: Option<Scope>) -> Answer<BTreeSet<Scope>> {
     let role = facts.machines().find(|(id, _)| *id == machine);
     let role = role.and_then(|(_, machine)| Some(machine?.role));
@@ -733,14 +734,14 @@ fn readable(facts: &Facts, machine: &MachineId, scope: Option<Scope>) -> Answer<
                 ));
             }
 
-            rules.may_host(group, machine).map_err(not_allowed)?;
+            rules.may_open(group, machine).map_err(not_allowed)?;
         }
         None => {
             let groups = facts.settings.keys().filter_map(|id| match id {
                 SettingId::Group(group) => Some(*group),
                 _ => None,
             });
-            let open = groups.filter(|group| rules.may_host(*group, machine).is_ok());
+            let open = groups.filter(|group| rules.may_open(*group, machine).is_ok());
             return Ok(open.map(Scope::Group).chain([Scope::Network]).collect());
         }
     }
@@ -858,6 +859,22 @@ mod tests {
         };
         let taken = write(&orion.0, vec![claim]).await.map(drop);
         assert_eq!(refused(taken), ErrorReason::Changed);
+    }
+
+    #[tokio::test]
+    async fn a_control_plane_node_uses_the_store_of_a_group_that_it_does_not_run() {
+        let [atlas, orion] = atlas_and_orion(Role::Worker).await;
+        let work = GroupId::generate();
+        set_group(&atlas.0, work, &[&orion.0]).await;
+        let record = at(Scope::Group(Some(work)), "a");
+
+        write(&atlas.0, vec![change(&record, Some(1))])
+            .await
+            .unwrap();
+
+        assert_eq!(read(&atlas.0, &record).await, Ok(Some(1)));
+        assert_eq!(read(&orion.0, &record).await, Ok(Some(1)));
+        assert_eq!(keys(&atlas.0, "").await.unwrap().len(), 1);
     }
 
     #[test]

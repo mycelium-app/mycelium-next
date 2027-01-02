@@ -14,9 +14,10 @@ use gpui_kit::{
     *,
 };
 use jiff::{Timestamp, ZonedDateTime, tz::TimeZone};
-use runtime_protocol::id::HarnessId;
+use runtime_protocol::{id::HarnessId, node_looks::NodeLook};
 use ui_appearance::{
-    FormDialog, agent_colours, agent_icon, confirm, filled_button, icon_button, palette,
+    FormDialog, agent_colours, agent_icon, confirm, filled_button, icon_button, node_symbol,
+    palette,
 };
 
 use crate::{
@@ -366,6 +367,7 @@ pub enum DialogTitle {
         harness: HarnessId,
         name: SharedString,
         machine: SharedString,
+        look: NodeLook,
     },
     /// Changes while the dialog is open: its name, and how it is drawn.
     Changing(Rc<dyn Fn(&App) -> SharedString>, Rc<dyn Fn(&App) -> Div>),
@@ -403,9 +405,11 @@ impl DialogTitle {
                 harness,
                 name,
                 machine,
+                look,
             } => {
                 let said = format!("{name} on {machine}");
-                FormDialog::new(said).title(move |cx| harness_on(cx, &harness, &name, &machine))
+                FormDialog::new(said)
+                    .title(move |cx| harness_on(cx, &harness, &name, &machine, &look))
             }
         }
     }
@@ -430,13 +434,19 @@ fn about(cx: &App, words: &'static str, picture: &'static [u8], name: &SharedStr
         .child(about)
 }
 
-fn harness_on(cx: &App, harness: &HarnessId, name: &SharedString, machine: &SharedString) -> Div {
+fn harness_on(
+    cx: &App,
+    harness: &HarnessId,
+    name: &SharedString,
+    machine: &SharedString,
+    look: &NodeLook,
+) -> Div {
     let colours = *palette(cx);
     let (front, behind) = agent_colours(harness.as_str(), &colours);
     let picture = agent_icon(harness.as_str(), cx);
     let harness = named(picture, name.clone(), front, behind, cx);
     let (front, behind) = (colours.accent, colours.selected);
-    let picture = icon(icons::MACHINE);
+    let picture = node_symbol(&look.icon, &look.colour, cx);
     let machine = named(picture, machine.clone(), front, behind, cx);
     div()
         .h_flex()

@@ -241,6 +241,26 @@ async fn a_machine_may_open_only_its_own_groups() {
 }
 
 #[tokio::test]
+async fn a_control_plane_node_may_open_every_group_and_runs_only_its_own() {
+    let (runtime, app, atlas, willow) = network();
+    let work = Some(GroupId::generate());
+    runtime.set_group(work, group("Work", [&willow]));
+    let (server, _messages) = runtime.start_server(&app, &atlas);
+    let (worker, _messages) = runtime.start_server(&app, &willow);
+
+    assert!(server.may_open(None, work).await.unwrap());
+    assert!(worker.may_open(Some(&atlas), work).await.unwrap());
+    assert!(!server.may_run(work).await.unwrap());
+    assert!(worker.may_run(work).await.unwrap());
+    assert!(
+        !server
+            .may_open(None, Some(GroupId::generate()))
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
 async fn a_viewer_may_open_every_group_that_exists_while_it_is_in_the_network() {
     let (runtime, app, atlas, _willow) = network();
     let phone = runtime.add_machine("orion", Role::Viewer);
