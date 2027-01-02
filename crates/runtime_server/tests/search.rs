@@ -32,7 +32,7 @@ fn folders() -> Folders {
 }
 
 #[test]
-fn a_person_finds_what_was_said_in_the_groups_that_are_open_on_this_machine() {
+fn a_person_finds_what_was_said_in_every_chat_that_this_machine_runs() {
     let folders = folders();
     let server = Server::start(&folders);
     let mut client = server.connect();
@@ -63,7 +63,7 @@ fn a_person_finds_what_was_said_in_the_groups_that_are_open_on_this_machine() {
     group.machines.clear();
     change(&mut client, SettingId::Group(Some(harbour)), &group).unwrap();
 
-    wait_until(|| chats(&mut client), |it| *it == [own].into());
+    assert_eq!(chats(&mut client), [own, other].into());
 }
 
 /// A chat of an app in which its agent said `text` in this many messages.

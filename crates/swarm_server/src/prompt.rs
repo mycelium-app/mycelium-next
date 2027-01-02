@@ -62,9 +62,10 @@ pub fn of_round(
 
 fn reason(text: &mut String, book: &Book, id: AgentId, agent: &Agent, wake: &Wake) {
     let line = match wake {
-        Wake::Started => match agent.started_by {
-            Some(starter) => format!("{} started you.", name(book, starter)),
-            None => "A person started you.".to_owned(),
+        Wake::Started => match (agent.started_by, agent.started_by_chat) {
+            (Some(starter), _) => format!("{} started you.", name(book, starter)),
+            (None, Some(_)) => "A chat without a duty in Swarm started you.".to_owned(),
+            (None, None) => "A person started you.".to_owned(),
         },
         Wake::Timer => "It is time for it.".to_owned(),
         Wake::RunNow => "A person asked for a round now.".to_owned(),

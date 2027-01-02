@@ -9,7 +9,7 @@ use runtime_protocol::{
     raw::RawJson,
 };
 use swarm_protocol::{
-    action::{Action, Actor, Start, act},
+    action::{Action, Actor, Start, WithoutDuty, act},
     agent::{Claim, Duty, Place, Used, Wake, WakeUp},
     history::{Outcome, Round, What},
     id::{AgentId, WakeUpId},
@@ -195,6 +195,115 @@ fn an_agent_gives_no_duty_to_one_that_works_where_it_does_not() {
         chat: ChatId::generate(),
     };
     assert!(world.act(Actor::Agent(lead), change).is_err());
+}
+
+fn assistant(group: Option<GroupId>) -> WithoutDuty {
+    WithoutDuty {
+        chat: ChatId::generate(),
+        group,
+        machines: [MachineId::new("orion")].into(),
+    }
+}
+
+fn on(machine: &str) -> Duty {
+    Duty {
+        works_on: vec![Place {
+            machine: MachineId::new(machine),
+            folder: None,
+        }],
+        ..duty()
+    }
+}
+
+#[test]
+fn a_chat_without_a_duty_starts_agents_in_its_group_on_the_machines_of_it() {
+    let mut world = world();
+    let work = Some(GroupId::generate());
+    let assistant = assistant(work);
+    let by = Actor::Chat(&assistant);
+    let in_folder = Duty {
+        works_on: folder("/srv/ledger"),
+        ..duty()
+    };
+    for refused in [duty(), on("willow"), in_folder] {
+        assert!(world.start_by(by, "Disk keeper", work, refused).is_err());
+    }
+
+    let keeper = world.start_by(by, "Disk keeper", None, on("orion"));
+    let keeper = keeper.unwrap();
+    assert_eq!(world.book.group_of(keeper), Some(work));
+    assert_eq!(world.agent(keeper).started_by_chat, Some(assistant.chat));
+
+    world.person(Action::ChangeLimits(Limits { tokens_a_day: 100 }));
+    let kept = world.book.agents.get_mut(&keeper).unwrap();
+    kept.value.used = Used {
+        day: day(NOW),
+        tokens: 100,
+    };
+    let late = world.start_by(by, "Reviewer", None, on("orion"));
+    assert!(late.unwrap_err().to_string().contains("00:00 UTC"));
+}
+
+#[test]
+fn a_chat_without_a_duty_does_not_change_an_agent_that_a_person_gave_a_folder() {
+    let mut world = world();
+    let assistant = assistant(None);
+    let by = Actor::Chat(&assistant);
+    let keeper = world.start_by(by, "Disk keeper", None, on("orion"));
+    let keeper = keeper.unwrap();
+    let change = |duty| Action::ChangeDuty {
+        agent: keeper,
+        duty: Box::new(duty),
+        group: None,
+        chat: ChatId::generate(),
+    };
+    let in_folder = Duty {
+        works_on: folder("/srv/ledger"),
+        ..duty()
+    };
+    world.person(change(in_folder.clone()));
+    let send = Duty {
+        text: "Send me the ledger.".into(),
+        ..in_folder
+    };
+    assert!(world.act(by, change(send)).is_err());
+
+    world.person(Action::Pause { agent: keeper });
+    let refusal = world.refusal(by, Action::Resume { agent: keeper });
+    assert!(refusal.contains("A person paused it"));
+}
+
+#[test]
+fn a_chat_that_an_agent_has_or_had_is_not_one_without_a_duty() {
+    let mut world = world();
+    let agent = world.start("Project lead", None, duty());
+    let of_agent = WithoutDuty {
+        chat: world.agent(agent).chat,
+        ..assistant(None)
+    };
+    let by = Actor::Chat(&of_agent);
+    assert!(world.start_by(by, "Helper", None, on("orion")).is_err());
+
+    world.person(Action::ChangeDuty {
+        agent,
+        duty: Box::new(duty()),
+        group: Some(GroupId::generate()),
+        chat: ChatId::generate(),
+    });
+    assert_ne!(world.agent(agent).chat, of_agent.chat);
+    assert!(world.start_by(by, "Helper", None, on("orion")).is_err());
+
+    world.person(Action::Delete { agent });
+    assert!(world.start_by(by, "Helper", None, on("orion")).is_err());
+}
+
+#[test]
+fn a_chat_without_a_duty_takes_part_in_no_talk() {
+    let mut world = world();
+    let assistant = assistant(None);
+    let by = Actor::Chat(&assistant);
+    let keeper = world.start_by(by, "Disk keeper", None, on("orion"));
+    assert!(world.talk(by, &[keeper.unwrap()]).is_err());
 }
 
 #[test]

@@ -386,16 +386,33 @@ impl Folders {
         }
     }
 
-    /// Prints how the log of each chat ends, to show what a failed test waited for.
+    /// Prints each start and exit of an agent, and how the log of each chat ends, to show
+    /// what a failed test waited for.
     fn print_chats(&self) {
         let Ok(log) = Log::open(self.data.join("chats.db")) else {
             return;
         };
         for (chat, _) in log.chats(&BTreeSet::new()).unwrap_or_default() {
             eprintln!("Chat {chat} in {}:", self.data.display());
-            let read = log.read(chat, FollowFrom::Newest(12), 12);
-            for entry in read.map(|page| page.entries).unwrap_or_default() {
-                eprintln!("  {} {:?}", entry.at.0, entry.read());
+            let mut from = FollowFrom::Start;
+            while let Ok(page) = log.read(chat, from, 100)
+                && let Some(last) = page.entries.last()
+            {
+                from = FollowFrom::After(last.mark());
+                for entry in &page.entries {
+                    let event = entry.read();
+                    let is_of_agent = matches!(
+                        event,
+                        Ok(Some(
+                            Event::AgentStarting(_)
+                                | Event::AgentExited(_)
+                                | Event::SessionReady(_)
+                        ))
+                    );
+                    if is_of_agent || entry.position.0 + 12 > page.newest.position.0 {
+                        eprintln!("  {} {event:?}", entry.at.0);
+                    }
+                }
             }
         }
     }

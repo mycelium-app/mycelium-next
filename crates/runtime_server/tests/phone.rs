@@ -7,7 +7,7 @@ use std::{collections::BTreeSet, mem, path::Path};
 use runtime_protocol::{
     app::{self, OpenedBy},
     backup,
-    command::{Command, ErrorReason, FollowFrom, FromServer, Reply, StartChat},
+    command::{Command, ErrorReason, FromServer, Reply, StartChat},
     desktop::{self, State},
     id::{ChatId, GroupId, MachineId, McpServerId, PromptId, Tag},
     log::{ChatFolder, Event},
@@ -21,7 +21,7 @@ use server::{
     app::{App, passes_on, received},
     network::{
         WITHIN, are_online, change, create_network, finished_turns, found, join, machine_settings,
-        no_group, prompt, reason, start_in, start_in_group, wait_until,
+        moved, no_group, prompt, reason, start_in, start_in_group, wait_until,
     },
     phone::Phone,
 };
@@ -166,7 +166,7 @@ fn a_phone_that_is_removed_is_cut_off() {
 }
 
 #[test]
-fn a_phone_reaches_no_chat_that_is_out_of_reach_on_its_node() {
+fn a_phone_reads_a_chat_that_no_machine_may_run_but_sends_it_nothing() {
     let folders = Folders::new();
     let (_server, mut at_atlas) = atlas(&folders);
     let chat = at_atlas.start_chat();
@@ -180,26 +180,49 @@ fn a_phone_reaches_no_chat_that_is_out_of_reach_on_its_node() {
 
     change(&mut at_atlas, SettingId::Group(None), &group).unwrap();
 
-    wait_until(|| app.list(BTreeSet::new()), Vec::is_empty);
-    assert!(found(&mut app, "harbour").is_empty());
-    let followed = app.follow(chat, FollowFrom::Start);
-    assert_eq!(reason(followed), ErrorReason::NotAllowed);
+    let sent = wait_until(
+        || app.ask(Server::prompt(chat, PromptId::generate(), "again")),
+        Result::is_err,
+    );
+    assert_eq!(reason(sent), ErrorReason::NotAllowed);
+    assert_eq!(app.list(BTreeSet::new()), [chat]);
+    assert!(!found(&mut app, "harbour").is_empty());
+    finished_turns(&mut app, chat, 1);
     let earlier = app.ask(Command::ReadEarlier {
         chat,
         before: newest,
         count: 10,
         back_to: None,
     });
-    assert_eq!(reason(earlier), ErrorReason::NotAllowed);
-    let sent = app.ask(Server::prompt(chat, PromptId::generate(), "again"));
-    assert_eq!(reason(sent), ErrorReason::NotAllowed);
-    let deleted = app.ask(Command::DeleteChat { chat });
-    assert_eq!(reason(deleted), ErrorReason::NotAllowed);
+    assert!(matches!(earlier, Ok(Reply::Earlier(_))), "{earlier:?}");
     let unknown = StartChat {
         group: Some(GroupId::generate()),
         ..throwaway()
     };
     assert!(app.ask(Command::StartChat(unknown)).is_err());
+}
+
+#[test]
+fn a_phone_goes_on_with_a_chat_that_has_left_its_node() {
+    let (first, second) = (Folders::new(), Folders::new());
+    let (_atlas, mut at_atlas) = atlas(&first);
+    let (_orion, _at_orion, other) = orion(&mut at_atlas, &second);
+    let chat = at_atlas.start_chat();
+    prompt(&mut at_atlas, chat, "one");
+    finished_turns(&mut at_atlas, chat, 1);
+    let (phone, node) = Phone::join(&mut at_atlas, Role::Viewer);
+    let mut app = phone.connect(&node).unwrap();
+    app.wait_at_most(WITHIN);
+    let mut group = no_group(&mut at_atlas);
+    group.machines = [other.clone()].into();
+    change(&mut at_atlas, SettingId::Group(None), &group).unwrap();
+
+    prompt(&mut app, chat, "two");
+    moved(&mut at_atlas, chat, &other, 2);
+
+    prompt(&mut app, chat, "three");
+    finished_turns(&mut app, chat, 3);
+    assert_eq!(app.list(BTreeSet::new()), [chat]);
 }
 
 #[test]
@@ -352,38 +375,34 @@ fn a_phone_uses_apps_on_every_machine_until_it_is_removed() {
 }
 
 #[test]
-fn a_phone_sees_desktops_while_it_and_its_node_may_open_the_chat() {
+fn a_phone_sees_desktops_on_allowed_machines_until_it_is_removed() {
     let (first, second) = (Folders::new(), Folders::new());
     let (_atlas, mut at_atlas) = atlas(&first);
     let (_orion, mut at_orion, _) = orion(&mut at_atlas, &second);
     let (phone, node) = Phone::join(&mut at_atlas, Role::Viewer);
-    let chats = [at_atlas.start_chat(), at_orion.start_chat()];
-    let open = || {
-        chats.map(|chat| {
-            let mut desktop = phone.connect(&node).unwrap();
-            let opens = || {
-                desktop = phone.connect(&node).unwrap();
-                desktop.ask(Command::App(app::Command::OpenDesktop { chat }))
-            };
-            wait_until(opens, Result::is_ok).unwrap();
-            let shown: desktop::Event = serde_json::from_str(&desktop.receive_line()).unwrap();
-            let (state, has_control) = (State::Off, false);
-            assert_eq!(shown, desktop::Event::State { state, has_control });
-            desktop
-        })
+    let (chat_at_atlas, chat_at_orion) = (at_atlas.start_chat(), at_orion.start_chat());
+    let open = |chat| {
+        let mut desktop = phone.connect(&node).unwrap();
+        let opens = || {
+            desktop = phone.connect(&node).unwrap();
+            desktop.ask(Command::App(app::Command::OpenDesktop { chat }))
+        };
+        wait_until(opens, Result::is_ok).unwrap();
+        let shown: desktop::Event = serde_json::from_str(&desktop.receive_line()).unwrap();
+        let (state, has_control) = (State::Off, false);
+        assert_eq!(shown, desktop::Event::State { state, has_control });
+        desktop
     };
-    let group = no_group(&mut at_atlas);
-
-    let desktops = open();
-    let mut without_atlas = group.clone();
+    let (of_atlas, of_orion) = (open(chat_at_atlas), open(chat_at_orion));
+    let mut without_atlas = no_group(&mut at_atlas);
     without_atlas.machines.remove(&node);
-    change(&mut at_atlas, SettingId::Group(None), &without_atlas).unwrap();
-    desktops.into_iter().for_each(is_closed);
 
-    change(&mut at_atlas, SettingId::Group(None), &group).unwrap();
-    let desktops = open();
+    change(&mut at_atlas, SettingId::Group(None), &without_atlas).unwrap();
+    is_closed(of_atlas);
+    let again = open(chat_at_orion);
+
     remove(&mut at_atlas, phone.machine());
-    desktops.into_iter().for_each(is_closed);
+    [of_orion, again].into_iter().for_each(is_closed);
 }
 
 #[test]

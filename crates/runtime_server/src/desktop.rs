@@ -68,10 +68,8 @@ impl DesktopAccess {
     ) -> Result<Self, CommandError> {
         network.may_host_here(state.group)?;
         let term = state.newest.term;
-        let place = network.chosen_place(chat, state)?;
-        if !may_run(network, chat, term)
-            || place.machine.is_some() && place.machine != network.machine()
-        {
+        let only = network.only_machine(chat, state)?;
+        if !may_run(network, chat, term) || only.is_some() && only != network.machine() {
             return Err(refusal(
                 ErrorReason::Unavailable,
                 "Reconnect to the chat's current worker",

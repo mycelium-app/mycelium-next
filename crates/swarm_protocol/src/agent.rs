@@ -29,8 +29,11 @@ pub struct Agent {
     #[serde(default)]
     pub chat_route: Option<RouteId>,
     pub duty: Duty,
-    /// `None` if a person started it.
+    /// `None` if a person or a chat without a duty started it.
     pub started_by: Option<AgentId>,
+    /// The chat without a duty that started it. To an older version, a person did.
+    #[serde(default)]
+    pub started_by_chat: Option<ChatId>,
     pub started_at: Timestamp,
     #[serde(default)]
     pub paused: bool,

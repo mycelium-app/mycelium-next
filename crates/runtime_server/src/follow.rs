@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Duration};
+use std::{future::pending, sync::Arc, time::Duration};
 
 use runtime_log::{Change, ChatState, Follower, Log, NewestPart, Page, Result};
 use runtime_protocol::{
@@ -83,6 +83,7 @@ pub struct Following {
     log: Arc<Log>,
     reader: Reader,
     settings: watch::Receiver<()>,
+    rights: watch::Receiver<()>,
     changes: Follower,
     from: FollowFrom,
     /// What the client gets first, if its answer says what came before.
@@ -134,6 +135,7 @@ impl Following {
             group: state.group,
             log,
             settings: reader.network().follow_settings(),
+            rights: reader.network().follow_rights(),
             reader,
             changes,
             from,
@@ -147,16 +149,29 @@ impl Following {
         Ok((reply, following))
     }
 
-    pub async fn run(mut self) {
+    /// Returns the newest entry that the client has, and the status, once the chat has to be
+    /// read on another machine.
+    pub async fn run(mut self) -> Option<(Option<Mark>, Status)> {
         let result = self.send_until_gone().await;
-        if let Err(error) = result {
+        if let Err(error) = &result {
             eprintln!("Stopped following chat {}: {error}", self.chat);
         }
+
+        let seen = match self.from {
+            FollowFrom::After(mark) => Some(mark),
+            FollowFrom::Start | FollowFrom::Newest(_) => None,
+        };
+        let goes_on = self.reader.may_open_elsewhere(self.chat).is_some();
+        (goes_on && !self.to_client.is_closed()).then_some((seen, self.status))
     }
 
     async fn send_until_gone(&mut self) -> Result<()> {
         loop {
             let Some((page, state)) = self.read().await? else {
+                if self.reader.may_open_elsewhere(self.chat).is_some() {
+                    return Ok(());
+                }
+
                 self.send(FromServer::ChatGone { chat: self.chat }).await;
                 return Ok(());
             };
@@ -231,6 +246,7 @@ impl Following {
             let change = tokio::select! {
                 change = self.changes.changed(end) => change,
                 _ = self.settings.changed() => continue,
+                () = until_closed(&mut self.rights, &self.reader, self.chat, self.group) => continue,
                 Ok(()) = self.news.changed() => continue,
             };
             match change {
@@ -247,6 +263,7 @@ impl Following {
     /// `None` once the chat was deleted or may not be opened here any more.
     async fn read(&mut self) -> Result<Option<(Page, ChatState)>> {
         self.settings.borrow_and_update();
+        self.rights.borrow_and_update();
         if self.reader.may_open(self.chat, self.group).is_err() {
             return Ok(None);
         }
@@ -271,6 +288,22 @@ impl Following {
     async fn send(&self, message: FromServer) -> bool {
         self.to_client.send(message).await.is_ok()
     }
+}
+
+/// Returns once another machine runs the chat and this one may not show its log any more.
+async fn until_closed(
+    rights: &mut watch::Receiver<()>,
+    reader: &Reader,
+    chat: ChatId,
+    group: Option<GroupId>,
+) {
+    while rights.changed().await.is_ok() {
+        if reader.may_open(chat, group).is_err() {
+            return;
+        }
+    }
+
+    pending().await
 }
 
 /// What the chat waits for, and what it does. A machine that had the chat before its log went on

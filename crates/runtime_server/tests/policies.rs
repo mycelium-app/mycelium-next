@@ -1156,7 +1156,13 @@ fn a_commit_that_an_agent_planted_does_not_bring_another_chats_files_along() {
     let answer = orion.ask(Command::MoveChat { chat, to });
 
     let refused = answer.unwrap_err();
-    assert!(refused.message.contains("cannot be copied"), "{refused:?}");
+    let why = "its folder cannot be copied: Git could not read everything";
+    assert!(refused.message.contains(why), "{refused:?}");
+    let others = others.0.to_string();
+    for internal in [others.as_str(), at_orion.data().to_str().unwrap()] {
+        assert!(!refused.message.contains(internal), "{refused:?}");
+    }
+
     let store = at_atlas.data().join("copies").join(chat.to_string());
     let mut looking = Program::new("git");
     looking.arg("--git-dir").arg(store);

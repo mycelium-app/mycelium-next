@@ -28,8 +28,8 @@ use runtime_protocol::{
     account::Login,
     app::{self, AgentInputs, Terminal},
     command::{
-        CommandError, Earlier, ErrorReason, FollowFrom, FromServer, HarnessState, HarnessSummary,
-        Reply, StartChat,
+        ChatSummary, CommandError, Earlier, ErrorReason, FollowFrom, FromServer, HarnessState,
+        HarnessSummary, Reply, StartChat,
     },
     git::Repository,
     harness::{HarnessSettings, MainSettings},
@@ -63,6 +63,7 @@ use crate::{
     held::change_on_arrival,
     import::Imports,
     list::{FollowingList, list},
+    live::{Followed, LiveFollowing},
     logins::{HeldLogin, IfNotMoved, LoginUse, PreparedLogin, place_login, turn},
     mentions::{FORGET_MENTIONS_EVERY, LOOK_FOR_MENTIONS_EVERY, MentionAttempts},
     moves::{Fetch, LOOK_FOR_STRANDED_CHATS_EVERY, path_text},
@@ -455,12 +456,18 @@ impl Chats {
         chat: ChatId,
         from: FollowFrom,
         to_client: mpsc::Sender<FromServer>,
-    ) -> Result<(Reply, Following), CommandError> {
+    ) -> Result<(Reply, Followed), CommandError> {
+        if self.may_open_elsewhere(&reader, chat).await.is_some() {
+            let following = LiveFollowing::begin(reader, chat, from, to_client);
+            let (reply, following) = following.await?;
+            return Ok((reply, Followed::Elsewhere(Box::new(following))));
+        }
+
         let log = self.0.log.clone();
         wait_for_log(&log, &reader, chat, &self.0.changes).await?;
-        Following::begin(log, reader, chat, from, to_client)
-            .await
-            .map_err(refused)
+        let following = Following::begin(log, reader, chat, from, to_client).await;
+        let (reply, following) = following.map_err(refused)?;
+        Ok((reply, Followed::Here(Box::new(following))))
     }
 
     pub async fn read_earlier(
@@ -964,8 +971,34 @@ impl Chats {
         chosen.map_or(Ok(()), |machine| self.network().knows_repositories(machine))
     }
 
+    /// Like [`Reader::may_open_elsewhere`], also for a chat whose log this machine may have but
+    /// did not get yet.
+    pub async fn may_open_elsewhere(
+        &self,
+        reader: &Reader,
+        chat: ChatId,
+    ) -> Option<Result<(), CommandError>> {
+        let may_open = reader.may_open_elsewhere(chat);
+        if may_open.is_some() || !reader.can_ask_elsewhere(chat) {
+            return may_open;
+        }
+
+        let log = self.log();
+        let read = blocking(move || log.state(chat)).await;
+        if !matches!(read, Err(runtime_log::Error::ChatNotFound(_))) {
+            return None;
+        }
+
+        let group = self.network().recorded_group(chat)?;
+        Some(reader.may_open(chat, group))
+    }
+
     /// Refuses a chat that `reader` may not open. This machine need not have its log yet.
     pub async fn may_open(&self, reader: &Reader, chat: ChatId) -> Result<(), CommandError> {
+        if let Some(may_open) = reader.may_open_elsewhere(chat) {
+            return may_open;
+        }
+
         let log = self.log();
         let group = match blocking(move || log.state(chat)).await {
             Ok(state) => state.group,
@@ -978,11 +1011,14 @@ impl Chats {
         reader.may_open(chat, group)
     }
 
-    pub async fn list(&self, reader: &Reader, tags: BTreeSet<Tag>) -> Result<Reply, CommandError> {
-        let chats = list(self.0.log.clone(), reader, tags)
-            .await
-            .map_err(refused)?;
-        Ok(Reply::Chats(chats))
+    /// The chats of this machine.
+    pub async fn list(
+        &self,
+        reader: &Reader,
+        tags: BTreeSet<Tag>,
+    ) -> Result<Vec<ChatSummary>, CommandError> {
+        let chats = list(self.0.log.clone(), reader, tags).await;
+        chats.map_err(refused)
     }
 
     /// Looks only at the chats of this machine with all of these tags that `reader` may open.
@@ -993,13 +1029,14 @@ impl Chats {
         tags: BTreeSet<Tag>,
         limit: u32,
     ) -> Result<Reply, CommandError> {
-        let groups = self.network().groups_open_here();
-        let among = groups.map_or(Among::EveryGroup, Among::Groups);
         let limit = usize::try_from(limit).unwrap_or(usize::MAX);
         let is_wanted = move |chat, state: &ChatState| {
             state.tags.is_superset(&tags) && reader.may_open(chat, state.group).is_ok()
         };
-        let found = self.search().find(text, among, limit, is_wanted).await?;
+        let found = self
+            .search()
+            .find(text, Among::EveryGroup, limit, is_wanted)
+            .await?;
         Ok(Reply::Found(found.into_iter().map(|it| it.found).collect()))
     }
 
@@ -1127,6 +1164,10 @@ impl Chats {
         let log = self.log();
         let state = blocking(move || log.state(chat)).await.map_err(refused)?;
         self.network().may_open_here(chat, state.group)?;
+        if self.network().right(chat) != Right::Free {
+            self.network().may_host_here(state.group)?;
+        }
+
         match self.network().right(chat) {
             Right::Free
             | Right::Owned {
@@ -1153,7 +1194,7 @@ impl Chats {
             ));
         }
 
-        let only = self.network().chosen_place(chat, &state)?.machine;
+        let only = self.network().only_machine(chat, &state)?;
         if only.is_some() && only != self.network().machine() {
             return Err(refusal(
                 ErrorReason::Unavailable,
@@ -1731,7 +1772,7 @@ async fn receive_copies(chats: Weak<Shared>, mut arriving: mpsc::Receiver<CopyAr
                 Arriving::Holding(chat, seen, reply) => {
                     chats.network().catch_up_with(seen).await;
                     let holding = match chats.network().may_ask_for_holding(chat, &from) {
-                        Ok(()) => chats.holding(chat).await,
+                        Ok(()) => chats.offered(chat).await,
                         Err(error) => Err(error),
                     };
                     reply.answer(holding).await;

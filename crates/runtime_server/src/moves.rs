@@ -78,6 +78,29 @@ impl Chats {
         .await
     }
 
+    /// What another machine may go on from. Nothing if this one may have an old copy only,
+    /// because the chat's group does not allow it.
+    pub async fn offered(&self, chat: ChatId) -> Result<Holding, CommandError> {
+        let (log, network) = (self.log(), self.network().clone());
+        let is_old = blocking(move || {
+            let Ok(state) = log.state(chat) else {
+                return Ok(false);
+            };
+            if !network.is_unticked(state.group) {
+                return Ok(false);
+            }
+
+            let entries = read_entries(&log, chat, FollowFrom::Start).map_err(refused)?;
+            let (known, machine) = (network.term_of(chat), network.machine());
+            Ok::<_, CommandError>(!is_complete(&entries, machine.as_ref(), known))
+        });
+        if is_old.await? {
+            return Ok(Holding::default());
+        }
+
+        self.holding(chat).await
+    }
+
     /// Takes a chat over that the ledger gave to this machine in `term`. Safe to
     /// repeat after a failure or a crash.
     pub async fn arrive(&self, chat: ChatId, term: Term) -> Result<(), CommandError> {
@@ -463,7 +486,7 @@ impl Chats {
     }
 
     async fn can_be_continued(&self, chat: ChatId) -> bool {
-        if self.holding(chat).await.is_ok_and(|it| it.is_enough) {
+        if self.offered(chat).await.is_ok_and(|it| it.is_enough) {
             return true;
         }
 
@@ -565,6 +588,18 @@ pub fn is_agent_elsewhere(entries: &[Entry], machine: Option<&MachineId>) -> boo
     started_on.is_some_and(|started_on| Some(&started_on) != machine)
 }
 
+/// Whether the log on `machine`, which gets no more copies, has all that was said before the
+/// chat got its newest owner, in the term `known`. It does if the chat left with its last
+/// entry, or if that machine ran it until then.
+fn is_complete(entries: &[Entry], machine: Option<&MachineId>, known: Option<Term>) -> bool {
+    let (Some(last), Some(known)) = (entries.last(), known) else {
+        return false;
+    };
+    let was_given_on = matches!(last.read(), Ok(Some(Event::ChatLeaving(_))));
+    let ran_here = last_machine(entries).is_none_or(|last| Some(&last) == machine);
+    known.0 <= last.mark().term.0 + 1 && (was_given_on || ran_here)
+}
+
 /// The machine that had the chat last. `None` if it never moved and every agent
 /// was started before its machine was in a network.
 fn last_machine(entries: &[Entry]) -> Option<MachineId> {
@@ -633,4 +668,63 @@ fn no_network() -> CommandError {
         ErrorReason::Unavailable,
         "This machine is in no network. Create one or join one first",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use runtime_protocol::{id::Timestamp, log::ChatLeaving};
+
+    use super::*;
+
+    fn entry(position: u64, term: u64, event: Event) -> Entry {
+        Entry {
+            position: Position(position),
+            term: Term(term),
+            at: Timestamp(0),
+            kind: event.kind().to_owned(),
+            data: event.data().unwrap(),
+        }
+    }
+
+    fn moved_to(machine: &MachineId) -> Event {
+        let moved = ChatMoved {
+            machine: machine.clone(),
+            folder: String::new(),
+            missing_files: Vec::new(),
+        };
+        moved.into()
+    }
+
+    fn leaves_for(machine: &MachineId) -> Event {
+        let leaving = ChatLeaving {
+            to: machine.clone(),
+            reason: MoveReason::Requested,
+            uncounted_tokens: None,
+        };
+        leaving.into()
+    }
+
+    #[test]
+    fn a_log_without_newer_copies_is_complete_only_up_to_the_move_that_it_saw() {
+        let atlas = MachineId::new("atlas");
+        let orion = MachineId::new("orion");
+        let left = [
+            entry(1, 2, moved_to(&orion)),
+            entry(2, 2, leaves_for(&atlas)),
+        ];
+        let runs_elsewhere = &left[..1];
+        let ran_here = [entry(1, 2, moved_to(&atlas))];
+        let is_complete =
+            |entries: &[Entry], known| is_complete(entries, Some(&atlas), Some(Term(known)));
+
+        assert!(is_complete(&left, 3));
+        assert!(!is_complete(&left, 4));
+        assert!(!is_complete(runs_elsewhere, 2));
+        assert!(!is_complete(runs_elsewhere, 3));
+        assert!(is_complete(&ran_here, 2));
+        assert!(is_complete(&ran_here, 3));
+        assert!(!is_complete(&ran_here, 4));
+    }
 }

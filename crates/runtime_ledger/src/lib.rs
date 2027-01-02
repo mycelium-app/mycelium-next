@@ -15,7 +15,7 @@ pub mod voter;
 #[cfg(test)]
 extern crate self as runtime_ledger;
 
-pub use change::Refusal;
+pub use change::{NewOwner, Refusal};
 pub use facts::{Chat, FactError, Facts, NewChat, WhenCutOff};
 pub use key::{LedgerKey, WrongKey};
 pub use ledger::{Changes, Ledger, LedgerError};

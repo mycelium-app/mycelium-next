@@ -21,7 +21,7 @@ use tokio::{
 };
 
 use crate::{
-    change::{self, Refusal},
+    change::{self, NewOwner, Refusal},
     contents::{Contents, Reader},
     facts::{Edit, Fact, FactError, Facts, NewChat, WhenCutOff},
     key::LedgerKey,
@@ -567,10 +567,10 @@ impl Ledger {
         id: ChatId,
         term: Term,
         to: &MachineId,
-        allowed: impl Fn(&Facts) -> Result<bool, Box<dyn Error + Send + Sync>>,
+        allowed: impl Fn(&Facts) -> Result<NewOwner, Box<dyn Error + Send + Sync>>,
     ) -> Result<(), LedgerError> {
-        self.change_if(allowed, |facts, keeps_answers| {
-            change::change_owner(facts, id, term, to, keeps_answers)
+        self.change_if(allowed, |facts, with| {
+            change::change_owner(facts, id, term, to, with)
         })
         .await
     }
@@ -655,7 +655,7 @@ impl Ledger {
         id: ChatId,
         term: Term,
         to: &MachineId,
-        allowed: impl Fn(&Facts) -> Result<bool, Box<dyn Error + Send + Sync>> + Send + 'static,
+        allowed: impl Fn(&Facts) -> Result<NewOwner, Box<dyn Error + Send + Sync>> + Send + 'static,
     ) -> Result<(), LedgerError> {
         let (inner, to) = (self.inner.clone(), to.clone());
         let takeover = tokio::spawn(async move { inner.take_over(id, term, &to, allowed).await });
@@ -931,7 +931,7 @@ impl Inner {
         id: ChatId,
         term: Term,
         to: &MachineId,
-        allowed: impl Fn(&Facts) -> Result<bool, Box<dyn Error + Send + Sync>>,
+        allowed: impl Fn(&Facts) -> Result<NewOwner, Box<dyn Error + Send + Sync>>,
     ) -> Result<(), LedgerError> {
         let mut known = self.leadership.lock().await;
         loop {
@@ -946,7 +946,8 @@ impl Inner {
                 let (seen, now) = self.read()?.ok_or(LedgerError::NotLeading)?;
                 (seen, now.facts.clone())
             };
-            let is_done = change::change_owner(&facts, id, term, to, false)?.is_empty();
+            let is_done =
+                change::change_owner(&facts, id, term, to, NewOwner::default())?.is_empty();
             let Some(chat) = facts.chats.get(&id).filter(|_| !is_done) else {
                 return Ok(());
             };
@@ -954,8 +955,8 @@ impl Inner {
                 return Err(Refusal::OwnerMayBeRunning.into());
             }
 
-            let keeps_answers = allowed(&facts).map_err(LedgerError::NotAllowed)?;
-            let edits = change::change_owner(&facts, id, term, to, keeps_answers)?;
+            let with = allowed(&facts).map_err(LedgerError::NotAllowed)?;
+            let edits = change::change_owner(&facts, id, term, to, with)?;
             let change = self.seal(&edits)?;
             match self
                 .voter

@@ -1225,6 +1225,37 @@ fn a_chat_goes_to_the_machine_that_has_an_account_with_usage() {
 }
 
 #[test]
+fn a_chat_on_a_route_leaves_a_machine_that_its_group_stopped_allowing_at_the_next_message() {
+    let (at_atlas, at_orion) = (Folders::new(), Folders::new());
+    at_atlas.install("acp_mock", &agent(FINISHES));
+    at_orion.install("acp_mock", &agent(FINISHES));
+    let atlas = Server::start(&at_atlas);
+    let orion = Server::start(&at_orion);
+    let (mut on_atlas, mut on_orion) = (atlas.connect(), orion.connect());
+    on_atlas.wait_at_most(WITHIN);
+    create_network(&mut on_atlas, "atlas");
+    let atlas_id = on_atlas.machines()[0].machine.clone();
+    let orion_id = join(&mut on_atlas, &mut on_orion, "orion", Role::Worker);
+    route_through(&mut on_atlas, &["mock"]);
+    let chat = on_atlas.start_chat_on_route();
+    send(&mut on_atlas, chat, "one");
+    on_atlas.follow_until(chat, |it| ended_turns(it) == 1);
+    let mut group = no_group(&mut on_atlas);
+    group.machines = BTreeSet::from([orion_id.clone()]);
+    group.move_when_offline = false;
+    change(&mut on_atlas, SettingId::Group(None), &group).unwrap();
+
+    prompt(&mut on_atlas, chat, "two");
+
+    let transcript = on_atlas.follow_until(chat, |it| ended_turns(it) == 2);
+    let started = starts(&transcript).into_iter().map(|start| start.machine);
+    assert_eq!(
+        started.collect::<Vec<_>>(),
+        [Some(atlas_id), Some(orion_id)]
+    );
+}
+
+#[test]
 fn a_chat_goes_to_another_machine_if_a_setting_keeps_its_agent_from_starting_here() {
     let (at_atlas, at_orion) = (Folders::new(), Folders::new());
     at_atlas.install("acp_mock", &agent(FINISHES));

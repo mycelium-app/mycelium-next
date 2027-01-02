@@ -349,13 +349,14 @@ impl FolderCopying {
         };
         let mut held = BTreeMap::new();
         let targets = self.network.copy_targets(self.group);
-        self.send(&copy, &state, &targets, &mut held, meter).await?;
+        let sent = self.send(&copy, &state, &targets, &mut held, meter).await;
         let mut online = targets.iter().filter(|it| self.network.is_online(it));
         let has_copy = online.all(|machine| held.contains_key(machine));
         if held.is_empty() || !has_copy {
             self.try_to_send(&state, copy, meter).await?;
         }
 
+        sent?;
         if !has_copy || (held.is_empty() && !self.network.is_control_plane()) {
             return Err(refusal(
                 ErrorReason::Unavailable,
@@ -458,7 +459,8 @@ impl FolderCopying {
         copy.await.map(Some).map_err(|error| format!("{error:#}"))
     }
 
-    /// Whether every machine that is online has the copy now.
+    /// Whether every machine has the copy now. Fails if one that stays online did not
+    /// get it.
     async fn send(
         &self,
         copy: &str,
@@ -475,7 +477,7 @@ impl FolderCopying {
             let sent = self.send_to(machine, copy, state, meter).await;
             (machine.clone(), sent)
         });
-        let mut failure = None;
+        let mut failures = Vec::new();
         for (machine, sent) in join_all(sent).await {
             match sent {
                 Ok(()) => drop(held.insert(machine, copy.to_owned())),
@@ -484,22 +486,22 @@ impl FolderCopying {
                         "The folder of chat {} did not reach a machine: {}",
                         self.chat, error.message
                     );
-                    let name = self.network.name_of(&machine);
-                    failure.get_or_insert_with(|| {
-                        refusal(
-                            error.reason,
-                            format!(
-                                "The folder could not be copied to {name}. {}",
-                                error.message
-                            ),
-                        )
-                    });
+                    failures.push((machine, error));
                 }
             }
         }
 
-        if let Some(error) = failure {
-            return Err(error);
+        for (machine, error) in failures {
+            if self.network.stays_online(&machine).await {
+                let name = self.network.name_of(&machine);
+                return Err(refusal(
+                    error.reason,
+                    format!(
+                        "The folder could not be copied to {name}. {}",
+                        error.message
+                    ),
+                ));
+            }
         }
 
         Ok(targets.iter().all(|machine| held.contains_key(machine))

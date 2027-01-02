@@ -30,6 +30,7 @@ mod import;
 pub mod join;
 mod left_chats;
 mod list;
+mod live;
 pub mod logins;
 mod mentions;
 mod meter;

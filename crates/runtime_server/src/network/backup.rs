@@ -221,7 +221,10 @@ async fn prepare(
         };
         let allowed = |facts: &Facts| {
             may_host(facts, known.group, me)?;
-            Ok(keeps_answers(facts, known))
+            Ok(NewOwner {
+                keeps_answers: keeps_answers(facts, known),
+                clears_machine: false,
+            })
         };
         let moved = ledger.move_chat(chat, known.term, me, allowed).await;
         if let Err(error) = moved {

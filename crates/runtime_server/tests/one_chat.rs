@@ -10,7 +10,7 @@ use runtime_harness::{
 };
 use runtime_log::Log;
 use runtime_protocol::{
-    command::{FollowFrom, FromServer, Reply, StartChat},
+    command::{FollowFrom, FromServer, StartChat},
     harness::{HarnessSettings, MainSettings},
     id::{ChatId, HarnessId, PromptId, SessionId, Term, Timestamp},
     log::{
@@ -486,15 +486,8 @@ impl OneChat {
     }
 
     async fn status(&self) -> Status {
-        let Reply::Chats(chats) = self
-            .chats
-            .list(&self.reader(), BTreeSet::new())
-            .await
-            .unwrap()
-        else {
-            panic!("expected chats");
-        };
-        chats[0].status
+        let listed = self.chats.list(&self.reader(), BTreeSet::new()).await;
+        listed.unwrap()[0].status
     }
 
     async fn wait_until(&self, is_enough: impl Fn(&[Event]) -> bool) -> Vec<Event> {
@@ -511,10 +504,11 @@ impl OneChat {
         let from = FollowFrom::Start;
         let following = self
             .chats
-            .follow(self.reader(), self.chat, from, to_client)
+            .follow(self.reader(), self.chat, from, to_client.clone())
             .await;
         let (_, following) = following.unwrap();
-        let task = tokio::spawn(following.run());
+        let reading = following.run(self.chats.clone(), self.reader(), self.chat, to_client);
+        let task = tokio::spawn(reading);
         let mut seen = Vec::new();
         while seen.is_empty() || !is_enough(&seen) {
             if let FromServer::Entries { entries, .. } = messages.recv().await.unwrap() {

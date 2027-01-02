@@ -61,14 +61,15 @@ impl Rules {
     }
 
     /// Checks that `caller`, the machine the connection proved, runs the chat
-    /// it speaks for.
+    /// it speaks for. It still does after its group stopped allowing it, until the chat has
+    /// moved.
     pub fn identify(
         &self,
         caller: &MachineId,
         chat: &OwnedChat,
         claimed_term: Term,
     ) -> Result<ChatAccess<'_>, Refusal> {
-        self.may_host(chat.group, caller)?;
+        self.can_run_chats(caller)?;
         if chat.owner != *caller {
             return Err(Refusal::NotTheOwner(caller.clone()));
         }
@@ -87,11 +88,7 @@ impl Rules {
 
     /// Whether a machine may run a group's chats and hold copies of them.
     pub fn may_host(&self, group: Option<GroupId>, machine: &MachineId) -> Result<(), Refusal> {
-        let role = self.machine(machine)?.role;
-        if !matches!(role, Role::ControlPlane | Role::Worker) {
-            return Err(Refusal::CannotRunChats(machine.clone()));
-        }
-
+        self.can_run_chats(machine)?;
         let allowed = self.group(group)?.machines.contains(machine);
         if allowed {
             Ok(())
@@ -100,9 +97,17 @@ impl Rules {
         }
     }
 
+    fn can_run_chats(&self, machine: &MachineId) -> Result<(), Refusal> {
+        match self.machine(machine)?.role {
+            Role::ControlPlane | Role::Worker => Ok(()),
+            _ => Err(Refusal::CannotRunChats(machine.clone())),
+        }
+    }
+
     /// The machines a chat may go to, whether or not they are online. `only` is the
     /// machine that a person chose for it. It goes there when a turn starts,
-    /// whatever the group says about moving, and nowhere else. After
+    /// whatever the group says about moving, and nowhere else. A machine that the group
+    /// stopped allowing keeps none of its chats, whatever the group says. After
     /// [`Move::MachineLost`] the lost machine can be among them.
     pub fn hosts(
         &self,
@@ -122,7 +127,10 @@ impl Rules {
             Move::OutOfUsage {
                 machine,
                 keep_working_offline,
-            } if only.is_none() && (keep_working_offline || !group.move_when_offline) => {
+            } if only.is_none()
+                && group.machines.contains(machine)
+                && (keep_working_offline || !group.move_when_offline) =>
+            {
                 hosts.retain(|host| host == machine);
             }
             Move::MachineLost {
@@ -136,13 +144,27 @@ impl Rules {
         Ok(hosts)
     }
 
-    /// Whether a person on this machine may read and use a group's chats.
+    /// Whether a person on this machine may read and use all of a group's chats.
     pub fn may_open(&self, group: Option<GroupId>, machine: &MachineId) -> Result<(), Refusal> {
-        if self.machine(machine)?.role == Role::Viewer {
-            return self.group(group).map(|_| ());
+        match self.machine(machine)?.role {
+            Role::Viewer | Role::ControlPlane => self.group(group).map(drop),
+            _ => self.may_host(group, machine),
+        }
+    }
+
+    /// Whether a person on this machine may read and use one chat. The machine that runs it
+    /// may until the chat has moved, also if the group stopped allowing that machine.
+    pub fn may_open_chat(
+        &self,
+        group: Option<GroupId>,
+        owner: &MachineId,
+        machine: &MachineId,
+    ) -> Result<(), Refusal> {
+        if owner == machine {
+            return self.can_run_chats(machine);
         }
 
-        self.may_host(group, machine)
+        self.may_open(group, machine)
     }
 
     /// Whether a worker follows this machine's instructions as the control plane,

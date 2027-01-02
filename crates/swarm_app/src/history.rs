@@ -19,7 +19,7 @@ use ui_appearance::{
 use crate::{
     icons,
     map::map,
-    moment::{Happened, Happening, activity, agents_at, happenings, said_at},
+    moment::{By, Happened, Happening, activity, agents_at, happenings, said_at},
     panel::close_button,
     parts::{HEADER, picture_of},
     shown::{Page, Shown},
@@ -466,9 +466,10 @@ fn says(happening: &Happening, swarm: &Swarm, cx: &App) -> String {
         let name = swarm.book().name(*agent);
         name.unwrap_or("a deleted agent").to_owned()
     };
-    let by = |words: &str, by: &Option<AgentId>| match by {
-        Some(agent) => format!("{words} by {}", name(agent)),
-        None => format!("{words} by you"),
+    let by = |words: &str, by: &By| match by {
+        By::Agent(agent) => format!("{words} by {}", name(agent)),
+        By::Chat => format!("{words} by a chat"),
+        By::Person => format!("{words} by you"),
     };
     let route = |route: &Option<RouteId>| match route {
         Some(route) => swarm.route_name(Some(*route), cx),

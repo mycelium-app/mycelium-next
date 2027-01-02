@@ -1,6 +1,9 @@
 use std::{
     collections::BTreeMap,
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{
+        Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -56,6 +59,7 @@ pub struct Keeper {
     book: Mutex<Book>,
     chats: Mutex<BTreeMap<ChatId, ChatSummary>>,
     machines: Mutex<MachineNames>,
+    has_everything: AtomicBool,
 }
 
 impl Keeper {
@@ -65,6 +69,7 @@ impl Keeper {
             book: Mutex::default(),
             chats: Mutex::default(),
             machines: Mutex::default(),
+            has_everything: AtomicBool::new(false),
         }
     }
 
@@ -81,8 +86,19 @@ impl Keeper {
         lock(&self.machines)
     }
 
+    /// Whether every record and every chat of an agent was read. Before that, a chat
+    /// of an agent looks like any other.
+    pub fn has_everything(&self) -> bool {
+        self.has_everything.load(Ordering::Acquire)
+    }
+
+    pub fn has_read_everything(&self) {
+        self.has_everything.store(true, Ordering::Release);
+    }
+
     /// The network is another one, and its records are not known yet.
     pub fn forget(&self) {
+        self.has_everything.store(false, Ordering::Release);
         *self.book() = Book::default();
         self.chats().clear();
         self.machines().clear();
@@ -144,12 +160,17 @@ impl Keeper {
         Ok(true)
     }
 
-    pub async fn act(&self, by: Actor, action: &Action) -> Result<Written, Refusal> {
+    pub async fn act(&self, by: Actor<'_>, action: &Action) -> Result<Written, Refusal> {
         self.write(|book| self.plan(book, by, action)).await
     }
 
     /// As [`act`], and refuses what only this machine knows to be wrong.
-    pub fn plan(&self, book: &Book, by: Actor, action: &Action) -> Result<Vec<Change>, Refusal> {
+    pub fn plan(
+        &self,
+        book: &Book,
+        by: Actor<'_>,
+        action: &Action,
+    ) -> Result<Vec<Change>, Refusal> {
         let changes = act(book, by, action, now())?;
         if let Action::ChangeDuty {
             agent: id,

@@ -3,12 +3,12 @@ use std::collections::BTreeSet;
 use memory_protocol::memory::MemoryId;
 use runtime_protocol::{
     app::{Change, Scope},
-    id::{ChatId, GroupId, Timestamp},
+    id::{ChatId, GroupId, MachineId, Timestamp},
 };
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    agent::{Agent, Duty, Report, Used, Wake, WakeUp},
+    agent::{Agent, Duty, Place, Report, Used, Wake, WakeUp},
     book::Book,
     draft::Draft,
     history::{Event, Gone, What},
@@ -27,16 +27,33 @@ const MOST_WAKE_UPS: usize = 20;
 
 /// Who does something.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Actor {
+pub enum Actor<'a> {
     Person,
     Agent(AgentId),
+    Chat(&'a WithoutDuty),
 }
 
-impl Actor {
+/// A chat that is no agent of Swarm, such as the one of an assistant.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WithoutDuty {
+    pub chat: ChatId,
+    pub group: Option<GroupId>,
+    /// Those that its group may use.
+    pub machines: BTreeSet<MachineId>,
+}
+
+impl Actor<'_> {
     fn agent(self) -> Option<AgentId> {
         match self {
-            Self::Person => None,
             Self::Agent(agent) => Some(agent),
+            Self::Person | Self::Chat(_) => None,
+        }
+    }
+
+    fn chat(self) -> Option<ChatId> {
+        match self {
+            Self::Chat(starter) => Some(starter.chat),
+            Self::Person | Self::Agent(_) => None,
         }
     }
 }
@@ -164,7 +181,7 @@ pub struct Start {
     pub agent: AgentId,
     pub chat: ChatId,
     pub name: String,
-    /// An agent that starts another does so in its own group.
+    /// An agent or a chat that starts another does so in its own group.
     pub group: Option<GroupId>,
     pub duty: Duty,
     #[serde(default)]
@@ -203,7 +220,7 @@ fn refuse<T>(message: impl Into<String>) -> Result<T, Refusal> {
 /// None if it is already done.
 pub fn act(
     book: &Book,
-    by: Actor,
+    by: Actor<'_>,
     action: &Action,
     now: Timestamp,
 ) -> Result<Vec<Change>, Refusal> {
@@ -220,12 +237,16 @@ pub fn act(
 struct Acting<'a> {
     draft: Draft<'a>,
     book: &'a Book,
-    by: Actor,
+    by: Actor<'a>,
     now: Timestamp,
 }
 
 impl Acting<'_> {
     fn carry_out(&mut self, action: &Action) -> Result<(), Refusal> {
+        if let Actor::Chat(starter) = self.by {
+            self.without_a_duty(starter, action)?;
+        }
+
         match action {
             Action::Start(start) => self.start(start),
             Action::Import(start) => self.import(start),
@@ -306,13 +327,20 @@ impl Acting<'_> {
             return Ok(());
         }
 
-        let mut group = start.group;
-        if let Actor::Agent(starter) = self.by {
-            group = self.group_of(starter)?;
-            self.has_room_for_another(starter)?;
-            self.within_own_limits(&start.duty)?;
-            self.myself()?.watching.insert(start.agent);
-        }
+        let group = match self.by {
+            Actor::Person => start.group,
+            Actor::Agent(starter) => {
+                self.has_room_for_another(starter)?;
+                self.within_own_limits(&start.duty)?;
+                self.myself()?.watching.insert(start.agent);
+                self.group_of(starter)?
+            }
+            Actor::Chat(starter) => {
+                self.has_tokens_for_another()?;
+                self.within_own_limits(&start.duty)?;
+                starter.group
+            }
+        };
 
         if !self.book.choices(group).on {
             return refuse("Agents are off for this group. A person can switch them on in Groups.");
@@ -348,6 +376,7 @@ impl Acting<'_> {
             next_at: duty.timer.map(|timer| timer.next_after(self.now)),
             duty,
             started_by: self.by.agent(),
+            started_by_chat: self.by.chat(),
             started_at: self.now,
             paused: is_held,
             held: is_held,
@@ -387,10 +416,57 @@ impl Acting<'_> {
             ));
         }
 
-        if !self.book.may_use_more(self.now) {
+        self.has_tokens_for_another()
+    }
+
+    fn has_tokens_for_another(&self) -> Result<(), Refusal> {
+        if self.book.may_use_more(self.now) {
+            return Ok(());
+        }
+
+        refuse("All agents together have used their tokens for today. Try again after 00:00 UTC.")
+    }
+
+    /// What a chat without a duty may do at all. One of an agent is none, so the
+    /// agent cannot get around its limits through it.
+    fn without_a_duty(&self, starter: &WithoutDuty, action: &Action) -> Result<(), Refusal> {
+        let is_for_starters = matches!(
+            action,
+            Action::Start(_)
+                | Action::ChangeDuty { .. }
+                | Action::Stop { .. }
+                | Action::Resume { .. }
+        );
+        if !is_for_starters || self.book.is_of_an_agent(starter.chat) {
+            return refuse("Only an agent with a duty in Swarm can do this.");
+        }
+
+        Ok(())
+    }
+
+    /// Another folder would let a chat out of its sandbox through the agent it
+    /// starts, so it gives machines only.
+    fn on_machines_of_the_group(starter: &WithoutDuty, duty: &Duty) -> Result<(), Refusal> {
+        if duty.works_on.is_empty() {
+            return refuse("Name at least one machine that it works on.");
+        }
+
+        if duty.works_on.iter().any(|place| place.folder.is_some()) {
             return refuse(
-                "All agents together have used their tokens for today. Try again after 00:00 UTC.",
+                "It works in a folder. Only a person can give it this duty, in the Swarm window.",
             );
+        }
+
+        if duty.pushed.is_some() {
+            return refuse(
+                "Only an agent with a folder can wait for a pushed branch, and only a person can \
+                 give it one. Leave the branch out.",
+            );
+        }
+
+        let is_allowed = |place: &Place| starter.machines.contains(&place.machine);
+        if !duty.works_on.iter().all(is_allowed) {
+            return refuse("It works on a machine that your group may not use. Name another one.");
         }
 
         Ok(())
@@ -399,6 +475,10 @@ impl Acting<'_> {
     /// An agent gives no more than it has itself, so it cannot get around its
     /// limits through another.
     fn within_own_limits(&self, duty: &Duty) -> Result<(), Refusal> {
+        if let Actor::Chat(starter) = self.by {
+            return Self::on_machines_of_the_group(starter, duty);
+        }
+
         let own = self.by.agent().and_then(|agent| self.book.agent(agent));
         let Some(own) = own.map(|agent| &agent.duty) else {
             return Ok(());
@@ -621,6 +701,7 @@ impl Acting<'_> {
             name: agent.name.clone(),
             chats,
             started_by: agent.started_by,
+            started_by_chat: agent.started_by_chat,
             started_at: agent.started_at,
             at: self.now,
             used: agent.used,
@@ -861,19 +942,28 @@ impl Acting<'_> {
     fn only_a_person(&self) -> Result<(), Refusal> {
         match self.by {
             Actor::Person => Ok(()),
-            Actor::Agent(_) => refuse("Only a person can do this, in the Swarm window."),
+            Actor::Agent(_) | Actor::Chat(_) => {
+                refuse("Only a person can do this, in the Swarm window.")
+            }
         }
     }
 
-    /// An agent acts only on agents of its own group.
+    /// An agent acts only on agents of its own group, and a chat without a duty
+    /// only on those of them that it started itself.
     fn reach(&self, agent: AgentId) -> Result<(), Refusal> {
         let group = self.group_of(agent)?;
-        let Actor::Agent(by) = self.by else {
-            return Ok(());
+        let own = match self.by {
+            Actor::Person => return Ok(()),
+            Actor::Agent(by) => self.group_of(by)?,
+            Actor::Chat(starter) => starter.group,
         };
-
-        if self.group_of(by)? != group {
+        if own != group {
             return refuse("That agent is in another group.");
+        }
+
+        let started_by = self.book.agent(agent).and_then(|it| it.started_by_chat);
+        if matches!(self.by, Actor::Chat(starter) if started_by != Some(starter.chat)) {
+            return refuse("You did not start that agent.");
         }
 
         Ok(())
@@ -901,6 +991,7 @@ impl Acting<'_> {
             agent,
             at: self.now,
             by: self.by.agent(),
+            by_chat: self.by.chat(),
             what,
         };
         self.draft

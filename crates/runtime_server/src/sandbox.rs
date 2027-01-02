@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use runtime_access::ChatPolicy;
 use runtime_harness::{needs::Needs, spec::Spec};
 use runtime_protocol::{
@@ -524,7 +524,8 @@ impl Sandbox {
         let mut answer = Vec::new();
         let done = async {
             let command = self.copying(&sandbox, policy, folder, store).await?;
-            run_copying(command, TAKE_COPY, &wanted, &mut answer).await
+            let unreadable = "it could not be read in the sandbox";
+            run_copying(command, TAKE_COPY, &wanted, &mut answer, unreadable).await
         };
         let done = done.await;
         delete(sandbox, fs::remove_dir_all).await;
@@ -558,7 +559,8 @@ impl Sandbox {
         };
         let sent = async {
             let command = self.copying(&sandbox, policy, folder, store).await?;
-            run_copying(command, SEND_COPY, &wanted, to).await
+            let unreadable = "Git could not read everything that the folder's repository refers to";
+            run_copying(command, SEND_COPY, &wanted, to, unreadable).await
         };
         let sent = sent.await;
         delete(sandbox, fs::remove_dir_all).await;
@@ -926,12 +928,15 @@ async fn start_desktop(
     Err(io::ErrorKind::Unsupported.into())
 }
 
-/// Gives the program in a sandbox what is wanted, and passes on what it writes.
+/// Gives the program in a sandbox what is wanted, and passes on what it writes. If it
+/// fails, the error is `unreadable`, and only the log says what the program complained about:
+/// that can name folders of other chats.
 async fn run_copying(
     mut command: Command,
     action: &str,
     wanted: &impl Serialize,
     to: &mut (impl AsyncWrite + Unpin),
+    unreadable: &'static str,
 ) -> Result<()> {
     command
         .arg(action)
@@ -952,12 +957,13 @@ async fn run_copying(
         errors.read_to_end(&mut problem)
     )?;
     let status = copying.wait().await?;
-    ensure!(
-        status.success() && passed_on > 0,
-        "it could not be read in the sandbox: {}",
-        String::from_utf8_lossy(&problem).trim()
-    );
-    Ok(())
+    if status.success() && passed_on > 0 {
+        return Ok(());
+    }
+
+    let problem = String::from_utf8_lossy(&problem);
+    eprintln!("A sandbox could not {action}: {}", problem.trim());
+    bail!(unreadable)
 }
 
 /// The sandboxes of programs of apps that have ended, or were never started.

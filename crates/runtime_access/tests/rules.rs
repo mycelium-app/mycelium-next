@@ -300,7 +300,7 @@ fn a_machine_speaks_only_for_the_chats_it_runs() {
             "a group that stopped allowing it",
             &no_longer_allowed,
             Term(3),
-            Some(Refusal::MachineNotAllowed(willow.clone())),
+            None,
         ),
     ];
     for (name, chat, term, expected) in cases {
@@ -1039,13 +1039,14 @@ fn only_no_group_without_routes_uses_the_logins_on_its_machines() {
 }
 
 #[test]
-fn people_open_chats_from_allowed_machines_and_from_viewers() {
+fn people_open_chats_from_allowed_machines_control_plane_nodes_and_viewers() {
     let mut network = Network::new();
-    let group = network.add_group(&a_group(&["atlas"]));
+    let group = network.add_group(&a_group(&["orion"]));
     let rules = network.rules();
 
     let cases = [
         ("atlas", true),
+        ("orion", true),
         ("phone", true),
         ("willow", false),
         ("arbiter", false),
@@ -1055,6 +1056,38 @@ fn people_open_chats_from_allowed_machines_and_from_viewers() {
         let answer = rules.may_open(group, &machine(name));
         assert_eq!(answer.is_ok(), allowed, "{name}");
     }
+}
+
+#[test]
+fn a_machine_that_its_group_stopped_allowing_opens_only_the_chats_it_runs() {
+    let mut network = Network::new();
+    let group = network.add_group(&a_group(&["atlas"]));
+    let rules = network.rules();
+    let (atlas, willow) = (machine("atlas"), machine("willow"));
+
+    assert_eq!(rules.may_open_chat(group, &willow, &willow), Ok(()));
+    assert_eq!(
+        rules.may_open_chat(group, &atlas, &willow),
+        Err(Refusal::MachineNotAllowed(willow))
+    );
+}
+
+#[test]
+fn a_chat_leaves_a_machine_that_its_group_stopped_allowing_although_chats_stay() {
+    let mut network = Network::new();
+    let group = network.add_group(&Group {
+        move_when_offline: false,
+        ..a_group(&["atlas", "orion"])
+    });
+    let willow = machine("willow");
+    let reason = Move::OutOfUsage {
+        machine: &willow,
+        keep_working_offline: true,
+    };
+
+    let hosts = network.rules().hosts(group, None, reason);
+
+    assert_eq!(hosts, Ok(vec![machine("atlas"), machine("orion")]));
 }
 
 #[test]

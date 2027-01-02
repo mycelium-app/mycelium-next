@@ -6,7 +6,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::{BufRead, BufReader, Write},
-    mem,
     net::{Ipv4Addr, TcpListener},
     os::unix::fs::PermissionsExt,
     time::{Duration, Instant, SystemTime},
@@ -1204,29 +1203,37 @@ fn a_deleted_worktree_is_restored_when_a_chat_comes_back_from_a_lost_machine() {
 }
 
 #[test]
-fn a_machine_that_a_group_does_not_allow_neither_shows_nor_uses_its_chats() {
-    let folders = Folders::new();
-    let server = Server::start(&folders);
-    let mut client = server.connect();
-    create_network(&mut client, "atlas");
+fn a_worker_that_a_group_stopped_allowing_neither_shows_nor_uses_a_chat_that_has_left() {
+    let (at_atlas, at_orion) = (Folders::new(), Folders::new());
+    let [atlas, orion] = [&at_atlas, &at_orion].map(Server::start);
+    let (mut on_atlas, mut client) = (atlas.connect(), orion.connect());
+    client.wait_at_most(WITHIN);
+    on_atlas.wait_at_most(WITHIN);
+    create_network(&mut on_atlas, "atlas");
+    let orion_id = join(&mut on_atlas, &mut client, "orion", Role::Worker);
     let chat = client.start_chat();
     prompt(&mut client, chat, "hello");
     finished_turns(&mut client, chat, 1);
-    let mut group = no_group(&mut client);
-    let allowed = mem::take(&mut group.machines);
-    let mut watcher = server.connect();
+    let mut group = no_group(&mut on_atlas);
+    let allowed = group.machines.clone();
+    group.machines.remove(&orion_id);
+    let mut watcher = orion.connect();
+    watcher.wait_at_most(WITHIN);
     let listed = watcher.ask(Command::FollowChats {
         tags: BTreeSet::new(),
     });
     assert!(matches!(listed, Ok(Reply::Chats(chats)) if chats.len() == 1));
-    let mut reader = server.connect();
+    let mut reader = orion.connect();
+    reader.wait_at_most(WITHIN);
     let newest = finished_turns(&mut reader, chat, 1).mark(3);
 
-    change(&mut client, SettingId::Group(None), &group).unwrap();
+    change(&mut on_atlas, SettingId::Group(None), &group).unwrap();
+    prompt(&mut on_atlas, chat, "go on");
 
     watcher.wait_for_deletion(chat);
     reader.wait_for_deletion(chat);
-    wait_until(|| client.list(BTreeSet::new()), Vec::is_empty);
+    finished_turns(&mut on_atlas, chat, 2);
+    assert_eq!(client.list(BTreeSet::new()), []);
     let followed = client.follow(chat, FollowFrom::Start);
     assert_eq!(reason(followed), ErrorReason::NotAllowed);
     let earlier = client.ask(Command::ReadEarlier {
@@ -1240,11 +1247,10 @@ fn a_machine_that_a_group_does_not_allow_neither_shows_nor_uses_its_chats() {
     assert_eq!(reason(deleted), ErrorReason::NotAllowed);
 
     group.machines = allowed;
-    change(&mut client, SettingId::Group(None), &group).unwrap();
-    assert_eq!(watcher.next_change().chat, chat);
+    change(&mut on_atlas, SettingId::Group(None), &group).unwrap();
     wait_until(|| client.list(BTreeSet::new()), |chats| *chats == [chat]);
     prompt(&mut client, chat, "hello again");
-    finished_turns(&mut client, chat, 2);
+    finished_turns(&mut on_atlas, chat, 3);
 }
 
 fn is_left(client: &mut Client, chat: ChatId) {
@@ -1584,6 +1590,48 @@ fn a_chat_moves_although_its_group_keeps_it_from_another_control_plane_node() {
         |chats| chats.contains(&chat),
     );
     moved(&mut on_orion, chat, &orion_id, 1);
+}
+
+#[test]
+fn only_a_control_plane_node_that_is_online_stops_a_move_by_not_taking_the_folder() {
+    let (at_atlas, at_orion, at_willow) = (Folders::new(), Folders::new(), Folders::new());
+    let atlas = Server::start(&at_atlas);
+    let orion = Server::start(&at_orion);
+    let willow = Server::start(&at_willow);
+    let (mut on_atlas, mut on_orion) = (atlas.connect(), orion.connect());
+    let mut on_willow = willow.connect();
+    create_network(&mut on_atlas, "atlas");
+    let orion_id = join(&mut on_atlas, &mut on_orion, "orion", Role::ControlPlane);
+    join(&mut on_atlas, &mut on_willow, "willow", Role::ControlPlane);
+    let chat = on_atlas.start_chat();
+    let copies = at_willow.data().join("copies");
+    fs::create_dir_all(&copies).unwrap();
+    fs::write(copies.join(chat.to_string()), "in the way").unwrap();
+    prompt(&mut on_atlas, chat, "work");
+    finished_turns(&mut on_atlas, chat, 1);
+    let folder = at_atlas.data().join("folders").join(chat.to_string());
+    fs::write(folder.join("notes.txt"), "unfinished").unwrap();
+    wait_until(
+        || on_atlas.machines(),
+        are_online(&["atlas", "orion", "willow"]),
+    );
+    let to = Some(orion_id.clone());
+    let move_chat = Command::MoveChat { chat, to };
+
+    let refused = on_atlas.ask(move_chat.clone()).unwrap_err();
+    kill("-STOP", &[willow.id()]);
+    on_atlas.ask(move_chat).unwrap();
+
+    let why = "The folder could not be copied to willow";
+    assert!(refused.message.contains(why), "{refused:?}");
+    wait_until(
+        || on_orion.list(BTreeSet::new()),
+        |chats| chats.contains(&chat),
+    );
+    moved(&mut on_orion, chat, &orion_id, 1);
+    let arrived = at_orion.data().join("folders").join(chat.to_string());
+    let notes = fs::read_to_string(arrived.join("notes.txt")).unwrap();
+    assert_eq!(notes, "unfinished");
 }
 
 #[test]

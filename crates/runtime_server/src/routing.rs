@@ -1138,11 +1138,17 @@ struct Question {
 
 impl Network {
     pub fn next_turn(&self, wanted: &Wanted) -> Result<Next, CommandError> {
+        let is_unticked = self.is_unticked(wanted.group);
+        if is_unticked {
+            self.may_go_on(wanted.group)?;
+        }
+
         let Some(question) = self.question(wanted, false)? else {
-            let elsewhere = wanted
-                .only
-                .clone()
-                .filter(|only| Some(only) != self.machine().as_ref());
+            let allowed = match &wanted.only {
+                None if is_unticked => Some(self.machine_for_own_login(wanted)?),
+                only => only.clone(),
+            };
+            let elsewhere = allowed.filter(|only| Some(only) != self.machine().as_ref());
             let Some(only) = elsewhere else {
                 return Ok(Next::OwnLogin);
             };
@@ -1189,6 +1195,30 @@ impl Network {
         Ok(Next::Here {
             choice,
             moved: is_another.then_some(reason),
+        })
+    }
+
+    /// Where a chat without a route goes when its group stopped allowing this machine: to one
+    /// that is online and has the chat's agent, if there is one.
+    fn machine_for_own_login(&self, wanted: &Wanted) -> Result<MachineId, CommandError> {
+        let hosts = self.rules()?.hosts(wanted.group, None, Move::ByPerson);
+        let hosts = hosts.map_err(not_allowed)?;
+        let chosen = wanted.agent.as_ref().map(|agent| &agent.harness);
+        let harness = chosen.or(wanted.started.as_ref().map(|it| &it.harness));
+        let known = self.routing().lock();
+        let has_agent = |machine: &MachineId| {
+            let report = known.others.get(machine).map(|heard| &heard.report);
+            harness.is_none_or(|it| report.is_some_and(|report| report.harnesses.contains_key(it)))
+        };
+        let best = hosts.into_iter().max_by_key(|machine| {
+            let can_go = self.is_online(machine) && !wanted.not_to.contains(machine);
+            (can_go, has_agent(machine))
+        });
+        best.ok_or_else(|| {
+            refusal(
+                ErrorReason::Unavailable,
+                "No other machine may run the chats of this group",
+            )
         })
     }
 
@@ -1611,7 +1641,9 @@ impl Network {
             harness.is_some_and(|harness| harness.refused_models.contains(&refused))
         });
         let leaves_for = match ran_as {
-            Some(_) if wanted.is_route_new => MoveReason::Requested,
+            Some(_) if wanted.is_route_new || self.is_unticked(wanted.group) => {
+                MoveReason::Requested
+            }
             Some(_) if was_refused => MoveReason::ModelNotOffered,
             Some(_) => MoveReason::UsageLimit,
             None => MoveReason::Requested,

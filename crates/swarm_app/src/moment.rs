@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use runtime_protocol::{
     app::Scope,
-    id::{GroupId, Timestamp},
+    id::{ChatId, GroupId, Timestamp},
 };
 use swarm_protocol::{
     agent::Wake,
@@ -38,17 +38,35 @@ pub struct Happening {
     pub what: Happened,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum By {
+    Person,
+    Agent(AgentId),
+    /// A chat without a duty.
+    Chat,
+}
+
+impl By {
+    fn of(agent: Option<AgentId>, chat: Option<ChatId>) -> Self {
+        match (agent, chat) {
+            (Some(agent), _) => Self::Agent(agent),
+            (None, Some(_)) => Self::Chat,
+            (None, None) => Self::Person,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Happened {
     Started {
-        by: Option<AgentId>,
+        by: By,
     },
     Round {
         outcome: Outcome,
         summary: String,
     },
     Changed {
-        by: Option<AgentId>,
+        by: By,
         what: What,
     },
     Said {
@@ -64,18 +82,15 @@ pub fn happenings(book: &Book, start: Timestamp, filter: Filter) -> Vec<Happenin
     let mut found = Vec::new();
     for (agent, kept) in &book.agents {
         if shows(filter, kept.scope) {
-            let by = kept.value.started_by;
+            let by = By::of(kept.value.started_by, kept.value.started_by_chat);
             found.push(started(*agent, by, kept.value.started_at));
         }
     }
 
     for (agent, kept) in &book.gone {
         if shows(filter, kept.scope) {
-            found.push(started(
-                *agent,
-                kept.value.started_by,
-                kept.value.started_at,
-            ));
+            let by = By::of(kept.value.started_by, kept.value.started_by_chat);
+            found.push(started(*agent, by, kept.value.started_at));
             found.push(Happening {
                 at: kept.value.at,
                 agent: Some(*agent),
@@ -105,7 +120,7 @@ pub fn happenings(book: &Book, start: Timestamp, filter: Filter) -> Vec<Happenin
                 at: kept.value.at,
                 agent: Some(kept.value.agent),
                 what: Happened::Changed {
-                    by: kept.value.by,
+                    by: By::of(kept.value.by, kept.value.by_chat),
                     what: kept.value.what,
                 },
             });
@@ -140,7 +155,7 @@ pub fn happenings(book: &Book, start: Timestamp, filter: Filter) -> Vec<Happenin
     found
 }
 
-fn started(agent: AgentId, by: Option<AgentId>, at: Timestamp) -> Happening {
+fn started(agent: AgentId, by: By, at: Timestamp) -> Happening {
     Happening {
         at,
         agent: Some(agent),

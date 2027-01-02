@@ -9,7 +9,7 @@ use network::{
     set, set_group, set_machine,
 };
 use runtime_ledger::{
-    Facts, LedgerError, NewChat, Refusal, WhenCutOff,
+    Facts, LedgerError, NewChat, NewOwner, Refusal, WhenCutOff,
     renewal::{MayRun, OwnedChat, PAUSE_AFTER, Renewal, RightToRun, STOP_AFTER},
 };
 use runtime_protocol::{
@@ -528,7 +528,11 @@ async fn what_was_allowed_for_a_chat_goes_along_only_if_the_move_says_so() {
     ] {
         network
             .change(ATLAS, async |ledger| {
-                let allowed = |_: &Facts| Ok(keeps_answers);
+                let with = NewOwner {
+                    keeps_answers,
+                    clears_machine: false,
+                };
+                let allowed = |_: &Facts| Ok(with);
                 ledger.move_chat(chat, term, &id(to), allowed).await
             })
             .await;
@@ -1043,6 +1047,45 @@ async fn a_chat_created_again_gets_another_kind_of_folder_only_until_it_was_copi
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_move_that_clears_the_chosen_machine_keeps_only_a_protected_policy() {
+    for is_protected in [true, false] {
+        let (network, _willow, chat) = with_worker().await;
+        let place = PlaceChoice {
+            machine: Some(id(WILLOW)),
+            policy: Some(GroupPolicy::None),
+        };
+        network
+            .change(ATLAS, async |ledger| {
+                ledger.set_place(chat, &place, |_| Ok(is_protected)).await
+            })
+            .await;
+
+        let freed = PlaceChoice {
+            machine: None,
+            policy: place.policy.filter(|_| is_protected),
+        };
+        for (term, to, clears_machine, expected) in [
+            (Term::FIRST, ORION, false, &place),
+            (Term(2), ATLAS, true, &freed),
+        ] {
+            network
+                .change(ATLAS, async |ledger| {
+                    let with = NewOwner {
+                        keeps_answers: true,
+                        clears_machine,
+                    };
+                    ledger.move_chat(chat, term, &id(to), |_| Ok(with)).await
+                })
+                .await;
+
+            let now = &network.facts(ATLAS).chats[&chat];
+            assert_eq!(now.place, *expected);
+            assert_eq!(now.is_place_protected, is_protected);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_change_to_a_chat_is_checked_against_the_newest_rules() {
     let (network, _willow, chat) = with_worker().await;
     network.leader_among(&[ATLAS]).await;
@@ -1104,10 +1147,10 @@ async fn a_change_to_a_chat_is_checked_against_the_newest_rules() {
 #[tokio::test(start_paused = true)]
 async fn a_repeated_change_succeeds_even_if_it_would_be_refused_now() {
     let (network, _willow, chat) = with_worker().await;
-    let willow_owns_it = |facts: &Facts| -> Result<bool, Box<dyn Error + Send + Sync>> {
+    let willow_owns_it = |facts: &Facts| -> Result<NewOwner, Box<dyn Error + Send + Sync>> {
         let now = facts.chats.get(&chat).ok_or("gone")?;
         if now.owner == id(WILLOW) {
-            Ok(true)
+            Ok(NewOwner::default())
         } else {
             Err("another machine owns it".into())
         }

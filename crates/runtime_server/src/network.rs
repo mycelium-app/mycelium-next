@@ -6,7 +6,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex as StdMutex,
+        Arc, Mutex as StdMutex, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -20,7 +20,7 @@ use futures_util::{
 };
 use runtime_access::{ChatPolicy, Move, OwnedChat, Rules, StoredSettings};
 use runtime_ledger::{
-    Facts, Ledger, LedgerError, LedgerKey, NewChat, Outgoing, Refusal,
+    Facts, Ledger, LedgerError, LedgerKey, NewChat, NewOwner, Outgoing, Refusal,
     renewal::{self, Asked, RENEW_EVERY, Renewal, RenewalRequest},
     voter,
 };
@@ -96,6 +96,7 @@ mod backup;
 mod channels;
 pub mod git;
 mod instructions;
+mod live;
 mod mentions;
 mod role;
 mod stores;
@@ -108,6 +109,7 @@ use apps::{READ_IDENTITY, READ_INPUTS};
 pub use backup::{BackupQuestion, LedgerCopy, Plan, StartOver};
 use channels::{AppServers, CHANNEL, asks_from};
 pub use channels::{ChannelArriving, ChannelEnd, FromOther, ToOther};
+pub use live::{Elsewhere, LiveNews, refused_by};
 use mentions::START_FOR_MENTION;
 pub use mentions::{Outlook, WaitingMentions, Waits};
 use role::{LET_GO, role_in};
@@ -190,6 +192,8 @@ const OWN_LEDGER_WITHIN: Duration = Duration::from_secs(1);
 const OTHERS_KNOW_WITHIN: Duration = Duration::from_secs(2);
 const PASS_ON_AGAIN: Duration = Duration::from_millis(200);
 const ASK_AGAIN: Duration = Duration::from_secs(1);
+/// A transfer can fail just before the connection counts as lost.
+const LOSS_NOTICED_WITHIN: Duration = Duration::from_secs(1);
 /// Less than a control plane node waits for a slow disk, which another one would wait for too.
 const ASK_NO_OTHER_AFTER: Duration = Duration::from_secs(30);
 const ANSWER_SETTINGS_WITHIN: Duration = Duration::from_secs(60);
@@ -224,6 +228,7 @@ struct Shared {
     recording: Mutex<()>,
     left: LeftChats,
     is_leaving: AtomicBool,
+    handing_over: StdMutex<BTreeSet<ChatId>>,
     /// Held to read while this machine gets a chat, so that none is missed when
     /// it leaves.
     gaining_chat: RwLock<()>,
@@ -497,6 +502,7 @@ impl Network {
             recording: Mutex::default(),
             left,
             is_leaving: AtomicBool::new(false),
+            handing_over: StdMutex::default(),
             gaining_chat: RwLock::default(),
             copies,
             updates: OwnUpdates::new(routing.clone()),
@@ -1146,6 +1152,23 @@ impl Network {
         Ok(recorded.map_or_else(|| state.place.clone(), |recorded| recorded.place))
     }
 
+    /// The machine that a person chose for the chat, if the chat runs nowhere else. That
+    /// does not count while the group does not allow the machine.
+    pub fn only_machine(&self, chat: ChatId, state: &ChatState) -> Answer<Option<MachineId>> {
+        let chosen = self.chosen_place(chat, state)?.machine;
+        let Ok(place) = self.place() else {
+            return Ok(chosen);
+        };
+        let rules = place.rules();
+        Ok(chosen.filter(|machine| !is_unticked(&rules, state.group, machine)))
+    }
+
+    /// Whether the group stopped allowing this machine.
+    pub fn is_unticked(&self, group: Option<GroupId>) -> bool {
+        let place = self.place();
+        place.is_ok_and(|place| is_unticked(&place.rules(), group, place.mesh.machine()))
+    }
+
     /// The policy that applies in place of the group's on the machine that a person chose
     /// for the chat, or on any if none was chosen. If the ledger does not know whether the
     /// chat was started in a folder, that is the stricter of the group's two, because the
@@ -1244,6 +1267,11 @@ impl Network {
         let recorded = facts.and_then(|facts| Some(facts.chats.get(&chat)?.owner.clone()));
         let is_here = || place.rights.owned_chat(chat).is_some();
         recorded.or_else(|| is_here().then(|| place.mesh.machine().clone()))
+    }
+
+    /// The newest term of a chat in the ledger here.
+    pub fn term_of(&self, chat: ChatId) -> Option<Term> {
+        Some(self.known_chat(chat).ok()?.term)
     }
 
     /// Whether `machine` runs a chat. If the ledger here does not say so, this waits
@@ -1380,6 +1408,16 @@ impl Network {
             .is_ok_and(|place| place.mesh.links().borrow().contains_key(machine))
     }
 
+    /// Whether a machine that something just failed with is still online a moment later.
+    pub async fn stays_online(&self, machine: &MachineId) -> bool {
+        let links = self.place().map(|place| place.mesh.links());
+        let Ok(mut links) = links else {
+            return false;
+        };
+        let lost = links.wait_for(|links| !links.contains_key(machine));
+        timeout(LOSS_NOTICED_WITHIN, lost).await.is_err()
+    }
+
     pub async fn send_copy(&self, machine: &MachineId, copy: &LogCopy) -> Answer<Held> {
         let place = self.place()?;
         let answer: Option<Answer<Held>> = ask(&place.mesh, machine, COPY_LOG, copy).await;
@@ -1460,8 +1498,9 @@ impl Network {
         self.0.settings.subscribe()
     }
 
-    /// Whether a person on this machine may read a chat of this group. In no
-    /// network there is nobody to forbid it.
+    /// Whether a person on this machine may read the log that it has of a chat of this group.
+    /// It may not if that log is an old one, because the group does not allow this machine to
+    /// have it. In no network there is nobody to forbid it.
     pub fn may_open_here(&self, chat: ChatId, group: Option<GroupId>) -> Answer<()> {
         let Some(machine) = self.machine() else {
             return Ok(());
@@ -1470,7 +1509,15 @@ impl Network {
             return Ok(());
         }
 
-        self.may_open(group, &machine)
+        let place = self.place()?;
+        let rules = place.rules();
+        let is_here = place.rights.owned_chat(chat).is_some() || self.is_handing_over(chat);
+        let may_open = match is_here {
+            true => rules.may_open_chat(group, &machine, &machine),
+            false if is_unticked(&rules, group, &machine) => rules.may_host(group, &machine),
+            false => rules.may_open(group, &machine),
+        };
+        may_open.map_err(not_allowed)
     }
 
     /// Whether a person at a phone may read a chat of this machine. This machine has to be
@@ -1489,17 +1536,18 @@ impl Network {
         }
 
         let group = self.recorded_group(chat).unwrap_or(group);
-        let place = self.place()?;
-        let rules = place.rules();
-        rules
-            .may_open(group, place.mesh.machine())
-            .and_then(|()| rules.may_open(group, phone))
-            .map_err(not_allowed)
+        self.may_open_here(chat, group)?;
+        self.may_open(group, phone)
     }
 
-    /// Whether a machine may use the chats of this one as a phone does.
+    /// Whether a machine may use the chats of this one as a phone does. A control plane node
+    /// reads those that it may not keep.
     pub fn admit_phone(&self, machine: &MachineId) -> Answer<()> {
         let place = self.place()?;
+        if place.control_plane().contains(machine) {
+            return Ok(());
+        }
+
         place.ledger()?;
         if self.is_viewer(machine) {
             return Ok(());
@@ -1522,7 +1570,7 @@ impl Network {
         let rules = place.rules();
         let here = place.mesh.machine();
         rules.may_open(group, phone).map_err(not_allowed)?;
-        rules.may_open(group, here).map_err(not_allowed)?;
+        rules.may_host(group, here).map_err(not_allowed)?;
         let before = PlaceChoice::default();
         let allowed = rules.may_place(phone, group, &before, false, chosen);
         allowed.map(drop).map_err(not_allowed)
@@ -1560,19 +1608,16 @@ impl Network {
         is_there
     }
 
-    /// The groups whose chats a person on this machine may read. `None` in no network, where
-    /// it is every one.
-    pub fn groups_open_here(&self) -> Option<BTreeSet<Option<GroupId>>> {
-        Some(self.place().ok()?.open_groups())
-    }
-
-    /// Those that let the agent of `chat` read their chats, too. Its own group is one of them
-    /// only if it lists itself. Only a control plane node knows.
+    /// The groups that let the agent of `chat` read their chats, too. Its own group is one of them
+    /// only if it lists itself. None while the chat's machine is one that its group stopped
+    /// allowing. Only a control plane node knows.
     pub fn groups_open_to(&self, chat: ChatId) -> Answer<BTreeSet<Option<GroupId>>> {
         let place = self.place()?;
         let facts = place.facts()?;
         let caller = owned_chat(&facts, chat, Term::FIRST)?;
         let rules = rules(&facts.settings);
+        let may_host = rules.may_host(caller.group, &caller.owner);
+        may_host.map_err(not_allowed)?;
         let access = rules.identify(&caller.owner, &caller, caller.term);
         let access = access.map_err(not_allowed)?;
         let mut groups = place.open_groups();
@@ -1595,11 +1640,7 @@ impl Network {
                 return answer;
             }
 
-            let news = self.news().follow();
-            let is_moving = news
-                .borrow()
-                .of(chat)
-                .is_some_and(|it| it.progress.is_some());
+            let is_moving = self.is_arriving(chat);
             let now = place.find_owner(chat, place.rights.seen()).await;
             let has_moved = now.is_ok_and(|now| now != owner);
             if !has_moved && !(is_moving && self.is_online(&owner)) {
@@ -1765,6 +1806,26 @@ impl Network {
         ))
     }
 
+    /// Keeps a chat open here that this machine gives up, until the ledger names another owner
+    /// or this machine has it back.
+    pub fn set_handing_over(&self, chat: ChatId, is_handing_over: bool) {
+        let mut chats = self.handing_over();
+        if is_handing_over {
+            chats.insert(chat);
+        } else if chats.remove(&chat) {
+            self.0.rights.send_replace(());
+        }
+    }
+
+    fn is_handing_over(&self, chat: ChatId) -> bool {
+        self.handing_over().contains(&chat)
+    }
+
+    fn handing_over(&self) -> std::sync::MutexGuard<'_, BTreeSet<ChatId>> {
+        let chats = self.0.handing_over.lock();
+        chats.unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Returns once this machine will never run the chat in `term` again.
     pub async fn give_up(&self, chat: ChatId, term: Term) -> Answer<()> {
         let given_up = self.place()?.rights.give_up(chat, term).await;
@@ -1831,7 +1892,7 @@ impl Network {
         let host = to.clone();
         let allowed = move |facts: &Facts| match facts.chats.get(&chat) {
             Some(known) => may_go_to(facts, known, &host),
-            None => Ok(false),
+            None => Ok(NewOwner::default()),
         };
         let taken_over = ledger.take_over(chat, term, to, allowed).await;
         taken_over.map_err(not_changed)?;
@@ -1970,6 +2031,16 @@ impl Network {
         agent: Option<&AgentChoice>,
     ) -> Answer<()> {
         self.may_host_here(group)?;
+        self.may_take_route(group, route, agent)
+    }
+
+    /// Refuses a route that a chat of this group may not have.
+    pub fn may_take_route(
+        &self,
+        group: Option<GroupId>,
+        route: Option<RouteId>,
+        agent: Option<&AgentChoice>,
+    ) -> Answer<()> {
         let Ok(place) = self.place() else {
             return match route {
                 Some(_) => Err(no_groups_yet()),
@@ -1991,6 +2062,29 @@ impl Network {
             Err(_) if group.is_none() => Ok(()),
             Err(_) => Err(no_groups_yet()),
         }
+    }
+
+    /// Refuses a group that no machine may run chats of, so that none of them can go on.
+    pub fn may_go_on(&self, group: Option<GroupId>) -> Answer<()> {
+        let Ok(place) = self.place() else {
+            return Ok(());
+        };
+        let hosts = place.rules().hosts(group, None, Move::ByPerson);
+        if !hosts.map_err(not_allowed)?.is_empty() {
+            return Ok(());
+        }
+
+        let told = place.told.borrow();
+        let id = SettingId::Group(group);
+        let settings = told.settings.iter().find(|(setting, _)| *setting == id);
+        let name = settings.and_then(|(_, value)| Some(value.read::<Group>().ok()?.name));
+        let name = name.unwrap_or_else(|| "this group".to_owned());
+        Err(refusal(
+            ErrorReason::NotAllowed,
+            format!(
+                "No machine may run the chats of {name}. Tick one under \"Can run on\" in the settings of {name}"
+            ),
+        ))
     }
 
     /// A machine without a network treats its chats as the No Group of a new one.
@@ -2236,16 +2330,21 @@ impl Place {
         rules(told.settings.iter().map(|(id, value)| (id, value)))
     }
 
+    /// Those whose chats this machine may have.
     fn open_groups(&self) -> BTreeSet<Option<GroupId>> {
         let (rules, me) = (self.rules(), self.mesh.machine());
+        let mut groups = self.groups();
+        groups.retain(|group| rules.may_host(*group, me).is_ok());
+        groups
+    }
+
+    fn groups(&self) -> BTreeSet<Option<GroupId>> {
         let told = self.told.borrow();
         let groups = told.settings.iter().filter_map(|(id, _)| match id {
             SettingId::Group(group) => Some(*group),
             _ => None,
         });
-        groups
-            .filter(|group| rules.may_open(*group, me).is_ok())
-            .collect()
+        groups.collect()
     }
 
     fn control_plane(&self) -> Vec<MachineId> {
@@ -2656,7 +2755,7 @@ impl Place {
                 let allowed = |facts: &Facts| match owned(facts) {
                     Some(known) => {
                         let rules = rules(&facts.settings);
-                        rules.may_open(known.group, caller)?;
+                        rules.may_open_chat(known.group, &known.owner, caller)?;
                         let is_protected = known.is_place_protected;
                         let before = &known.place;
                         Ok(rules.may_place(caller, known.group, before, is_protected, &place)?)
@@ -2677,9 +2776,10 @@ impl Place {
             }
             ChatChange::Move { term, to } => {
                 let allowed = |facts: &Facts| match owned(facts) {
-                    Some(known) if known.owner == *caller && to == *caller => {
-                        Ok(keeps_answers(facts, &known))
-                    }
+                    Some(known) if known.owner == *caller && to == *caller => Ok(NewOwner {
+                        keeps_answers: keeps_answers(facts, &known),
+                        clears_machine: false,
+                    }),
                     Some(known) if known.owner == *caller => may_go_to(facts, &known, &to),
                     _ => Err("Only the machine that runs a chat can move it".into()),
                 };
@@ -2699,7 +2799,10 @@ impl Place {
             }
             ChatChange::Delete => {
                 let allowed = |facts: &Facts| match owned(facts) {
-                    Some(known) => Ok(rules(&facts.settings).may_open(known.group, caller)?),
+                    Some(known) => {
+                        let rules = rules(&facts.settings);
+                        Ok(rules.may_open_chat(known.group, &known.owner, caller)?)
+                    }
                     None => Ok(()),
                 };
                 ledger.delete_chat(chat, allowed).await
@@ -2767,7 +2870,8 @@ impl Place {
                 "This chat does not exist, or was deleted",
             )
         })?;
-        let allowed = rules(&facts.settings).may_open(known.group, asker);
+        let rules = rules(&facts.settings);
+        let allowed = rules.may_open_chat(known.group, &known.owner, asker);
         allowed.map_err(not_allowed)?;
         Ok(known.owner.clone())
     }
@@ -3767,24 +3871,31 @@ fn may_host(
     Ok(rules(&facts.settings).may_host(group, machine)?)
 }
 
-/// Whether the chat may get this owner. A chat without a sandbox could otherwise be
-/// handed to a machine that nobody chose for it. Answers as [`keeps_answers`] does.
+/// Whether the chat may get this owner, and what changes with it. A chat without a sandbox
+/// could otherwise be handed to a machine that nobody chose for it. The choice no longer
+/// counts once the group stopped allowing that machine.
 fn may_go_to(
     facts: &Facts,
     chat: &runtime_ledger::Chat,
     machine: &MachineId,
-) -> Result<bool, Box<dyn Error + Send + Sync>> {
+) -> Result<NewOwner, Box<dyn Error + Send + Sync>> {
     may_host(facts, chat.group, machine)?;
-    if chat
-        .place
-        .machine
-        .as_ref()
-        .is_some_and(|only| only != machine)
-    {
+    let other = chat.place.machine.as_ref().filter(|only| *only != machine);
+    let rules = rules(&facts.settings);
+    let clears_machine = other.is_some_and(|only| is_unticked(&rules, chat.group, only));
+    if other.is_some() && !clears_machine {
         return Err("This chat runs only on the machine that was chosen for it".into());
     }
 
-    Ok(keeps_answers(facts, chat))
+    Ok(NewOwner {
+        keeps_answers: keeps_answers(facts, chat),
+        clears_machine,
+    })
+}
+
+fn is_unticked(rules: &Rules, group: Option<GroupId>, machine: &MachineId) -> bool {
+    let may_host = rules.may_host(group, machine);
+    matches!(may_host, Err(runtime_access::Refusal::MachineNotAllowed(_)))
 }
 
 /// Whether what a person allowed for the whole chat goes along when it leaves its machine.

@@ -43,6 +43,7 @@ use crate::{
     desktop::Viewer,
     follow_network::FollowingNetwork,
     harness_settings::list_harness_settings,
+    live::{AskElsewhere, LiveList, list_elsewhere},
     network::{FollowingStore, FoundNetwork, Network, Query, router_of},
     notifications::Window,
     reader::Reader,
@@ -123,6 +124,7 @@ pub async fn serve(
         to_client,
         app,
         opens_desktops,
+        elsewhere: AskElsewhere::new(reader.clone()),
         reader,
         chats,
         network,
@@ -182,6 +184,7 @@ struct Connection<R> {
     opens_desktops: bool,
     reader: Reader,
     channels: Channels,
+    elsewhere: AskElsewhere,
     chats: Chats,
     network: Network,
     /// The machine that used this connection's invitation and waits.
@@ -382,6 +385,17 @@ impl<R: AsyncBufRead + Unpin> Connection<R> {
             window.used();
         }
 
+        if let Some(chat) = asked_where_it_lives(&command)
+            && let Some(may_open) = self.chats.may_open_elsewhere(&self.reader, chat).await
+        {
+            if let Err(error) = may_open {
+                return Some(Err(error));
+            }
+
+            let answer = self.elsewhere.ask(chat, command);
+            return self.answer_later(id, answer);
+        }
+
         let result = match command {
             Command::StartChat(start) => {
                 let (chats, chat) = (self.chats.clone(), start.chat);
@@ -394,7 +408,15 @@ impl<R: AsyncBufRead + Unpin> Connection<R> {
                 self.starting.insert(chat, starting);
                 return None;
             }
-            Command::ListChats { tags } => self.chats.list(&self.reader, tags).await,
+            Command::ListChats { tags } => {
+                let (chats, reader) = (self.chats.clone(), self.reader.clone());
+                return self.answer_later(id, async move {
+                    let elsewhere = list_elsewhere(&reader, &tags).await;
+                    let mut listed = chats.list(&reader, tags).await?;
+                    listed.extend(elsewhere);
+                    Ok(Reply::Chats(listed))
+                });
+            }
             Command::SearchChats { text, tags, limit } => {
                 let (chats, reader) = (self.chats.clone(), self.reader.clone());
                 return self.answer_later(id, async move {
@@ -866,16 +888,15 @@ impl<R: AsyncBufRead + Unpin> Connection<R> {
         self.wait_until_started(chat).await;
         stop(self.following.remove(&chat)).await;
         let (to_client, reader) = (self.to_client.clone(), self.reader.clone());
-        let (reply, following) = match self.chats.follow(reader, chat, from, to_client).await {
+        let following = self
+            .chats
+            .follow(reader.clone(), chat, from, to_client.clone());
+        let (reply, following) = match following.await {
             Ok(following) => following,
             Err(error) => return Some(Err(error)),
         };
-        let task = tokio::spawn(answer_first(
-            self.to_client.clone(),
-            id,
-            reply,
-            following.run(),
-        ));
+        let following = following.run(self.chats.clone(), reader, chat, to_client.clone());
+        let task = tokio::spawn(answer_first(to_client, id, reply, following));
         self.following.insert(chat, task);
         None
     }
@@ -887,6 +908,7 @@ impl<R: AsyncBufRead + Unpin> Connection<R> {
     ) -> Option<Result<Reply, CommandError>> {
         stop(self.following_list.take()).await;
         let (to_client, reader) = (self.to_client.clone(), self.reader.clone());
+        let elsewhere = LiveList::new(reader.clone(), tags.clone(), to_client.clone());
         let (reply, following) = match self.chats.follow_list(reader, tags, to_client).await {
             Ok(following) => following,
             Err(error) => return Some(Err(error)),
@@ -895,7 +917,9 @@ impl<R: AsyncBufRead + Unpin> Connection<R> {
             self.to_client.clone(),
             id,
             reply,
-            following.run(),
+            async move {
+                tokio::join!(following.run(), elsewhere.run());
+            },
         )));
         None
     }
@@ -1114,6 +1138,27 @@ fn may_app_ask(command: &Command) -> bool {
         | Command::Notifications(_)
         | Command::CloneAgain { .. }
         | Command::AnswerAgent { .. } => false,
+    }
+}
+
+/// The chat of a command that only a machine with that chat can carry out.
+fn asked_where_it_lives(command: &Command) -> Option<ChatId> {
+    match command {
+        Command::ReadEarlier { chat, .. }
+        | Command::SendPrompt { chat, .. }
+        | Command::WithdrawPrompt { chat, .. }
+        | Command::StopTurn { chat, .. }
+        | Command::StopOwnTurn { chat, .. }
+        | Command::CloneAgain { chat }
+        | Command::SetOption { chat, .. }
+        | Command::SetRoute { chat, .. }
+        | Command::SetArchived { chat, .. }
+        | Command::SetLimits { chat, .. }
+        | Command::SetTags { chat, .. }
+        | Command::MoveChat { chat, .. }
+        | Command::DeleteChat { chat }
+        | Command::AnswerAgent { chat, .. } => Some(*chat),
+        _ => None,
     }
 }
 

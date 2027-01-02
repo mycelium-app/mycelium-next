@@ -64,9 +64,12 @@ pub struct FollowingList {
     log: Arc<Log>,
     reader: Reader,
     settings: watch::Receiver<()>,
+    rights: watch::Receiver<()>,
     tags: BTreeSet<Tag>,
     changes: Receiver<ChatId>,
     known: BTreeMap<ChatId, ChatSummary>,
+    /// Those that are read on another machine, which `LiveList` tells of.
+    elsewhere: BTreeSet<ChatId>,
     to_client: mpsc::Sender<FromServer>,
 }
 
@@ -81,15 +84,18 @@ impl FollowingList {
     ) -> Result<(Reply, Self)> {
         let changes = changes.follow();
         let settings = reader.network().follow_settings();
+        let rights = reader.network().follow_rights();
         let chats = list(log.clone(), &reader, tags.clone()).await?;
         let known = chats.iter().map(|chat| (chat.chat, chat.clone())).collect();
         let following = Self {
             log,
             settings,
+            rights,
             reader,
             tags,
             changes,
             known,
+            elsewhere: BTreeSet::new(),
             to_client,
         };
         Ok((Reply::Chats(chats), following))
@@ -104,6 +110,7 @@ impl FollowingList {
                     Err(RecvError::Closed) => return,
                 },
                 Ok(()) = self.settings.changed() => self.catch_up().await,
+                Ok(()) = self.rights.changed() => self.report_closed().await,
             };
             match result {
                 Ok(true) => {}
@@ -127,6 +134,22 @@ impl FollowingList {
         Ok(true)
     }
 
+    /// Reports those that another machine runs now and that may not be shown here any more.
+    /// False once the client is gone.
+    async fn report_closed(&mut self) -> Result<bool> {
+        let listed = self.known.values();
+        let listed = listed.filter(|it| !self.elsewhere.contains(&it.chat));
+        let closed = listed.filter(|it| self.reader.may_open(it.chat, it.group).is_err());
+        let closed: Vec<_> = closed.map(|it| it.chat).collect();
+        for chat in closed {
+            if !self.report(chat).await? {
+                return Ok(false);
+            }
+        }
+
+        Ok(true)
+    }
+
     async fn report(&mut self, chat: ChatId) -> Result<bool> {
         let log = self.log.clone();
         let state = match blocking(move || log.state(chat)).await {
@@ -137,13 +160,19 @@ impl FollowingList {
             Err(error) => return Err(error),
         };
         if self.reader.may_open(chat, state.group).is_err() {
+            if self.reader.may_open_elsewhere(chat).is_some() {
+                self.elsewhere.insert(chat);
+                return Ok(true);
+            }
+
             return self.send_gone(chat).await;
         }
 
         let summary = summarise(self.reader.network(), chat, state);
         let before = self.known.get(&chat);
         let is_listed = summary.tags.is_superset(&self.tags);
-        let is_news = before != Some(&summary);
+        let is_back = self.elsewhere.remove(&chat);
+        let is_news = is_back || before != Some(&summary);
         if !is_news || (before.is_none() && !is_listed) {
             return Ok(true);
         }

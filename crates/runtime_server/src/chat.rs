@@ -709,6 +709,8 @@ impl Chat {
                             take_back(&network, log, id).await?;
                         }
 
+                        network.set_handing_over(id, false);
+
                         Ok(())
                     }));
                 }
@@ -925,7 +927,7 @@ impl Chat {
             }
             Change::SetRoute { route, agent } => {
                 self.network
-                    .may_run(self.state.group, route, agent.as_ref())?;
+                    .may_take_route(self.state.group, route, agent.as_ref())?;
                 if (route, &agent) != (self.state.route, &self.state.chosen_agent) {
                     self.append(vec![RouteChanged { route, agent }.into()], None)
                         .await
@@ -945,6 +947,7 @@ impl Chat {
                     ));
                 }
 
+                self.network.may_go_on(self.state.group)?;
                 let (id, term) = (self.id, self.state.newest.term);
                 self.write(move |log| log.queue_prompt(id, term, now(), &prompt))
                     .await
@@ -1682,6 +1685,7 @@ impl Chat {
             .map_err(refused)?;
         self.wait_until_saved_elsewhere().await?;
         self.send_session().await?;
+        self.network.set_handing_over(self.id, true);
         self.network.give_up(self.id, term).await?;
         let going_to = to.clone();
         let change = ChatChange::Move { term, to };
@@ -1695,6 +1699,7 @@ impl Chat {
         moved?;
         self.tell(None, Some(moving.progress(&self.network)));
         self.network.news().hand_on(self.id, &going_to);
+        self.network.set_handing_over(self.id, false);
         Ok(())
     }
 
@@ -1704,7 +1709,7 @@ impl Chat {
             self.network.knows_repositories(to)?;
         }
 
-        let only = self.network.chosen_place(self.id, &self.state)?.machine;
+        let only = self.network.only_machine(self.id, &self.state)?;
         if only.is_some_and(|only| only != *to) {
             return Err(refusal(
                 ErrorReason::Conflict,
@@ -1786,8 +1791,8 @@ impl Chat {
     /// Takes the chat to the machine that a person chose for it, between two turns. One that
     /// apps may still put files into goes with its first message. Returns whether it moves.
     async fn follow_place(&mut self) -> bool {
-        let place = self.network.chosen_place(self.id, &self.state);
-        let only = place.ok().and_then(|place| place.machine);
+        let only = self.network.only_machine(self.id, &self.state);
+        let only = only.ok().flatten();
         if let Some(moving) = &self.moving {
             let is_wanted = only.as_ref() == Some(&moving.to);
             if is_wanted || (only.is_none() && !moving.follows_place) {
@@ -2565,7 +2570,7 @@ impl Chat {
     }
 
     async fn wanted(&mut self) -> runtime_log::Result<Wanted> {
-        let chosen = self.network.chosen_place(self.id, &self.state).ok();
+        let only = self.network.only_machine(self.id, &self.state);
         Ok(Wanted {
             started: self.last_start().await?,
             is_running_here: self.agent.is_some(),
@@ -2575,7 +2580,7 @@ impl Chat {
             group: self.state.group,
             route: self.state.route,
             agent: self.state.chosen_agent.clone(),
-            only: chosen.and_then(|chosen| chosen.machine),
+            only: only.ok().flatten(),
             has_policy: matches!(self.policy(), Ok(Some(_))),
             last_active: self.state.last_active,
         })
@@ -3101,8 +3106,8 @@ impl Chat {
 
     /// Why a chat without a message is not on the machine that a person chose for it.
     fn why_not_moved(&self) -> Option<String> {
-        let place = self.network.chosen_place(self.id, &self.state).ok()?;
-        let to = place.machine.filter(|_| !self.has_work())?;
+        let only = self.network.only_machine(self.id, &self.state).ok()?;
+        let to = only.filter(|_| !self.has_work())?;
         let failed = self.failed_moves.get(&to)?;
         Some(format!(
             "This chat has not moved to {}. {}. It is tried again by itself.",
@@ -3187,12 +3192,16 @@ impl Chat {
     /// Whether an agent that has no turn runs with another policy than the chat has or
     /// without what this machine can enforce now, for a route that the chat may no longer
     /// use, with tools that changed and that it does not read again, or without the proxy for
-    /// Git servers. While the control plane has not said which policy applies, the agent stays.
+    /// Git servers, or on a machine that the group stopped allowing. While the control plane has not said which policy applies, the agent stays.
     async fn has_outdated_agent(&mut self) -> bool {
         let is_starting = self.state.is_starting();
         let is_busy = is_starting || self.state.turn.is_some() || self.pending_prompt().is_some();
         if self.agent.is_none() || is_busy {
             return false;
+        }
+
+        if self.network.is_unticked(self.state.group) {
+            return true;
         }
 
         if let Ok(wanted) = self.wanted().await
@@ -3422,8 +3431,8 @@ impl Chat {
             self.state.chosen_agent.as_ref(),
         );
         may_run.map_err(|error| anyhow!(error.message))?;
-        let chosen = self.network.chosen_place(self.id, &self.state);
-        let only = chosen.map_err(|error| anyhow!(error.message))?.machine;
+        let only = self.network.only_machine(self.id, &self.state);
+        let only = only.map_err(|error| anyhow!(error.message))?;
         if only.is_some() && only != self.network.machine() {
             bail!("another machine was chosen for this chat");
         }

@@ -4,15 +4,15 @@ use std::collections::BTreeSet;
 
 use runtime_protocol::{
     app::{Address, Record},
-    id::{ChatId, GroupId, PromptId, Timestamp},
+    id::{ChatId, GroupId, MachineId, PromptId, Timestamp},
     raw::RawJson,
 };
 use swarm_app::moment::{
-    Doing, Happened, PART, activity, agents_at, happenings, said_at, said_now,
+    By, Doing, Happened, PART, activity, agents_at, happenings, said_at, said_now,
 };
 use swarm_protocol::{
-    action::{Action, Actor, NewTalk, Say, Start, act},
-    agent::{Duty, Wake},
+    action::{Action, Actor, NewTalk, Say, Start, WithoutDuty, act},
+    agent::{Duty, Place, Wake},
     book::Book,
     history::{Outcome, Round},
     id::{AgentId, MessageId, TalkId},
@@ -25,6 +25,18 @@ const TODAY: Timestamp = Timestamp(20_815 * DAY);
 
 fn at(hours: u64, minutes: u64) -> Timestamp {
     Timestamp(TODAY.0 + hours * HOUR + minutes * MINUTE)
+}
+
+fn duty() -> Duty {
+    Duty {
+        text: "Keep every machine below 80% full.".into(),
+        timer: None,
+        pushed: None,
+        works_on: Vec::new(),
+        may_start: 0,
+        route: None,
+        tokens_a_day: 5_000_000,
+    }
 }
 
 #[derive(Default)]
@@ -47,15 +59,7 @@ impl Day {
             chat: ChatId::generate(),
             name: name.into(),
             group,
-            duty: Duty {
-                text: "Keep every machine below 80% full.".into(),
-                timer: None,
-                pushed: None,
-                works_on: Vec::new(),
-                may_start: 0,
-                route: None,
-                tokens_a_day: 5_000_000,
-            },
+            duty: duty(),
             instructions: String::new(),
         };
         self.act(Actor::Person, Action::Start(Box::new(start)), now);
@@ -153,8 +157,47 @@ fn a_day_has_what_happened_on_it_with_the_latest_first() {
     assert_eq!(today.len(), 2);
 
     let yesterday = happenings(&day.book, Timestamp(TODAY.0 - DAY), None);
-    assert!(matches!(yesterday[0].what, Happened::Started { by: None }));
+    assert!(matches!(
+        yesterday[0].what,
+        Happened::Started { by: By::Person }
+    ));
     assert_eq!(yesterday.len(), 1);
+}
+
+#[test]
+fn what_a_chat_without_a_duty_did_is_not_shown_as_done_by_the_person() {
+    let mut day = Day::default();
+    let orion = MachineId::new("orion");
+    let assistant = WithoutDuty {
+        chat: ChatId::generate(),
+        group: None,
+        machines: [orion.clone()].into(),
+    };
+    let by = Actor::Chat(&assistant);
+    let agent = AgentId::generate();
+    let start = Start {
+        agent,
+        chat: ChatId::generate(),
+        name: "Disk keeper".into(),
+        group: None,
+        duty: Duty {
+            works_on: vec![Place {
+                machine: orion,
+                folder: None,
+            }],
+            ..duty()
+        },
+        instructions: String::new(),
+    };
+    day.act(by, Action::Start(Box::new(start)), at(8, 0));
+    day.act(by, Action::Stop { agent }, at(9, 0));
+
+    let today = happenings(&day.book, TODAY, None);
+    assert!(matches!(
+        today[0].what,
+        Happened::Changed { by: By::Chat, .. }
+    ));
+    assert!(matches!(today[1].what, Happened::Started { by: By::Chat }));
 }
 
 #[test]

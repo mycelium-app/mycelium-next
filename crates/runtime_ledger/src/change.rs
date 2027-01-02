@@ -228,16 +228,22 @@ fn follow_switch(facts: &Facts, chat: &mut Chat, group_moves_chats: bool) {
     };
 }
 
-/// Frees the chats that a removed machine owned or that were to run only there. A policy
-/// that is not protected goes too, because it held only on that machine.
+/// Lets a chat run on other machines than the chosen one. A policy that is not protected
+/// goes too, because it held only on that machine.
+fn clear_machine(chat: &mut Chat) {
+    if chat.is_place_protected {
+        chat.place.machine = None;
+    } else {
+        chat.place = PlaceChoice::default();
+    }
+}
+
+/// Frees the chats that a removed machine owned or that were to run only there.
 pub(crate) fn chats_without(facts: &Facts, machine: &MachineId) -> Vec<Edit> {
     let freed = facts.chats.iter().filter_map(|(id, now)| {
         let mut next = now.clone();
         if now.place.machine.as_ref() == Some(machine) {
-            next.place.machine = None;
-            if !now.is_place_protected {
-                next.place = PlaceChoice::default();
-            }
+            clear_machine(&mut next);
         } else if now.owner != *machine {
             return None;
         }
@@ -404,14 +410,25 @@ pub(crate) fn add_holder(facts: &Facts, id: ChatId, holder: &MachineId) -> Edits
     one(Fact::Chat(id, next))
 }
 
+/// What a new owner changes beside who runs the chat.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NewOwner {
+    /// Whether what a person allowed for the whole chat goes along.
+    pub keeps_answers: bool,
+    /// Whether the chat no longer runs only on the machine that was chosen for it. A
+    /// protected policy stays, and so does who may change it. Any other policy goes with
+    /// the machine.
+    pub clears_machine: bool,
+}
+
 /// Gives the chat a new owner. The caller knows that the owner of `term` no
-/// longer runs it, and whether what a person allowed there for the whole chat goes along.
+/// longer runs it.
 pub(crate) fn change_owner(
     facts: &Facts,
     id: ChatId,
     term: Term,
     owner: &MachineId,
-    keeps_answers: bool,
+    with: NewOwner,
 ) -> Edits {
     let now = chat(facts, id)?;
     if now.term == term.next() && now.owner == *owner {
@@ -426,8 +443,12 @@ pub(crate) fn change_owner(
     let mut next = now.clone();
     next.owner = owner.clone();
     next.term = term.next();
-    if !keeps_answers {
+    if !with.keeps_answers {
         next.answers_since = Some(next.term);
+    }
+
+    if with.clears_machine {
+        clear_machine(&mut next);
     }
 
     next.holders.insert(owner.clone());

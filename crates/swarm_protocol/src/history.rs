@@ -44,8 +44,10 @@ pub enum Outcome {
 pub struct Event {
     pub agent: AgentId,
     pub at: Timestamp,
-    /// `None` is a person.
+    /// `None` is a person, or the chat in `by_chat`.
     pub by: Option<AgentId>,
+    #[serde(default)]
+    pub by_chat: Option<ChatId>,
     pub what: What,
 }
 
@@ -69,6 +71,8 @@ pub struct Gone {
     /// Its chats, which are deleted with it.
     pub chats: Vec<ChatId>,
     pub started_by: Option<AgentId>,
+    #[serde(default)]
+    pub started_by_chat: Option<ChatId>,
     pub started_at: Timestamp,
     pub at: Timestamp,
     /// Its tokens still count towards the limit of the day.

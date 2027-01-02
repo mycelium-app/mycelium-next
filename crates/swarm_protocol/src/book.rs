@@ -215,6 +215,14 @@ impl Book {
             .map(|(agent, _)| *agent)
     }
 
+    /// Whether an agent has or had its rounds in this chat.
+    pub fn is_of_an_agent(&self, chat: ChatId) -> bool {
+        let mut agents = self.agents.values().map(|kept| &kept.value);
+        let mut gone = self.gone.values();
+        agents.any(|agent| agent.chat == chat || agent.old_chats.contains(&chat))
+            || gone.any(|kept| kept.value.chats.contains(&chat))
+    }
+
     /// Whether the agent has to go on in a new chat with this duty in this group.
     pub fn needs_new_chat(&self, agent: AgentId, duty: &Duty, group: Option<GroupId>) -> bool {
         let kept = self.agents.get(&agent);

@@ -12,21 +12,27 @@ use runtime_client::app::{
 };
 use runtime_protocol::{
     app::{self, ChannelId, Event as AppEvent},
-    command::{ChatSummary, Command, CommandError, ErrorReason, FollowFrom, FromServer, Reply},
-    id::{AppId, ChatId, GroupId, MachineId, Mark, Position, PromptId, Tag, Term, Timestamp},
+    command::{
+        ChatSummary, Command, CommandError, ErrorReason, FollowFrom, FromServer, MachineSummary,
+        Reply,
+    },
+    id::{
+        AppId, ChatId, GroupId, MachineId, Mark, McpServerId, Position, PromptId, Tag, Term,
+        Timestamp,
+    },
     log::{
         AcpMessage, AcpSide, Entry, Event, PromptAccepted, PromptQueued, Status, TurnEnded,
         TurnOutcome,
     },
     mycelium::Reading,
     raw::RawJson,
-    settings::{PlaceChoice, Role},
+    settings::{PlaceChoice, Role, Rule},
 };
 use serde_json::{Value, json};
 use swarm_protocol::{
     TAG,
     action::{Action, Actor, Start},
-    agent::Duty,
+    agent::{Duty, Place},
     book::Book,
     history::Outcome,
     id::{AgentId, WakeUpId},
@@ -239,9 +245,20 @@ impl Network {
         tool: &str,
         arguments: Value,
     ) -> Result<String, ToolError> {
+        self.call_from(round.chat, Some(self.work), tool, arguments)
+            .await
+    }
+
+    async fn call_from(
+        &self,
+        chat: ChatId,
+        group: Option<GroupId>,
+        tool: &str,
+        arguments: Value,
+    ) -> Result<String, ToolError> {
         let caller = Caller {
-            chat: round.chat,
-            group: Some(self.work),
+            chat,
+            group,
             agent: "An agent".into(),
             approved: false,
         };
@@ -265,6 +282,24 @@ fn report(runtime: &PretendRuntime, control_plane: &MachineId, chat: &ChatSummar
     }
 }
 
+fn machine_called(name: &str) -> MachineSummary {
+    MachineSummary {
+        machine: MachineId::new(name),
+        name: name.to_owned(),
+        is_this_machine: false,
+        is_online: true,
+        is_resting: false,
+        version: None,
+        joined_at: None,
+        offline_since: None,
+        links: Vec::new(),
+        chats: None,
+        sandbox_gaps: Vec::new(),
+        harness_versions: BTreeMap::new(),
+        updates: None,
+    }
+}
+
 fn refusal(reason: ErrorReason, message: String) -> CommandError {
     CommandError { reason, message }
 }
@@ -280,7 +315,10 @@ fn answer(
 ) -> Result<Reply, CommandError> {
     let mut chats = chats.lock().unwrap();
     let changed = match command {
-        Command::ListMachines => return Ok(Reply::Machines(Vec::new())),
+        Command::ListMachines => {
+            let names = ["atlas", "orion", "willow"];
+            return Ok(Reply::Machines(names.map(machine_called).into()));
+        }
         Command::FollowChats { .. } => {
             let known = chats.summaries.values();
             let known = known.filter(|chat| knows(control_plane, machine, chat));
@@ -796,6 +834,210 @@ async fn a_chat_without_a_duty_can_read_and_cannot_act() {
 
     let stopped = network.call(&elsewhere, "stop_any_agent", json!({ "agent": agent }));
     assert!(matches!(stopped.await, Err(ToolError::Failed(_))));
+}
+
+fn disk_keeper(works_on: Value) -> Value {
+    json!({
+        "name": "Disk keeper",
+        "duty": { "text": "Report how full the disk is.", "works_on": works_on },
+    })
+}
+
+fn why(refused: Result<String, ToolError>) -> String {
+    match refused {
+        Err(ToolError::Failed(message)) => message,
+        other => panic!("not refused: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn an_assistant_without_a_duty_starts_an_agent_on_a_machine_of_its_group() {
+    let mut network = Network::new();
+    network.start_servers();
+    let mut window = network.window(&network.atlas).await;
+    let assistant = ChatId::generate();
+    let work = Some(network.work);
+
+    let keeper = disk_keeper(json!(["orion"]));
+    let started = network.call_from(assistant, work, "start_agent", keeper);
+    let started = started.await.unwrap();
+    assert!(started.contains("Nothing tells you when one ends"));
+
+    let round = network.prompt().await;
+    assert!(
+        round
+            .text
+            .contains("A chat without a duty in Swarm started you.")
+    );
+    window.until(|window| !window.book.agents.is_empty()).await;
+    let (id, kept) = window.book.agents.first_key_value().unwrap();
+    assert!(started.contains(&id.to_string()));
+    assert_eq!(kept.group(), work);
+    let agent = &kept.value;
+    assert_eq!(
+        (agent.started_by, agent.started_by_chat),
+        (None, Some(assistant))
+    );
+    let orion = Place {
+        machine: network.orion.clone(),
+        folder: None,
+    };
+    assert_eq!(agent.duty.works_on, [orion]);
+    assert_eq!((agent.duty.may_start, agent.duty.route), (0, None));
+    assert_eq!(agent.duty.tokens_a_day, 20_000_000);
+
+    let listed = network.call_from(assistant, work, "list_agents", json!({}));
+    assert!(listed.await.unwrap().contains(r#""started_by_you":true"#));
+}
+
+#[tokio::test]
+async fn a_chat_without_a_duty_has_to_name_machines_that_its_group_may_use() {
+    let network = Network::new();
+    network.start_servers();
+    network.window(&network.atlas).await;
+    let assistant = ChatId::generate();
+    let work = Some(network.work);
+    for works_on in [
+        json!([]),
+        json!(["willow"]),
+        json!(["orion", "willow"]),
+        json!(["/srv/ledger"]),
+    ] {
+        let keeper = disk_keeper(works_on.clone());
+        let refused = network.call_from(assistant, work, "start_agent", keeper);
+        let message = why(refused.await);
+        assert!(message.contains("atlas, orion"), "{works_on}: {message}");
+    }
+
+    let mut keeper = disk_keeper(json!(["orion"]));
+    keeper["duty"]["when_branch_pushed"] = json!("release");
+    let refused = network.call_from(assistant, work, "start_agent", keeper);
+    assert!(why(refused.await).contains("Leave the branch out"));
+
+    let without_orion = group("Work", [&network.atlas]);
+    network.runtime.set_group(work, without_orion);
+    settle().await;
+    let keeper = disk_keeper(json!(["orion"]));
+    let refused = network.call_from(assistant, work, "start_agent", keeper);
+    assert!(why(refused.await).contains("orion is no machine"));
+
+    let window = network.window(&network.atlas).await;
+    assert!(window.book.agents.is_empty());
+}
+
+#[tokio::test]
+async fn a_chat_without_a_duty_acts_only_on_agents_that_it_started_in_its_group() {
+    let mut network = Network::new();
+    let home = GroupId::generate();
+    let machines = group("Home", [&network.atlas]);
+    network.runtime.set_group(Some(home), machines);
+    network.start_servers();
+    let mut window = network.window(&network.atlas).await;
+    let work = Some(network.work);
+    let foreign = window.start("Gardener", work, duty()).await;
+    network.prompt().await;
+    let assistant = ChatId::generate();
+    let keeper = disk_keeper(json!(["atlas"]));
+    let started = network.call_from(assistant, work, "start_agent", keeper);
+    started.await.unwrap();
+    network.prompt().await;
+    window.until(|window| window.book.agents.len() == 2).await;
+    let mut agents = window.book.agents.keys().copied();
+    let own = agents.find(|agent| *agent != foreign).unwrap();
+    let of = |agent: AgentId| json!({ "agent": agent });
+    let new_duty = |agent: AgentId| json!({ "agent": agent, "duty": { "text": "Free space." } });
+
+    for (chat, group, agent) in [
+        (assistant, work, foreign),
+        (ChatId::generate(), work, own),
+        (assistant, Some(home), own),
+    ] {
+        for (tool, arguments) in [
+            ("change_duty", new_duty(agent)),
+            ("stop_own_agent", of(agent)),
+            ("resume_own_agent", of(agent)),
+            ("stop_any_agent", of(agent)),
+        ] {
+            why(network.call_from(chat, group, tool, arguments).await);
+        }
+    }
+
+    let deleted = network.call_from(assistant, work, "delete_agent", of(own));
+    why(deleted.await);
+
+    let call = |tool, arguments| network.call_from(assistant, work, tool, arguments);
+    call("change_duty", new_duty(own)).await.unwrap();
+    call("stop_own_agent", of(own)).await.unwrap();
+    window
+        .until(|window| window.book.agent(own).unwrap().paused)
+        .await;
+    let changed = window.book.agent(own).unwrap();
+    assert_eq!(changed.duty.text, "Free space.");
+    assert_eq!(changed.duty.works_on[0].machine, network.atlas);
+    assert!(!window.book.agent(foreign).unwrap().paused);
+
+    call("resume_own_agent", of(own)).await.unwrap();
+    window
+        .until(|window| !window.book.agent(own).unwrap().paused)
+        .await;
+}
+
+#[tokio::test]
+async fn always_allow_lets_a_chat_without_a_duty_start_an_agent_without_a_question() {
+    let mut network = Network::new();
+    let work = Some(network.work);
+    let mut allowing = group("Work", [&network.atlas, &network.orion]);
+    let rules = [("start_agent".to_owned(), Rule::Allow)];
+    allowing
+        .tools
+        .insert(McpServerId::of_app(&swarm()), rules.into());
+    network.runtime.set_group(work, allowing);
+    network.start_servers();
+    network.window(&network.atlas).await;
+
+    let keeper = disk_keeper(json!(["atlas"]));
+    let started = network.call_from(ChatId::generate(), work, "start_agent", keeper);
+    started.await.unwrap();
+    let round = network.prompt().await;
+    assert!(round.text.contains("Report how full the disk is."));
+}
+
+#[tokio::test]
+async fn an_agent_gets_past_no_limit_as_a_chat_without_a_duty() {
+    let mut network = Network::new();
+    network.start_servers();
+    let mut window = network.window(&network.atlas).await;
+    let work = Some(network.work);
+    let may_start_none = Duty {
+        may_start: 0,
+        ..duty()
+    };
+    let lead = window.start("Project lead", work, may_start_none).await;
+    let round = network.prompt().await;
+    let keeper = || disk_keeper(json!(["atlas"]));
+    let refused = network.call(&round, "start_agent", keeper()).await;
+    assert!(why(refused).contains("Your own duty is not about atlas"));
+    let helper = json!({ "name": "Helper", "duty": { "text": "Read harbour." } });
+    let refused = network.call(&round, "start_agent", helper).await;
+    assert!(why(refused).contains("does not let you start"));
+
+    network.finish(&round, "Nothing to do.", None);
+    window
+        .until(|window| window.book.rounds.contains_key(&lead))
+        .await;
+    let moved = Action::ChangeDuty {
+        agent: lead,
+        duty: Box::new(duty()),
+        group: None,
+        chat: ChatId::generate(),
+    };
+    window.act(moved).await.unwrap();
+    let refused = network.call(&round, "start_agent", keeper()).await;
+    assert!(why(refused).contains("Only an agent with a duty"));
+
+    window.act(Action::Delete { agent: lead }).await.unwrap();
+    let refused = network.call(&round, "start_agent", keeper()).await;
+    assert!(why(refused).contains("Only an agent with a duty"));
 }
 
 #[tokio::test]

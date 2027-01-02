@@ -193,6 +193,7 @@ impl Server {
             self.keeper.has_changed(record);
         }
 
+        self.keeper.has_read_everything();
         for record in records {
             self.tell_windows(&News::Changed(record));
         }
