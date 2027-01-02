@@ -9,7 +9,7 @@ use network::{
     machine, set, set_group, set_machine,
 };
 use runtime_ledger::{
-    Facts, Ledger, LedgerError, LedgerKey, Limit, NewChat, News, Page, Refusal,
+    Facts, Ledger, LedgerError, LedgerKey, Limit, NewChat, News, Page, Refusal, WriteId,
     renewal::{RenewalRequest, RightToRun},
 };
 use runtime_protocol::{
@@ -52,6 +52,21 @@ fn delete(key: &str, expects: Expects) -> Change {
 async fn write(network: &Network, by: Name, changes: &[Change]) -> Result<u64, LedgerError> {
     let written = network.with(by, async |ledger| {
         ledger.write_records(&swarm(), changes, anyone).await
+    });
+    written.await.unwrap()
+}
+
+async fn write_once(
+    network: &Network,
+    by: Name,
+    change: &Change,
+    id: WriteId,
+    tried_since: Option<Instant>,
+) -> Result<u64, LedgerError> {
+    let (app, changes) = (swarm(), std::slice::from_ref(change));
+    let written = network.with(by, async |ledger| {
+        let written = ledger.write_records_once(&app, changes, id, tried_since, anyone);
+        written.await
     });
     written.await.unwrap()
 }
@@ -659,6 +674,82 @@ async fn busy_apps_do_not_hold_up_the_right_to_run() {
     for writer in writers {
         writer.abort();
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_write_that_another_node_made_is_not_made_again() {
+    let network = Network::three().await;
+    for (key, expects) in [("a", Expects::Nothing), ("b", Expects::Anything)] {
+        let (began, id) = (Instant::now(), WriteId::generate());
+        let mine = put(key, "mine", expects);
+        let made = write_once(&network, ORION, &mine, id, None).await.unwrap();
+        let theirs = put(key, "theirs", Expects::Version(made));
+        write(&network, ATLAS, &[theirs]).await.unwrap();
+
+        let again = write_once(&network, ATLAS, &mine, id, Some(began)).await;
+
+        assert_eq!(again.unwrap(), made);
+        let kept = read(&network, ATLAS, key).await.unwrap();
+        assert_eq!(kept.value.read::<String>().unwrap(), "theirs");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_write_that_two_nodes_make_at_once_is_made_once() {
+    let network = Network::three().await;
+    for expects in [Expects::Nothing, Expects::Anything] {
+        let (began, id) = (Instant::now(), WriteId::generate());
+        let key = format!("{expects:?}");
+        let mine = put(&key, "mine", expects);
+
+        let (one, other) = tokio::join!(
+            write_once(&network, ATLAS, &mine, id, None),
+            write_once(&network, ORION, &mine, id, Some(began)),
+        );
+
+        let version = one.unwrap();
+        assert_eq!(other.unwrap(), version);
+        let kept = read(&network, ATLAS, &key).await.unwrap();
+        assert_eq!(kept.version, version);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_that_cannot_rule_out_an_earlier_write_says_so() {
+    let network = Network::three().await;
+    let began = Instant::now();
+    let [lost, last, new] = [(); 3].map(|()| WriteId::generate());
+    let [a, b, c] = ["a", "b", "c"].map(|key| put(key, "x", Expects::Anything));
+    write_once(&network, ATLAS, &a, lost, None).await.unwrap();
+    let made = write_once(&network, ATLAS, &b, last, None).await.unwrap();
+    sleep(Duration::from_secs(1)).await;
+    network.stop(ORION).await;
+    network.start(ORION).await;
+
+    let unknown = write_once(&network, ORION, &a, lost, Some(began)).await;
+    let known = write_once(&network, ORION, &b, last, Some(began)).await;
+    assert!(
+        matches!(unknown, Err(LedgerError::Unavailable)),
+        "{unknown:?}"
+    );
+    assert_eq!(known.unwrap(), made);
+    assert!(read(&network, ORION, "a").await.unwrap().version < made);
+
+    sleep(Duration::from_secs(1)).await;
+    let began = Instant::now();
+    sleep(Duration::from_secs(1)).await;
+    let written = write_once(&network, ORION, &c, new, Some(began)).await;
+    written.unwrap();
+    for number in 0..1_000 {
+        let change = put("d", &number.to_string(), Expects::Anything);
+        write(&network, ORION, &[change]).await.unwrap();
+    }
+
+    let forgotten = write_once(&network, ORION, &c, new, Some(began)).await;
+    assert!(
+        matches!(forgotten, Err(LedgerError::Unavailable)),
+        "{forgotten:?}"
+    );
 }
 
 /// The file is what `tests/write_older_file.rs` wrote with Mycelium Runtime

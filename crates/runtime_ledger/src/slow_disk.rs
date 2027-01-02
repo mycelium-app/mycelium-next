@@ -319,6 +319,28 @@ async fn a_change_of_leader_does_not_look_like_a_loss() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_node_that_cannot_catch_up_says_whether_it_lost_the_others() {
+    let within = Duration::from_secs(10);
+    let network = Network::alone().await;
+    network.add_control_plane_node(ORION).await;
+    network.set_secret(ATLAS, "before").await;
+    sleep(SETTLES_WITHIN).await;
+    let catch_up = async |ledger: &Ledger| ledger.catch_up(within).await;
+    network.with(ORION, catch_up).await.unwrap().unwrap();
+
+    stands_still(&network, ATLAS, true).await;
+    let changing = change(&network, ATLAS, "after");
+    sleep(Duration::from_millis(100)).await;
+    let behind = network.with(ORION, catch_up).await.unwrap();
+    assert!(matches!(behind, Err(LedgerError::Behind)), "{behind:?}");
+
+    network.cut_off(ORION);
+    let lost = network.with(ORION, catch_up).await.unwrap();
+    assert!(matches!(lost, Err(LedgerError::Unavailable)), "{lost:?}");
+    changing.abort();
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_slow_disk_does_not_hide_that_the_other_nodes_are_out_of_reach() {
     let network = Network::three().await;
     let leader = network.leader_among(&[ATLAS]).await;

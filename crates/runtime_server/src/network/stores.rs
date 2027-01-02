@@ -3,19 +3,117 @@
 
 use std::sync::{MutexGuard as StdMutexGuard, PoisonError, Weak};
 
+use runtime_ledger::WriteId;
+use runtime_mesh::OpenError;
 use runtime_protocol::{
-    app::{self, Address, Event, Record, Scope},
+    app::{self, Address, Change, Event, Record, Scope},
     id::AppId,
 };
+use serde::de::IgnoredAny;
 use tokio::time::Instant;
 
 use super::*;
-use crate::{apps::is_usable_id, own_tools};
+use crate::{apps::is_usable_id, clock, own_tools};
 
 pub(super) const STORE: &str = "store";
 pub(super) const STORE_NEWS: &str = "store_news";
 const MOST_LISTED: u32 = 500;
 const MOST_QUERIES: usize = 100;
+const MOST_WAITING_OF_A_MACHINE: usize = 8;
+/// Allowed for a question to arrive after it was asked.
+const ON_ITS_WAY_WITHIN: Duration = Duration::from_secs(30);
+
+/// As [`app::Command::Write`] is sent to a control plane node. One of an older version
+/// ignores `attempt`.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Writing<C> {
+    Write {
+        changes: C,
+        attempt: Option<Attempt>,
+    },
+}
+
+/// Lets a node find a write that another one made, although its answer was lost.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub(super) struct Attempt {
+    id: WriteId,
+    /// How long ago the first node was asked that may have made the write.
+    first_asked: Option<Duration>,
+}
+
+/// What became of a write that one control plane node was asked to make.
+enum Asked {
+    NotConnected,
+    Lost,
+    Answered(Answer<app::Reply>),
+}
+
+/// One write, for which one node after another is asked.
+struct Attempts {
+    id: WriteId,
+    began: Instant,
+    asked: Duration,
+    first_asked: Option<Duration>,
+    /// The answer if no further node is asked.
+    without_success: Answer<app::Reply>,
+}
+
+impl Attempts {
+    fn new() -> Self {
+        Self {
+            id: WriteId::generate(),
+            began: Instant::now(),
+            asked: Duration::ZERO,
+            first_asked: None,
+            without_success: Err(out_of_contact()),
+        }
+    }
+
+    fn next(&mut self) -> Attempt {
+        self.asked = clock::since_boot();
+        let first_asked = self.first_asked;
+        Attempt {
+            id: self.id,
+            first_asked: first_asked.map(|first| self.asked.saturating_sub(first)),
+        }
+    }
+
+    /// The answer for the app, or `None` if the next node has to be asked. After a lost
+    /// answer, a refusal is not the last word: the first node can still make the write.
+    fn heard(&mut self, asked: Asked) -> Option<Answer<app::Reply>> {
+        match asked {
+            Asked::NotConnected => return None,
+            Asked::Lost => self.without_success = Err(maybe_saved()),
+            Asked::Answered(Err(error)) if is_worth_asking_another(&error) => {
+                let is_unclear = self.first_asked.is_some()
+                    || error.reason == ErrorReason::Internal
+                    || error == out_of_contact();
+                let error = if is_unclear { maybe_saved() } else { error };
+                if self.began.elapsed() >= ASK_NO_OTHER_AFTER {
+                    return Some(Err(error));
+                }
+
+                self.without_success = Err(error);
+            }
+            Asked::Answered(Err(_)) if self.first_asked.is_some() => {
+                return Some(Err(maybe_saved()));
+            }
+            Asked::Answered(answer) => return Some(answer),
+        }
+
+        self.first_asked.get_or_insert(self.asked);
+        None
+    }
+}
+
+impl Attempt {
+    pub(super) fn of(question: &[u8]) -> Option<Self> {
+        let question = serde_json::from_slice::<(AppId, Writing<IgnoredAny>)>(question);
+        let (_, Writing::Write { attempt, .. }) = question.ok()?;
+        attempt
+    }
+}
 
 /// Which records of an app somebody follows.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -289,7 +387,12 @@ impl Network {
             )
         })?;
         if place.takes_part() {
-            return place.answer_store(place.mesh.machine(), app, command).await;
+            let me = place.mesh.machine();
+            return place.answer_store(me, app, command, None).await;
+        }
+
+        if let app::Command::Write { changes } = &command {
+            return place.ask_to_write(app, changes).await;
         }
 
         let question = (app, &command);
@@ -344,14 +447,38 @@ impl Place {
         None
     }
 
+    /// Asks one control plane node after another to make the same write, which is made once.
+    async fn ask_to_write(&self, app: &AppId, changes: &[Change]) -> Answer<app::Reply> {
+        let mut attempts = Attempts::new();
+        for node in self.control_plane() {
+            let attempt = Some(attempts.next());
+            let question = (app, Writing::Write { changes, attempt });
+            let question = serde_json::to_vec(&question).map_err(|error| failed(&error.into()))?;
+            let answer = self.mesh.ask(&node, STORE, Priority::Normal, &question);
+            let asked = match answer.await {
+                Ok(answer) => serde_json::from_slice(&answer).map_or(Asked::Lost, Asked::Answered),
+                Err(OpenError::NotConnected) => Asked::NotConnected,
+                Err(_) => Asked::Lost,
+            };
+            if let Some(answer) = attempts.heard(asked) {
+                return answer;
+            }
+        }
+
+        attempts.without_success
+    }
+
     pub(super) async fn answer_store(
         &self,
         asker: &MachineId,
         app: &AppId,
         command: app::Command,
+        attempt: Option<Attempt>,
     ) -> Answer<app::Reply> {
         check_store(app)?;
         let ledger = self.ledger()?;
+        self.facts()?;
+        let arrived = Instant::now();
         match command {
             app::Command::Read { address } => {
                 self.readable_now(asker, Some(address.scope)).await?;
@@ -393,7 +520,16 @@ impl Place {
                     self.readable_now(asker, Some(*scope)).await?;
                 }
 
-                let written = ledger.write_records(app, &changes, |facts| {
+                let id = attempt.map_or_else(WriteId::generate, |it| it.id.sent_by(asker));
+                let tried_since = match attempt.map(|attempt| attempt.first_asked) {
+                    Some(Some(ago)) => {
+                        let ago = ago.saturating_add(ON_ITS_WAY_WITHIN);
+                        Some(arrived.checked_sub(ago).ok_or_else(maybe_saved)?)
+                    }
+                    Some(None) => Some(arrived),
+                    None => None,
+                };
+                let written = ledger.write_records_once(app, &changes, id, tried_since, |facts| {
                     for scope in &scopes {
                         let allowed = readable(facts, asker, Some(*scope));
                         allowed.map_err(|error| error.message)?;
@@ -401,7 +537,10 @@ impl Place {
 
                     Ok(())
                 });
-                let version = written.await.map_err(not_changed)?;
+                let version = written.await.map_err(|error| match error {
+                    LedgerError::Unavailable => maybe_saved(),
+                    error => not_changed(error),
+                })?;
                 Ok(app::Reply::Written { version })
             }
             _ => Err(refusal(
@@ -423,8 +562,14 @@ impl Place {
             return known;
         }
 
-        let caught_up = timeout(CATCHES_UP_WITHIN, self.ledger()?.catch_up()).await;
-        let caught_up = caught_up.map_err(|_| out_of_contact())?;
+        let room = {
+            let mut waiting = lock(&self.waiting_to_refuse);
+            let room = waiting.entry(asker.clone());
+            let new = || Arc::new(Semaphore::new(MOST_WAITING_OF_A_MACHINE));
+            room.or_insert_with(new).clone()
+        };
+        let _room = room.try_acquire().map_err(|_| too_many_waiting())?;
+        let caught_up = self.ledger()?.catch_up(CATCHES_UP_WITHIN).await;
         caught_up.map_err(not_changed)?;
         readable(&*self.facts()?, asker, scope)
     }
@@ -518,6 +663,20 @@ fn too_many_queries() -> CommandError {
     )
 }
 
+fn too_many_waiting() -> CommandError {
+    refusal(
+        ErrorReason::Unavailable,
+        "Too many questions of this machine wait for a control plane node. Try again in a moment",
+    )
+}
+
+fn maybe_saved() -> CommandError {
+    refusal(
+        ErrorReason::Unavailable,
+        "Not enough control plane nodes answered. It may have been saved: read it again before you write again",
+    )
+}
+
 /// Runtime keeps messages of its own in one store, which no other machine may read or change.
 fn check_store(app: &AppId) -> Answer<()> {
     if !is_usable_id(app) {
@@ -583,7 +742,7 @@ pub(super) fn lock<T>(shared: &StdMutex<T>) -> StdMutexGuard<'_, T> {
 mod tests {
     #![allow(clippy::unwrap_used)]
 
-    use runtime_protocol::app::{Change, Expects};
+    use runtime_protocol::app::Expects;
 
     use super::{
         super::tools::tests::{LONG_ENOUGH, atlas_and_another, atlas_and_orion, open},
@@ -687,6 +846,170 @@ mod tests {
         assert_eq!(refused(taken), ErrorReason::Changed);
     }
 
+    #[test]
+    fn a_node_of_an_older_version_reads_a_write_without_its_attempt() {
+        let changes = vec![change(&at(Scope::Network, "a"), Some(1))];
+        let attempt = Some(Attempt {
+            id: WriteId::generate(),
+            first_asked: Some(Duration::from_secs(1)),
+        });
+        let write = Writing::Write {
+            changes: &changes,
+            attempt,
+        };
+        let sent = serde_json::to_vec(&(notes(), write)).unwrap();
+
+        let (app, read_by_older): (AppId, app::Command) = serde_json::from_slice(&sent).unwrap();
+
+        let older = app::Command::Write { changes };
+        assert_eq!((app, &read_by_older), (notes(), &older));
+        let found = Attempt::of(&sent).map(|attempt| attempt.id);
+        assert_eq!(found, attempt.map(|attempt| attempt.id));
+        let sent_by_older = serde_json::to_vec(&(notes(), older)).unwrap();
+        assert!(Attempt::of(&sent_by_older).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_machine_finds_its_own_write_again_and_no_other_machine_does() {
+        let [atlas, orion] = atlas_and_orion(Role::Worker).await;
+        let place = atlas.0.place().unwrap();
+        let [atlas, orion] = [&atlas.0, &orion.0].map(|it| it.machine().unwrap());
+        let claim = |app: &str| {
+            let claimed = Change {
+                expects: Expects::Nothing,
+                ..change(&at(Scope::Network, "a"), Some(1))
+            };
+            let changes = vec![claimed];
+            (AppId::new(app), app::Command::Write { changes })
+        };
+        let id = WriteId::generate();
+        let first = Some(Attempt {
+            id,
+            first_asked: None,
+        });
+        let again = Some(Attempt {
+            id,
+            first_asked: Some(Duration::ZERO),
+        });
+        let ask = async |by: &MachineId, app: &str, attempt| {
+            let (app, command) = claim(app);
+            place.answer_store(by, &app, command, attempt).await
+        };
+
+        let written = ask(&orion, "notes", first).await.unwrap();
+
+        assert_eq!(ask(&orion, "notes", again).await, Ok(written));
+        let by_another = ask(&atlas, "notes", first).await;
+        assert_eq!(by_another.unwrap_err().reason, ErrorReason::Changed);
+        let by_another = ask(&atlas, "notes", again).await;
+        assert_eq!(by_another, Err(maybe_saved()));
+        assert_eq!(ask(&orion, "lists", again).await, Err(maybe_saved()));
+    }
+
+    #[tokio::test]
+    async fn a_write_whose_answer_was_lost_is_not_made_again_by_the_next_node() {
+        let [atlas, orion] = atlas_and_orion(Role::ControlPlane).await;
+        let willow = open().await;
+        atlas_and_another(&atlas.0, &willow.0, "willow", Role::Worker).await;
+        let worker = willow.0.machine().unwrap();
+        let nodes = [&atlas.0, &orion.0].map(|node| node.place().unwrap());
+        let address = at(Scope::Network, "a");
+        let changes = vec![change(&address, Some(1))];
+        let command = app::Command::Write { changes };
+        let mut attempts = Attempts::new();
+        let ask = async |node: &Arc<Place>, attempt| {
+            let (app, command) = (notes(), command.clone());
+            let answer = node.answer_store(&worker, &app, command, Some(attempt));
+            answer.await.unwrap()
+        };
+        let made = ask(&nodes[0], attempts.next()).await;
+        assert!(attempts.heard(Asked::Lost).is_none());
+        let later = write(&atlas.0, vec![change(&address, Some(2))]);
+        later.await.unwrap();
+
+        assert_eq!(ask(&nodes[1], attempts.next()).await, made);
+        assert_eq!(read(&atlas.0, &address).await, Ok(Some(2)));
+    }
+
+    #[test]
+    fn a_refusal_after_a_lost_answer_leaves_open_whether_the_write_was_saved() {
+        let changed = || refusal(ErrorReason::Changed, "a has changed");
+        let hear = |all: Vec<Asked>| {
+            let mut attempts = Attempts::new();
+            let heard = all.into_iter().find_map(|asked| {
+                attempts.next();
+                attempts.heard(asked)
+            });
+            heard.unwrap_or(attempts.without_success)
+        };
+        let refused = || Asked::Answered(Err(changed()));
+        let failed = Asked::Answered(Err(internal("failed")));
+
+        assert_eq!(hear(vec![Asked::Lost, refused()]), Err(maybe_saved()));
+        assert_eq!(hear(vec![Asked::NotConnected, refused()]), Err(changed()));
+        assert_eq!(hear(vec![failed]), Err(maybe_saved()));
+        assert_eq!(hear(vec![Asked::NotConnected]), Err(out_of_contact()));
+    }
+
+    #[tokio::test]
+    async fn only_some_questions_of_a_machine_wait_for_a_refusal_at_once() {
+        let [atlas, orion] = atlas_and_orion(Role::Worker).await;
+        let others = [open().await, open().await];
+        for (other, name) in others.iter().zip(["willow", "maple"]) {
+            atlas_and_another(&atlas.0, &other.0, name, Role::ControlPlane).await;
+        }
+
+        for other in &others {
+            other.0.0.running.send_replace(None);
+        }
+
+        let missing = at(Scope::Group(Some(GroupId::generate())), "a");
+        let place = atlas.0.place().unwrap();
+        let ask = |by: MachineId| {
+            let (place, address) = (place.clone(), missing.clone());
+            async move {
+                let command = app::Command::Read { address };
+                place.answer_store(&by, &notes(), command, None).await
+            }
+        };
+        let [atlas, orion] = [&atlas.0, &orion.0].map(|it| it.machine().unwrap());
+        let mut asked = tokio::task::JoinSet::new();
+        for _ in 0..=MOST_WAITING_OF_A_MACHINE {
+            asked.spawn(ask(orion.clone()));
+        }
+
+        let first = asked.join_next().await.unwrap().unwrap();
+        assert_eq!(first, Err(too_many_waiting()));
+        let short = Duration::from_millis(200);
+        assert!(timeout(short, asked.join_next()).await.is_err());
+        assert!(timeout(short, ask(atlas)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_worker_hears_that_its_write_may_have_been_saved() {
+        let [atlas, orion] = atlas_and_orion(Role::Worker).await;
+        let others = [open().await, open().await];
+        for (other, name) in others.iter().zip(["willow", "maple"]) {
+            atlas_and_another(&atlas.0, &other.0, name, Role::ControlPlane).await;
+        }
+
+        let changes = vec![change(&at(Scope::Network, "a"), Some(1))];
+        write(&orion.0, changes.clone()).await.unwrap();
+        for other in &others {
+            other.0.0.running.send_replace(None);
+        }
+
+        assert_eq!(write(&orion.0, changes.clone()).await, Err(maybe_saved()));
+
+        atlas.0.0.running.send_replace(None);
+        let nobody_is_there = async {
+            while write(&orion.0, changes.clone()).await != Err(out_of_contact()) {
+                sleep(ASK_AGAIN).await;
+            }
+        };
+        timeout(LONG_ENOUGH, nobody_is_there).await.unwrap();
+    }
+
     #[tokio::test]
     async fn a_server_follows_at_most_100_prefixes_and_hears_of_each_record_once() {
         let [atlas, orion] = atlas_and_orion(Role::Worker).await;
@@ -730,10 +1053,12 @@ mod tests {
             limit: 1,
         };
 
-        let allowed = place.answer_store(&from, &longest, list());
+        let allowed = place.answer_store(&from, &longest, list(), None);
         allowed.await.unwrap();
         for id in ["", "Notes", "1notes", "no-tes", &too_long] {
-            let refused = place.answer_store(&from, &AppId::new(id), list()).await;
+            let refused = place
+                .answer_store(&from, &AppId::new(id), list(), None)
+                .await;
             let reason = refused.unwrap_err().reason;
             assert_eq!(reason, ErrorReason::InvalidRequest, "{id}");
         }

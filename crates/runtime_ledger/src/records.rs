@@ -10,10 +10,11 @@ use std::{
 use chacha20poly1305::{XNonce, aead::Generate};
 use runtime_protocol::{
     app::{Address, Change, Expects, Record, Scope},
-    id::AppId,
+    id::{AppId, MachineId},
     settings::SettingId,
 };
 use serde::{Deserialize, Serialize};
+use tokio::time::Instant;
 
 use crate::{
     change::Refusal,
@@ -82,13 +83,22 @@ pub struct News {
 }
 
 /// Tells one write from every other, also if its answer was lost.
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
-pub(crate) struct WriteId([u8; 24]);
+pub struct WriteId([u8; 24]);
 
 impl WriteId {
     pub fn generate() -> Self {
         Self(XNonce::generate().into())
+    }
+
+    /// For an ID that `machine` sent. No other machine can send one that becomes the same.
+    pub fn sent_by(self, machine: &MachineId) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&self.0).update(machine.as_str().as_bytes());
+        let mut id = [0; 24];
+        hasher.finalize_xof().fill(&mut id);
+        Self(id)
     }
 }
 
@@ -129,6 +139,7 @@ impl Stored {
 pub(crate) struct Records {
     versions_before: u64,
     opened_at: u64,
+    opened_when: Option<Instant>,
     apps: BTreeMap<AppId, Arc<AppRecords>>,
 }
 
@@ -141,6 +152,7 @@ struct AppRecords {
     /// this node has seen arrive.
     writes: BTreeMap<u64, PastWrite>,
     forgotten: u64,
+    forgotten_when: Option<Instant>,
 }
 
 /// Who writes, and so whether the limit for all apps together counts.
@@ -150,9 +162,10 @@ pub(crate) enum Writer {
     Runtime,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct PastWrite {
     id: Option<WriteId>,
+    arrived: Instant,
     removed: Vec<Address>,
 }
 
@@ -182,12 +195,17 @@ impl AppRecords {
         self.newest = self.newest.max(version);
         if self.writes.len() >= WRITES_REMEMBERED
             && !self.writes.contains_key(&version)
-            && let Some((forgotten, _)) = self.writes.pop_first()
+            && let Some((forgotten, write)) = self.writes.pop_first()
         {
             self.forgotten = forgotten;
+            self.forgotten_when = Some(write.arrived);
         }
 
-        self.writes.entry(version).or_default()
+        self.writes.entry(version).or_insert_with(|| PastWrite {
+            id: None,
+            arrived: Instant::now(),
+            removed: Vec::new(),
+        })
     }
 
     fn matching<'a>(
@@ -233,6 +251,7 @@ impl Records {
     /// What happened before now is not known.
     pub fn opened(&mut self, at: u64) {
         self.opened_at = self.version_at(at);
+        self.opened_when = Some(Instant::now());
     }
 
     pub fn put(&mut self, stored: Stored) {
@@ -256,15 +275,18 @@ impl Records {
         Arc::make_mut(self.apps.entry(app).or_default())
     }
 
-    /// Whether the write at `version` was the one with this ID. `None` if this
-    /// node cannot tell any more.
-    pub fn was_written(&self, app: &AppId, version: u64, id: WriteId) -> Option<bool> {
+    /// The version of the write with this ID, if this node remembers it.
+    pub fn find_write(&self, app: &AppId, id: WriteId) -> Option<u64> {
+        let mut writes = self.apps.get(app)?.writes.iter().rev();
+        let found = writes.find(|(_, write)| write.id == Some(id));
+        found.map(|(version, _)| *version)
+    }
+
+    /// Whether this node remembers every write of the app that was made after `since`.
+    pub fn remembers_since(&self, app: &AppId, since: Instant) -> bool {
         let records = self.apps.get(app);
-        let past = records.and_then(|records| records.writes.get(&version));
-        match past {
-            Some(past) => Some(past.id == Some(id)),
-            None => (version > self.known_since(app)).then_some(false),
-        }
+        let forgotten = records.and_then(|records| records.forgotten_when);
+        self.opened_when.max(forgotten) <= Some(since)
     }
 
     fn known_since(&self, app: &AppId) -> u64 {

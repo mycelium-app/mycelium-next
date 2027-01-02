@@ -19,5 +19,5 @@ pub use change::{NewOwner, Refusal};
 pub use facts::{Chat, FactError, Facts, NewChat, WhenCutOff};
 pub use key::{LedgerKey, WrongKey};
 pub use ledger::{Changes, Ledger, LedgerError};
-pub use records::{Limit, News, Page};
+pub use records::{Limit, News, Page, WriteId};
 pub use voter::Outgoing;

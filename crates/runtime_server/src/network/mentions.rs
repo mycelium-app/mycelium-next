@@ -641,7 +641,9 @@ mod tests {
             limit: 10,
         };
 
-        let refused = place.answer_store(&from, &own_tools::id(), list).await;
+        let refused = place
+            .answer_store(&from, &own_tools::id(), list, None)
+            .await;
 
         assert_eq!(refused.unwrap_err().reason, ErrorReason::NotAllowed);
     }

@@ -52,6 +52,9 @@ pub enum LedgerError {
     /// disks in time. As with [`LedgerError::Unavailable`], it may still be made.
     #[error("the disk of a control plane node is slow. The change may still be made")]
     SlowDisk,
+    /// This node hears of changes, but others came faster than it could catch up.
+    #[error("this control plane node is still catching up with the others. Try again in a moment")]
+    Behind,
     #[error("another control plane node leads")]
     NotLeading,
     #[error("the ledger at this path already belongs to a network")]
@@ -352,8 +355,15 @@ impl Ledger {
     }
 
     /// Returns once this copy has everything that was agreed before the call.
-    pub async fn catch_up(&self) -> Result<(), LedgerError> {
-        self.change(|_| Ok(Vec::new())).await
+    pub async fn catch_up(&self, within: Duration) -> Result<(), LedgerError> {
+        let catching_up = timeout(within, self.change(|_| Ok(Vec::new()))).await;
+        catching_up.unwrap_or_else(|_| {
+            Err(if self.is_in_touch() {
+                LedgerError::Behind
+            } else {
+                LedgerError::Unavailable
+            })
+        })
     }
 
     /// Answers another control plane node or the arbiter. `from` is the key
@@ -478,7 +488,9 @@ impl Ledger {
         changes: &[app::Change],
         allowed: impl Fn(&Facts) -> Result<(), Box<dyn Error + Send + Sync>>,
     ) -> Result<u64, LedgerError> {
-        self.write_as(Writer::App, app, changes, allowed).await
+        let id = WriteId::generate();
+        self.write_records_once(app, changes, id, None, allowed)
+            .await
     }
 
     /// As [`Ledger::write_records`], for what Mycelium Runtime keeps for itself. Apps that
@@ -488,7 +500,24 @@ impl Ledger {
         app: &AppId,
         changes: &[app::Change],
     ) -> Result<u64, LedgerError> {
-        self.write_as(Writer::Runtime, app, changes, |_| Ok(()))
+        let id = WriteId::generate();
+        self.write_as(Writer::Runtime, app, changes, id, None, |_| Ok(()))
+            .await
+    }
+
+    /// As [`Ledger::write_records`], for a write that another node may have made already, or
+    /// makes now: the one that has `id`. It is then not made again, and the answer is its
+    /// version. `tried_since` is when it was first asked for, if it was before. An earlier
+    /// write that this node cannot rule out is [`LedgerError::Unavailable`].
+    pub async fn write_records_once(
+        &self,
+        app: &AppId,
+        changes: &[app::Change],
+        id: WriteId,
+        tried_since: Option<Instant>,
+        allowed: impl Fn(&Facts) -> Result<(), Box<dyn Error + Send + Sync>>,
+    ) -> Result<u64, LedgerError> {
+        self.write_as(Writer::App, app, changes, id, tried_since, allowed)
             .await
     }
 
@@ -497,19 +526,22 @@ impl Ledger {
         writer: Writer,
         app: &AppId,
         changes: &[app::Change],
+        id: WriteId,
+        mut tried_since: Option<Instant>,
         allowed: impl Fn(&Facts) -> Result<(), Box<dyn Error + Send + Sync>>,
     ) -> Result<u64, LedgerError> {
         records::check(changes)?;
-        let id = WriteId::generate();
-        let (mut tried, mut newest) = (None, None);
+        let mut written = None;
         let write = async {
             let _turn = self.inner.writing.lock().await;
             let planned = self.inner.change(|now| {
-                if let Some(version) = tried {
-                    let was_written = now.records.was_written(app, version, id);
-                    if was_written.ok_or(LedgerError::Unavailable)? {
-                        return Ok(Vec::new());
-                    }
+                written = now.records.find_write(app, id);
+                if written.is_some() {
+                    return Ok(Vec::new());
+                }
+
+                if tried_since.is_some_and(|since| !now.records.remembers_since(app, since)) {
+                    return Err(LedgerError::Unavailable);
                 }
 
                 allowed(&now.facts).map_err(LedgerError::NotAllowed)?;
@@ -518,9 +550,10 @@ impl Ledger {
                     .records
                     .write(&now.facts, app, changes, version, id, writer)?;
                 if edits.is_empty() {
-                    newest = Some(now.records.version_at(now.facts.at));
+                    written = Some(now.records.version_at(now.facts.at));
                 } else {
-                    (tried, newest) = (Some(version), Some(version));
+                    written = Some(version);
+                    tried_since.get_or_insert_with(Instant::now);
                 }
 
                 Ok(edits)
@@ -528,7 +561,7 @@ impl Ledger {
             planned.await
         };
         self.inner.in_time(write).await?;
-        newest.ok_or(LedgerError::Unavailable)
+        written.ok_or(LedgerError::Unavailable)
     }
 
     /// Does nothing if `owner` already owns the chat. `allowed` is given the

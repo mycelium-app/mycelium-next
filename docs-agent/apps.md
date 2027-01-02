@@ -192,9 +192,9 @@ Every write waits for two voting machines to save it. Store what a person or an 
 | `too_large` (new) | A limit above. The message names it | Tell the person |
 | `not_allowed` | This machine may not use the group, or the connection is not a server's | Do not repeat it |
 | `invalid_request` | The key or the request is malformed, an address is there twice, or the group does not exist | A mistake in the app |
-| `unavailable` | No network, or too few voting machines are reachable | Show it, and try later |
+| `unavailable` | No network, or too few voting machines are reachable. If the message to a write says that it may have been saved, nobody knows yet whether it was | Show it, and try later. Read again before you write again |
 
-**After a lost answer** the write may have happened. A repeat with `Nothing` or `Version` then answers `changed`: read the record, and if it holds what you wrote, it was yours.
+**After a lost answer** the write may have happened. Runtime asks another control plane node itself, and does not make the same write twice. If no node can tell, the answer is `unavailable` with "It may have been saved". Read the record before you write again: if it holds what you wrote, it was yours. It can also still be saved about a minute later, or later than that on a slow disk. A repeat with `Version` is safe, because it then answers `changed`. So is one with `Nothing`, unless another machine deletes the record. One with `Anything` can replace what another machine wrote in between.
 
 **Cut off.** A control plane node reads its last copy. A worker holds no ledger: it reads what its server followed, until Runtime restarts. Nobody can write.
 

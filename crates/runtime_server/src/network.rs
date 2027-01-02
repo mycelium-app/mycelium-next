@@ -115,7 +115,7 @@ pub use live::{Elsewhere, LiveNews, refused_by};
 use mentions::START_FOR_MENTION;
 pub use mentions::{Outlook, WaitingMentions, Waits};
 use role::{LET_GO, role_in};
-use stores::{Followed, STORE, STORE_NEWS};
+use stores::{Attempt, Followed, STORE, STORE_NEWS};
 pub use stores::{FollowingStore, Query};
 use tools::{
     CHANGE_AGAIN, FIND_ADDRESSES, LIST_MCP_SERVERS, LOCK_LOGIN, MCP, PERSON_CHANNEL, TOOLS, Tools,
@@ -281,6 +281,8 @@ struct Place {
     gone: watch::Sender<Gone>,
     /// Closed once this machine leaves, so that nothing saves the place again.
     taking_in: Semaphore,
+    /// Questions of each machine that wait until this node has caught up.
+    waiting_to_refuse: StdMutex<BTreeMap<MachineId, Arc<Semaphore>>>,
     rights: Arc<Rights>,
     copies: mpsc::Sender<CopyArriving>,
     routing: Routing,
@@ -2255,6 +2257,7 @@ impl Network {
             settings: self.0.settings.clone(),
             gone: self.0.gone.clone(),
             taking_in: Semaphore::new(1),
+            waiting_to_refuse: StdMutex::default(),
             rights,
             copies: self.0.copies.clone(),
             routing: self.0.routing.clone(),
@@ -3172,7 +3175,10 @@ impl Place {
                 Err(_) => None,
             },
             STORE => match serde_json::from_slice::<(AppId, _)>(&question) {
-                Ok((app, command)) => encode(&self.answer_store(&from, &app, command).await),
+                Ok((app, command)) => {
+                    let attempt = Attempt::of(&question);
+                    encode(&self.answer_store(&from, &app, command, attempt).await)
+                }
                 Err(_) => None,
             },
             STORE_NEWS => match serde_json::from_slice(&question) {
@@ -4001,6 +4007,10 @@ fn not_changed(error: LedgerError) -> CommandError {
             refusal(kind, message)
         }
         LedgerError::Unavailable => out_of_contact(),
+        LedgerError::Behind => refusal(
+            ErrorReason::Unavailable,
+            "This control plane node is still catching up with the others. Try again in a moment",
+        ),
         LedgerError::SlowDisk => refusal(
             ErrorReason::Unavailable,
             "The disk of a control plane node is slow, so this change may not be saved yet. Check it before you try again.",
