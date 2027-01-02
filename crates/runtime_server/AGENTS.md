@@ -111,6 +111,12 @@ Depends on: all libraries.
   gives it to `runtime_proxy`, for one request at a time. `git_requests.rs` carries the
   requests: a chat's machine asks the person, and a control plane node checks the rules
   again and records what was done in `network/git-actions-<machine>.db`.
+- Several tools can have one address. Where the group may use more than one of them for a
+  request, a control plane node tries their logins with the first request of Git, and
+  remembers the one that the server accepts (`network/git/choice.rs`). The tool that the
+  chat's repository was chosen from comes first. The chat's machine applies the rules of
+  the chosen tool, and the control plane node applies them again. A machine that does not
+  know of choices means the first tool.
 - A chat's Git reads `git/<chat>/agent/settings`, which the agent's environment names in
   `include.path`. It has the way to the proxy and a pass that is good for Git only, and is
   written again when the tools change. A clone has a pass of its own, kept in memory,

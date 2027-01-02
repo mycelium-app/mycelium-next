@@ -169,3 +169,19 @@ pub struct ListRepositories {
     pub login: Login,
     pub search: RepositorySearch,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TryLogin {
+    pub login: Login,
+    /// Such as `sam/harvest`, at the address of the login.
+    pub repository: String,
+    pub direction: Direction,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Direction {
+    Fetch,
+    /// Also for a deletion.
+    Push,
+}

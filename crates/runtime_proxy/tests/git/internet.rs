@@ -57,6 +57,13 @@ pub struct Call {
     pub login: Option<String>,
 }
 
+/// What a token other than [`TOKEN`] reaches.
+struct Grant {
+    token: String,
+    repository: String,
+    may_push: bool,
+}
+
 pub struct Canned {
     pub address: String,
     pub status: u16,
@@ -71,6 +78,7 @@ pub struct Internet {
     pub port: u16,
     pub calls: Seen<Call>,
     canned: Arc<Mutex<Vec<Canned>>>,
+    grants: Arc<Mutex<Vec<Grant>>>,
     /// The first byte of every connection. 22 starts TLS.
     pub first_bytes: Seen<u8>,
 }
@@ -78,7 +86,7 @@ pub struct Internet {
 impl Internet {
     pub async fn start() -> Self {
         let folder = tempfile::tempdir().unwrap();
-        for repository in ["studio/harbour", "studio/open"] {
+        for repository in ["studio/harbour", "studio/open", "sam/harvest"] {
             let path = folder.path().join(format!("{repository}.git"));
             let path = path.to_str().unwrap();
             run(folder.path(), &["init", "-q", "--bare", "-b", "main", path]).await;
@@ -114,16 +122,19 @@ impl Internet {
             port,
             calls: Seen::default(),
             canned: Arc::default(),
+            grants: Arc::default(),
             first_bytes: Seen::default(),
         };
         let root = internet.folder.path().to_owned();
         let calls = Arc::clone(&internet.calls);
         let canned = Arc::clone(&internet.canned);
+        let grants = Arc::clone(&internet.grants);
         let first_bytes = Arc::clone(&internet.first_bytes);
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let (root, tls) = (root.clone(), tls.clone());
                 let (calls, canned) = (Arc::clone(&calls), Arc::clone(&canned));
+                let grants = Arc::clone(&grants);
                 let first_bytes = Arc::clone(&first_bytes);
                 tokio::spawn(async move {
                     let stream = tunnelled(stream, &first_bytes).await?;
@@ -133,6 +144,7 @@ impl Internet {
                             root.clone(),
                             Arc::clone(&calls),
                             Arc::clone(&canned),
+                            Arc::clone(&grants),
                             request,
                         )
                     });
@@ -163,6 +175,18 @@ impl Internet {
             .lines()
             .map(str::to_owned)
             .collect()
+    }
+
+    /// Lets this token read the repository, and push to it if it may. Replaces what it could
+    /// do there before.
+    pub fn grant(&self, token: &str, repository: &str, may_push: bool) {
+        let mut grants = self.grants.lock().unwrap();
+        grants.retain(|grant| grant.token != token || grant.repository != repository);
+        grants.push(Grant {
+            token: token.to_owned(),
+            repository: repository.to_owned(),
+            may_push,
+        });
     }
 
     /// Answers every request for `address`, with its host and query, like this.
@@ -204,6 +228,7 @@ async fn answer(
     root: PathBuf,
     calls: Seen<Call>,
     canned: Arc<Mutex<Vec<Canned>>>,
+    grants: Arc<Mutex<Vec<Grant>>>,
     request: Request<Incoming>,
 ) -> Result<Response<ServerBody>, Infallible> {
     let text = |name: &str| {
@@ -234,11 +259,32 @@ async fn answer(
             .unwrap());
     }
 
-    let may_read = call.login == Some(basic()) || call.address.starts_with("/studio/open");
+    let granted = grants.lock().unwrap().iter().find_map(|grant| {
+        let is_it = call.login.as_ref() == Some(&basic_of(&grant.token))
+            && call
+                .address
+                .starts_with(&format!("/{}.git/", grant.repository));
+
+        is_it.then_some(grant.may_push)
+    });
+    if granted == Some(false) && call.address.contains("git-receive-pack") {
+        return Ok(Response::builder()
+            .status(403)
+            .body(Full::from("this token only reads").boxed())
+            .unwrap());
+    }
+
+    let may_read = call.login == Some(basic())
+        || granted.is_some()
+        || call.address.starts_with("/studio/open");
     let path = request.uri().path().to_owned();
-    let is_there = ["/studio/harbour.git/", "/studio/open.git/"]
-        .iter()
-        .any(|repository| path.starts_with(repository));
+    let is_there = [
+        "/studio/harbour.git/",
+        "/studio/open.git/",
+        "/sam/harvest.git/",
+    ]
+    .iter()
+    .any(|repository| path.starts_with(repository));
     if !may_read || !is_there {
         let status = if may_read { 404 } else { 401 };
 
@@ -358,9 +404,13 @@ async fn answer_about_files(folder: &Path, request: Request<Incoming>) -> Respon
 }
 
 pub fn basic() -> String {
+    basic_of(TOKEN)
+}
+
+pub fn basic_of(token: &str) -> String {
     use base64::{Engine, prelude::BASE64_STANDARD};
 
-    format!("Basic {}", BASE64_STANDARD.encode(format!("git:{TOKEN}")))
+    format!("Basic {}", BASE64_STANDARD.encode(format!("git:{token}")))
 }
 
 /// Git without any setting of the person who runs these tests.

@@ -1,6 +1,6 @@
 //! Finds the folder or repository that a new workspace works in.
 
-use std::time::Duration;
+use std::{collections::HashSet, time::Duration};
 
 use gpui_kit::{
     base::ObservedElement,
@@ -15,9 +15,7 @@ use runtime_client::Answer;
 use runtime_protocol::{
     client::RequestError,
     command::{Command, ErrorReason, Reply as RuntimeReply},
-    git::{
-        FoundRepository, Reply as GitReply, Repository, RepositorySearch, Request as GitRequest,
-    },
+    git::{FoundRepository, Reply as GitReply, RepositorySearch, Request as GitRequest},
     id::{GitToolId, GroupId},
 };
 use ui_appearance::palette;
@@ -45,7 +43,8 @@ const SKELETON: [(Pixels, Pixels); 3] = [
     (px(56.), px(122.)),
 ];
 
-/// The Git servers that chats of the group may clone from, by address.
+/// The Git servers that chats of the group may clone from, by address, and what people
+/// call each.
 pub(crate) fn git_tools(
     chats: &Entity<Chats>,
     group: Option<GroupId>,
@@ -55,10 +54,10 @@ pub(crate) fn git_tools(
         Membership::In(network) => network,
         Membership::Unknown | Membership::Alone => return Vec::new(),
     };
-    let tools = network.git_tools_of(group);
+    let mut names = network.git_tool_names();
+    let tools = network.git_tools_of(group).into_iter();
     tools
-        .into_iter()
-        .map(|(id, tool)| (id, tool.address.clone()))
+        .filter_map(|(id, _)| Some((id, names.remove(&id)?)))
         .collect()
 }
 
@@ -86,8 +85,7 @@ pub struct FolderMenu {
 
 struct Server {
     tool: GitToolId,
-    /// Its address without the scheme.
-    host: String,
+    name: String,
     found: Vec<FoundRepository>,
     state: State,
     /// The number of the question that was asked last.
@@ -221,7 +219,7 @@ impl FolderMenu {
             .map(|offered| {
                 let server = Server::new(offered);
                 let is_same =
-                    |known: &Server| known.tool == server.tool && known.host == server.host;
+                    |known: &Server| known.tool == server.tool && known.name == server.name;
                 let same = known.iter().position(is_same);
                 same.map_or(server, |index| known.swap_remove(index))
             })
@@ -405,7 +403,7 @@ impl FolderMenu {
 
     fn failure(
         &self,
-        host: String,
+        name: String,
         failure: Failure,
         tool: GitToolId,
         cx: &mut Context<Self>,
@@ -413,17 +411,17 @@ impl FolderMenu {
         let colours = *palette(cx);
         let (said, label, deed) = match failure {
             Failure::SignInNeeded => (
-                format!("{host}: login expired"),
+                format!("{name}: login expired"),
                 "Sign in",
                 Deed::SignIn(tool),
             ),
             Failure::Unavailable => (
-                format!("{host} did not answer"),
+                format!("{name} did not answer"),
                 "Try again",
                 Deed::TryAgain(tool),
             ),
             Failure::Other => (
-                format!("Repositories of {host} did not load"),
+                format!("Repositories of {name} did not load"),
                 "Try again",
                 Deed::TryAgain(tool),
             ),
@@ -474,11 +472,10 @@ impl FolderMenu {
 }
 
 impl Server {
-    fn new((tool, address): (GitToolId, String)) -> Self {
-        let repository = Repository { tool, address };
+    fn new((tool, name): (GitToolId, String)) -> Self {
         Self {
             tool,
-            host: repository::place(&repository).to_owned(),
+            name,
             found: Vec::new(),
             state: State::Asking,
             asked: 0,
@@ -691,6 +688,7 @@ impl Render for FolderMenu {
             .tools
             .iter()
             .any(|server| server.state == State::Asking);
+        let mut addresses = HashSet::new();
         let found: Vec<FoundRepository> = self
             .tools
             .iter()
@@ -707,6 +705,7 @@ impl Render for FolderMenu {
                         .collect()
                 }
             })
+            .filter(|found| addresses.insert(found.repository.address.to_lowercase()))
             .collect();
         let is_skeleton = is_loading && found.is_empty();
         if !found.is_empty() || is_skeleton {
@@ -716,7 +715,9 @@ impl Render for FolderMenu {
             }
 
             for found in found {
-                let is_current = current == WorksIn::Repository(found.repository.clone());
+                let address = &found.repository.address;
+                let is_current =
+                    matches!(&current, WorksIn::Repository(it) if it.address == *address);
                 self.add_row(&mut list, Row::Repository(found), is_current, cx);
             }
         }
@@ -725,13 +726,13 @@ impl Render for FolderMenu {
             .tools
             .iter()
             .filter_map(|server| match server.state {
-                State::Failed(failure) => Some((server.host.clone(), failure, server.tool)),
+                State::Failed(failure) => Some((server.name.clone(), failure, server.tool)),
                 State::Asking | State::Answered => None,
             })
             .collect();
         let mut is_failed = false;
-        for (host, failure, tool) in failures {
-            let row = self.failure(host, failure, tool, cx);
+        for (name, failure, tool) in failures {
+            let row = self.failure(name, failure, tool, cx);
             is_failed |= row.is_some();
             list.children.extend(row);
         }

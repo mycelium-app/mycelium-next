@@ -1673,6 +1673,11 @@ async fn receive_copies(chats: Weak<Shared>, mut arriving: mpsc::Receiver<CopyAr
                 Arriving::Git(request, reply) => {
                     reply.answer(chats.answer_git(&from, request).await).await;
                 }
+                Arriving::GitChoice(choice, reply) => {
+                    reply
+                        .answer(chats.choose_git_tool(&from, &choice).await)
+                        .await;
+                }
                 Arriving::GitRequest(request, stream) => {
                     let served = chats.serve_git_request(from, request, stream).await;
                     if let Err(error) = served {

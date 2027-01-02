@@ -17,8 +17,8 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail};
 use runtime_protocol::{
     command::{CommandError, ErrorReason},
-    git,
-    id::{ChatId, GroupId, MachineId, Term},
+    git::{self, Repository},
+    id::{ChatId, GitToolId, GroupId, MachineId, Term},
     mcp::Outcome,
 };
 use runtime_proxy::messages::{
@@ -43,7 +43,10 @@ use crate::{
     git_questions::{GitUse, Verdict, judge},
     network::{
         ModelStream, Network,
-        git::{GitAnswer, GitCall, GitRefused, GitRequest, TOKEN_WAITS_FOR_TOOL},
+        git::{
+            GitAnswer, GitCall, GitRefused, GitRequest, GitTarget, TOKEN_WAITS_FOR_TOOL,
+            choice::{GitChoice, GitTries, GitTry},
+        },
         is_worth_asking_another,
     },
     providers::carry,
@@ -107,6 +110,26 @@ enum By {
     Agent,
     /// The clone that a person started.
     Clone,
+}
+
+/// The chat of this machine that a pass belongs to.
+struct GitCaller {
+    chat: ChatId,
+    term: Term,
+    group: Option<GroupId>,
+    /// What the chat was started with.
+    repository: Option<Repository>,
+    by: By,
+}
+
+impl GitCaller {
+    /// The tool that a person chose this repository from.
+    fn tool_of(&self, repository: &str) -> Option<GitToolId> {
+        let chosen = self.repository.as_ref()?;
+        let address = &chosen.address;
+        let address = address.strip_suffix(".git").unwrap_or(address);
+        (address == repository).then_some(chosen.tool)
+    }
 }
 
 /// How a chat's Git finds the servers of the network.
@@ -273,7 +296,7 @@ struct GitSettings {
     certificate: String,
     servers: BTreeSet<String>,
     /// Each with the address of its server.
-    ssh_addresses: Vec<(String, String)>,
+    ssh_addresses: BTreeSet<(String, String)>,
 }
 
 impl GitSettings {
@@ -398,10 +421,7 @@ impl Chats {
                 "The Git server refuses the access token. Enter another one",
             )),
             Ok(Reply::Failed { reason }) => Err(unavailable(reason)),
-            Ok(_) | Err(_) => Err(unavailable(
-                "The Git server could not be asked, because runtime_proxy does not answer"
-                    .to_owned(),
-            )),
+            Ok(_) | Err(_) => Err(proxy_is_away()),
         }
     }
 
@@ -492,21 +512,23 @@ impl Chats {
         stream: &mut BufReader<UnixStream>,
     ) -> Option<Result<Way, CommandError>> {
         let asked = async {
-            let (chat, term, group, by) = self.git_caller(shown).await?;
+            let caller = self.git_caller(shown).await?;
+            let GitCaller { chat, term, by, .. } = caller;
             let mut request = GitRequest {
                 chat,
                 term,
                 session: question.session.clone(),
                 allowed: question.allowed || by == By::Clone,
                 asked: false,
+                tool: None,
             };
-            let target = self.network().git_target(group, &question.repository)?;
             let wanted = GitUse::of(&question.request);
             if by == By::Clone && wanted != GitUse::Fetch {
                 return Err(no_pass());
             }
 
-            let verdict = judge(target.rules, target.tool, &target.repository, &wanted);
+            let target = self.git_target(&caller, &mut request, question).await?;
+            let verdict = judge(&target, &wanted);
             let Verdict::Ask {
                 question: asks,
                 title,
@@ -567,6 +589,93 @@ impl Chats {
         Some(network.open_git_request(&request).await.map(Way::Through))
     }
 
+    /// The tool whose login and rules count for a request of this machine's own chat. Names it
+    /// in the request if several have the address.
+    async fn git_target(
+        &self,
+        caller: &GitCaller,
+        request: &mut GitRequest,
+        question: &Question,
+    ) -> Result<GitTarget, CommandError> {
+        let network = self.network();
+        let mut targets = network.git_targets(caller.group, &question.repository)?;
+        let wanted = GitUse::of(&question.request);
+        let usable = targets.iter().filter(|it| it.may(&wanted));
+        let usable: Vec<_> = usable.map(|it| it.tool).collect();
+        let chosen = match usable.as_slice() {
+            _ if targets.len() == 1 => None,
+            [] => None,
+            [only] => Some(*only),
+            _ => {
+                let choice = GitChoice {
+                    request: request.clone(),
+                    repository: question.repository.clone(),
+                    wanted: question.request.clone(),
+                    first: caller.tool_of(&question.repository),
+                };
+                let chosen = match network.machine().filter(|_| network.is_control_plane()) {
+                    Some(me) => self.choose_git_tool(&me, &choice).await,
+                    None => network.ask_for_git_tool(&choice).await,
+                };
+                match chosen {
+                    Ok(chosen) => Some(chosen?),
+                    Err(error) if is_worth_asking_another(&error) => None,
+                    Err(error) => return Err(error),
+                }
+            }
+        };
+        request.tool = chosen;
+        let Some(chosen) = chosen else {
+            return Ok(targets.swap_remove(0));
+        };
+        targets
+            .into_iter()
+            .find(|it| it.tool == chosen)
+            .ok_or_else(|| {
+                refusal(
+                    ErrorReason::Unavailable,
+                    "The Git servers of this network are being changed. Try again",
+                )
+            })
+    }
+
+    /// Finds out on this control plane node which tool a request of `machine` is to use. The
+    /// inner answer is that none can be used, or that the Git server does not say.
+    pub async fn choose_git_tool(
+        &self,
+        machine: &MachineId,
+        choice: &GitChoice,
+    ) -> Result<Result<GitToolId, CommandError>, CommandError> {
+        let network = self.network();
+        let (wanted, tries) = match network.git_tries(machine, choice)? {
+            GitTries::Known(tool) => return Ok(Ok(tool)),
+            GitTries::InOrder(wanted, tries) => (wanted, tries),
+        };
+        let mut refused = Vec::new();
+        let mut repository = String::new();
+        for GitTry { tool, name, asked } in tries {
+            repository.clone_from(&asked.repository);
+            match self.setup().proxy.ask(&Command::TryLogin(asked)).await {
+                Ok(Reply::LoginAccepted) => {
+                    network.keep_git_choice(wanted, tool)?;
+                    return Ok(Ok(tool));
+                }
+                Ok(Reply::LoginRefused) => refused.push(name),
+                Ok(Reply::Failed { reason }) => {
+                    let problem = format!("{name} did not say who may use {repository}. {reason}");
+                    return Ok(Err(refusal(ErrorReason::Unavailable, problem)));
+                }
+                Ok(_) | Err(_) => return Err(proxy_is_away()),
+            }
+        }
+
+        let problem = format!(
+            "None of the access tokens that this chat may use reaches {repository}. Runtime tried {}",
+            refused.join(", ")
+        );
+        Ok(Err(refusal(ErrorReason::NotAllowed, problem)))
+    }
+
     async fn call_git(
         &self,
         machine: &MachineId,
@@ -596,10 +705,7 @@ impl Chats {
         let _ = self.task(chat).send(Request::OfGit(news)).await;
     }
 
-    async fn git_caller(
-        &self,
-        shown: &str,
-    ) -> Result<(ChatId, Term, Option<GroupId>, By), CommandError> {
+    async fn git_caller(&self, shown: &str) -> Result<GitCaller, CommandError> {
         let chat = shown
             .split_once('.')
             .map(|(chat, _)| ChatId::from_str(chat));
@@ -613,7 +719,13 @@ impl Chats {
         };
         let log = self.log();
         let state = blocking(move || log.state(chat)).await.map_err(refused)?;
-        Ok((chat, term, state.group, by))
+        Ok(GitCaller {
+            chat,
+            term,
+            group: state.group,
+            repository: state.repository,
+            by,
+        })
     }
 
     /// Hands a request from another machine to the proxy of this control plane node.
@@ -648,6 +760,13 @@ impl Chats {
 enum Way {
     Here(GitCall),
     Through(ModelStream),
+}
+
+fn proxy_is_away() -> CommandError {
+    refusal(
+        ErrorReason::Unavailable,
+        "The Git server could not be asked, because runtime_proxy does not answer",
+    )
 }
 
 fn no_pass() -> CommandError {

@@ -2,7 +2,9 @@
 
 use runtime_protocol::{
     command::{ChatSummary, Command, SecretChange, StartChat},
-    git::{GIT_TOOLS, GitRules, GitTool, GitTools, PushRule, Request},
+    git::{
+        GIT_TOOL_NAMES, GIT_TOOLS, GitRules, GitTool, GitToolNames, GitTools, PushRule, Request,
+    },
     id::{GitToolId, GroupId},
     log::ChatPaused,
     mcp::Secret,
@@ -54,6 +56,67 @@ fn the_tools_are_a_setting_that_older_versions_pass_on() {
     let id = serde_json::to_value(SettingId::Named(GIT_TOOLS.to_owned())).unwrap();
 
     assert_eq!(id, json!({ "named": "git_tools" }));
+    let id = serde_json::to_value(SettingId::Named(GIT_TOOL_NAMES.to_owned())).unwrap();
+    assert_eq!(id, json!({ "named": "git_tool_names" }));
+}
+
+#[test]
+fn a_tool_is_called_by_its_name_and_told_apart_by_its_address() {
+    let other = "0198a000-0000-7000-8000-000000000004";
+    let gone = "0198a000-0000-7000-8000-000000000005";
+    let mut at_other = gitlab();
+    at_other["address"] = json!("https://code.example.org");
+    let tools = json!({ TOOL: gitlab(), other: at_other });
+    let tools: GitTools = serde_json::from_value(tools).unwrap();
+    let called = |names: Value| {
+        let names: GitToolNames = serde_json::from_value(names).unwrap();
+        let called = tools.called(&names, |_| "GitLab".to_owned());
+        called.into_values().collect::<Vec<_>>()
+    };
+
+    let host = tools.0.values().next().unwrap().host();
+    let both = |name: &str, of_other: &str| {
+        vec![
+            format!("{name} ({host})"),
+            format!("{of_other} (code.example.org)"),
+        ]
+    };
+    assert_eq!(called(json!({})), both("GitLab", "GitLab"));
+    assert_eq!(
+        called(json!({ TOOL: "Willow GitLab", gone: "GitLab" })),
+        ["Willow GitLab", "GitLab"]
+    );
+    assert_eq!(
+        called(json!({ TOOL: "Harbour", other: "harbour" })),
+        both("Harbour", "harbour")
+    );
+}
+
+#[test]
+fn tools_on_one_host_are_told_apart_by_a_number() {
+    let ids = [4, 5, 6].map(|last| format!("0198a000-0000-7000-8000-00000000000{last}"));
+    let [first, second, third] = ids.each_ref().map(String::as_str);
+    let tools = json!({ first: gitlab(), second: gitlab(), third: gitlab() });
+    let tools: GitTools = serde_json::from_value(tools).unwrap();
+    let host = tools.0.values().next().unwrap().host();
+    let called = |names: Value, unnamed: &str| {
+        let names: GitToolNames = serde_json::from_value(names).unwrap();
+        let called = tools.called(&names, |_| unnamed.to_owned());
+        called.into_values().collect::<Vec<_>>()
+    };
+
+    assert_eq!(
+        called(json!({}), "GitLab"),
+        ["GitLab", "GitLab 2", "GitLab 3"]
+    );
+    assert_eq!(
+        called(json!({ third: "gitlab 2" }), "GitLab"),
+        ["GitLab", "GitLab 3", "gitlab 2"]
+    );
+    assert_eq!(
+        called(json!({ third: "Willow" }), host),
+        [host.to_owned(), format!("{host} 2"), "Willow".to_owned()]
+    );
 }
 
 #[test]

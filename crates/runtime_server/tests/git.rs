@@ -11,17 +11,19 @@ use std::{
 
 use runtime_protocol::{
     command::{Command, ErrorReason, Reply, StartChat},
-    git::{self, GitRules, GitTool, PushRule, ToolState},
+    git::{self, GitRules, GitTool, GitToolNames, PushRule, ToolState},
     id::{ChatId, GitToolId, PromptId},
     log::{ChatFolder, Event, Status},
-    settings::{Role, Rule},
+    raw::RawJson,
+    settings::{Role, Rule, SettingId},
 };
 
 use crate::server::{
     Client, Folders, Server,
-    git::{clone_failures, save, set_token, start_with, tool},
+    git::{clone_failures, name_tool, names_id, save, set_token, start_with, tool},
     network::{
-        create_network, git as run_git, join, prompt, prompt_is_taken, reason, settings, wait_until,
+        change, create_network, git as run_git, join, prompt, prompt_is_taken, reason, settings,
+        wait_until,
     },
 };
 
@@ -129,13 +131,48 @@ fn an_address_that_could_take_a_token_elsewhere_is_refused() {
         ..tool("https://git.example.com:8443")
     };
     save(&mut client, [(GitToolId::generate(), with_port)]).unwrap();
-    let twice = [GitToolId::generate(), GitToolId::generate()].map(|id| (id, tool(ADDRESS)));
-    assert_eq!(
-        reason(save(&mut client, twice)),
-        ErrorReason::InvalidRequest
-    );
     let spaced = set_token(&mut client, GitToolId::generate(), "made up");
     assert_eq!(reason(spaced), ErrorReason::InvalidRequest);
+}
+
+#[test]
+fn a_name_for_a_tool_is_neither_empty_nor_too_long_nor_given_twice() {
+    let folders = Folders::new();
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    create_network(&mut client, "atlas");
+    let id = GitToolId::generate();
+    save(&mut client, [(id, tool(ADDRESS))]).unwrap();
+
+    for name in ["", "  ", &"é".repeat(101)] {
+        let named = name_tool(&mut client, id, name);
+        assert_eq!(reason(named), ErrorReason::InvalidRequest, "{name:?}");
+    }
+
+    let twice = [(id, "Willow"), (GitToolId::generate(), "willow")];
+    let twice = twice.map(|(id, name)| (id, name.to_owned()));
+    let named = change(&mut client, names_id(), &GitToolNames(twice.into()));
+    assert_eq!(reason(named), ErrorReason::InvalidRequest);
+
+    name_tool(&mut client, id, &"é".repeat(100)).unwrap();
+    let told = settings(&mut client);
+    assert!(told.iter().any(|(id, _)| *id == names_id()));
+}
+
+#[test]
+fn a_named_setting_that_a_machine_does_not_know_is_kept_as_it_is() {
+    let folders = Folders::new();
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    create_network(&mut client, "atlas");
+    let newer = SettingId::Named("from_a_newer_version".to_owned());
+    let value = BTreeMap::from([("willow", "Willow GitLab")]);
+
+    change(&mut client, newer.clone(), &value).unwrap();
+
+    let told = settings(&mut client);
+    let (_, kept) = told.iter().find(|(id, _)| *id == newer).unwrap();
+    assert_eq!(*kept, RawJson::of(&value).unwrap());
 }
 
 /// Takes connections and never answers one, so that a clone goes on until this is gone.

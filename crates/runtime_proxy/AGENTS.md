@@ -113,6 +113,9 @@ For Git:
 - A Git server is asked over HTTPS only, and its certificate is checked. A redirect to
   another host or without encryption is an error. One on the same host goes back to Git,
   which then asks for the new repository.
+- Trying a login sends the first request of Git and nothing after it, to the login's own
+  server. 401, 403, 404 and a redirect to anything but another name of the repository are
+  a refusal. No answer, or any other status, is not.
 - Only the requests in `src/git/target.rs` are passed on. The login of a request that
   an agent makes is left out.
 - Without a login, 401, 403 and 404 give one and the same answer: a 403 with the text of

@@ -15,11 +15,70 @@ use crate::{
 /// The name of the setting that holds [`GitTools`].
 pub const GIT_TOOLS: &str = "git_tools";
 
+/// The name of the setting that holds [`GitToolNames`].
+pub const GIT_TOOL_NAMES: &str = "git_tool_names";
+
+/// In characters. A longer name is refused.
+pub const LONGEST_TOOL_NAME: usize = 100;
+
 /// The Git servers of the network, and what each group may do with them. They are one
 /// setting with a name, so that a machine that does not know it goes on without them.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct GitTools(pub BTreeMap<GitToolId, GitTool>);
+
+impl GitTools {
+    /// What people call each tool: its name, or what `unnamed` says for one without. Those
+    /// that would be called the same have their host behind it, or a number if they are on
+    /// one host. No two are called the same.
+    pub fn called(
+        &self,
+        GitToolNames(names): &GitToolNames,
+        unnamed: impl Fn(&GitTool) -> String,
+    ) -> BTreeMap<GitToolId, String> {
+        let plain = self.0.iter().map(|(id, tool)| {
+            let name = names.get(id).cloned();
+            (*id, name.unwrap_or_else(|| unnamed(tool)))
+        });
+        let plain: BTreeMap<_, _> = plain.collect();
+        let mut hosts: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
+        for (id, name) in &plain {
+            let known = hosts.entry(name.to_lowercase()).or_default();
+            known.insert(self.0[id].host());
+        }
+
+        let with_host = plain.into_iter().map(|(id, name)| {
+            let host = self.0[&id].host();
+            let is_told_apart = hosts[&name.to_lowercase()].len() == 1 || name == host;
+            match is_told_apart {
+                true => (id, name),
+                false => (id, format!("{name} ({host})")),
+            }
+        });
+        let mut called: BTreeMap<_, _> = with_host.collect();
+        let mut free: BTreeSet<String> = called.values().map(|it| it.to_lowercase()).collect();
+        let mut taken = free.clone();
+        for name in called.values_mut() {
+            if free.remove(&name.to_lowercase()) {
+                continue;
+            }
+
+            let mut numbered = (2..).map(|number| format!("{name} {number}"));
+            if let Some(numbered) = numbered.find(|it| taken.insert(it.to_lowercase())) {
+                *name = numbered;
+            }
+        }
+
+        called
+    }
+}
+
+/// The names that people gave to tools. They are a setting of their own, because a machine
+/// that does not know them could not read [`GitTools`] with a name in it. A name whose tool
+/// is gone means nothing.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct GitToolNames(pub BTreeMap<GitToolId, String>);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -35,6 +94,11 @@ pub struct GitTool {
 }
 
 impl GitTool {
+    /// Its address without the scheme, such as `git.example.com`.
+    pub fn host(&self) -> &str {
+        self.address.trim_start_matches("https://")
+    }
+
     /// `None` is No Group.
     pub fn rules_of(&self, group: Option<GroupId>) -> GitRules {
         match group {

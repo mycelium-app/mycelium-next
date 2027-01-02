@@ -62,7 +62,11 @@ use tokio::{
 };
 use tokio_util::io::SyncIoBridge;
 
-use self::git::{KnownLogin, activity::Activity};
+use self::git::{
+    KnownLogin,
+    activity::Activity,
+    choice::{Choices, GitChoice},
+};
 use crate::{
     blocking::blocking,
     chat::Change,
@@ -140,6 +144,10 @@ const NEWS: &str = "news";
 const LOOK_FOR_CHATS: &str = "look_for_chats";
 const MODEL_REQUEST: &str = "model_request";
 const GIT_REQUEST: &str = "git_request";
+/// The same where several tools have the address. A machine that does not know of a choice
+/// must not take it, because it would use another tool than a person allowed.
+const CHOSEN_GIT_REQUEST: &str = "chosen_git_request";
+const CHOOSE_GIT_TOOL: &str = "choose_git_tool";
 const GIT_REFUSED: &str = "git_refused";
 /// The setting that holds the network's own relays.
 const RELAYS: &str = "relays";
@@ -248,6 +256,8 @@ struct Place {
     git_activity: OnceCell<Activity>,
     /// What this control plane node knows of the logins of Git servers.
     git_logins: StdMutex<BTreeMap<GitToolId, KnownLogin>>,
+    /// Which of several tools at one address this control plane node found to be right.
+    git_choices: StdMutex<Choices>,
     /// Tokens without a tool, and since when this machine knows of each.
     unused_git_tokens: StdMutex<BTreeMap<String, Instant>>,
     /// Held while a mention is stored, so that no account gets more than it may.
@@ -372,6 +382,7 @@ pub enum Arriving {
     ModelRequest(ModelRequest, ModelStream),
     GitRequest(git::GitRequest, ModelStream),
     Git(protocol_git::Request, CopyReply),
+    GitChoice(GitChoice, CopyReply),
     Backup(BackupQuestion, CopyReply),
     Notice(NoticeQuestion, CopyReply),
     Phone(Stream),
@@ -2152,6 +2163,7 @@ impl Network {
             tools: Tools::new(self.0.mcp.clone()),
             git_activity: OnceCell::new(),
             git_logins: StdMutex::default(),
+            git_choices: StdMutex::default(),
             unused_git_tokens: StdMutex::default(),
         });
         place.save().await?;
@@ -2413,6 +2425,7 @@ impl Place {
             match (id, value) {
                 (SettingId::Named(name), Some(value)) if name == RELAYS => check_relays(value)?,
                 (id, Some(value)) if *id == git::setting_id() => git::check(value)?,
+                (id, Some(value)) if *id == git::names_id() => git::check_names(value)?,
                 (id, Some(value)) if *id == Notifications::setting_id() => {
                     check_readable::<Notifications>("The notification settings", value)?;
                 }
@@ -2959,7 +2972,15 @@ impl Place {
                 Ok(refused) => encode(&self.keep_refused_git(&from, &refused).await),
                 Err(_) => None,
             },
-            GIT_REQUEST => {
+            CHOOSE_GIT_TOOL => {
+                if let Ok(choice) = serde_json::from_slice(&question) {
+                    let copy = Arriving::GitChoice(choice, CopyReply(stream));
+                    let _ = self.copies.send(CopyArriving { from, copy }).await;
+                }
+
+                return;
+            }
+            GIT_REQUEST | CHOSEN_GIT_REQUEST => {
                 if let Ok(request) = serde_json::from_slice(&question) {
                     let copy = Arriving::GitRequest(request, ModelStream(stream));
                     let _ = self.copies.send(CopyArriving { from, copy }).await;

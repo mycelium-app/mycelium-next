@@ -9,7 +9,7 @@ use gpui_kit::{
 use runtime_protocol::{
     client::RequestError,
     command::{Command, ErrorReason, Reply, SecretChange},
-    git::{self, CheckedToken, Forge, GitRules, GitTool, GitTools},
+    git::{self, CheckedToken, Forge, GitRules, GitTool, GitTools, LONGEST_TOOL_NAME},
     id::GitToolId,
     mcp::Secret,
 };
@@ -19,9 +19,10 @@ use ui_appearance::{
 };
 
 use crate::{
+    accounts::check_taken,
     git_rules::{everything, set_rules},
     icons::{self, icon},
-    network::{Network, changing_git_tool, forge_name, git_tools_id, set},
+    network::{Network, changing_git_tool, forge_name, git_tool_names_id, git_tools_id, set},
     storage_form::typed,
     tool_rules::RulesOfNew,
     tools::{Shown, ToolsPage},
@@ -30,6 +31,7 @@ use crate::{
 
 /// What an error is about.
 enum Wrong {
+    Name(SharedString),
     Address(SharedString),
     Token(SharedString),
     /// Nothing that was typed, such as a server that does not answer.
@@ -42,6 +44,9 @@ pub struct ToolForm {
     id: GitToolId,
     is_new: bool,
     forge: Forge,
+    name: Entity<InputState>,
+    /// What the name is until the person types one.
+    offered_name: String,
     address: Entity<InputState>,
     token: Entity<InputState>,
     rules: Entity<RulesOfNew>,
@@ -83,12 +88,15 @@ impl ToolForm {
         cx: &mut App,
     ) {
         let rules = RulesOfNew::new(network.clone(), "", cx);
+        let offered_name = free_name(forge, &names_of_others(network.read(cx), id));
         let view = cx.new(|cx| Self {
             page,
             network,
             id,
             is_new,
             forge,
+            name: cx.new(|cx| InputState::new(window, cx).default_value(offered_name.clone())),
+            offered_name,
             address: cx.new(|cx| InputState::new(window, cx).default_value(address)),
             token: cx.new(|cx| InputState::new(window, cx).masked(true)),
             rules,
@@ -109,8 +117,17 @@ impl ToolForm {
         );
     }
 
-    /// Goes to the public server of a forge, unless another address was typed.
+    /// Takes the name and the public server of a forge, each unless another was typed.
     fn choose(&mut self, forge: Forge, window: &mut Window, cx: &mut Context<Self>) {
+        let name = typed(&self.name, cx);
+        if name.is_empty() || name == self.offered_name {
+            let others = names_of_others(self.network.read(cx), self.id);
+            self.offered_name = free_name(forge, &others);
+            let offered = self.offered_name.clone();
+            self.name
+                .update(cx, |field, cx| field.set_value(offered, window, cx));
+        }
+
         let address = typed(&self.address, cx);
         if address.is_empty() || address == public_address(self.forge) {
             self.address.update(cx, |field, cx| {
@@ -124,16 +141,7 @@ impl ToolForm {
     }
 
     fn checked_address(&self, cx: &App) -> Result<String, Wrong> {
-        let address = check_address(&typed(&self.address, cx))?;
-        let tools = self.network.read(cx).git_tools();
-        let mut others = tools.iter().filter(|(id, ..)| *id != self.id);
-        match others.find(|(.., other)| other.address == address) {
-            None => Ok(address),
-            Some((_, name, _)) => {
-                let error = format!("{name} is already at this address. Replace its token instead");
-                Err(Wrong::Address(error.into()))
-            }
-        }
+        check_address(&typed(&self.address, cx))
     }
 
     fn open_token_page(&mut self, cx: &mut Context<Self>) {
@@ -154,6 +162,13 @@ impl ToolForm {
 
         self.wrong.clear();
         cx.notify();
+        let name = typed(&self.name, cx);
+        if self.is_new {
+            let others = names_of_others(self.network.read(cx), self.id);
+            let wrong = check_name(&name, &others);
+            self.wrong.extend(wrong.map(Wrong::Name));
+        }
+
         let token = typed(&self.token, cx);
         if token.is_empty() {
             self.wrong
@@ -174,7 +189,7 @@ impl ToolForm {
             let _ = this.update_in(cx, |this, window, cx| {
                 this.saving = None;
                 match kept {
-                    Ok(checked) => this.finish(address, checked, window, cx),
+                    Ok(checked) => this.finish(name, address, checked, window, cx),
                     Err(wrong) => this.wrong.push(wrong),
                 }
 
@@ -219,6 +234,7 @@ impl ToolForm {
 
     fn finish(
         &mut self,
+        name: String,
         address: String,
         checked: CheckedToken,
         window: &mut Window,
@@ -240,7 +256,13 @@ impl ToolForm {
                         let tools = network.setting::<GitTools>(&git_tools_id());
                         let mut tools = tools.unwrap_or_default();
                         tools.0.insert(id, new.clone());
-                        Some(vec![set(git_tools_id(), &tools)])
+                        let mut names = network.git_tool_names();
+                        names.0.retain(|known, _| tools.0.contains_key(known));
+                        names.0.insert(id, name.clone());
+                        Some(vec![
+                            set(git_tools_id(), &tools),
+                            set(git_tool_names_id(), &names),
+                        ])
                     },
                     cx,
                 ),
@@ -297,9 +319,11 @@ impl ToolForm {
 
 impl Render for ToolForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (mut address_error, mut token_error, mut failure) = (None, None, None);
+        let (mut name_error, mut address_error) = (None, None);
+        let (mut token_error, mut failure) = (None, None);
         for wrong in &self.wrong {
             match wrong {
+                Wrong::Name(error) => name_error = Some(error),
                 Wrong::Address(error) => address_error = Some(error),
                 Wrong::Token(error) => token_error = Some(error),
                 Wrong::Whole(error) => failure = Some(error),
@@ -314,8 +338,9 @@ impl Render for ToolForm {
             let forge = pick(forge, options.to_vec(), move |forge, window, cx| {
                 form.update(cx, |form, cx| form.choose(forge, window, cx));
             });
+            let name = text_field("Name", &self.name, name_error, cx);
             let address = text_field("Address", &self.address, address_error, cx);
-            [field("Tool", forge, cx), address]
+            [field("Tool", forge, cx), name, address]
         });
         let token = self.token_field(token_error, cx);
         let rules = self
@@ -333,6 +358,44 @@ impl Render for ToolForm {
             .children(failure.map(|failure| problem("tool", failure.clone(), cx)))
             .child(dialog_footer(save, cx))
     }
+}
+
+/// What the other tools are called. One without a name counts with what is shown for it.
+pub fn names_of_others(network: &Network, id: GitToolId) -> Vec<String> {
+    let mut names = network.git_tool_names().0;
+    let others = network
+        .git_tools()
+        .into_iter()
+        .filter(|(other, ..)| *other != id);
+    others
+        .map(|(other, shown, _)| names.remove(&other).unwrap_or(shown))
+        .collect()
+}
+
+/// "GitHub", or "GitHub 2" if another tool is called that.
+fn free_name(forge: Forge, others: &[String]) -> String {
+    let name = forge_name(forge);
+    let mut number = 1;
+    let mut free = name.to_owned();
+    while check_taken(&free, "tool", others.iter()).is_some() {
+        number += 1;
+        free = format!("{name} {number}");
+    }
+
+    free
+}
+
+/// What is wrong with a name for a tool.
+pub fn check_name(name: &str, others: &[String]) -> Option<SharedString> {
+    if name.is_empty() {
+        return Some("Enter a name".into());
+    }
+
+    if name.chars().count() > LONGEST_TOOL_NAME {
+        return Some(format!("Enter a name of at most {LONGEST_TOOL_NAME} characters").into());
+    }
+
+    check_taken(name, "tool", others.iter())
 }
 
 fn has_other_addresses(network: &Network, id: GitToolId, addresses: &BTreeSet<String>) -> bool {

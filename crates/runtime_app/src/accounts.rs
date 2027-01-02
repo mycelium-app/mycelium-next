@@ -718,7 +718,7 @@ impl Render for KeyForm {
 }
 
 type NameHandler = Box<dyn FnOnce(String, &mut Window, &mut App)>;
-type NameCheck = Rc<dyn Fn(&str) -> Option<SharedString>>;
+pub type NameCheck = Rc<dyn Fn(&str) -> Option<SharedString>>;
 
 /// A setting that has a name.
 pub struct Renamed<T> {
@@ -735,11 +735,35 @@ impl<T> Clone for Renamed<T> {
     }
 }
 
+/// `None` if what has the name was deleted.
+pub type CurrentName = Rc<dyn Fn(&Network) -> Option<String>>;
+
+/// The change that gives a name.
+pub type Naming = Rc<dyn Fn(String) -> Edit>;
+
+/// A name that can be changed.
+#[derive(Clone)]
+pub struct Named {
+    pub read: CurrentName,
+    pub edit: Naming,
+}
+
+/// Says that one of the others has this name already.
+pub fn check_taken<'a>(
+    name: &str,
+    what: &str,
+    mut others: impl Iterator<Item = &'a String>,
+) -> Option<SharedString> {
+    let name = name.to_lowercase();
+    let taken = others.find(|other| other.to_lowercase() == name)?;
+    Some(format!("There is already a {what} called {taken}. Enter another name").into())
+}
+
 /// What a name is for.
 enum NameFor {
     /// `None` once it was given.
     New(Option<NameHandler>),
-    Setting(Entity<Origin>, Rc<dyn Fn(String) -> Edit>),
+    Setting(Entity<Origin>, Naming),
 }
 
 /// Asks for one name.
@@ -795,41 +819,48 @@ impl NameForm {
         window: &mut Window,
         cx: &mut App,
     ) {
-        Self::rename_checked(title, network, renamed, Rc::new(check), window, cx);
+        let read = renamed.clone();
+        let named = Named {
+            read: Rc::new(move |network| {
+                let mut value = network.setting::<T>(&read.id)?;
+                Some((read.name)(&mut value).clone())
+            }),
+            edit: Rc::new(move |name| {
+                let part = renamed.name;
+                changing(renamed.id.clone(), move |value: &mut T| {
+                    part(value).clone_from(&name);
+                })
+            }),
+        };
+        Self::rename_named(title, network, named, Rc::new(check), window, cx);
     }
 
-    fn rename_checked<T: Serialize + DeserializeOwned + 'static>(
+    /// As [`Self::rename`], for a name that is kept anywhere.
+    pub fn rename_named(
         title: &'static str,
         network: Entity<Network>,
-        renamed: Renamed<T>,
+        named: Named,
         check: NameCheck,
         window: &mut Window,
         cx: &mut App,
     ) {
-        let Some(mut value) = network.read(cx).setting::<T>(&renamed.id) else {
+        let Some(name) = (named.read)(network.read(cx)) else {
             return;
         };
 
-        let name = (renamed.name)(&mut value).clone();
-        let again = (network.clone(), renamed.clone(), check.clone());
+        let again = (network.clone(), named.clone(), check.clone());
         let load = move |window: &mut Window, cx: &mut App| {
-            let (network, renamed, check) = again.clone();
-            Self::rename_checked(title, network, renamed, check, window, cx);
+            let (network, named, check) = again.clone();
+            Self::rename_named(title, network, named, check, window, cx);
         };
         let origin = Origin::new(&network, load, cx);
-        let edit = move |name: String| {
-            let part = renamed.name;
-            changing(renamed.id.clone(), move |value: &mut T| {
-                part(value).clone_from(&name);
-            })
-        };
         let view = cx.new(|cx| Self {
             title,
             name: cx.new(|cx| InputState::new(window, cx).default_value(name)),
             action: "Save",
             check,
             error: None,
-            given: NameFor::Setting(origin, Rc::new(edit)),
+            given: NameFor::Setting(origin, named.edit),
         });
         Self::show(view, window, cx);
     }

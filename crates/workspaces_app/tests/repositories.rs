@@ -7,9 +7,11 @@ use std::{fs, time::Duration};
 use gpui_kit::{ClipboardItem, Pixels, TestAppContext, px, test::TestQueryExt};
 use runtime_protocol::{
     command::{ChatSummary, Command, ErrorReason},
+    git::{GIT_TOOLS, GitRules, GitTools},
     id::{GitToolId, MachineId},
     log::{ChatFolder, Status},
-    settings::{Role, Rule},
+    raw::RawJson,
+    settings::{Role, Rule, SettingId},
 };
 use support::{Repositories, World, machine, ready_to_start, record_settings, started, workspace};
 use ui_chat::images::Message;
@@ -230,6 +232,78 @@ fn an_expired_login_leads_to_the_page_of_the_tool(cx: &mut TestAppContext) {
         format!("tools\n{}\n", tools[0])
     );
     assert!(!world.sees("Sign in", cx), "the menu closed");
+}
+
+#[gpui_kit::test]
+fn a_repository_that_two_tools_find_is_listed_once(cx: &mut TestAppContext) {
+    let mut world = ready_to_start(Vec::new());
+    let tools = world.git_tools(&[
+        ("https://git.example.com", Rule::Allow),
+        ("https://git.example.com", Rule::Ask),
+    ]);
+    let harbour = "https://git.example.com/studio/harbour";
+    let harvest = "https://git.example.com/sam/harvest";
+    world
+        .repositories
+        .insert(tools[0], Repositories::Found(vec![harbour]));
+    world
+        .repositories
+        .insert(tools[1], Repositories::Found(vec![harbour, harvest]));
+    world.open(WIDE, cx);
+    world.click("Folder: No folder", cx);
+    for label in [
+        "harbour, git.example.com/studio",
+        "harvest, git.example.com/sam",
+    ] {
+        assert_eq!(how_many(&mut world, label, cx), 1, "{label}");
+    }
+}
+
+#[gpui_kit::test]
+fn another_tool_at_the_address_opens_what_the_first_may_not_any_more(cx: &mut TestAppContext) {
+    let mut world = ready_to_start(Vec::new());
+    let tools = world.git_tools(&[
+        ("https://github.com", Rule::Allow),
+        ("https://github.com", Rule::Allow),
+    ]);
+    world
+        .repositories
+        .insert(tools[0], Repositories::Found(vec![HARBOUR]));
+    world
+        .repositories
+        .insert(tools[1], Repositories::Found(Vec::new()));
+    world.open(WIDE, cx);
+    world.click("Folder: No folder", cx);
+    world.click("harbour, github.com/studio", cx);
+
+    let id = SettingId::Named(GIT_TOOLS.to_owned());
+    let mut settings = world.settings.iter_mut();
+    let (_, setting) = settings.find(|(known, _)| *known == id).unwrap();
+    let mut changed: GitTools = setting.read().unwrap();
+    changed.0.get_mut(&tools[0]).unwrap().no_group_rules = GitRules::DENY;
+    *setting = RawJson::of(&changed).unwrap();
+    world.reconnect(cx);
+    assert!(world.sees("Repository: harbour", cx));
+
+    world.click("Message", cx);
+    world.type_text("Compare three tablets", cx);
+    world.click("Send", cx);
+    let repository = started(&world).repository.clone().unwrap();
+    assert_eq!(repository.tool, tools[1]);
+    assert_eq!(repository.address, HARBOUR);
+}
+
+#[gpui_kit::test]
+fn a_server_that_failed_is_called_by_its_name(cx: &mut TestAppContext) {
+    let mut world = ready_to_start(Vec::new());
+    let tools = world.git_tools(&[("https://git.example.com", Rule::Allow)]);
+    world.name_git_tool(tools[0], "Willow GitLab");
+    world
+        .repositories
+        .insert(tools[0], Repositories::Refused(ErrorReason::SignInNeeded));
+    world.open(WIDE, cx);
+    world.click("Folder: No folder", cx);
+    assert!(world.sees("Willow GitLab: login expired", cx));
 }
 
 #[gpui_kit::test]

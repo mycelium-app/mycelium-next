@@ -6,8 +6,8 @@ use std::sync::{MutexGuard as StdMutexGuard, PoisonError};
 use reqwest::Url;
 use runtime_protocol::{
     git::{
-        self, Action, ActionFilter, CheckedToken, GIT_TOOLS, GitRef, GitRules, GitTool, GitTools,
-        Repository, ToolState, ToolStatus,
+        self, Action, ActionFilter, CheckedToken, GIT_TOOL_NAMES, GIT_TOOLS, GitRef, GitRules,
+        GitTool, GitToolNames, GitTools, LONGEST_TOOL_NAME, Repository, ToolState, ToolStatus,
     },
     id::GitToolId,
     mcp::{CallPages, CallPosition, MOST_CALLS_AT_ONCE, MissingCalls, MissingReason, Outcome},
@@ -18,7 +18,10 @@ use runtime_proxy::messages::{
     git::{Change, ChangeKind, Ended, ListRepositories, Login, Session},
 };
 
-use self::activity::{Activity, ActivityError, Begun};
+use self::{
+    activity::{Activity, ActivityError, Begun},
+    choice::Used,
+};
 use super::{
     tools::{NODE_LISTS_CALLS_WITHIN, older_on_node},
     *,
@@ -26,6 +29,7 @@ use super::{
 use crate::git_questions::{GitUse, Verdict, judge};
 
 pub(super) mod activity;
+pub mod choice;
 
 pub(super) const GIT: &str = "git";
 /// What the names of their tokens start with in the ledger.
@@ -47,6 +51,10 @@ pub struct GitRequest {
     pub allowed: bool,
     /// A person was asked about it.
     pub asked: bool,
+    /// Where several have the address. `None` is the first of them, also from a machine that
+    /// knows no other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<GitToolId>,
 }
 
 /// A request that never left the chat's machine.
@@ -70,6 +78,7 @@ pub struct GitCall {
     /// What Git prints if the server refuses the request because it has no login.
     pub without_login: Option<String>,
     tool: GitToolId,
+    used: Used,
     /// Those that are written down, and the branches and tags of each.
     actions: Vec<(i64, Vec<GitRef>)>,
 }
@@ -79,8 +88,18 @@ pub struct GitTarget {
     pub rules: GitRules,
     /// What people call the repository, such as `sam/harvest`.
     pub repository: String,
-    /// The name of the server.
-    host: String,
+    /// What people named the tool, if they did.
+    pub name: Option<String>,
+    /// Its name, or else its server.
+    pub called: String,
+}
+
+impl GitTarget {
+    /// Also if a person has to be asked.
+    pub fn may(&self, wanted: &GitUse) -> bool {
+        let verdict = judge(self, wanted);
+        !matches!(verdict, Verdict::Denied(_))
+    }
 }
 
 /// What a Git server said last about a login.
@@ -127,12 +146,13 @@ impl Network {
                 rules.may_open(search.group, caller).map_err(not_allowed)?;
                 let tools = tools_in(&facts);
                 let tool = tools.0.get(&search.tool).ok_or_else(no_such_tool)?;
+                let called = || called(&tools, &names_in(&facts), search.tool);
                 if tool.rules_of(search.group).fetch == Rule::Deny {
-                    return Err(may_not_clone(tool));
+                    return Err(may_not_clone(&called()));
                 }
 
                 let login = login_of(&facts, search.tool, tool);
-                let login = login.ok_or_else(|| no_token(&host_of(&tool.address)))?;
+                let login = login.ok_or_else(|| no_token(&called()))?;
                 let list = ListRepositories { login, search };
                 Ok(GitAnswer::AskProxy(Command::ListRepositories(list)))
             }
@@ -163,9 +183,9 @@ impl Network {
     }
 
     /// What Git writes in place of the start of an SSH address.
-    pub fn git_ssh_addresses(&self) -> Vec<(String, String)> {
+    pub fn git_ssh_addresses(&self) -> BTreeSet<(String, String)> {
         let Ok(place) = self.place() else {
-            return Vec::new();
+            return BTreeSet::new();
         };
         let tools = place.told_git_tools().0.into_values();
         let addresses = tools.flat_map(|tool| {
@@ -175,16 +195,26 @@ impl Network {
         addresses.collect()
     }
 
-    /// The tool at whose server this repository is, and what the group may do there.
-    pub fn git_target(&self, group: Option<GroupId>, repository: &str) -> Answer<GitTarget> {
-        let tools = self.place()?.told_git_tools();
-        find_tool(&tools, group, repository)
+    /// The tools at whose server this repository is, at least one, and what the group may do
+    /// with each.
+    pub fn git_targets(&self, group: Option<GroupId>, repository: &str) -> Answer<Vec<GitTarget>> {
+        let place = self.place()?;
+        targets(
+            &place.told_git_tools(),
+            &place.told_git_tool_names(),
+            group,
+            repository,
+        )
     }
 
     /// Finds a control plane node that takes the request. The request itself follows on the
     /// stream.
     pub async fn open_git_request(&self, request: &GitRequest) -> Answer<ModelStream> {
-        self.open_on_control_plane(GIT_REQUEST, request).await
+        let name = match request.tool {
+            Some(_) => CHOSEN_GIT_REQUEST,
+            None => GIT_REQUEST,
+        };
+        self.open_on_control_plane(name, request).await
     }
 
     /// Whether that machine runs the chat, as far as this control plane node knows.
@@ -205,12 +235,13 @@ impl Network {
         let facts = place.facts()?;
         let group = may_speak_for(&facts, machine, request)?;
         let tools = tools_in(&facts);
-        let target = find_tool(&tools, group, &question.repository)?;
+        let names = names_in(&facts);
+        let target = find_tool(&tools, &names, group, &question.repository, request.tool)?;
         let tool = tools.0.get(&target.tool).ok_or_else(no_such_tool)?;
         let login = login_of(&facts, target.tool, tool).map(|it| it.token);
         let wanted = GitUse::of(&question.request);
         let goes_without_login = wanted == GitUse::Fetch && target.rules.fetch == Rule::Deny;
-        let refused = match judge(target.rules, target.tool, &target.repository, &wanted) {
+        let refused = match judge(&target, &wanted) {
             _ if goes_without_login => None,
             Verdict::Denied(reason) => Some((Outcome::Denied, reason)),
             Verdict::Ask { .. } if !request.allowed => {
@@ -218,7 +249,7 @@ impl Network {
                 Some((Outcome::NotAnswered, reason.to_owned()))
             }
             _ if login.is_none() && wanted != GitUse::Fetch => {
-                Some((Outcome::ServerFailed, no_token(&target.host).message))
+                Some((Outcome::ServerFailed, no_token(&target.called).message))
             }
             _ => None,
         };
@@ -238,8 +269,13 @@ impl Network {
 
         let call = GitCall {
             tool: target.tool,
+            used: Used {
+                group,
+                address: question.repository.clone(),
+                direction: wanted.direction(),
+            },
             login: login.filter(|_| !goes_without_login),
-            without_login: (!goes_without_login).then(|| no_token(&target.host).message),
+            without_login: (!goes_without_login).then(|| no_token(&target.called).message),
             actions,
         };
         let Some((outcome, reason)) = refused else {
@@ -256,6 +292,17 @@ impl Network {
     /// Writes down how a request ended that [`Network::call_git`] let through.
     pub async fn end_git_call(&self, call: GitCall, ended: &Ended) -> Answer<()> {
         let place = self.place()?;
+        let is_refused = matches!(
+            ended,
+            Ended::LoginRefused
+                | Ended::Refused {
+                    status: 401 | 403 | 404
+                }
+        );
+        if is_refused && call.login.is_some() {
+            place.refuse_git_choice(&call.used, call.tool)?;
+        }
+
         if let Some(token) = call.login.filter(|_| *ended == Ended::LoginRefused) {
             self.keep_git_login(call.tool, token, Ok(Reply::LoginRefused));
         }
@@ -375,18 +422,21 @@ impl Network {
 
     /// Returns what people call the repository, such as `sam/harvest`.
     pub fn may_clone(&self, group: Option<GroupId>, repository: &Repository) -> Answer<String> {
-        let tools = self.place()?.told_git_tools();
+        let place = self.place()?;
+        let (tools, names) = (place.told_git_tools(), place.told_git_tool_names());
         let tool = tools.0.get(&repository.tool).ok_or_else(no_such_tool)?;
-        if tool.rules_of(group).fetch == Rule::Deny {
-            return Err(may_not_clone(tool));
-        }
-
-        name_of(&repository.address, &tool.address).ok_or_else(|| {
-            refusal(
+        if name_of(&repository.address, &tool.address).is_none() {
+            return Err(refusal(
                 ErrorReason::InvalidRequest,
                 format!("Choose a repository of {}", tool.address),
-            )
-        })
+            ));
+        }
+
+        let targets = targets(&tools, &names, group, &repository.address)?;
+        let usable = targets.into_iter().find(|it| it.may(&GitUse::Fetch));
+        let usable =
+            usable.ok_or_else(|| may_not_clone(&called(&tools, &names, repository.tool)))?;
+        Ok(usable.repository)
     }
 
     /// Refuses a machine that could not read the log of a chat with a repository.
@@ -413,9 +463,17 @@ impl Network {
 
 impl Place {
     fn told_git_tools(&self) -> GitTools {
-        let (told, id) = (self.told.borrow(), setting_id());
-        let setting = told.settings.iter().find(|(setting, _)| *setting == id);
-        tools_of(setting.map(|(_, value)| value))
+        self.told_setting(&setting_id())
+    }
+
+    fn told_git_tool_names(&self) -> GitToolNames {
+        self.told_setting(&names_id())
+    }
+
+    fn told_setting<T: DeserializeOwned + Default>(&self, id: &SettingId) -> T {
+        let told = self.told.borrow();
+        let setting = told.settings.iter().find(|(setting, _)| setting == id);
+        read_or_default(setting.map(|(_, value)| value))
     }
 
     fn git_logins(&self) -> StdMutexGuard<'_, BTreeMap<GitToolId, KnownLogin>> {
@@ -459,7 +517,13 @@ impl Place {
     ) -> Answer<()> {
         let facts = self.facts()?;
         let group = may_speak_for(&facts, machine, &refused.request)?;
-        let target = find_tool(&tools_in(&facts), group, &refused.repository)?;
+        let target = find_tool(
+            &tools_in(&facts),
+            &names_in(&facts),
+            group,
+            &refused.repository,
+            refused.request.tool,
+        )?;
         let activity = self.git_activity().await?;
         for begun in begun(machine, &refused.request, group, &target, &refused.wanted) {
             let kept = async {
@@ -551,6 +615,10 @@ pub(super) fn setting_id() -> SettingId {
     SettingId::Named(GIT_TOOLS.to_owned())
 }
 
+pub(super) fn names_id() -> SettingId {
+    SettingId::Named(GIT_TOOL_NAMES.to_owned())
+}
+
 pub(super) fn token_name(tool: GitToolId) -> String {
     format!("{TOKENS}{tool}")
 }
@@ -567,7 +635,7 @@ pub(super) fn remove_with_groups(
         Some(at) => changes[at].1.clone(),
         None => facts.settings.get(&setting_id()).cloned(),
     };
-    let mut tools = tools_of(now.as_ref());
+    let mut tools: GitTools = read_or_default(now.as_ref());
     let is_gone = |group: &GroupId| {
         let removed = (SettingId::Group(Some(*group)), None);
         changes.contains(&removed)
@@ -604,11 +672,21 @@ fn name_of(address: &str, server: &str) -> Option<String> {
 }
 
 pub(super) fn tools_in(facts: &Facts) -> GitTools {
-    tools_of(facts.settings.get(&setting_id()))
+    read_or_default(facts.settings.get(&setting_id()))
 }
 
-/// None if the setting is not there or cannot be read.
-fn tools_of(setting: Option<&RawJson>) -> GitTools {
+fn names_in(facts: &Facts) -> GitToolNames {
+    read_or_default(facts.settings.get(&names_id()))
+}
+
+/// What people call a tool of these: its name, or else its server.
+fn called(tools: &GitTools, names: &GitToolNames, id: GitToolId) -> String {
+    let mut called = tools.called(names, host_of);
+    called.remove(&id).unwrap_or_default()
+}
+
+/// Empty if the setting is not there or cannot be read.
+fn read_or_default<T: DeserializeOwned + Default>(setting: Option<&RawJson>) -> T {
     setting
         .and_then(|setting| setting.read().ok())
         .unwrap_or_default()
@@ -647,16 +725,43 @@ fn may_speak_for(
     access.map(|_| chat.group).map_err(not_allowed)
 }
 
-fn find_tool(tools: &GitTools, group: Option<GroupId>, repository: &str) -> Answer<GitTarget> {
-    let mut found = tools.0.iter().filter_map(|(id, tool)| {
+/// At least one.
+fn targets(
+    tools: &GitTools,
+    names: &GitToolNames,
+    group: Option<GroupId>,
+    repository: &str,
+) -> Answer<Vec<GitTarget>> {
+    let found = tools.0.iter().filter_map(|(id, tool)| {
+        let repository = name_of(repository, &tool.address)?;
+        let called = called(tools, names, *id);
         Some(GitTarget {
             tool: *id,
             rules: tool.rules_of(group),
-            repository: name_of(repository, &tool.address)?,
-            host: host_of(&tool.address),
+            repository,
+            name: names.0.contains_key(id).then(|| called.clone()),
+            called,
         })
     });
-    found.next().ok_or_else(no_such_tool)
+    let found: Vec<_> = found.collect();
+    if found.is_empty() {
+        return Err(no_such_tool());
+    }
+
+    Ok(found)
+}
+
+/// The chosen tool if it has the address, and without a choice the first that does.
+fn find_tool(
+    tools: &GitTools,
+    names: &GitToolNames,
+    group: Option<GroupId>,
+    repository: &str,
+    chosen: Option<GitToolId>,
+) -> Answer<GitTarget> {
+    let mut found = targets(tools, names, group, repository)?.into_iter();
+    let found = found.find(|it| chosen.is_none_or(|chosen| it.tool == chosen));
+    found.ok_or_else(no_such_tool)
 }
 
 /// What a request does, as people read it later. The first request of a push does nothing
@@ -695,7 +800,7 @@ fn begun(
         group,
         worker: machine.clone(),
         tool: target.tool,
-        tool_name: target.host.clone(),
+        tool_name: target.called.clone(),
         action,
         repository: target.repository.clone(),
         refs,
@@ -704,8 +809,8 @@ fn begun(
     actions.collect()
 }
 
-fn host_of(address: &str) -> String {
-    address.trim_start_matches("https://").to_owned()
+fn host_of(tool: &GitTool) -> String {
+    tool.host().to_owned()
 }
 
 fn no_such_tool() -> CommandError {
@@ -715,17 +820,17 @@ fn no_such_tool() -> CommandError {
     )
 }
 
-fn may_not_clone(tool: &GitTool) -> CommandError {
+fn may_not_clone(tool: &str) -> CommandError {
     refusal(
         ErrorReason::NotAllowed,
-        format!("This group may not clone from {}", host_of(&tool.address)),
+        format!("This group may not clone from {tool}"),
     )
 }
 
-fn no_token(host: &str) -> CommandError {
+fn no_token(tool: &str) -> CommandError {
     refusal(
         ErrorReason::SignInNeeded,
-        format!("{host} has no access token. Add one on the Tools page"),
+        format!("{tool} has no access token. Add one on the Tools page"),
     )
 }
 
@@ -740,14 +845,8 @@ pub(super) fn check(value: &RawJson) -> Answer<()> {
     let invalid = |reason: String| Err(refusal(ErrorReason::InvalidRequest, reason));
     check_readable::<GitTools>("The tools", value)?;
     let tools = value.read::<GitTools>().unwrap_or_default();
-    let mut addresses = BTreeSet::new();
     for tool in tools.0.values() {
-        let address = &tool.address;
-        check_address(address)?;
-        if !addresses.insert(address) {
-            return invalid(format!("There is a tool for {address} already"));
-        }
-
+        check_address(&tool.address)?;
         if let Some(wrong) = tool.ssh_addresses.iter().find(|it| !is_ssh_start(it)) {
             return invalid(format!(
                 "{wrong} is not the start of an SSH address, such as git@git.example.com:"
@@ -756,6 +855,31 @@ pub(super) fn check(value: &RawJson) -> Answer<()> {
     }
 
     Ok(())
+}
+
+/// A name whose tool is gone is fine: a machine that does not know names leaves it behind.
+/// Upper and lower case are the same name.
+pub(super) fn check_names(value: &RawJson) -> Answer<()> {
+    check_readable::<GitToolNames>("The names of the tools", value)?;
+    let GitToolNames(names) = value.read().unwrap_or_default();
+    let mut known = BTreeSet::new();
+    let wrong = names.values().find_map(|name| {
+        if name.trim().is_empty() {
+            return Some("Enter a name for the tool".to_owned());
+        }
+
+        if name.chars().count() > LONGEST_TOOL_NAME {
+            return Some(format!(
+                "Enter a name for the tool of at most {LONGEST_TOOL_NAME} characters"
+            ));
+        }
+
+        let is_taken = !known.insert(name.trim().to_lowercase());
+        is_taken.then(|| format!("There is already a tool called {name}. Enter another name"))
+    });
+    wrong.map_or(Ok(()), |wrong| {
+        Err(refusal(ErrorReason::InvalidRequest, wrong))
+    })
 }
 
 fn check_address(address: &str) -> Answer<()> {
@@ -802,6 +926,7 @@ pub(super) fn keep_their_servers(before: &Facts, after: &Facts) -> bool {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use runtime_protocol::git::{Forge, PushRule};
+    use serde_json::json;
 
     use super::*;
     use crate::network::tools::tests::open;
@@ -869,5 +994,30 @@ mod tests {
 
         let place = network.place().unwrap();
         assert_eq!(tools_in(&place.facts().unwrap()).0[&id], tool([stays]));
+    }
+
+    #[test]
+    fn a_request_that_names_no_tool_means_the_first_one_as_on_an_older_machine() {
+        let [first, second] = [GitToolId::generate(), GitToolId::generate()];
+        let tools = GitTools([first, second].map(|id| (id, tool([]))).into());
+        let older = json!({
+            "chat": ChatId::generate(),
+            "term": 1,
+            "session": "made-up",
+            "allowed": true,
+            "asked": false,
+        });
+        let request: GitRequest = serde_json::from_value(older.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&request).unwrap(), older);
+
+        let repository = "https://git.example.com/sam/harvest";
+        let names = GitToolNames::default();
+        let found = |chosen| {
+            let found = find_tool(&tools, &names, None, repository, chosen);
+            found.map(|it| it.tool)
+        };
+        assert_eq!(found(request.tool), Ok(first));
+        assert_eq!(found(Some(second)), Ok(second));
+        assert!(found(Some(GitToolId::generate())).is_err());
     }
 }

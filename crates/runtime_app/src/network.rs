@@ -17,7 +17,10 @@ use runtime_protocol::{
         Command, ErrorReason, FromServer, HarnessSummary, MachineSummary, Picture, RelayStatus,
         Reply, SecretChange,
     },
-    git::{self, CheckedToken, Forge, GIT_TOOLS, GitTool, GitTools, ToolState, ToolStatus},
+    git::{
+        self, CheckedToken, Forge, GIT_TOOL_NAMES, GIT_TOOLS, GitTool, GitToolNames, GitTools,
+        ToolState, ToolStatus,
+    },
     harness::{HarnessSettingList, HarnessSettings},
     id::{
         AccountId, CommandSetId, GitToolId, GroupId, HarnessId, MachineId, McpServerId, ModelId,
@@ -37,7 +40,7 @@ use tokio::sync::{mpsc, oneshot};
 use ui_appearance::short_model_name;
 
 use crate::{
-    mcp::{account_name, without_scheme},
+    mcp::account_name,
     mcp_person::{signed_in, where_to_remove},
     tool_rules::set_server_rule,
 };
@@ -491,24 +494,23 @@ impl Network {
     }
 
     /// The names of the machines with this role.
-    /// By name. Tools that would have the same name have their address behind it.
+    /// By name, where no two are called the same.
     pub fn git_tools(&self) -> Vec<(GitToolId, String, GitTool)> {
-        let GitTools(tools) = self.setting(&git_tools_id()).unwrap_or_default();
-        let of_forge = |forge: Forge| tools.values().filter(|tool| tool.forge == forge).count();
-        let named = tools.iter().map(|(id, tool)| {
-            let name = match of_forge(tool.forge) {
-                1 => forge_name(tool.forge).to_owned(),
-                _ => format!(
-                    "{} ({})",
-                    forge_name(tool.forge),
-                    without_scheme(tool.address.clone())
-                ),
-            };
-            (*id, name, tool.clone())
+        let tools: GitTools = self.setting(&git_tools_id()).unwrap_or_default();
+        let called = tools.called(&self.git_tool_names(), |tool| {
+            forge_name(tool.forge).to_owned()
         });
+        let named = called
+            .into_iter()
+            .filter_map(|(id, name)| Some((id, name, tools.0.get(&id)?.clone())));
         let mut named: Vec<_> = named.collect();
         named.sort_by_key(|(_, name, _)| name.to_lowercase());
         named
+    }
+
+    /// The names that people gave to tools, also to some that are gone.
+    pub fn git_tool_names(&self) -> GitToolNames {
+        self.setting(&git_tool_names_id()).unwrap_or_default()
     }
 
     pub fn git_status(&self, tool: GitToolId) -> Option<&ToolStatus> {
@@ -1457,6 +1459,7 @@ fn is_readable(id: &SettingId, value: &RawJson) -> bool {
         SettingId::Harness(_) => value.read::<HarnessSettings>().is_ok(),
         SettingId::Named(_) if *id == relays_id() => value.read::<Relays>().is_ok(),
         SettingId::Named(_) if *id == git_tools_id() => value.read::<GitTools>().is_ok(),
+        SettingId::Named(_) if *id == git_tool_names_id() => value.read::<GitToolNames>().is_ok(),
         SettingId::Named(_) if *id == handover_id() => value.read::<Handover>().is_ok(),
         SettingId::Named(_) if *id == Notifications::setting_id() => {
             value.read::<Notifications>().is_ok()
@@ -1499,6 +1502,11 @@ pub fn git_tools_id() -> SettingId {
     SettingId::Named(GIT_TOOLS.to_owned())
 }
 
+/// The setting that holds [`GitToolNames`].
+pub fn git_tool_names_id() -> SettingId {
+    SettingId::Named(GIT_TOOL_NAMES.to_owned())
+}
+
 pub fn forge_name(forge: Forge) -> &'static str {
     match forge {
         Forge::GitLab => "GitLab",
@@ -1512,6 +1520,18 @@ pub fn changing_git_tool(id: GitToolId, change: impl Fn(&mut GitTool) + 'static)
         let mut tools: GitTools = network.setting(&git_tools_id())?;
         change(tools.0.get_mut(&id)?);
         Some(vec![set(git_tools_id(), &tools)])
+    })
+}
+
+/// Gives one tool a name, and nothing if it was removed.
+pub fn naming_git_tool(id: GitToolId, name: String) -> Edit {
+    Rc::new(move |network| {
+        let GitTools(tools) = network.setting(&git_tools_id())?;
+        tools.get(&id)?;
+        let mut names = network.git_tool_names();
+        names.0.retain(|known, _| tools.contains_key(known));
+        names.0.insert(id, name.clone());
+        Some(vec![set(git_tool_names_id(), &names)])
     })
 }
 
@@ -1660,15 +1680,22 @@ pub fn without_mcp_server(network: &Network, server: McpServerId) -> Changes {
     changes
 }
 
-/// Removes a tool, with its rules. Runtime forgets its token.
+/// Removes a tool, with its name and rules. Runtime forgets its token.
 pub fn without_git_tool(network: &Network, tool: GitToolId) -> Changes {
     let Some(mut tools) = network.setting::<GitTools>(&git_tools_id()) else {
         return Changes::new();
     };
-    match tools.0.remove(&tool) {
-        Some(_) => vec![set(git_tools_id(), &tools)],
-        None => Changes::new(),
+    if tools.0.remove(&tool).is_none() {
+        return Changes::new();
     }
+
+    let mut changes = vec![set(git_tools_id(), &tools)];
+    let mut names = network.git_tool_names();
+    if names.0.remove(&tool).is_some() {
+        changes.push(set(git_tool_names_id(), &names));
+    }
+
+    changes
 }
 
 /// Removes a group, its rules for tools, and its right to read the chats of others.

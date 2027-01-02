@@ -7,7 +7,9 @@ use std::{
 
 use runtime_protocol::{
     command::{Command, CommandError, Reply, SecretChange, StartChat},
-    git::{Forge, GIT_TOOLS, GitRules, GitTool, GitTools, Repository},
+    git::{
+        Forge, GIT_TOOL_NAMES, GIT_TOOLS, GitRules, GitTool, GitToolNames, GitTools, Repository,
+    },
     id::GitToolId,
     log::{ChatFolder, Event},
     mcp::Secret,
@@ -35,6 +37,15 @@ pub fn save(
 ) -> Result<Reply, CommandError> {
     let tools = GitTools(tools.into_iter().collect());
     change(client, SettingId::Named(GIT_TOOLS.to_owned()), &tools)
+}
+
+pub fn names_id() -> SettingId {
+    SettingId::Named(GIT_TOOL_NAMES.to_owned())
+}
+
+pub fn name_tool(client: &mut Client, tool: GitToolId, name: &str) -> Result<Reply, CommandError> {
+    let names = GitToolNames([(tool, name.to_owned())].into());
+    change(client, names_id(), &names)
 }
 
 pub fn set_token(client: &mut Client, tool: GitToolId, token: &str) -> Result<Reply, CommandError> {

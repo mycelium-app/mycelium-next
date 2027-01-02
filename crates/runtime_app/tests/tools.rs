@@ -18,8 +18,8 @@ use runtime_client::Answer;
 use runtime_protocol::{
     command::{Command, ErrorReason, Reply, SecretChange},
     git::{
-        self, Action, CheckedToken, Forge, GitRef, GitRules, GitTool, GitTools, PushRule,
-        RecordedAction, ToolState, ToolStatus,
+        self, Action, CheckedToken, Forge, GitRef, GitRules, GitTool, GitToolNames, GitTools,
+        PushRule, RecordedAction, ToolState, ToolStatus,
     },
     id::{ChatId, GitToolId, GroupId, Timestamp},
     mcp::{Outcome, Secret},
@@ -48,6 +48,15 @@ const ALLOW_ALL: GitRules = GitRules {
 
 fn tools_id() -> SettingId {
     SettingId::Named(git::GIT_TOOLS.to_owned())
+}
+
+fn names_id() -> SettingId {
+    SettingId::Named(git::GIT_TOOL_NAMES.to_owned())
+}
+
+fn saved_names(names: &[(GitToolId, &str)]) -> Changes {
+    let names = names.iter().map(|(id, name)| (*id, (*name).to_owned()));
+    vec![set(names_id(), &GitToolNames(names.collect()))]
 }
 
 fn tool(forge: Forge, address: &str) -> (GitToolId, GitTool) {
@@ -376,7 +385,7 @@ fn nothing_is_kept_after_the_dialog_is_closed(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn only_the_address_of_another_server_is_taken(cx: &mut TestAppContext) {
+fn only_the_address_of_a_server_is_taken(cx: &mut TestAppContext) {
     let (mut screen, ..) = with_gitlab(Page::Tools, ToolState::SignedIn, cx);
     screen.click("Add a tool", cx);
     enter_token(&screen, cx);
@@ -388,10 +397,6 @@ fn only_the_address_of_another_server_is_taken(cx: &mut TestAppContext) {
         ),
         ("https://git.example.com/sam/harvest", only_server),
         ("https://sam@git.example.com", only_server),
-        (
-            "https://GitLab.com/",
-            "GitLab is already at this address. Replace its token instead",
-        ),
     ];
     for (address, error) in wrong {
         screen.click("Address", cx);
@@ -408,6 +413,238 @@ fn only_the_address_of_another_server_is_taken(cx: &mut TestAppContext) {
     screen.click("Add", cx);
     let (_, address, _answer) = asked_to_check(&mut screen, cx);
     assert_eq!(address, OWN_SERVER);
+}
+
+fn replace(screen: &Screen, field: &str, text: &str, cx: &mut TestAppContext) {
+    screen.click(field, cx);
+    screen.press("ctrl-a", cx);
+    match text {
+        "" => screen.press("backspace", cx),
+        _ => screen.write(text, cx),
+    }
+}
+
+#[gpui_kit::test]
+fn a_new_tool_is_saved_together_with_its_name(cx: &mut TestAppContext) {
+    let mut screen = Screen::open(Page::Tools, new_network(), cx);
+    screen.click("Add a tool", cx);
+    replace(&screen, "Name", "  Willow GitLab ", cx);
+    screen.choose("Tool: GitLab", "GitHub", cx);
+    enter_token(&screen, cx);
+    screen.click("Add", cx);
+    let (.., answer) = asked_to_check(&mut screen, cx);
+    answer.send(checked()).unwrap();
+    let id = keep_token(&mut screen, cx);
+
+    let saved = screen.saved(cx);
+    let GitTools(tools) = read(&saved, &tools_id());
+    assert_eq!(tools[&id].forge, Forge::GitHub);
+    let GitToolNames(names) = read(&saved, &names_id());
+    assert_eq!(names, BTreeMap::from([(id, "Willow GitLab".to_owned())]));
+    assert!(screen.sees("More for Willow GitLab", cx));
+}
+
+#[gpui_kit::test]
+fn the_name_follows_the_kind_of_tool_until_one_is_typed(cx: &mut TestAppContext) {
+    let mut screen = Screen::open(Page::Tools, new_network(), cx);
+    screen.click("Add a tool", cx);
+    screen.choose("Tool: GitLab", "GitHub", cx);
+    enter_token(&screen, cx);
+    screen.click("Add", cx);
+    let (.., answer) = asked_to_check(&mut screen, cx);
+    answer.send(checked()).unwrap();
+    let id = keep_token(&mut screen, cx);
+    let GitToolNames(names) = read(&screen.saved(cx), &names_id());
+    assert_eq!(names, BTreeMap::from([(id, "GitHub".to_owned())]));
+}
+
+#[gpui_kit::test]
+fn a_second_token_for_one_server_gets_a_number_and_rules_of_its_own(cx: &mut TestAppContext) {
+    let (mut screen, first, work) = with_gitlab(Page::Tools, ToolState::SignedIn, cx);
+    screen.click("Add a tool", cx);
+    enter_token(&screen, cx);
+    screen.choose("Work: Deny", "Ask", cx);
+    screen.click("Add", cx);
+    let (_, address, answer) = asked_to_check(&mut screen, cx);
+    assert_eq!(address, GITLAB);
+    answer.send(checked()).unwrap();
+    let second = keep_token(&mut screen, cx);
+
+    let saved = screen.saved(cx);
+    let GitTools(tools) = read(&saved, &tools_id());
+    assert_eq!(tools[&first].rules, BTreeMap::new());
+    assert_eq!(tools[&second].rules, BTreeMap::from([(work, ASK_FOR_ALL)]));
+    let GitToolNames(names) = read(&saved, &names_id());
+    assert_eq!(names, BTreeMap::from([(second, "GitLab 2".to_owned())]));
+    for label in ["GitLab for Work: Deny", "GitLab 2 for Work: Ask"] {
+        let tool = label.split(" for").next().unwrap();
+        screen.click_link(tool, cx);
+        assert!(screen.sees(label, cx), "{label}");
+    }
+
+    screen.click("Add a tool", cx);
+    enter_token(&screen, cx);
+    screen.click("Add", cx);
+    let (.., answer) = asked_to_check(&mut screen, cx);
+    answer.send(checked()).unwrap();
+    let third = keep_token(&mut screen, cx);
+    let GitToolNames(names) = read(&screen.saved(cx), &names_id());
+    assert_eq!(names[&third], "GitLab 3");
+}
+
+#[gpui_kit::test]
+fn the_chosen_kind_of_tool_gets_the_next_free_number(cx: &mut TestAppContext) {
+    let (hub, details) = tool(Forge::GitHub, GITHUB);
+    let names = saved_names(&[(hub, "github")]);
+    let settings = [new_network(), saved_tools(&[(hub, details)]), names].concat();
+    let mut screen = Screen::open(Page::Tools, settings, cx);
+    screen.click("Add a tool", cx);
+    screen.choose("Tool: GitLab", "GitHub", cx);
+    enter_token(&screen, cx);
+    screen.click("Add", cx);
+    let (.., answer) = asked_to_check(&mut screen, cx);
+    answer.send(checked()).unwrap();
+    let second = keep_token(&mut screen, cx);
+    let GitToolNames(names) = read(&screen.saved(cx), &names_id());
+    assert_eq!(names[&second], "GitHub 2");
+}
+
+/// Two tools at one address, which the group Work may use with different rules.
+fn two_at_gitlab(page: Page, cx: &mut TestAppContext) -> (Screen, [(GitToolId, GitTool); 2]) {
+    let (work, of_work) = group("Work");
+    let both = [ASK_FOR_ALL, ALLOW_ALL].map(|rules| {
+        let (id, mut tool) = tool(Forge::GitLab, GITLAB);
+        tool.rules.insert(work, rules);
+        (id, tool)
+    });
+    let names = saved_names(&[(both[0].0, "Harbour"), (both[1].0, "Willow")]);
+    let settings = [new_network(), of_work, saved_tools(&both), names].concat();
+    (Screen::open(page, settings, cx), both)
+}
+
+#[gpui_kit::test]
+fn a_group_has_rules_for_each_tool_at_one_address(cx: &mut TestAppContext) {
+    let (mut screen, both) = two_at_gitlab(Page::Groups, cx);
+    screen.click_link("Work", cx);
+    assert!(screen.sees("Willow: Always allow", cx));
+    screen.choose("Harbour: Ask", "Deny", cx);
+    let GitTools(tools) = read(&screen.saved(cx), &tools_id());
+    assert!(tools[&both[0].0].rules.is_empty());
+    assert_eq!(tools[&both[1].0], both[1].1);
+}
+
+#[gpui_kit::test]
+fn one_of_two_tools_at_one_address_is_replaced_and_removed_alone(cx: &mut TestAppContext) {
+    let (mut screen, both) = two_at_gitlab(Page::Tools, cx);
+    screen.choose("More for Harbour", "Replace token", cx);
+    replace_token(&mut screen, both[0].0, cx);
+    let GitTools(tools) = read(&screen.saved(cx), &tools_id());
+    assert_eq!(tools[&both[1].0], both[1].1);
+
+    screen.choose("More for Harbour", "Remove", cx);
+    screen.click("Remove", cx);
+    let saved = screen.saved(cx);
+    let GitTools(tools) = read(&saved, &tools_id());
+    assert_eq!(tools, BTreeMap::from([both[1].clone()]));
+    let GitToolNames(names) = read(&saved, &names_id());
+    assert_eq!(names, BTreeMap::from([(both[1].0, "Willow".to_owned())]));
+}
+
+#[gpui_kit::test]
+fn a_tool_needs_a_name_that_no_other_has(cx: &mut TestAppContext) {
+    let (willow, details) = tool(Forge::GitLab, OWN_SERVER);
+    let settings = [
+        new_network(),
+        saved_tools(&[(willow, details)]),
+        saved_names(&[(willow, "Willow GitLab")]),
+    ]
+    .concat();
+    let mut screen = Screen::open(Page::Tools, settings, cx);
+    screen.click("Add a tool", cx);
+    enter_token(&screen, cx);
+    let too_long = "a".repeat(101);
+    let wrong = [
+        ("", "Enter a name"),
+        (
+            "willow gitlab",
+            "There is already a tool called Willow GitLab. Enter another name",
+        ),
+        (too_long.as_str(), "Enter a name of at most 100 characters"),
+    ];
+    for (name, error) in wrong {
+        replace(&screen, "Name", name, cx);
+        screen.click("Add", cx);
+        assert!(screen.asked(cx).is_empty());
+        assert!(screen.sees(error, cx), "{name}");
+    }
+}
+
+#[gpui_kit::test]
+fn a_tool_without_a_name_gets_one_and_keeps_it_until_it_is_removed(cx: &mut TestAppContext) {
+    let (mut screen, gitlab, _) = with_gitlab(Page::Tools, ToolState::SignedIn, cx);
+    screen.choose("More for GitLab", "Rename", cx);
+    screen.press("ctrl-a", cx);
+    replace(&screen, "Name", "Willow GitLab", cx);
+    screen.click("Save", cx);
+    let saved = screen.saved(cx);
+    assert_eq!(saved.len(), 1, "only the names");
+    let GitToolNames(names) = read(&saved, &names_id());
+    assert_eq!(
+        names,
+        BTreeMap::from([(gitlab, "Willow GitLab".to_owned())])
+    );
+    for label in ["More for Willow GitLab", "Willow GitLab for Work: Deny"] {
+        assert!(screen.sees(label, cx), "{label}");
+    }
+
+    screen.choose("More for Willow GitLab", "Remove", cx);
+    assert!(screen.sees("Remove Willow GitLab?", cx));
+    screen.click("Remove", cx);
+    let saved = screen.saved(cx);
+    let GitTools(tools) = read(&saved, &tools_id());
+    assert!(tools.is_empty());
+    let GitToolNames(names) = read(&saved, &names_id());
+    assert!(names.is_empty());
+}
+
+#[gpui_kit::test]
+fn tools_with_the_same_name_are_told_apart_by_their_addresses(cx: &mut TestAppContext) {
+    let own = tool(Forge::GitLab, OWN_SERVER);
+    let public = tool(Forge::GitLab, GITLAB);
+    let hub = tool(Forge::GitHub, GITHUB);
+    let names = saved_names(&[
+        (own.0, "Harbour"),
+        (hub.0, "Harbour"),
+        (GitToolId::generate(), "GitLab"),
+    ]);
+    let settings = [new_network(), saved_tools(&[own, public, hub]), names].concat();
+    let screen = Screen::open(Page::Tools, settings, cx);
+    for name in [
+        "Harbour (git.example.com)",
+        "Harbour (github.com)",
+        "GitLab",
+    ] {
+        assert!(screen.sees(name, cx), "{name}");
+    }
+}
+
+#[gpui_kit::test]
+fn a_setting_from_a_newer_version_does_not_stop_a_change_to_tools(cx: &mut TestAppContext) {
+    let (gitlab, details) = tool(Forge::GitLab, GITLAB);
+    let newer = SettingId::Named("from_a_newer_version".to_owned());
+    let settings = [
+        new_network(),
+        saved_tools(&[(gitlab, details)]),
+        vec![set(newer, &BTreeMap::from([("willow", "Willow GitLab")]))],
+    ]
+    .concat();
+    let mut screen = Screen::open(Page::Tools, settings, cx);
+    screen.choose("More for GitLab", "Remove", cx);
+    screen.click("Remove", cx);
+    let saved = screen.saved(cx);
+    assert_eq!(saved.len(), 1);
+    let GitTools(tools) = read(&saved, &tools_id());
+    assert!(tools.is_empty());
 }
 
 #[gpui_kit::test]
@@ -655,6 +892,7 @@ fn a_tool_and_its_dialogs_fit_the_smallest_window_and_wide_ones(cx: &mut TestApp
     screen.click("Add a tool", cx);
     let form = [
         "Tool: GitLab",
+        "Name",
         "Address",
         "Create one on GitLab",
         "Work: Deny",

@@ -20,7 +20,7 @@ use runtime_protocol::{
 };
 use ui_appearance::{FormDialog, dialog_footer, palette, problem, unavailable};
 use ui_chat::{
-    chats::{Chats, NewPlace},
+    chats::{Chats, Membership, NewPlace},
     repository, touch,
 };
 use workspaces_protocol::message::{Reply, Request};
@@ -85,20 +85,21 @@ impl Place {
     }
 
     /// What was chosen, but a folder of the chat alone for a repository whose server
-    /// the group may not use.
+    /// the group may not use. Another tool at the same address does as well.
     pub fn works_in(&self, group: Option<GroupId>, cx: &App) -> WorksIn {
-        let is_offered = match &self.works_in {
-            WorksIn::Repository(repository) => {
-                let tool = repository.tool;
-                let tools = folder_menu::git_tools(&self.chats, group, cx);
-                tools.iter().any(|(id, _)| *id == tool)
-            }
-            WorksIn::OwnFolder | WorksIn::Folder(_) => true,
+        let WorksIn::Repository(repository) = &self.works_in else {
+            return self.works_in.clone();
         };
-        match is_offered {
-            true => self.works_in.clone(),
-            false => WorksIn::OwnFolder,
+        let tools = folder_menu::git_tools(&self.chats, group, cx);
+        if tools.iter().any(|(id, _)| *id == repository.tool) {
+            return self.works_in.clone();
         }
+
+        let Membership::In(network) = self.chats.read(cx).network() else {
+            return WorksIn::OwnFolder;
+        };
+        let other = network.repository_at(group, &repository.address);
+        other.map_or(WorksIn::OwnFolder, WorksIn::Repository)
     }
 
     pub fn choose(&mut self, works_in: WorksIn, cx: &mut Context<Self>) {

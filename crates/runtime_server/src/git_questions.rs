@@ -3,12 +3,14 @@
 use std::collections::BTreeSet;
 
 use runtime_protocol::{
-    git::{GitRef, GitRules, PushRule},
+    git::{GitRef, PushRule},
     id::GitToolId,
     settings::Rule,
 };
-use runtime_proxy::messages::git::{ChangeKind, Files, Request};
+use runtime_proxy::messages::git::{ChangeKind, Direction, Files, Request};
 use serde::{Deserialize, Serialize};
+
+use crate::network::git::GitTarget;
 
 const MAY_NOT_PUSH: &str = "This chat's group may not push here";
 
@@ -42,6 +44,13 @@ pub enum GitUse {
 }
 
 impl GitUse {
+    pub fn direction(&self) -> Direction {
+        match self {
+            Self::Fetch => Direction::Fetch,
+            Self::Push { .. } | Self::Upload(..) | Self::ListForPush => Direction::Push,
+        }
+    }
+
     pub fn of(request: &Request) -> Self {
         match request {
             Request::ListForFetch | Request::Fetch { .. } | Request::DownloadFiles(_) => {
@@ -80,10 +89,15 @@ pub enum Verdict {
 
 /// A push that does several things needs all of them. A fetch that is denied goes on without
 /// the login, so nobody may tell from the answer that the repository exists.
-pub fn judge(rules: GitRules, tool: GitToolId, repository: &str, wanted: &GitUse) -> Verdict {
+pub fn judge(target: &GitTarget, wanted: &GitUse) -> Verdict {
+    let rules = target.rules;
+    let repository = match &target.name {
+        Some(name) => format!("{} at {name}", target.repository),
+        None => target.repository.clone(),
+    };
     let mut question = GitQuestion {
-        tool,
-        repository: repository.to_owned(),
+        tool: target.tool,
+        repository: target.repository.clone(),
         once_for: BTreeSet::new(),
         is_asked_each_time: false,
     };
@@ -232,6 +246,8 @@ fn lines_of(refs: &BTreeSet<GitRef>, act: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use runtime_protocol::git::GitRules;
+
     use super::*;
 
     const HARVEST: &str = "sam/harvest";
@@ -251,8 +267,18 @@ mod tests {
         }
     }
 
+    fn at_harvest(rules: GitRules, name: Option<&str>) -> GitTarget {
+        GitTarget {
+            tool: GitToolId::generate(),
+            rules,
+            repository: HARVEST.to_owned(),
+            name: name.map(ToOwned::to_owned),
+            called: name.unwrap_or("git.example.com").to_owned(),
+        }
+    }
+
     fn asked(rules: GitRules, wanted: &GitUse) -> (GitQuestion, String) {
-        match judge(rules, GitToolId::generate(), HARVEST, wanted) {
+        match judge(&at_harvest(rules, None), wanted) {
             Verdict::Ask {
                 question,
                 description,
@@ -263,13 +289,46 @@ mod tests {
     }
 
     #[test]
+    fn a_question_names_a_tool_that_has_a_name() {
+        let rules = GitRules {
+            fetch: Rule::Ask,
+            push: PushRule::Ask,
+            delete: Rule::Ask,
+        };
+        let title = |name, wanted: &GitUse| match judge(&at_harvest(rules, name), wanted) {
+            Verdict::Ask {
+                question, title, ..
+            } => {
+                assert_eq!(question.repository, HARVEST);
+                title
+            }
+            verdict => panic!("expected a question, got {verdict:?}"),
+        };
+
+        let to_main = push([branch("main")], []);
+        let named = Some("Willow GitLab");
+        assert_eq!(
+            title(named, &to_main),
+            "Mycelium Runtime asks: may this chat push to sam/harvest at Willow GitLab?"
+        );
+        assert_eq!(
+            title(named, &GitUse::Fetch),
+            "Mycelium Runtime asks: may this chat read sam/harvest at Willow GitLab?"
+        );
+        assert_eq!(
+            title(None, &to_main),
+            "Mycelium Runtime asks: may this chat push to sam/harvest?"
+        );
+    }
+
+    #[test]
     fn a_push_needs_everything_that_it_does() {
         let rules = GitRules {
             fetch: Rule::Allow,
             push: PushRule::Allow,
             delete: Rule::Deny,
         };
-        let judged = |wanted| judge(rules, GitToolId::generate(), HARVEST, &wanted);
+        let judged = |wanted| judge(&at_harvest(rules, None), &wanted);
         assert_eq!(judged(push([branch("main")], [])), Verdict::Allowed);
         let both = judged(push([branch("main")], [branch("old")]));
         assert!(matches!(both, Verdict::Denied(_)));
@@ -279,7 +338,7 @@ mod tests {
             ..rules
         };
         let both = push([branch("main")], [branch("old")]);
-        let both = judge(may_only_delete, GitToolId::generate(), HARVEST, &both);
+        let both = judge(&at_harvest(may_only_delete, None), &both);
         assert!(matches!(both, Verdict::Denied(_)));
     }
 

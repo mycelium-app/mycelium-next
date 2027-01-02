@@ -28,8 +28,9 @@ use runtime_protocol::{
         MachineSummary, Reply as RuntimeReply, StartChat,
     },
     git::{
-        Forge, FoundRepository, GIT_TOOLS, GitRules, GitTool, GitTools, PushRule,
-        Reply as NetworkReply, Repository as GitRepository, Request as NetworkRequest,
+        Forge, FoundRepository, GIT_TOOL_NAMES, GIT_TOOLS, GitRules, GitTool, GitToolNames,
+        GitTools, PushRule, Reply as NetworkReply, Repository as GitRepository,
+        Request as NetworkRequest,
     },
     id::{
         AccountId, ChatId, GitToolId, GroupId, HarnessId, MachineId, McpServerId, ModelId,
@@ -369,6 +370,12 @@ impl World {
         self.settings
             .push((SettingId::Named(GIT_TOOLS.to_owned()), setting));
         ids
+    }
+
+    pub fn name_git_tool(&mut self, tool: GitToolId, name: &str) {
+        let names = GitToolNames(BTreeMap::from([(tool, name.to_owned())]));
+        let id = SettingId::Named(GIT_TOOL_NAMES.to_owned());
+        self.settings.push((id, RawJson::of(&names).unwrap()));
     }
 
     /// Answers the Git servers that were held, and only that one if it is given.

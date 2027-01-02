@@ -1,5 +1,7 @@
 //! The Git servers, and which groups may use them.
 
+use std::rc::Rc;
+
 use gpui_kit::{
     component::{
         StyledExt,
@@ -18,12 +20,13 @@ use ui_appearance::{
 };
 
 use crate::{
+    accounts::{NameForm, Named},
     git_rules::access_row,
     icons::{self, icon},
     mcp::{fact, facts_row, list_state, one_line, shown_state, without_scheme},
-    network::{Network, without_git_tool},
+    network::{Network, naming_git_tool, without_git_tool},
     records::RecordsPage,
-    tool_form::ToolForm,
+    tool_form::{ToolForm, check_name, names_of_others},
     tool_rules::access_of_groups,
     widgets::{
         self, after_menu, banner, banner_button, header_with, list_entry, list_of, more, now, whole,
@@ -210,6 +213,7 @@ impl ToolsPage {
         let (name, tool) = (name.to_owned(), tool.clone());
         more("more-tool", name.clone(), cx).dropdown_menu(move |menu, _, _| {
             let replace = (page.clone(), network.clone(), tool.clone());
+            let rename = network.clone();
             let remove = (network.clone(), name.clone());
             menu.item(
                 PopupMenuItem::new("Replace token")
@@ -217,6 +221,13 @@ impl ToolsPage {
                     .on_click(after_menu(move |window, cx| {
                         let (page, network, tool) = replace.clone();
                         ToolForm::replace_token(page, network, (id, &tool), window, cx);
+                    })),
+            )
+            .item(
+                PopupMenuItem::new("Rename")
+                    .icon(icon(icons::EDIT))
+                    .on_click(after_menu(move |window, cx| {
+                        rename_tool(rename.clone(), id, window, cx);
                     })),
             )
             .item(
@@ -236,6 +247,20 @@ impl ToolsPage {
             )
         })
     }
+}
+
+fn rename_tool(network: Entity<Network>, id: GitToolId, window: &mut Window, cx: &mut App) {
+    let named = Named {
+        read: Rc::new(move |network| {
+            let mut tools = network.git_tools().into_iter();
+            let (_, name, _) = tools.find(|(known, ..)| *known == id)?;
+            Some(network.git_tool_names().0.remove(&id).unwrap_or(name))
+        }),
+        edit: Rc::new(move |name| naming_git_tool(id, name)),
+    };
+    let others = names_of_others(network.read(cx), id);
+    let check = Rc::new(move |name: &str| check_name(name, &others));
+    NameForm::rename_named("Rename tool", network, named, check, window, cx);
 }
 
 impl Render for ToolsPage {

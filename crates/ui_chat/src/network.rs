@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use runtime_protocol::{
     account::AccountModels,
-    git::{Forge, GIT_TOOLS, GitTool, GitTools, Repository},
+    git::{Forge, GIT_TOOL_NAMES, GIT_TOOLS, GitTool, GitToolNames, GitTools, Repository},
     id::{AccountId, GitToolId, GroupId, MachineId, McpServerId, ModelId, PolicyId, RouteId},
     log::{AgentChoice, ChatFolder},
     raw::RawJson,
@@ -59,6 +59,7 @@ pub struct Network {
     machines: BTreeMap<MachineId, Machine>,
     mcp_servers: BTreeMap<McpServerId, McpServer>,
     git_tools: GitTools,
+    git_tool_names: GitToolNames,
 }
 
 impl Network {
@@ -93,6 +94,9 @@ impl Network {
                 }
                 SettingId::Named(name) if name == GIT_TOOLS => {
                     network.git_tools = value.read().unwrap_or_default();
+                }
+                SettingId::Named(name) if name == GIT_TOOL_NAMES => {
+                    network.git_tool_names = value.read().unwrap_or_default();
                 }
                 _ => {}
             }
@@ -181,6 +185,12 @@ impl Network {
             .collect();
         tools.sort_by_key(|(_, tool)| tool.address.to_lowercase());
         tools
+    }
+
+    /// What people call each Git server: its name, or its host if it has none.
+    pub fn git_tool_names(&self) -> BTreeMap<GitToolId, String> {
+        self.git_tools
+            .called(&self.git_tool_names, |tool| tool.host().to_owned())
     }
 
     /// The repository whose link the whole of `text` is, if chats of the group may

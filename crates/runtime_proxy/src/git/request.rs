@@ -618,7 +618,7 @@ pub fn pasted(token: &Secret) -> &str {
 }
 
 /// GitLab and GitHub take any name with a token.
-fn basic(token: &Secret) -> String {
+pub fn basic(token: &Secret) -> String {
     let login = BASE64_STANDARD.encode(format!("git:{}", pasted(token)));
 
     format!("Basic {login}")

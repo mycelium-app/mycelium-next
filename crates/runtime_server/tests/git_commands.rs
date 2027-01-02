@@ -15,27 +15,29 @@ use std::{
 
 use runtime_protocol::{
     command::{Command, Reply, StartChat},
-    git::{self, Action, ActionFilter, GitRules, PushRule, RecordedAction},
-    id::{AccountId, ChatId, GitToolId, HarnessId, Mark, ModelId, RouteId},
+    git::{
+        self, Action, ActionFilter, GitRules, GitToolNames, PushRule, RecordedAction, ToolState,
+    },
+    id::{AccountId, ChatId, GitToolId, GroupId, HarnessId, Mark, ModelId, RouteId},
     log::{AcpSide, ChatFolder, Event},
     mcp::{CallPages, GroupFilter, Outcome},
     settings::{
-        Account, AccountKind, Environment, Internet as Sites, Policy, Role, Route, RouteChoice,
-        RouteStep, Rule, SettingId,
+        Account, AccountKind, Environment, Group, Internet as Sites, Policy, Role, Route,
+        RouteChoice, RouteStep, Rule, SettingId,
     },
 };
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;
 
 use crate::{
-    internet::{ADDRESS, Internet, SSH, TOKEN, basic},
+    internet::{ADDRESS, Internet, SSH, TOKEN, basic, basic_of},
     server::{
         Client, Folders, Server, Transcript,
         agent::agent,
-        git::{clone_failures, save, set_token, start_with, tool},
+        git::{clone_failures, name_tool, names_id, save, set_token, start_with, tool},
         network::{
             WITHIN, answer, change, create_network, finished_turns, git as run_git, join, no_group,
-            prompt, start_in, wait_until,
+            prompt, route, settings, start_in, wait_until,
         },
         policy::{free_throwaway_chats, isolated, limit_throwaway_chats},
     },
@@ -212,6 +214,11 @@ fn a_chat_without_internet_works_with_a_repository_whose_login_another_machine_h
         delete: Rule::Deny,
     };
     let tool = add_tool(&mut on_atlas, rules);
+    name_tool(&mut on_atlas, tool, "Willow GitLab").unwrap();
+    wait_until(
+        || settings(&mut on_orion),
+        |told| told.iter().any(|(id, _)| *id == names_id()),
+    );
 
     let chat = start_chat(&mut on_orion, tool, HARBOUR);
     says(&mut on_orion, chat, "ssh", 1, "ok;");
@@ -221,7 +228,8 @@ fn a_chat_without_internet_works_with_a_repository_whose_login_another_machine_h
     assert_eq!(contents(&at_orion, chat, "notes"), "second\n");
     prompt(&mut on_orion, chat, "push");
     let question = answer_next(&mut on_orion, chat, "allow_once");
-    for part in [HARBOUR, "Branches: topic"] {
+    let title = format!("push to {HARBOUR} at Willow GitLab?");
+    for part in [title.as_str(), "Branches: topic"] {
         assert!(question.contains(part), "{question}");
     }
 
@@ -250,7 +258,9 @@ fn a_chat_without_internet_works_with_a_repository_whose_login_another_machine_h
 
     let refs = runtime.block_on(internet.refs(HARBOUR));
     assert_eq!(refs, ["refs/heads/main", "refs/heads/topic"]);
-    let done = actions(&mut on_atlas, chat).into_iter();
+    let done = actions(&mut on_atlas, chat);
+    assert!(done.iter().all(|it| it.tool_name == "Willow GitLab"));
+    let done = done.into_iter();
     let done: Vec<_> = done.map(|it| (it.action, it.outcome)).collect();
     let expected = [
         (Action::Delete, Outcome::Denied),
@@ -728,4 +738,269 @@ fn a_chat_in_a_sandbox_works_with_files_of_git_lfs() {
 #[test]
 fn a_chat_in_a_sandbox_whose_login_is_hidden_works_with_files_of_git_lfs() {
     a_chat_works_with_files_of_git_lfs(true);
+}
+
+const ANY: GitRules = GitRules {
+    fetch: Rule::Allow,
+    push: PushRule::Allow,
+    delete: Rule::Allow,
+};
+const HARVEST: &str = "sam/harvest";
+/// Made up.
+const OURS: &str = "glpat-made-up-ours";
+const THEIRS: &str = "glpat-made-up-theirs";
+const BOTH: [(&str, &str, GitRules); 2] =
+    [("Atlas GitLab", OURS, ANY), ("Orion GitLab", THEIRS, ANY)];
+
+/// One machine and its agent, with a tool for each of these at the same address: its name,
+/// its token, and the rules of chats without a group.
+fn with_tools(
+    internet: &Internet,
+    tools: [(&str, &str, GitRules); 2],
+) -> (Folders, Server, Client, [(GitToolId, git::GitTool); 2]) {
+    let folders = with_internet(internet);
+    folders.install("acp_mock", &works_with_git());
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    create_network(&mut client, "atlas");
+    free_throwaway_chats(&mut client);
+    let mut names = GitToolNames::default();
+    let tools = tools.map(|(name, token, rules)| {
+        let id = GitToolId::generate();
+        names.0.insert(id, name.to_owned());
+        set_token(&mut client, id, token).unwrap();
+        let tool = git::GitTool {
+            ssh_addresses: [SSH.to_owned()].into(),
+            no_group_rules: rules,
+            ..tool(ADDRESS)
+        };
+        (id, tool)
+    });
+    change(&mut client, names_id(), &names).unwrap();
+    save(&mut client, tools.clone()).unwrap();
+    (folders, server, client, tools)
+}
+
+/// Whose login each request of Git for this had.
+fn logins(internet: &Internet, address: &str) -> Vec<&'static str> {
+    let calls = internet.calls.lock().unwrap();
+    let calls = calls.iter().filter(|call| call.address.contains(address));
+    let logins = calls.map(|call| {
+        let known = [OURS, THEIRS].into_iter();
+        let mut known = known.filter(|it| call.login == Some(basic_of(it)));
+        known.next().unwrap_or("nobody")
+    });
+    logins.collect()
+}
+
+fn says_whose_tokens_they_are(internet: &Internet) {
+    let user = json!({ "username": "sam" }).to_string();
+    internet.say("git.example.com/api/v4/user", 200, &[], &user);
+    let scopes = json!({ "scopes": ["write_repository"], "expires_at": null }).to_string();
+    let about = "git.example.com/api/v4/personal_access_tokens/self";
+    internet.say(about, 200, &[], &scopes);
+}
+
+fn states(client: &mut Client) -> Vec<ToolState> {
+    match client.ask(Command::Git(git::Request::ListTools)).unwrap() {
+        Reply::Git(git::Reply::Tools(tools)) => tools.into_iter().map(|it| it.state).collect(),
+        reply => panic!("expected tools, got {reply:?}"),
+    }
+}
+
+#[test]
+fn a_chat_of_another_machine_reads_with_one_token_and_pushes_with_the_other() {
+    let runtime = Runtime::new().unwrap();
+    let internet = start_internet(&runtime);
+    commit_notes(&internet, HARVEST, "first\n");
+    says_whose_tokens_they_are(&internet);
+    internet.grant(OURS, HARBOUR, false);
+    internet.grant(THEIRS, HARBOUR, true);
+    internet.grant(THEIRS, HARVEST, true);
+    let asks = GitRules {
+        push: PushRule::Ask,
+        ..ANY
+    };
+    let (_folders, _atlas, mut on_atlas, [(ours, _), (theirs, _)]) = with_tools(
+        &internet,
+        [("Atlas GitLab", OURS, ANY), ("Orion GitLab", THEIRS, asks)],
+    );
+    let at_orion = Folders::with_proxy();
+    at_orion.install("acp_mock", &works_with_git());
+    let orion = Server::start(&at_orion);
+    let mut on_orion = orion.connect();
+    on_orion.wait_at_most(WITHIN);
+    join(&mut on_atlas, &mut on_orion, "orion", Role::Worker);
+
+    let chat = start_chat(&mut on_orion, ours, HARBOUR);
+    says(&mut on_orion, chat, "fetch", 1, "ok;");
+    commit_notes(&internet, HARBOUR, "second\n");
+    says(&mut on_orion, chat, "fetch", 2, "ok;ok;");
+    prompt(&mut on_orion, chat, "push");
+    let question = answer_next(&mut on_orion, chat, "allow_once");
+    assert!(question.contains("Branches: topic"), "{question}");
+    finished_turns(&mut on_orion, chat, 3);
+    prompt(&mut on_orion, chat, "push");
+    answer_next(&mut on_orion, chat, "allow_once");
+    let spoken = finished_turns(&mut on_orion, chat, 4).spoken();
+    assert_eq!(spoken, "ok;ok;ok;ok;");
+
+    let done = actions(&mut on_atlas, chat).into_iter();
+    let done: Vec<_> = done.map(|it| (it.action, it.tool, it.outcome)).collect();
+    let expected = [
+        (Action::Push, theirs, Outcome::Succeeded),
+        (Action::Push, theirs, Outcome::Succeeded),
+        (Action::Fetch, ours, Outcome::Succeeded),
+        (Action::Clone, ours, Outcome::Succeeded),
+    ];
+    assert_eq!(done, expected);
+    let pushes = logins(&internet, "harbour.git/info/refs?service=git-receive-pack");
+    assert_eq!(pushes, [OURS, THEIRS, THEIRS, THEIRS]);
+
+    let other = start_chat(&mut on_orion, ours, HARVEST);
+    says(&mut on_orion, other, "fetch", 1, "ok;");
+    let clone = actions(&mut on_atlas, other).pop().unwrap();
+    assert_eq!((clone.action, clone.tool), (Action::Clone, theirs));
+    let signed_in = [ToolState::SignedIn, ToolState::SignedIn];
+    wait_until(|| states(&mut on_atlas), |states| *states == signed_in);
+}
+
+#[test]
+fn a_token_that_a_group_may_not_use_is_never_tried_for_it() {
+    let runtime = Runtime::new().unwrap();
+    let internet = start_internet(&runtime);
+    internet.grant(OURS, HARBOUR, true);
+    internet.grant(THEIRS, HARBOUR, true);
+    let (_folders, _server, mut client, mut tools) = with_tools(
+        &internet,
+        [
+            ("Atlas GitLab", OURS, GitRules::DENY),
+            ("Orion GitLab", THEIRS, ANY),
+        ],
+    );
+    let ours = tools[0].0;
+    let studio = GroupId::generate();
+    let route = route(&mut client);
+    let settings = Group {
+        name: "Studio".to_owned(),
+        routes: [route].into(),
+        default_route: Some(route),
+        ..no_group(&mut client)
+    };
+    change(&mut client, SettingId::Group(Some(studio)), &settings).unwrap();
+    tools[0].1.rules.insert(studio, ANY);
+    save(&mut client, tools).unwrap();
+
+    let chat = start_chat(&mut client, ours, HARBOUR);
+    says(&mut client, chat, "push", 1, "ok;");
+    let used = logins(&internet, HARBOUR);
+    assert!(used.iter().all(|login| *login == THEIRS), "{used:?}");
+
+    internet.calls.lock().unwrap().clear();
+    let start = StartChat {
+        group: Some(studio),
+        ..start_with(&format!("{ADDRESS}/{HARBOUR}.git"), ours)
+    };
+    let of_studio = start.chat;
+    client.ask(Command::StartChat(start)).unwrap();
+    prompt(&mut client, of_studio, "fetch");
+    let is_cloned = |event: &Event| matches!(event, Event::RepositoryCloned(_));
+    client.follow_until(of_studio, |it| it.events().iter().any(is_cloned));
+    let used = logins(&internet, HARBOUR);
+    assert!(used.iter().all(|login| *login == OURS), "{used:?}");
+}
+
+#[test]
+fn one_token_goes_on_after_the_other_is_removed_and_a_new_one_is_tried() {
+    let runtime = Runtime::new().unwrap();
+    let internet = start_internet(&runtime);
+    internet.grant(OURS, HARBOUR, true);
+    internet.grant(THEIRS, HARBOUR, true);
+    let (_folders, _server, mut client, tools) = with_tools(&internet, BOTH);
+    let [(ours, _), (theirs, _)] = tools.clone();
+    let chat = start_chat(&mut client, ours, HARBOUR);
+    says(&mut client, chat, "fetch", 1, "ok;");
+    commit_notes(&internet, HARBOUR, "second\n");
+
+    save(&mut client, [tools[1].clone()]).unwrap();
+    says(&mut client, chat, "fetch", 2, "ok;ok;");
+    commit_notes(&internet, HARBOUR, "third\n");
+    set_token(&mut client, ours, OURS).unwrap();
+    save(&mut client, tools).unwrap();
+    says(&mut client, chat, "fetch", 3, "ok;ok;ok;");
+    commit_notes(&internet, HARBOUR, "fourth\n");
+    set_token(&mut client, ours, "glpat-made-up-other").unwrap();
+    says(&mut client, chat, "fetch", 4, "ok;ok;ok;ok;");
+
+    let done = actions(&mut client, chat).into_iter();
+    let done: Vec<_> = done.rev().map(|it| it.tool).collect();
+    assert_eq!(done, [ours, theirs, ours, theirs]);
+}
+
+#[test]
+fn a_push_that_the_server_refuses_has_the_next_token_the_next_time() {
+    let runtime = Runtime::new().unwrap();
+    let internet = start_internet(&runtime);
+    internet.grant(OURS, HARBOUR, true);
+    internet.grant(THEIRS, HARBOUR, true);
+    let push = "/studio/harbour.git/git-receive-pack";
+    internet.say(&format!("git.example.com{push}"), 403, &[], "");
+    let (_folders, _server, mut client, [(ours, _), _]) = with_tools(&internet, BOTH);
+    let chat = start_chat(&mut client, ours, HARBOUR);
+
+    for turn in 1..=3 {
+        prompt(&mut client, chat, "push");
+        finished_turns(&mut client, chat, turn);
+    }
+
+    assert_eq!(logins(&internet, push), [OURS, THEIRS, OURS]);
+}
+
+#[test]
+fn a_repository_that_no_token_reaches_is_told_from_a_server_that_fails() {
+    let runtime = Runtime::new().unwrap();
+    let internet = start_internet(&runtime);
+    let (_folders, _server, mut client, [(ours, _), _]) = with_tools(&internet, BOTH);
+
+    let chat = start_chat(&mut client, ours, HARBOUR);
+    prompt(&mut client, chat, "fetch");
+    let refused = why_not_cloned(&mut client, chat);
+    let tried = "None of the access tokens that this chat may use reaches studio/harbour. Runtime tried Atlas GitLab, Orion GitLab";
+    assert!(refused.contains(tried), "{refused}");
+    assert_eq!(logins(&internet, HARBOUR), [OURS, THEIRS]);
+
+    let list = "/sam/harvest.git/info/refs?service=git-upload-pack";
+    let echo = format!("{OURS} {THEIRS}");
+    internet.say(&format!("git.example.com{list}"), 503, &[], &echo);
+    let chat = start_chat(&mut client, ours, HARVEST);
+    prompt(&mut client, chat, "fetch");
+    let failed = why_not_cloned(&mut client, chat);
+    let problem =
+        "Atlas GitLab did not say who may use sam/harvest. The server answered with status 503";
+    assert!(failed.contains(problem), "{failed}");
+    assert_eq!(logins(&internet, list), [OURS]);
+    for told in [refused, failed] {
+        assert!(!told.contains("glpat"), "{told}");
+    }
+}
+
+#[test]
+fn the_tokens_for_another_repository_than_the_one_of_the_chat_are_tried_in_the_order_of_their_names()
+ {
+    let runtime = Runtime::new().unwrap();
+    let internet = start_internet(&runtime);
+    commit_notes(&internet, HARVEST, "first\n");
+    for (token, repository) in [(OURS, HARVEST), (OURS, HARBOUR), (THEIRS, HARBOUR)] {
+        internet.grant(token, repository, true);
+    }
+    let named = [("Willow GitLab", OURS, ANY), ("Atlas GitLab", THEIRS, ANY)];
+    let (_folders, _server, mut client, [(ours, _), _]) = with_tools(&internet, named);
+
+    let chat = start_chat(&mut client, ours, HARVEST);
+    says(&mut client, chat, "ssh", 1, "ok;");
+
+    let used = logins(&internet, HARBOUR);
+    assert!(!used.is_empty());
+    assert!(used.iter().all(|login| *login == THEIRS), "{used:?}");
 }

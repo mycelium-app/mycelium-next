@@ -40,6 +40,7 @@ use crate::{
     git::{
         authority::Authority,
         forge::{self, ForgeError},
+        login,
         request::Source,
         tunnel,
     },
@@ -200,6 +201,12 @@ async fn obey(
                 forge::list(&proxy.git, &list.login, &list.search),
                 |(found, next)| Reply::Repositories { found, next },
             )
+            .await
+        }
+        Command::TryLogin(asked) => {
+            forge_reply(login::try_out(&proxy.git, &asked), |()| {
+                Reply::LoginAccepted
+            })
             .await
         }
         Command::Status => Reply::Status {

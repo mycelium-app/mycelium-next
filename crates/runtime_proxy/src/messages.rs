@@ -109,6 +109,10 @@ pub enum Command {
     CheckToken(git::Login),
     /// Answered with [`Reply::Repositories`], [`Reply::LoginRefused`] or [`Reply::Failed`].
     ListRepositories(git::ListRepositories),
+    /// Whether a login reaches a repository. Answered with [`Reply::LoginAccepted`], with
+    /// [`Reply::LoginRefused`] also if the repository does not exist, or with
+    /// [`Reply::Failed`] if the server does not say.
+    TryLogin(git::TryLogin),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,6 +136,7 @@ pub enum Reply {
         found: Vec<FoundRepository>,
         next: Option<String>,
     },
+    LoginAccepted,
     /// The Git server refuses the token.
     LoginRefused,
     Failed {

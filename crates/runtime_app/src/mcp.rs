@@ -29,7 +29,7 @@ use ui_appearance::{
 };
 
 use crate::{
-    accounts::{NameForm, Renamed},
+    accounts::{NameForm, Renamed, check_taken},
     icons::{self, from_paths, icon},
     mcp_person::{can_open, matches_lost, signed_in, where_to_remove},
     mcp_sign_in::{McpSignIn, Wanted, client_of},
@@ -1312,11 +1312,8 @@ fn check_name(
     servers: &[(McpServerId, McpServer)],
     server: Option<McpServerId>,
 ) -> Option<SharedString> {
-    let name = name.to_lowercase();
-    let mut others = servers.iter().filter(|(id, _)| Some(*id) != server);
-    let (_, taken) = others.find(|(_, other)| other.name.to_lowercase() == name)?;
-    let taken = &taken.name;
-    Some(format!("There is already a server called {taken}. Enter another name").into())
+    let others = servers.iter().filter(|(id, _)| Some(*id) != server);
+    check_taken(name, "server", others.map(|(_, other)| &other.name))
 }
 
 fn check_address(address: &str) -> Option<SharedString> {

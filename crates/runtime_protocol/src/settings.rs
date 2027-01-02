@@ -42,6 +42,7 @@ pub enum SettingId {
     Models(AccountId),
     Instructions(McpServerId),
     /// A setting there is one of: `git_tools`, a [`GitTools`](crate::git::GitTools),
+    /// `git_tool_names`, a [`GitToolNames`](crate::git::GitToolNames),
     /// `handover`, a [`Handover`], `notifications`, a
     /// [`Notifications`](crate::notifications::Notifications), `relays`, a [`Relays`],
     /// or `updates`, an [`Updates`](crate::updates::Updates).
