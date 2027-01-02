@@ -4,7 +4,8 @@ Owns: passing an agent's model requests to a provider without giving the agent
 or its machine the key, reading a provider's list of models, checking a key, and
 counting what each account spends. The same for Git: passing the requests of an
 agent's Git to a Git server without giving it the login, checking a token and listing
-repositories.
+repositories. And for OpenBao: passing the requests of an agent's `bao` without giving it the
+token, and checking and renewing a token.
 
 Refuses: choosing a provider, translating between API formats, deciding who may
 use what, and logging what passes through.
@@ -52,6 +53,18 @@ The way is the same, with these differences:
 The certificate comes from an authority that this machine makes. Name constraints limit
 it to the hosts of Git servers, and to nothing for any other kind of address. The key is
 in `<its own socket>.git`, and never leaves the machine.
+
+## How a request to OpenBao travels
+
+As one of Git, with these differences:
+
+- The name in the login for the proxy is `bao`, and the authority is another one, in
+  `<its own socket>.bao`, for the addresses of OpenBao tools only.
+- `src/bao/target.rs` decides what a request is before anybody is asked: one that is never
+  passed on, one of the two that `bao` needs to start, or an action. It reads the path once,
+  and sends what it read, written anew. If only the mounts of the server tell, the server has
+  `LookAtBao` find out.
+- Each request is a question of its own. Nothing is remembered for the tunnel.
 
 ## Use it
 
@@ -125,6 +138,18 @@ For Git:
 - An answer of LFS repeats the login of GitLab. It is taken out, and an answer or an error
   that has it anywhere else is not passed on.
 - A refused push gets Git's own report, with the reason for each branch.
+
+For OpenBao:
+
+- It is asked over HTTPS only and its certificate is checked. No redirect is followed, and
+  nothing is sent twice.
+- Only the headers in `PASSED_ON` go on. One that names a namespace, a wrapped answer or
+  another method is refused, and so is a body where none belongs.
+- An answer is read whole. One with something in `auth`, `wrap_info` or `access_token`, with the token
+  anywhere in it, packed, or in an unreadable form is not passed on. What a token says about
+  itself goes without the token and its accessor.
+- `bao` sends a request again after a 412, a 429 and a 5xx, so it gets a 424 instead.
+- A path is in a `Question`. A query, a body and a token are in no error and no output.
 
 ## Limits
 

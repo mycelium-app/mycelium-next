@@ -4,6 +4,7 @@ pub mod account;
 pub mod agents;
 pub mod app;
 pub mod backup;
+pub mod bao;
 #[cfg(all(feature = "client", unix))]
 pub mod client;
 pub mod command;

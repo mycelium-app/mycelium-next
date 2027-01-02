@@ -127,7 +127,7 @@ impl Network {
     pub fn git_tries(&self, machine: &MachineId, choice: &GitChoice) -> Answer<GitTries> {
         let place = self.place()?;
         let facts = place.facts()?;
-        let group = may_speak_for(&facts, machine, &choice.request)?;
+        let group = may_speak_for(&facts, machine, choice.request.chat, choice.request.term)?;
         let tools = tools_in(&facts);
         let wanted = GitUse::of(&choice.wanted);
         let targets = targets(&tools, &names_in(&facts), group, &choice.repository)?;

@@ -550,16 +550,68 @@ async fn the_arbiter_refuses_relays_that_would_cut_it_off_and_goes_on_voting() {
 }
 
 async fn order(three: &Three, order: ArbiterOrder) -> ArbiterReport {
+    order_from(&three.atlas, three, order).await.unwrap()
+}
+
+async fn order_from(
+    node: &Node,
+    three: &Three,
+    order: ArbiterOrder,
+) -> Result<ArbiterReport, OpenError> {
     let order = serde_json::to_vec(&order).unwrap();
-    let mesh = &three.atlas.mesh;
-    let answer = ask_arbiter(mesh, &three.arbiter, UPDATES_FOR_ARBITER, &order).await;
-    serde_json::from_slice(&answer.unwrap()).unwrap()
+    let answer = ask_arbiter(&node.mesh, &three.arbiter, UPDATES_FOR_ARBITER, &order).await?;
+    Ok(serde_json::from_slice(&answer).unwrap())
+}
+
+const NEWER: &str = "999.0.0";
+const NEWEST: &str = "999.1.0";
+
+fn wait_for(to: &str) -> ArbiterOrder {
+    ArbiterOrder::Wait { to: to.to_owned() }
+}
+
+fn update_to(to: &str) -> ArbiterOrder {
+    ArbiterOrder::Update { to: to.to_owned() }
 }
 
 fn update() -> ArbiterOrder {
-    ArbiterOrder::Update {
-        to: "999.0.0".to_owned(),
-    }
+    update_to(NEWER)
+}
+
+fn waiting(to: &str) -> UpdateState {
+    UpdateState::Waiting { to: to.to_owned() }
+}
+
+/// An arbiter that votes and can replace itself.
+async fn with_installed_arbiter() -> Three {
+    let mut three = Three::start(true).await;
+    three.add_arbiter().await;
+    let program = program(three.folder.path());
+    let version = program.parent().unwrap().parent().unwrap();
+    let share = version.join("share/mycelium-runtime");
+    std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(&share).unwrap();
+    std::fs::write(&program, "").unwrap();
+    std::fs::write(share.join("portable"), "").unwrap();
+    three.restart_arbiter().await;
+    let started = three.folder.path().join("runtime/started/runtime_arbiter");
+    eventually(|| started.exists()).await;
+    three
+}
+
+/// What the arbiter reports to this node once no update runs.
+async fn ended(node: &Node, three: &Three) -> ArbiterReport {
+    let ended = timeout(Duration::from_secs(120), async {
+        loop {
+            let report = order_from(node, three, ArbiterOrder::Report).await.unwrap();
+            if !matches!(report.updates.state, UpdateState::Updating { .. }) {
+                return report;
+            }
+
+            sleep(Duration::from_secs(1)).await;
+        }
+    });
+    ended.await.unwrap()
 }
 
 #[tokio::test(start_paused = true)]
@@ -567,7 +619,7 @@ async fn an_arbiter_that_was_installed_through_nix_says_so_and_does_not_update()
     let three = Three::start(true).await;
     three.add_arbiter().await;
 
-    for told in [ArbiterOrder::Report, update()] {
+    for told in [ArbiterOrder::Report, wait_for(NEWER), update()] {
         let report = order(&three, told).await;
 
         assert_eq!(report.version, VERSION);
@@ -578,19 +630,8 @@ async fn an_arbiter_that_was_installed_through_nix_says_so_and_does_not_update()
 
 #[tokio::test(start_paused = true)]
 async fn an_arbiter_updates_when_a_voter_says_so_and_reports_how_it_went() {
-    let mut three = Three::start(true).await;
-    three.add_arbiter().await;
-    let program = program(three.folder.path());
-    let version = program.parent().unwrap().parent().unwrap();
-    let share = version.join("share/mycelium-runtime");
-    std::fs::create_dir_all(program.parent().unwrap()).unwrap();
-    std::fs::create_dir_all(&share).unwrap();
-    std::fs::write(&program, "").unwrap();
-    std::fs::write(share.join("portable"), "").unwrap();
+    let three = with_installed_arbiter().await;
     let joined = three.arbiter_folder().joined().unwrap();
-    three.restart_arbiter().await;
-    let started = three.folder.path().join("runtime/started/runtime_arbiter");
-    eventually(|| started.exists()).await;
 
     let begun = order(&three, update()).await.updates;
 
@@ -599,23 +640,110 @@ async fn an_arbiter_updates_when_a_voter_says_so_and_reports_how_it_went() {
     };
     assert_eq!(begun.installed, Installed::Download);
     assert_eq!(begun.state, running);
-    let ended = timeout(Duration::from_secs(120), async {
-        loop {
-            let state = order(&three, ArbiterOrder::Report).await.updates.state;
-            if state != running {
-                return state;
-            }
-
-            sleep(Duration::from_secs(1)).await;
-        }
-    });
-    let ended = ended.await.unwrap();
+    let ended = ended(&three.atlas, &three).await.updates.state;
     let UpdateState::NotDownloaded { version, .. } = ended else {
         panic!("downloaded: {ended:?}");
     };
     assert_eq!(version, "999.0.0");
     assert_eq!(three.arbiter_folder().joined().unwrap(), joined);
     assert_eq!(order(&three, update()).await.updates.state, running);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_order_waits_for_its_turn_under_the_next_leader_too_and_outlasts_a_failed_download() {
+    let three = with_installed_arbiter().await;
+    let orion = &three.orion;
+    let told = order(&three, wait_for(NEWER)).await;
+    assert_eq!(told.updates.state, waiting(NEWER));
+
+    three.network.split(std::slice::from_ref(&three.atlas.id));
+    eventually(|| orion.ledger.leader().as_ref() == Some(&orion.id)).await;
+    let told = order_from(orion, &three, ArbiterOrder::Report).await;
+    assert_eq!(told.unwrap().updates.state, waiting(NEWER));
+
+    let begun = order_from(orion, &three, update()).await.unwrap();
+    let running = UpdateState::Updating {
+        to: NEWER.to_owned(),
+    };
+    assert_eq!(begun.updates.state, running);
+    let ended = ended(orion, &three).await.updates.state;
+    assert!(
+        matches!(&ended, UpdateState::NotDownloaded { version, .. } if version == NEWER),
+        "{ended:?}"
+    );
+
+    sleep(Duration::from_secs(60 * 60)).await;
+    let later = order_from(orion, &three, ArbiterOrder::Report).await;
+    assert_eq!(later.unwrap().updates.state, waiting(NEWER));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_later_order_replaces_the_one_before_and_none_goes_back_to_an_older_version() {
+    let three = with_installed_arbiter().await;
+
+    for (told, expected) in [
+        (wait_for("1.0.0"), UpdateState::Idle),
+        (wait_for(VERSION), UpdateState::Idle),
+        (wait_for(NEWER), waiting(NEWER)),
+        (wait_for(NEWEST), waiting(NEWEST)),
+        (update_to(NEWER), waiting(NEWEST)),
+        (wait_for("1.0.0"), waiting(NEWEST)),
+    ] {
+        assert_eq!(order(&three, told).await.updates.state, expected);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_order_during_an_update_that_cannot_be_downloaded_waits_for_its_turn() {
+    let three = with_installed_arbiter().await;
+    order(&three, update()).await;
+
+    order(&three, wait_for(NEWEST)).await;
+
+    let ended = ended(&three.atlas, &three).await;
+    assert_eq!(ended.updates.state, waiting(NEWEST));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_order_outlasts_an_update_that_could_not_begin() {
+    let three = with_installed_arbiter().await;
+    order(&three, wait_for(NEWER)).await;
+    let lock = File::create(three.folder.path().join("runtime/update.lock")).unwrap();
+    lock.lock().unwrap();
+
+    let refused = order(&three, update()).await;
+    assert_eq!(refused.updates.state, waiting(NEWER));
+
+    drop(lock);
+    let begun = order(&three, update()).await;
+    let running = UpdateState::Updating {
+        to: NEWER.to_owned(),
+    };
+    assert_eq!(begun.updates.state, running);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_order_ends_with_a_version_that_does_not_work_until_a_person_gives_it_again() {
+    let three = with_installed_arbiter().await;
+    let runtime = three.folder.path().join("runtime");
+    let broken = runtime.join("versions").join(NEWER);
+    std::fs::create_dir_all(broken.join("bin")).unwrap();
+    std::fs::write(broken.join("bin/runtime_arbiter"), "").unwrap();
+    std::os::unix::fs::symlink(&broken, runtime.join("current")).unwrap();
+    order(&three, wait_for(NEWER)).await;
+
+    order(&three, update()).await;
+
+    let ended = ended(&three.atlas, &three).await;
+    let state = ended.updates.state;
+    assert!(
+        matches!(&state, UpdateState::Failed { version, .. } if version == NEWER),
+        "{state:?}"
+    );
+    assert_eq!(ended.failed.as_deref(), Some(NEWER));
+    let again = order(&three, wait_for(NEWER)).await;
+    assert_eq!(again.updates.state, waiting(NEWER));
+    assert_eq!(again.failed.as_deref(), Some(NEWER));
 }
 
 #[tokio::test(start_paused = true)]
@@ -630,6 +758,7 @@ async fn a_voter_that_does_not_lead_can_ask_for_the_report_but_not_update_the_ar
 
     assert!(ask(ArbiterOrder::Report).await.is_ok());
     assert!(ask(update()).await.is_err());
+    assert!(ask(wait_for(NEWER)).await.is_err());
 }
 
 #[tokio::test(start_paused = true)]

@@ -86,6 +86,9 @@ pub struct Proxy {
     /// Only for addresses that start with https://.
     pub git: reqwest::Client,
     pub authority: Authority,
+    /// The same two for OpenBao.
+    pub bao: reqwest::Client,
+    pub bao_authority: Authority,
     pub transfers: Arc<Transfers>,
 }
 

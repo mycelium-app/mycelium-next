@@ -12,13 +12,15 @@ use gpui::{Pixels, Point, TouchEvent, TouchId, TouchPhase, px};
 
 #[derive(Default)]
 pub(crate) struct TouchTracker {
-    active: HashMap<i32, TouchId>,
+    /// Where each finger was last reported.
+    active: HashMap<i32, (TouchId, Point<Pixels>)>,
     next_id: u64,
 }
 
 impl TouchTracker {
     /// Translates one motion event into zero or more touch events. `scale` is the number of
-    /// physical pixels per logical pixel.
+    /// physical pixels per logical pixel. A quick swipe may reach the app without a movement,
+    /// and GPUI takes a touch without one for a tap where it ended.
     pub(crate) fn translate(&mut self, event: &MotionEvent<'_>, scale: f32) -> Vec<TouchEvent> {
         let position =
             |x: f32, y: f32| -> Point<Pixels> { Point::new(px(x / scale), px(y / scale)) };
@@ -28,37 +30,32 @@ impl TouchTracker {
                 let pointer = event.pointer_at_index(event.pointer_index());
                 let id = TouchId(self.next_id);
                 self.next_id += 1;
-                self.active.insert(pointer.pointer_id(), id);
-                events.push(touch(
-                    id,
-                    TouchPhase::Started,
-                    position(pointer.x(), pointer.y()),
-                ));
+                let at = position(pointer.x(), pointer.y());
+                self.active.insert(pointer.pointer_id(), (id, at));
+                events.push(touch(id, TouchPhase::Started, at));
             }
             MotionAction::Move => {
                 for pointer in event.pointers() {
-                    if let Some(&id) = self.active.get(&pointer.pointer_id()) {
-                        events.push(touch(
-                            id,
-                            TouchPhase::Moved,
-                            position(pointer.x(), pointer.y()),
-                        ));
+                    if let Some((id, last)) = self.active.get_mut(&pointer.pointer_id()) {
+                        *last = position(pointer.x(), pointer.y());
+                        events.push(touch(*id, TouchPhase::Moved, *last));
                     }
                 }
             }
             MotionAction::Up | MotionAction::PointerUp => {
                 let pointer = event.pointer_at_index(event.pointer_index());
-                if let Some(id) = self.active.remove(&pointer.pointer_id()) {
-                    events.push(touch(
-                        id,
-                        TouchPhase::Ended,
-                        position(pointer.x(), pointer.y()),
-                    ));
+                if let Some((id, last)) = self.active.remove(&pointer.pointer_id()) {
+                    let at = position(pointer.x(), pointer.y());
+                    if at != last {
+                        events.push(touch(id, TouchPhase::Moved, at));
+                    }
+
+                    events.push(touch(id, TouchPhase::Ended, at));
                 }
             }
             MotionAction::Cancel => {
                 for pointer in event.pointers() {
-                    if let Some(id) = self.active.remove(&pointer.pointer_id()) {
+                    if let Some((id, _)) = self.active.remove(&pointer.pointer_id()) {
                         events.push(touch(
                             id,
                             TouchPhase::Cancelled,
@@ -87,7 +84,7 @@ impl TouchTracker {
     pub(crate) fn cancel_all(&mut self, last_position: Point<Pixels>) -> Vec<TouchEvent> {
         self.active
             .drain()
-            .map(|(_, id)| touch(id, TouchPhase::Cancelled, last_position))
+            .map(|(_, (id, _))| touch(id, TouchPhase::Cancelled, last_position))
             .collect()
     }
 }

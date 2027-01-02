@@ -177,6 +177,8 @@ pub enum Expects {
 | Value | 64 KiB |
 | One `Write` | 1 to 100 changes and 256 KiB, each address once |
 | One app | 20,000 records and 16 MiB |
+| All apps together | 100,000 records and 64 MiB. Each app counts as one more record. Above that, a store can only shrink |
+| One server | Follows at most 100 scopes and prefixes |
 
 Sizes count the key and the value. A page of `List` also ends after about 4 MiB, with `has_more`.
 

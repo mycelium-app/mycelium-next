@@ -212,6 +212,7 @@ impl Chats {
         let question = match messages::read(&mut stream).await? {
             Asked::Model(question) => question,
             Asked::Git(question) => return self.answer_git_question(stream, question).await,
+            Asked::Bao(question) => return self.answer_bao_question(stream, question).await,
         };
         let (answer, passed_on) = match self.route_question(&question).await {
             Ok(Way::Here(call)) => (call, None),

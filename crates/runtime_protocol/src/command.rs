@@ -9,12 +9,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     account::{AccountModels, AccountStatus, Login, RouteStatus, SignInEvent},
-    app, backup,
+    app, backup, bao,
     git::{self, Repository},
     harness::HarnessSettingList,
     id::{
-        AccountId, ChatId, GitToolId, GroupId, HarnessId, MachineId, Mark, McpServerId, ModelId,
-        Position, PromptId, RouteId, Tag, Timestamp,
+        AccountId, BaoToolId, ChatId, GitToolId, GroupId, HarnessId, MachineId, Mark, McpServerId,
+        ModelId, Position, PromptId, RouteId, Tag, Timestamp,
     },
     import,
     log::{AgentChoice, ChatFolder, Entry, Status},
@@ -273,6 +273,8 @@ pub enum Command {
     Mcp(mcp::Request),
     /// The Git servers of the network, their repositories, and what chats did there.
     Git(git::Request),
+    /// The OpenBao tools of the network.
+    Bao(bao::Request),
     /// Sets up backup, or restores from one.
     Backup(backup::Request),
     /// Imports chats and rules from Mycelium, or chats from the agents on this machine.
@@ -448,6 +450,10 @@ pub enum SecretChange {
         tool: GitToolId,
         token: Option<Secret>,
     },
+    BaoTool {
+        tool: BaoToolId,
+        token: Option<Secret>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -525,6 +531,8 @@ pub enum Reply {
     Mcp(mcp::Reply),
     /// Answers `git`.
     Git(git::Reply),
+    /// Answers `bao`.
+    Bao(bao::Reply),
     Backup(backup::Status),
     Snapshots(Vec<backup::Snapshot>),
     ChatImport(import::Status),

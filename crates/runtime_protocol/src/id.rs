@@ -60,6 +60,8 @@ macro_rules! text_id {
 
 uuid_id! {
     AccountId,
+    /// An OpenBao server with one token.
+    BaoToolId,
     ChatId,
     CommandSetId,
     /// A Git server with one login for the network.

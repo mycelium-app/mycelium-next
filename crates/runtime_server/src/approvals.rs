@@ -27,6 +27,7 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::{
+    bao_requests::BaoQuestion,
     chat_tools::{ChatTools, ToolsPort},
     git_questions::GitQuestion,
     socket::accept,
@@ -53,6 +54,8 @@ pub enum Question {
     AppAsks { server: McpServerId, tool: String },
     /// Git wants to use the login of a server.
     Git(GitQuestion),
+    /// `bao` wants to use the token of a tool.
+    Bao(BaoQuestion),
     #[serde(untagged)]
     Sandbox(SandboxQuestion),
 }
@@ -254,7 +257,7 @@ impl SandboxQuestion {
 
 impl Question {
     fn can_be_allowed_for_chat(&self) -> bool {
-        !matches!(self, Self::AppAsks { .. } | Self::Git(_))
+        !matches!(self, Self::AppAsks { .. } | Self::Git(_) | Self::Bao(_))
     }
 }
 
@@ -406,7 +409,7 @@ impl Allowed {
                 let mut branches = branches_of(git);
                 !git.is_asked_each_time && branches.all(|it| self.branches.contains(&it))
             }
-            Question::AppAsks { .. } | Question::Sandbox(_) => false,
+            Question::AppAsks { .. } | Question::Bao(_) | Question::Sandbox(_) => false,
         };
         is_covered || self.questions.contains(question)
     }

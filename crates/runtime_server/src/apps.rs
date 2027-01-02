@@ -80,16 +80,21 @@ impl Installed {
     }
 }
 
+/// The rule for the ID of an app. Other machines send IDs too.
+pub fn is_usable_id(app: &AppId) -> bool {
+    let id = app.as_str();
+    id.len() <= LONGEST_NAME
+        && id.starts_with(|first: char| first.is_ascii_lowercase())
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+}
+
 fn read_manifest(file: &Path, programs: &Path) -> Result<Manifest> {
     let mut manifest: Manifest = serde_json::from_slice(&fs::read(file)?)?;
     let name = manifest.app.as_str();
-    let is_usable = name.len() <= LONGEST_NAME
-        && name.starts_with(|first: char| first.is_ascii_lowercase())
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_');
     ensure!(
-        is_usable,
+        is_usable_id(&manifest.app),
         "the name {name:?} is not 1 to {LONGEST_NAME} lower-case letters, digits and _, beginning with a letter"
     );
     ensure!(name != own_tools::ID, "the name {name:?} is Runtime's own");

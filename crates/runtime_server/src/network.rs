@@ -32,11 +32,12 @@ use runtime_mesh::{
 use runtime_protocol::{
     account::{Login, ModelList, OfferedModel},
     app::OpenedBy,
+    bao::{self as protocol_bao, BaoTools},
     command::{CommandError, ErrorReason, MachineSummary, RelayStatus, SecretChange},
     git::{self as protocol_git, GitTools},
     id::{
-        AccountId, AppId, ChatId, GitToolId, GroupId, MachineId, McpServerId, RouteId, Term,
-        Timestamp,
+        AccountId, AppId, BaoToolId, ChatId, GitToolId, GroupId, MachineId, McpServerId, RouteId,
+        Term, Timestamp,
     },
     log::{AgentChoice, ChatFolder},
     mcp::{McpSecrets, Secret},
@@ -93,6 +94,7 @@ use crate::{
 mod accounts;
 mod apps;
 mod backup;
+pub mod bao;
 mod channels;
 pub mod git;
 mod instructions;
@@ -151,6 +153,9 @@ const GIT_REQUEST: &str = "git_request";
 const CHOSEN_GIT_REQUEST: &str = "chosen_git_request";
 const CHOOSE_GIT_TOOL: &str = "choose_git_tool";
 const GIT_REFUSED: &str = "git_refused";
+const BAO_REQUEST: &str = "bao_request";
+const CHOOSE_BAO_TOOL: &str = "choose_bao_tool";
+const BAO_REFUSED: &str = "bao_refused";
 /// The setting that holds the network's own relays.
 const RELAYS: &str = "relays";
 const SIGN_IN: &str = "sign_in";
@@ -257,14 +262,16 @@ struct Place {
     /// Only on a control plane node.
     ledger: Option<Ledger>,
     tools: Tools,
-    /// Opened once a chat uses a Git server.
+    /// Opened once a chat uses a Git server or OpenBao.
     git_activity: OnceCell<Activity>,
     /// What this control plane node knows of the logins of Git servers.
     git_logins: StdMutex<BTreeMap<GitToolId, KnownLogin>>,
     /// Which of several tools at one address this control plane node found to be right.
     git_choices: StdMutex<Choices>,
     /// Tokens without a tool, and since when this machine knows of each.
-    unused_git_tokens: StdMutex<BTreeMap<String, Instant>>,
+    unused_tokens: StdMutex<BTreeMap<String, Instant>>,
+    /// What this control plane node knows of the tokens of OpenBao.
+    bao_tokens: StdMutex<BTreeMap<BaoToolId, bao::KnownToken>>,
     /// Held while a mention is stored, so that no account gets more than it may.
     storing_mentions: Mutex<()>,
     told: watch::Sender<Told>,
@@ -388,6 +395,9 @@ pub enum Arriving {
     GitRequest(git::GitRequest, ModelStream),
     Git(protocol_git::Request, CopyReply),
     GitChoice(GitChoice, CopyReply),
+    BaoRequest(bao::BaoRequest, ModelStream),
+    Bao(protocol_bao::Request, CopyReply),
+    BaoChoice(bao::BaoChoice, CopyReply),
     Backup(BackupQuestion, CopyReply),
     Notice(NoticeQuestion, CopyReply),
     Phone(Stream),
@@ -2258,7 +2268,8 @@ impl Network {
             git_activity: OnceCell::new(),
             git_logins: StdMutex::default(),
             git_choices: StdMutex::default(),
-            unused_git_tokens: StdMutex::default(),
+            unused_tokens: StdMutex::default(),
+            bao_tokens: StdMutex::default(),
         });
         place.save().await?;
         self.0.routing.keep().await;
@@ -2470,6 +2481,8 @@ impl Place {
         confirmed: Option<&MachineId>,
     ) -> Answer<Told> {
         let ledger = self.ledger()?;
+        let with_names = [git::setting_id(), git::names_id(), bao::setting_id()];
+        let names_tools = changes.iter().any(|(id, _)| with_names.contains(id));
         let allowed = |before: &Facts, after: &Facts| -> Result<(), Box<dyn Error + Send + Sync>> {
             let [rules_before, rules_after] = [before, after].map(|facts| rules(&facts.settings));
             rules_before.may_save(caller, &rules_after)?;
@@ -2486,14 +2499,17 @@ impl Place {
                 );
             }
 
-            if !git::keep_their_servers(before, after) {
+            if !git::keep_their_servers(before, after) || !bao::keep_their_servers(before, after) {
                 return Err(
                     "A tool keeps the address that its token is for. Remove the tool and add another one"
                         .into(),
                 );
             }
 
-            Ok(())
+            match bao::name_taken_twice(after).filter(|_| names_tools) {
+                Some(taken) => Err(taken.into()),
+                None => Ok(()),
+            }
         };
         let mut named = changes.iter().chain(based_on).map(|(id, _)| id);
         if named
@@ -2525,6 +2541,7 @@ impl Place {
                 (SettingId::Named(name), Some(value)) if name == RELAYS => check_relays(value)?,
                 (id, Some(value)) if *id == git::setting_id() => git::check(value)?,
                 (id, Some(value)) if *id == git::names_id() => git::check_names(value)?,
+                (id, Some(value)) if *id == bao::setting_id() => bao::check(value)?,
                 (id, Some(value)) if *id == Notifications::setting_id() => {
                     check_readable::<Notifications>("The notification settings", value)?;
                 }
@@ -2550,12 +2567,13 @@ impl Place {
         let gone_too: Vec<_> = gone_too.collect();
         changes.extend(gone_too);
         let mut attempts = 0;
-        let (changes, git_tools) = loop {
+        let (changes, git_tools, bao_tools) = loop {
             let mut next = changes.clone();
             let mut seen = based_on.to_vec();
             let facts = self.facts()?;
             let mut has_added = accounts::remove_with_routers(&facts, &mut next, &mut seen);
             has_added |= git::remove_with_groups(&facts, &mut next, &mut seen);
+            has_added |= bao::remove_with_groups(&facts, &mut next, &mut seen);
             let changed = ledger.change_settings(&next, &seen, &allowed).await;
             let came_second = matches!(changed, Err(LedgerError::Refused(Refusal::SettingChanged)));
             if came_second && has_added && attempts < CHANGE_AGAIN {
@@ -2564,7 +2582,7 @@ impl Place {
             }
 
             changed.map_err(not_changed)?;
-            break (next, git::tools_in(&facts).0);
+            break (next, git::tools_in(&facts).0, bao::tools_in(&facts).0);
         };
         for change in &changes {
             let secrets = match change {
@@ -2575,6 +2593,12 @@ impl Place {
                     let left = left.unwrap_or_default().0;
                     let gone = git_tools.keys().filter(|tool| !left.contains_key(tool));
                     gone.map(|tool| git::token_name(*tool)).collect()
+                }
+                (id, value) if *id == bao::setting_id() => {
+                    let left = value.as_ref().and_then(|it| it.read::<BaoTools>().ok());
+                    let left = left.unwrap_or_default().0;
+                    let gone = bao_tools.keys().filter(|tool| !left.contains_key(tool));
+                    gone.map(|tool| bao::token_name(*tool)).collect()
                 }
                 _ => Vec::new(),
             };
@@ -2662,6 +2686,9 @@ impl Place {
             }
             SecretChange::GitTool { tool, token } => {
                 return self.set_git_token(tool, token).await;
+            }
+            SecretChange::BaoTool { tool, token } => {
+                return self.set_bao_token(tool, token).await;
             }
         };
         let provider = match key {
@@ -3087,6 +3114,34 @@ impl Place {
             GIT_REQUEST | CHOSEN_GIT_REQUEST => {
                 if let Ok(request) = serde_json::from_slice(&question) {
                     let copy = Arriving::GitRequest(request, ModelStream(stream));
+                    let _ = self.copies.send(CopyArriving { from, copy }).await;
+                }
+
+                return;
+            }
+            bao::BAO => {
+                if let Ok(request) = serde_json::from_slice(&question) {
+                    let copy = Arriving::Bao(request, CopyReply(stream));
+                    let _ = self.copies.send(CopyArriving { from, copy }).await;
+                }
+
+                return;
+            }
+            BAO_REFUSED => match serde_json::from_slice(&question) {
+                Ok(refused) => encode(&self.keep_refused_bao(&from, &refused).await),
+                Err(_) => None,
+            },
+            CHOOSE_BAO_TOOL => {
+                if let Ok(choice) = serde_json::from_slice(&question) {
+                    let copy = Arriving::BaoChoice(choice, CopyReply(stream));
+                    let _ = self.copies.send(CopyArriving { from, copy }).await;
+                }
+
+                return;
+            }
+            BAO_REQUEST => {
+                if let Ok(request) = serde_json::from_slice(&question) {
+                    let copy = Arriving::BaoRequest(request, ModelStream(stream));
                     let _ = self.copies.send(CopyArriving { from, copy }).await;
                 }
 

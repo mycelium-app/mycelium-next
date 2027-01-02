@@ -580,6 +580,11 @@ impl<R: AsyncBufRead + Unpin> Connection<R> {
                 return self
                     .answer_later(id, async move { chats.git(request).await.map(Reply::Git) });
             }
+            Command::Bao(request) => {
+                let chats = self.chats.clone();
+                return self
+                    .answer_later(id, async move { chats.bao(request).await.map(Reply::Bao) });
+            }
             Command::App(command) => return self.answer_app(id, command).await,
             Command::Backup(request) => {
                 let chats = self.chats.clone();
@@ -1131,6 +1136,7 @@ fn may_app_ask(command: &Command) -> bool {
         | Command::ListMcpServers
         | Command::Mcp(_)
         | Command::Git(_)
+        | Command::Bao(_)
         | Command::Backup(_)
         | Command::ImportChats(_)
         | Command::SetLimits { .. }
@@ -1238,6 +1244,7 @@ fn may_phone_ask(command: &Command) -> PhoneMay<'_> {
         | Command::ListMcpServers
         | Command::Mcp(_)
         | Command::Git(_)
+        | Command::Bao(_)
         | Command::Backup(_)
         | Command::ImportChats(_) => PhoneMay::Never,
     }

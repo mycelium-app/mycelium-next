@@ -4,6 +4,7 @@ mod app_imports;
 mod approvals;
 pub mod apps;
 pub mod backup;
+mod bao_requests;
 mod blocking;
 mod changes;
 mod channels;

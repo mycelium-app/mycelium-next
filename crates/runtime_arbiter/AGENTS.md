@@ -25,6 +25,8 @@ Depends on: `runtime_ledger`, `runtime_mesh`, `runtime_protocol` and
   relays that it has, so whoever adds a field has to keep telling it without that field.
   Relays that it cannot read in its own file count as never told.
 - It exits when its storage fails, and the service manager starts it again.
-- It updates only when a voter says so, also to a version that failed before. A new
+- It remembers the version that a person ordered until the leader says that its turn has come,
+  but not after a restart. A later order replaces it, and no order goes back to an older version.
+- It updates only when the leader says so, also to a version that failed before. A new
   version counts as working once it votes with a leader, so one that cannot reach the
   network is undone.

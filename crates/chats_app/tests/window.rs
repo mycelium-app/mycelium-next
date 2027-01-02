@@ -4,7 +4,7 @@
 mod support;
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
@@ -4576,14 +4576,16 @@ fn herons(screen: &Screen, cx: &mut TestAppContext) -> BTreeMap<usize, Bounds<Pi
 }
 
 fn scroll_messages(screen: &Screen, by: Pixels, cx: &mut TestAppContext) {
-    screen.act(cx, |window, cx| {
-        let messages = ScrollEvent {
-            position: point(window.viewport_size().width / 2., px(300.)),
-            delta: ScrollDelta::Pixels(point(px(0.), by)),
-            ..ScrollEvent::default()
-        };
-        window.dispatch_event(PlatformInput::Scroll(messages), cx);
-    });
+    screen.act(cx, |window, cx| scroll(window, by, cx));
+}
+
+fn scroll(window: &mut Window, by: Pixels, cx: &mut App) {
+    let messages = ScrollEvent {
+        position: point(window.viewport_size().width / 2., px(300.)),
+        delta: ScrollDelta::Pixels(point(px(0.), by)),
+        ..ScrollEvent::default()
+    };
+    window.dispatch_event(PlatformInput::Scroll(messages), cx);
 }
 
 /// Scrolls up until the app asks for something.
@@ -4661,6 +4663,47 @@ fn what_is_read_stays_in_place_while_older_messages_come(cx: &mut TestAppContext
 
         assert!(herons(&screen, cx).contains_key(&1));
         assert!(screen.runtime.requests.is_empty());
+    }
+}
+
+/// A test draws after everything that happens. Here the swipe comes before that, as it can on
+/// a screen.
+#[gpui_kit::test]
+fn a_swipe_goes_on_while_older_messages_come(cx: &mut TestAppContext) {
+    for width in [360., 1120.] {
+        let (runtime, chats) = Runtime::new(cx);
+        let mut screen = Screen::open(runtime, chats.clone(), px(width), cx);
+        let chat = LongChat::of_messages(260);
+        chat.open(&mut screen, cx);
+        chat.answer(&mut screen, cx, nothing);
+
+        for _ in 0..2 {
+            scroll_until_it_asks(&screen, cx);
+            let before = herons(&screen, cx);
+            let window = screen.window;
+            let swiped = Rc::new(Cell::new(px(0.)));
+            let by = swiped.clone();
+            let swipes = cx.update(|cx| {
+                cx.observe(&chats, move |_, cx| {
+                    let swipe = window.update(cx, |_, window, cx| scroll(window, px(40.), cx));
+                    swipe.unwrap();
+                    by.set(by.get() + px(40.));
+                })
+            });
+            chat.answer(&mut screen, cx, nothing);
+            cx.run_until_parked();
+            drop(swipes);
+
+            let after = herons(&screen, cx);
+            let moved = before.iter().filter_map(|(row, was)| {
+                let now = after.get(row)?;
+                Some(now.top() - was.top())
+            });
+            let moved: Vec<_> = moved.collect();
+            assert!(swiped.get() > px(0.));
+            assert!(!moved.is_empty(), "{:?} {:?}", before.keys(), after.keys());
+            assert!(moved.iter().all(|by| *by == swiped.get()), "{moved:?}");
+        }
     }
 }
 

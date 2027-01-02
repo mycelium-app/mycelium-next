@@ -1,4 +1,4 @@
-//! What lets this proxy answer an agent's Git as a Git server.
+//! What lets this proxy answer an agent's Git as a Git server, and its `bao` as OpenBao.
 
 use std::{
     collections::BTreeSet,
@@ -27,14 +27,14 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, thiserror::Error)]
 pub enum AuthorityError {
     #[error(
-        "the address of a Git server has to start with https:// and have no login and no path, such as https://git.example.com"
+        "the address of a Git server or of OpenBao has to start with https:// and have no login and no path, such as https://git.example.com"
     )]
     Address,
-    #[error("cannot make a certificate for Git")]
+    #[error("cannot make a certificate for Git or OpenBao")]
     Certificate(#[from] rcgen::Error),
-    #[error("cannot make a certificate for Git")]
+    #[error("cannot make a certificate for Git or OpenBao")]
     Tls(#[from] rustls::Error),
-    #[error("cannot save the certificate for Git")]
+    #[error("cannot save the certificate for Git or OpenBao")]
     File(#[from] io::Error),
 }
 
@@ -47,14 +47,15 @@ struct Saved {
     key: String,
 }
 
-/// Makes certificates that count for the hosts of the network's Git servers only.
+/// Makes certificates that count for the hosts of one kind of server of the network only:
+/// its Git servers, or its OpenBao.
 pub struct Authority {
     file: PathBuf,
     saved: Mutex<Option<Saved>>,
 }
 
 impl Authority {
-    /// A file that cannot be read is made again once the server names the Git servers.
+    /// A file that cannot be read is made again once the server names the addresses.
     pub fn open(file: PathBuf) -> Self {
         let saved = fs::read(&file)
             .ok()
@@ -66,7 +67,7 @@ impl Authority {
         }
     }
 
-    /// Answers with the certificate that Git has to trust.
+    /// Answers with the certificate that the agent's program has to trust.
     pub fn use_servers(&self, addresses: &BTreeSet<String>) -> Result<String, AuthorityError> {
         let mut servers = BTreeSet::new();
         for address in addresses {
@@ -114,7 +115,7 @@ impl Authority {
         Ok(())
     }
 
-    /// Whether this is the address of one of the network's Git servers.
+    /// Whether this is the address of one of the network's servers.
     pub fn knows(&self, address: &Url) -> bool {
         let saved = self.saved.lock().unwrap_or_else(PoisonError::into_inner);
         let server = origin_of(address).ok();

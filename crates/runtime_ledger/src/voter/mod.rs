@@ -72,6 +72,8 @@ pub struct Voter {
 
 struct Contact {
     leader_heard: Option<Instant>,
+    /// When most votes last answered this voter as their leader.
+    majority_heard: Option<Instant>,
     /// Also counts what this voter could not answer yet.
     leader_asked: Option<Instant>,
     /// Machines to reach besides the members, until this voter knows its
@@ -134,6 +136,7 @@ impl Voter {
 
         let contact = Arc::new(Mutex::new(Contact {
             leader_heard: None,
+            majority_heard: None,
             leader_asked: None,
             named: Members::default(),
         }));
@@ -141,6 +144,7 @@ impl Voter {
         let mut tasks = vec![
             tokio::spawn(tidy(raft.clone(), store.clone())).abort_handle(),
             tokio::spawn(looking).abort_handle(),
+            tokio::spawn(follow_majority(raft.clone(), contact.clone())).abort_handle(),
             tokio::spawn(follow_writes(raft.clone(), store.writes())).abort_handle(),
         ];
         if seat == Seat::Arbiter {
@@ -201,22 +205,9 @@ impl Voter {
     }
 
     fn last_agreed(&self) -> Option<Instant> {
-        let metrics = self.raft.metrics();
-        let metrics = metrics.borrow_watched();
-        if metrics.state != ServerState::Leader {
-            return lock(&self.contact).leader_heard;
-        }
-
-        let is_only_voter = metrics
-            .membership_config
-            .voter_ids()
-            .eq([metrics.id.clone()]);
-        if is_only_voter {
-            return Some(Instant::now());
-        }
-
-        let acked = metrics.last_quorum_acked.as_ref()?;
-        Instant::now().checked_sub(acked.elapsed())
+        let now = majority_heard(&self.raft.metrics().borrow_watched());
+        let contact = lock(&self.contact);
+        now.max(contact.majority_heard).max(contact.leader_heard)
     }
 
     /// Nobody has added this machine to a network yet.
@@ -471,6 +462,36 @@ fn membership_of(raft: &Raft<Types, Store>) -> Members {
     Members {
         at: *membership.log_id(),
         machines: membership.nodes().map(|(id, _)| id.clone()).collect(),
+    }
+}
+
+/// `None` unless this voter leads.
+fn majority_heard(now: &RaftMetrics<Types>) -> Option<Instant> {
+    if now.state != ServerState::Leader {
+        return None;
+    }
+
+    let is_only_voter = now.membership_config.voter_ids().eq([now.id.clone()]);
+    if is_only_voter {
+        return Some(Instant::now());
+    }
+
+    let acked = now.last_quorum_acked.as_ref()?;
+    Instant::now().checked_sub(acked.elapsed())
+}
+
+/// Openraft forgets when a majority answered as soon as the voter stops leading.
+async fn follow_majority(raft: Raft<Types, Store>, contact: Arc<Mutex<Contact>>) {
+    let mut metrics = raft.metrics();
+    loop {
+        let heard = majority_heard(&metrics.borrow_and_update());
+        if heard.is_some() {
+            lock(&contact).majority_heard = heard;
+        }
+
+        if metrics.changed().await.is_err() {
+            return;
+        }
     }
 }
 

@@ -6,7 +6,6 @@ mod internet;
 mod server;
 
 use std::{
-    collections::BTreeMap,
     env, fs,
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
@@ -18,8 +17,8 @@ use runtime_protocol::{
     git::{
         self, Action, ActionFilter, GitRules, GitToolNames, PushRule, RecordedAction, ToolState,
     },
-    id::{AccountId, ChatId, GitToolId, GroupId, HarnessId, Mark, ModelId, RouteId},
-    log::{AcpSide, ChatFolder, Event},
+    id::{AccountId, ChatId, GitToolId, GroupId, HarnessId, ModelId, RouteId},
+    log::{ChatFolder, Event},
     mcp::{CallPages, GroupFilter, Outcome},
     settings::{
         Account, AccountKind, Environment, Group, Internet as Sites, Policy, Role, Route,
@@ -36,8 +35,8 @@ use crate::{
         agent::agent,
         git::{clone_failures, name_tool, names_id, save, set_token, start_with, tool},
         network::{
-            WITHIN, answer, change, create_network, finished_turns, git as run_git, join, no_group,
-            prompt, route, settings, start_in, wait_until,
+            WITHIN, answer_next, change, create_network, finished_turns, git as run_git, join,
+            no_group, prompt, route, settings, start_in, wait_until,
         },
         policy::{free_throwaway_chats, isolated, limit_throwaway_chats},
     },
@@ -134,36 +133,6 @@ fn start_chat(client: &mut Client, tool: GitToolId, repository: &str) -> ChatId 
     chat
 }
 
-/// The questions that a person has not answered yet.
-fn open_questions(transcript: &Transcript) -> Vec<(Mark, Value)> {
-    let mut open = BTreeMap::new();
-    for entry in transcript.entries() {
-        let Some(Event::AcpMessage(acp)) = entry.read().unwrap() else {
-            continue;
-        };
-        let message: Value = acp.message.read().unwrap();
-        let id = message["id"].to_string();
-        match acp.from {
-            AcpSide::Runtime if message.get("method").is_some() => {
-                open.insert(id, (entry.mark(), message));
-            }
-            _ => {
-                open.remove(&id);
-            }
-        }
-    }
-
-    open.into_values().collect()
-}
-
-/// Gives this answer to the next question, and returns the question.
-fn answer_next(client: &mut Client, chat: ChatId, option: &str) -> String {
-    let asked = client.follow_until(chat, |it| !open_questions(it).is_empty());
-    let (request, question) = open_questions(&asked).remove(0);
-    answer(client, chat, request, option);
-    question.to_string()
-}
-
 fn actions(client: &mut Client, chat: ChatId) -> Vec<RecordedAction> {
     let filter = ActionFilter {
         group: GroupFilter::Any,
@@ -172,6 +141,7 @@ fn actions(client: &mut Client, chat: ChatId) -> Vec<RecordedAction> {
         tool: None,
         limit: 100,
         pages: CallPages::Network(None),
+        with_bao: false,
     };
     let asked = Command::Git(git::Request::ListActions(filter));
     match client.ask(asked).unwrap() {

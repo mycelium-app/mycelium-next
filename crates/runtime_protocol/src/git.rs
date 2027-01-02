@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    bao,
     id::{ChatId, GitToolId, GroupId, MachineId, Timestamp},
     mcp::{CallPages, GroupFilter, MissingCalls, Outcome, Secret},
     settings::Rule,
@@ -192,6 +193,10 @@ pub enum Reply {
     /// Of all control plane nodes, or of the one that was asked.
     Actions {
         actions: Vec<RecordedAction>,
+        /// Those at OpenBao, if [`ActionFilter::with_bao`] asks for them. Together with
+        /// `actions` they are one list, in the order of [`CallPosition`](crate::mcp::CallPosition).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        bao_actions: Vec<bao::RecordedAction>,
         missing: Vec<MissingCalls>,
     },
 }
@@ -256,9 +261,13 @@ pub struct ActionFilter {
     pub worker: Option<MachineId>,
     pub chat: Option<ChatId>,
     pub tool: Option<GitToolId>,
-    /// At most [`MOST_CALLS_AT_ONCE`](crate::mcp::MOST_CALLS_AT_ONCE).
+    /// At most [`MOST_CALLS_AT_ONCE`](crate::mcp::MOST_CALLS_AT_ONCE), for
+    /// both kinds of tools together.
     pub limit: u32,
     pub pages: CallPages,
+    /// Also those at OpenBao. They have no [`GitToolId`], so `tool` leaves them out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub with_bao: bool,
 }
 
 /// One action on one repository. A push that also deletes is two.

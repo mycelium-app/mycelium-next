@@ -321,7 +321,7 @@ fn the_pass_of_a_clone_never_pushes_and_ends_with_the_clone() {
     };
 
     let pushed = refused(&["push", &harvest, "HEAD:refs/heads/main"]);
-    assert!(pushed.contains("may not use the Git servers"), "{pushed}");
+    assert!(pushed.contains("may not use the tools"), "{pushed}");
 
     let stop = Command::StopTurn {
         chat,
@@ -330,7 +330,7 @@ fn the_pass_of_a_clone_never_pushes_and_ends_with_the_clone() {
     client.ask(stop).unwrap();
     client.wait_for_status(chat, Status::Failed);
     let read = refused(&["ls-remote", &harvest]);
-    assert!(read.contains("may not use the Git servers"), "{read}");
+    assert!(read.contains("may not use the tools"), "{read}");
 }
 
 #[test]

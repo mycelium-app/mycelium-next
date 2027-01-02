@@ -289,6 +289,36 @@ async fn starting_a_network_gives_up_on_a_disk_that_never_answers() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_change_of_leader_does_not_look_like_a_loss() {
+    let network = Network::three().await;
+    network.leader_among(&[ATLAS]).await;
+    for name in [ATLAS, ORION] {
+        takes(&network, name, Duration::from_millis(200)).await;
+    }
+
+    for (old, new) in [(ATLAS, ORION), (ORION, ATLAS)] {
+        sleep(Duration::from_secs(20)).await;
+        let hand_over = async |ledger: &Ledger| {
+            let trigger = ledger.voter().raft.trigger();
+            trigger.transfer_leader(id(new)).await
+        };
+        network.with(old, hand_over).await.unwrap().unwrap();
+        let began = Instant::now();
+        while began.elapsed() < Duration::from_secs(3) {
+            for name in [ATLAS, ORION] {
+                let asked = network.with(name, async |ledger: &Ledger| ledger.is_in_touch());
+                let is_in_touch = asked.await.unwrap();
+                assert!(is_in_touch, "{name} after {:?}", began.elapsed());
+            }
+
+            sleep(Duration::from_millis(1)).await;
+        }
+
+        assert!(network.leads(new));
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_slow_disk_does_not_hide_that_the_other_nodes_are_out_of_reach() {
     let network = Network::three().await;
     let leader = network.leader_among(&[ATLAS]).await;

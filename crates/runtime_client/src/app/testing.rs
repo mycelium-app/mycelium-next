@@ -991,6 +991,7 @@ fn only_for_people(command: &Command) -> bool {
         | Command::Backup(_)
         | Command::ImportChats(_)
         | Command::Git(_)
+        | Command::Bao(_)
         | Command::CloneAgain { .. }
         | Command::AnswerAgent { .. }
         | Command::SetPlace { .. }

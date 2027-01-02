@@ -3,6 +3,7 @@
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
+    mem,
     os::unix::process::CommandExt,
     path::PathBuf,
     process::{Command, Stdio},
@@ -148,6 +149,8 @@ struct Drawn {
     top: Pixels,
     /// The lower edge of each row.
     edges: HashMap<usize, Pixels>,
+    /// Where the list was.
+    at: ListOffset,
 }
 
 /// The row that was read while older ones came, which stays where it was until the person
@@ -182,6 +185,7 @@ pub struct ChatView {
     held_row: Option<Held>,
     /// The first entry that the list has, and what each of its items began with.
     listed: (Option<Mark>, Vec<Mark>),
+    has_new_rows: bool,
     /// Where the list was when older messages were last asked for.
     asked_at: Option<ListOffset>,
     shown: Option<ChatId>,
@@ -296,6 +300,7 @@ impl ChatView {
             drawn: Rc::default(),
             held_row: None,
             listed: (None, Vec::new()),
+            has_new_rows: false,
             asked_at: None,
             shown: None,
             sought: None,
@@ -943,9 +948,6 @@ impl ChatView {
 
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let current = self.chats.read(cx).current();
-        let count = self.row_count(cx);
-        let changed =
-            current.map(|chat| self.chats.update(cx, |chats, _| chats.take_changed(chat)));
         if current != self.shown {
             let draft = self.input.read(cx).content();
             let draft = (draft, self.attached.clone());
@@ -960,37 +962,19 @@ impl ChatView {
             self.input.update(cx, |input, cx| {
                 input.set_placeholder(placeholder, window, cx);
             });
+            let count = self.row_count(cx);
             self.scroller = cx.new(|cx| MessageScrollerState::new(count, cx));
             self.drawn = Rc::default();
             self.held_row = None;
             self.asked_at = None;
+            self.note_listed(cx);
         } else {
-            self.put_older_rows(cx);
-            let first_waiting = self.item_count(cx);
-            let first_changed = changed.and_then(|changed| changed.first().copied());
-            let from = first_changed.map_or(first_waiting, |first| first.min(first_waiting));
-            let chats = self.chats.read(cx);
-            let items = current.and_then(|chat| Some(chats.chat(chat)?.transcript.items()));
-            let from = items.map_or(from, |items| steps::start_before(items, from));
-            self.scroller.update(cx, |scroller, cx| {
-                let before = scroller.item_count();
-                if count > before {
-                    scroller.append(count - before, cx);
-                } else if count < before {
-                    scroller.splice(count..before, 0, cx);
-                }
-
-                if from < count {
-                    scroller.remeasure_items(from..count, cx);
-                }
-            });
+            self.has_new_rows = true;
+            if self.sought.is_some() {
+                self.list_rows(cx);
+            }
         }
 
-        let chat = current.and_then(|chat| self.chats.read(cx).chat(chat));
-        self.listed = chat.map_or_else(Default::default, |chat| {
-            let transcript = &chat.transcript;
-            (transcript.first(), transcript.origins().to_vec())
-        });
         self.seek(cx);
         let network = self.network(cx);
         if network.is_some_and(|network| network.group(self.group).is_none()) {
@@ -1003,6 +987,48 @@ impl ChatView {
         self.follow_place(cx);
         self.tell_in_front(cx);
         cx.notify();
+    }
+
+    /// Gives the list the rows of the chat. Drawing follows at once, because the list counts a
+    /// swipe from the rows that it drew last.
+    fn list_rows(&mut self, cx: &mut Context<Self>) {
+        let has_new_rows = mem::take(&mut self.has_new_rows);
+        let Some(chat) = self.shown.filter(|_| has_new_rows) else {
+            return;
+        };
+
+        self.put_older_rows(cx);
+        let count = self.row_count(cx);
+        let changed = self.chats.update(cx, |chats, _| chats.take_changed(chat));
+        let first_waiting = self.item_count(cx);
+        let from = changed
+            .first()
+            .map_or(first_waiting, |first| (*first).min(first_waiting));
+        let known = self.chats.read(cx).chat(chat);
+        let from = known.map_or(from, |known| {
+            steps::start_before(known.transcript.items(), from)
+        });
+        self.scroller.update(cx, |scroller, cx| {
+            let before = scroller.item_count();
+            if count > before {
+                scroller.append(count - before, cx);
+            } else if count < before {
+                scroller.splice(count..before, 0, cx);
+            }
+
+            if from < count {
+                scroller.remeasure_items(from..count, cx);
+            }
+        });
+        self.note_listed(cx);
+    }
+
+    fn note_listed(&mut self, cx: &App) {
+        let chat = self.shown.and_then(|chat| self.chats.read(cx).chat(chat));
+        self.listed = chat.map_or_else(Default::default, |chat| {
+            let transcript = &chat.transcript;
+            (transcript.first(), transcript.origins().to_vec())
+        });
     }
 
     /// Gives the list the rows that came before those it has. What the person reads stays
@@ -1042,9 +1068,11 @@ impl ChatView {
         let boundary = kept.first().map_or(0, |(_, at)| *at);
         let steps = steps::around(chat.transcript.items(), boundary);
         let scroller = self.scroller.read(cx);
-        let top = scroller.logical_scroll_top().item_ix;
+        let now = scroller.logical_scroll_top();
+        let top = now.item_ix;
         let drawn = self.drawn.take();
-        let edge = drawn.edges.get(&top).map(|edge| *edge - drawn.top);
+        let edge = drawn.edges.get(&top).filter(|_| drawn.at == now);
+        let edge = edge.map(|edge| *edge - drawn.top);
         let read = listed.get(top).copied().zip(edge);
         if scroller.is_following_tail() {
             self.held_row = None;
@@ -1496,11 +1524,12 @@ impl ChatView {
             .with_row_style(StyleRefinement::default().pb_0())
             .with_bottom_fade(cx.theme().background);
         let window = cx.entity();
+        let (scroller, drawn) = (self.scroller.clone(), self.drawn.clone());
         let holds = canvas(
             move |bounds, view, cx| {
                 window.update(cx, |this, cx| this.hold_row(chat, bounds, view, cx));
             },
-            |_, _, _, _| {},
+            move |_, _, _, cx| drawn.borrow_mut().at = scroller.read(cx).logical_scroll_top(),
         );
         let loads_slowly = self
             .chats
@@ -2425,6 +2454,7 @@ impl Render for ChatView {
             .children(added.into_iter().flatten())
             .child(self.message_box(window, cx));
         if let Some(chat) = current {
+            self.list_rows(cx);
             let instead = host.instead_of_messages(chat, window, cx);
             let only_turn = host.only_turn(chat, cx);
             if self.only_turn != only_turn {

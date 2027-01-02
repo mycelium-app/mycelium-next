@@ -1,8 +1,9 @@
 //! Which machine of the network gets a new version of Runtime next. The leader
 //! of the ledger decides.
 
-use runtime_protocol::updates::{
-    ArbiterOrder, ArbiterReport, Installed, UPDATES_FOR_ARBITER, UpdateState, Updates,
+use runtime_protocol::{
+    updates::{ArbiterOrder, ArbiterReport, Installed, UPDATES_FOR_ARBITER, UpdateState, Updates},
+    version::is_newer,
 };
 use serde_json::json;
 use tokio::sync::Notify;
@@ -16,6 +17,8 @@ const SHOW_STATE_EVERY: Duration = Duration::from_secs(1);
 const LOOK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 const LOOK_AGAIN_AFTER: Duration = Duration::from_secs(10 * 60);
 const TRY_AGAIN_AFTER: Duration = Duration::from_secs(60 * 60);
+/// For an update that could not begin. Meanwhile other machines update.
+const BEGIN_AGAIN_AFTER: Duration = Duration::from_secs(60);
 const ANSWER_ORDER_WITHIN: Duration = Duration::from_secs(5);
 const COMES_BACK_WITHIN: Duration = Duration::from_secs(10 * 60);
 /// A machine that no leader asks for this long goes on without one.
@@ -37,13 +40,15 @@ const LEADS_FOR: Duration = if cfg!(test) {
 /// What people ordered at this node, while it leads.
 #[derive(Default)]
 pub struct Orders {
-    /// For arbiters, which cannot remember an order themselves.
+    /// For arbiters before 0.14.6, which cannot remember an order themselves.
     arbiters: StdMutex<BTreeMap<MachineId, OrderForArbiter>>,
     is_new: Notify,
 }
 
 struct OrderForArbiter {
     to: String,
+    /// Whether this version had failed there before the order.
+    had_failed: bool,
     is_sent: bool,
 }
 
@@ -81,6 +86,8 @@ struct Queue {
     /// The version that does not work on a machine, also while that is offline.
     failed: BTreeMap<MachineId, String>,
     ordered: BTreeMap<(MachineId, String), Instant>,
+    /// When a machine last could not begin its update.
+    not_begun: BTreeMap<MachineId, Instant>,
 }
 
 impl Network {
@@ -185,15 +192,17 @@ impl Place {
             ));
         }
 
-        let is_under_way = matches!(
-            told.status.state,
-            UpdateState::Updating { .. } | UpdateState::Waiting { .. }
-        );
+        let newer = told.status.newer;
+        let is_under_way = match &told.status.state {
+            UpdateState::Updating { .. } => true,
+            UpdateState::Waiting { to } => newer.as_ref().is_none_or(|newer| !is_newer(newer, to)),
+            _ => false,
+        };
         if is_under_way {
             return Ok(());
         }
 
-        let to = told.status.newer.ok_or_else(|| {
+        let to = newer.ok_or_else(|| {
             refusal(
                 ErrorReason::InvalidRequest,
                 format!("{name} knows of no newer version of Mycelium Runtime"),
@@ -256,7 +265,12 @@ impl Place {
                     role, machine, to, ..
                 } = next;
                 let order = Order::Update { to: to.clone() };
-                self.order(&machine, role, order).await;
+                let reached = self.order(&machine, role, order).await;
+                let waiting = UpdateState::Waiting { to: to.clone() };
+                if matches!(reached, Reached::Told(told) if told.status.state == waiting) {
+                    queue.not_begun.insert(machine.clone(), Instant::now());
+                }
+
                 queue.ordered.insert((machine, to), Instant::now());
             }
         }
@@ -367,32 +381,59 @@ impl Place {
     /// Lets every machine see what the arbiter reports.
     async fn order_arbiter(&self, arbiter: &MachineId, order: Order) -> Option<Told> {
         let question = match &order {
+            Order::Report => ArbiterOrder::Report,
+            Order::Wait { to } => ArbiterOrder::Wait { to: to.clone() },
             Order::Update { to } => ArbiterOrder::Update { to: to.clone() },
-            Order::Report | Order::Wait { .. } => ArbiterOrder::Report,
         };
-        let report = ask(&self.mesh, arbiter, UPDATES_FOR_ARBITER, &question).await;
+        let mark_sent = |has_answered: bool| {
+            let mut ordered = self.ordered_arbiters();
+            if let Order::Update { to } = &order
+                && let Some(kept) = ordered.get_mut(arbiter).filter(|it| it.to == *to)
+            {
+                kept.is_sent |= has_answered || !kept.had_failed;
+            }
+        };
+        mark_sent(false);
+        let mut report = ask(&self.mesh, arbiter, UPDATES_FOR_ARBITER, &question).await;
+        let has_answered = report.is_some();
+        if !has_answered && matches!(order, Order::Wait { .. }) {
+            let question = ArbiterOrder::Report;
+            report = ask(&self.mesh, arbiter, UPDATES_FOR_ARBITER, &question).await;
+        }
+
         let ArbiterReport {
             version,
             updates: mut status,
+            failed,
+            remembers_orders,
         } = report?;
-        let failed = failed_version(&status.state);
+        if remembers_orders && !has_answered {
+            return None;
+        }
+
+        mark_sent(true);
+
+        let failed = failed.or_else(|| failed_version(&status.state));
         {
             let mut ordered = self.ordered_arbiters();
             match order {
-                Order::Report => {}
+                Order::Wait { .. } if remembers_orders => {
+                    ordered.remove(arbiter);
+                }
                 Order::Wait { to } => {
-                    let order = OrderForArbiter { to, is_sent: false };
+                    let order = OrderForArbiter {
+                        had_failed: failed.as_ref() == Some(&to),
+                        is_sent: false,
+                        to,
+                    };
                     ordered.insert(arbiter.clone(), order);
                 }
-                Order::Update { .. } => {
-                    if let Some(order) = ordered.get_mut(arbiter) {
-                        order.is_sent = true;
-                    }
-                }
+                Order::Report | Order::Update { .. } => {}
             }
 
             let is_over = |order: &mut OrderForArbiter| {
-                status.newer.is_none() || (order.is_sent && failed.is_some())
+                let is_done = status.newer.is_none() || !is_newer(&order.to, &version);
+                is_done || (order.is_sent && failed.as_ref() == Some(&order.to))
             };
             if ordered.get_mut(arbiter).is_some_and(is_over) {
                 ordered.remove(arbiter);
@@ -482,7 +523,9 @@ impl Queue {
             to: to.clone(),
         };
         if let UpdateState::Waiting { to } = &status.state {
-            return Some(next(false, to));
+            let not_begun = self.not_begun.get(&seen.machine);
+            let may_begin = not_begun.is_none_or(|at| at.elapsed() >= BEGIN_AGAIN_AFTER);
+            return may_begin.then(|| next(false, to));
         }
 
         if matches!(status.state, UpdateState::NotDownloaded { .. }) {
@@ -537,6 +580,14 @@ mod tests {
         started(network, folder, name, all)
     }
 
+    /// As [`first`], but it updates only when a person orders it, from its start on.
+    async fn first_by_hand(name: &'static str, all: &Arc<All>) -> Updating {
+        let (network, folder) = open().await;
+        network.create(name.to_owned()).await.unwrap();
+        update_by_hand(&network, &[network.machine().unwrap()]).await;
+        started(network, folder, name, all)
+    }
+
     async fn joined(to: &Updating, name: &'static str, role: Role, all: &Arc<All>) -> Updating {
         let (network, folder) = open().await;
         atlas_and_another(&to.network, &network, name, role).await;
@@ -575,11 +626,40 @@ mod tests {
         timeout(LONG_ENOUGH, all.begun(count)).await.unwrap()
     }
 
-    async fn update_by_hand(on: &Updating, machines: &[MachineId]) {
+    async fn leader<'a>(nodes: &[&'a Updating]) -> &'a Updating {
+        let leader = async {
+            loop {
+                let mut nodes = nodes.iter();
+                let leading = nodes.find(|it| it.network.place().unwrap().leads());
+                if let Some(leader) = leading {
+                    return *leader;
+                }
+
+                tokio::task::yield_now().await;
+            }
+        };
+        timeout(LONG_ENOUGH, leader).await.unwrap()
+    }
+
+    async fn all_vote(nodes: &[&Updating]) {
+        let expected: BTreeSet<_> = nodes.iter().map(|it| it.machine()).collect();
+        let all_vote = async {
+            let mut due = interval(CHOOSE_EVERY);
+            for node in nodes {
+                let place = node.network.place().unwrap();
+                while place.ledger.as_ref().unwrap().voters() != expected {
+                    due.tick().await;
+                }
+            }
+        };
+        timeout(LONG_ENOUGH, all_vote).await.unwrap();
+    }
+
+    async fn update_by_hand(on: &Network, machines: &[MachineId]) {
         let by_hand = machines.iter().cloned().collect();
         let value = json(&Updates { by_hand }).unwrap();
         let changes = vec![(Updates::setting_id(), Some(value))];
-        let changed = on.network.change_settings(changes, Vec::new());
+        let changed = on.change_settings(changes, Vec::new());
         timeout(LONG_ENOUGH, changed).await.unwrap().unwrap();
     }
 
@@ -595,7 +675,7 @@ mod tests {
             assert_eq!(begun.len(), count);
             for node in [&atlas, &orion, &willow] {
                 let unknown = SecretKey::generate().machine();
-                update_by_hand(node, &[unknown]).await;
+                update_by_hand(&node.network, &[unknown]).await;
             }
 
             assert_eq!(all.begun.borrow().len(), count);
@@ -631,11 +711,10 @@ mod tests {
     async fn a_version_that_failed_goes_nowhere_else_until_a_person_tries_it_again() {
         let all = All::new();
         all.outcome.send_replace(Outcome::Fails);
-        let atlas = first("atlas", &all).await;
-        update_by_hand(&atlas, &[atlas.machine()]).await;
+        let atlas = first_by_hand("atlas", &all).await;
         let orion = joined(&atlas, "orion", Role::Worker, &all).await;
         assert_eq!(begun(&all, 1).await, ["orion"]);
-        update_by_hand(&atlas, &[]).await;
+        update_by_hand(&atlas.network, &[]).await;
         all.may_end.add_permits(1);
         let failed = UpdateState::Failed {
             version: NEWEST.to_owned(),
@@ -659,27 +738,14 @@ mod tests {
     async fn a_new_leader_goes_on_with_the_queue() {
         let all = All::new();
         all.may_end.add_permits(3);
-        let atlas = first("atlas", &all).await;
-        update_by_hand(&atlas, &[atlas.machine()]).await;
+        let atlas = first_by_hand("atlas", &all).await;
         let orion = joined(&atlas, "orion", Role::ControlPlane, &all).await;
         let willow = joined(&atlas, "willow", Role::ControlPlane, &all).await;
         orion.has_newest().await;
         willow.has_newest().await;
         let (birch, folder) = open().await;
         atlas_and_another(&atlas.network, &birch, "birch", Role::Worker).await;
-        let leader = async {
-            loop {
-                let nodes = [&atlas, &orion, &willow].into_iter();
-                let mut leading = nodes.filter(|it| it.network.place().unwrap().leads());
-                if let Some(leader) = leading.next() {
-                    return leader;
-                }
-
-                tokio::task::yield_now().await;
-            }
-        };
-        let leader = timeout(LONG_ENOUGH, leader).await.unwrap();
-        leader.stop();
+        leader(&[&atlas, &orion, &willow]).await.stop();
 
         let birch = started(birch, folder, "birch", &all);
         birch.has_newest().await;
@@ -714,7 +780,7 @@ mod tests {
         atlas_and_another(&atlas.network, &orion, "orion", Role::Worker).await;
         let place = orion.place().unwrap();
         let me = place.mesh.machine().clone();
-        update_by_hand(&atlas, &[me]).await;
+        update_by_hand(&atlas.network, &[me]).await;
         let mut settings = orion.follow_settings();
         let is_known = async {
             while place.updated_by_hand().is_none_or(|it| it.is_empty()) {
@@ -794,8 +860,7 @@ mod tests {
     #[tokio::test]
     async fn a_machine_that_may_not_change_settings_cannot_order_an_update() {
         let all = All::new();
-        let atlas = first("atlas", &all).await;
-        update_by_hand(&atlas, &[atlas.machine()]).await;
+        let atlas = first_by_hand("atlas", &all).await;
         let orion = joined(&atlas, "orion", Role::Viewer, &all).await;
 
         let refused = orion.network.update_machine(&atlas.machine()).await;
@@ -803,25 +868,60 @@ mod tests {
         assert_eq!(refused.unwrap_err().reason, ErrorReason::NotAllowed);
     }
 
-    #[tokio::test]
-    async fn an_arbiter_reports_through_the_leader_and_updates_when_a_person_orders_it() {
-        let all = All::new();
-        let atlas = first("atlas", &all).await;
-        let place = atlas.network.place().unwrap();
-        let secret = SecretKey::generate();
-        let cedar = secret.machine();
-        update_by_hand(&atlas, &[atlas.machine(), cedar.clone()]).await;
-        let mesh = atlas.network.reach(secret).await.unwrap();
-        mesh.set_network(runtime_mesh::Network {
-            machines: BTreeSet::from([atlas.machine()]),
-            called: BTreeSet::new(),
-            relays: Vec::new(),
-            public_relays: Vec::new(),
-        });
-        let let_in = place.let_in(cedar.clone(), "cedar".to_owned(), Role::Arbiter);
-        let_in.await.unwrap();
-        let (told, mut orders) = watch::channel(None);
-        let answering = tokio::spawn(async move {
+    fn failed(version: &str) -> UpdateState {
+        UpdateState::Failed {
+            version: version.to_owned(),
+            reason: format!("{version} did not start"),
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Waits {
+        Remembered,
+        /// As if the arbiter knew another leader.
+        Refused,
+        /// By an arbiter before 0.14.6.
+        Unknown,
+        /// By one whose update fails before it could answer.
+        UnknownAndFails,
+    }
+
+    /// Stands in for an arbiter that knows of a newer version. It never votes.
+    struct Arbiter {
+        machine: MachineId,
+        updated_to: watch::Receiver<Vec<String>>,
+        answering: tokio::task::JoinHandle<()>,
+    }
+
+    impl Arbiter {
+        async fn start(at: &Updating, nodes: &[&Updating], waits: Waits) -> Self {
+            let secret = SecretKey::generate();
+            let machine = secret.machine();
+            let by_hand = nodes.iter().map(|it| it.machine());
+            let by_hand: Vec<_> = by_hand.chain([machine.clone()]).collect();
+            update_by_hand(&at.network, &by_hand).await;
+            let mesh = at.network.reach(secret).await.unwrap();
+            mesh.set_network(runtime_mesh::Network {
+                machines: nodes.iter().map(|it| it.machine()).collect(),
+                called: BTreeSet::new(),
+                relays: Vec::new(),
+                public_relays: Vec::new(),
+            });
+            let place = at.network.place().unwrap();
+            let let_in = place.let_in(machine.clone(), "cedar".to_owned(), Role::Arbiter);
+            let_in.await.unwrap();
+            let (told, updated_to) = watch::channel(Vec::new());
+            let answering = tokio::spawn(Self::answer(mesh, waits, told));
+            Self {
+                machine,
+                updated_to,
+                answering,
+            }
+        }
+
+        async fn answer(mesh: Mesh, waits: Waits, told: watch::Sender<Vec<String>>) {
+            let (mut version, mut newer) = ("1.0.0".to_owned(), NEWEST);
+            let mut state = UpdateState::Idle;
             loop {
                 let Incoming {
                     name, mut stream, ..
@@ -830,48 +930,197 @@ mod tests {
                     continue;
                 }
 
-                let order = stream.question().await.unwrap();
-                let order: ArbiterOrder = serde_json::from_slice(&order).unwrap();
-                let state = match order {
-                    ArbiterOrder::Report => UpdateState::Idle,
-                    ArbiterOrder::Update { to } => {
-                        told.send_replace(Some(to.clone()));
-                        UpdateState::Updating { to }
+                let Ok(order) = stream.question().await else {
+                    continue;
+                };
+                match serde_json::from_slice(&order).unwrap() {
+                    ArbiterOrder::Report => {}
+                    ArbiterOrder::Wait { .. } if waits != Waits::Remembered => continue,
+                    ArbiterOrder::Wait { to } => state = UpdateState::Waiting { to },
+                    ArbiterOrder::Update { to } if waits == Waits::UnknownAndFails => {
+                        told.send_modify(|told| told.push(to.clone()));
+                        state = failed(&to);
+                        continue;
                     }
-                };
-                let report = ArbiterReport {
-                    version: "1.0.0".to_owned(),
-                    updates: UpdateStatus {
+                    ArbiterOrder::Update { to } => {
+                        told.send_modify(|told| told.push(to.clone()));
+                        (version, newer, state) = (to, "1.2.0", UpdateState::Idle);
+                    }
+                }
+
+                let mut report = json!({
+                    "version": version,
+                    "updates": UpdateStatus {
                         installed: Installed::Download,
-                        newer: Some(NEWEST.to_owned()),
-                        state,
+                        newer: Some(newer.to_owned()),
+                        state: state.clone(),
                     },
-                };
+                });
+                if matches!(waits, Waits::Remembered | Waits::Refused) {
+                    report["remembers_orders"] = json!(true);
+                    report["failed"] = json!("1.0.5");
+                }
+
                 let report = serde_json::to_vec(&report).unwrap();
                 let _ = stream.answer(&report).await;
             }
-        });
+        }
 
-        let mut news = atlas.network.routing().follow();
-        let told = async {
-            loop {
-                let mut machines = atlas.network.machines().into_iter();
-                let summary = machines.find(|it| it.machine == cedar);
-                if let Some(updates) = summary.and_then(|it| it.updates) {
-                    return updates;
+        /// Returns once every machine could see it.
+        async fn is_shown_by(&self, node: &Updating, state: &UpdateState) {
+            let mut news = node.network.routing().follow();
+            let shown = async {
+                loop {
+                    let mut machines = node.network.machines().into_iter();
+                    let summary = machines.find(|it| it.machine == self.machine);
+                    let updates = summary.and_then(|it| it.updates);
+                    if updates.is_some_and(|it| it.state == *state) {
+                        return;
+                    }
+
+                    news.changed().await.unwrap();
                 }
+            };
+            timeout(LONG_ENOUGH, shown).await.unwrap();
+        }
 
-                news.changed().await.unwrap();
-            }
-        };
-        let told = timeout(LONG_ENOUGH, told).await.unwrap();
-        assert_eq!(told.state, UpdateState::Idle);
-        let ordered = atlas.network.update_machine(&cedar);
+        async fn is_updated_once(&mut self, shown_by: &Updating) {
+            let updated = self.updated_to.wait_for(|told| !told.is_empty());
+            timeout(LONG_ENOUGH, updated).await.unwrap().unwrap();
+            self.is_shown_by(shown_by, &UpdateState::Idle).await;
+            assert_eq!(*self.updated_to.borrow(), [NEWEST]);
+        }
+    }
+
+    impl Drop for Arbiter {
+        fn drop(&mut self) {
+            self.answering.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn an_arbiter_reports_through_the_leader_and_updates_when_a_person_orders_it() {
+        for waits in [Waits::Remembered, Waits::Unknown] {
+            let all = All::new();
+            let atlas = first_by_hand("atlas", &all).await;
+            let mut cedar = Arbiter::start(&atlas, &[&atlas], waits).await;
+            cedar.is_shown_by(&atlas, &UpdateState::Idle).await;
+
+            let ordered = atlas.network.update_machine(&cedar.machine);
+            timeout(LONG_ENOUGH, ordered).await.unwrap().unwrap();
+
+            cedar.is_updated_once(&atlas).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn an_older_arbiter_does_not_get_an_order_twice_if_the_update_fails_unanswered() {
+        let all = All::new();
+        let atlas = first_by_hand("atlas", &all).await;
+        let cedar = Arbiter::start(&atlas, &[&atlas], Waits::UnknownAndFails).await;
+        cedar.is_shown_by(&atlas, &UpdateState::Idle).await;
+
+        let ordered = atlas.network.update_machine(&cedar.machine);
         timeout(LONG_ENOUGH, ordered).await.unwrap().unwrap();
 
-        let order = timeout(LONG_ENOUGH, orders.wait_for(Option::is_some));
-        assert_eq!(*order.await.unwrap().unwrap(), Some(NEWEST.to_owned()));
-        answering.abort();
+        cedar.is_shown_by(&atlas, &failed(NEWEST)).await;
+        assert_eq!(*cedar.updated_to.borrow(), [NEWEST]);
+    }
+
+    #[tokio::test]
+    async fn a_machine_whose_update_cannot_begin_holds_back_no_other() {
+        let (all, stuck) = (All::new(), All::new());
+        stuck.outcome.send_replace(Outcome::CannotBegin);
+        let atlas = first_by_hand("atlas", &all).await;
+        let (orion, folder) = open().await;
+        atlas_and_another(&atlas.network, &orion, "orion", Role::Worker).await;
+        let by_hand = [atlas.machine(), orion.machine().unwrap()];
+        update_by_hand(&atlas.network, &by_hand).await;
+        let orion = started(orion, folder, "orion", &stuck);
+        let machine = orion.machine();
+        let ordered = async {
+            while atlas.network.update_machine(&machine).await.is_err() {
+                tokio::task::yield_now().await;
+            }
+        };
+        timeout(LONG_ENOUGH, ordered).await.unwrap();
+
+        let birch = joined(&atlas, "birch", Role::Worker, &all).await;
+        all.may_end.add_permits(1);
+
+        birch.has_newest().await;
+        let told = orion.network.place().unwrap().updates.follow(Order::Report);
+        let waiting = UpdateState::Waiting {
+            to: NEWEST.to_owned(),
+        };
+        assert_eq!(told.unwrap().status.state, waiting);
+    }
+
+    #[tokio::test]
+    async fn an_order_that_an_arbiter_does_not_take_is_refused() {
+        let all = All::new();
+        let atlas = first_by_hand("atlas", &all).await;
+        let cedar = Arbiter::start(&atlas, &[&atlas], Waits::Refused).await;
+        cedar.is_shown_by(&atlas, &UpdateState::Idle).await;
+
+        let ordered = atlas.network.update_machine(&cedar.machine);
+        let ordered = timeout(LONG_ENOUGH, ordered).await.unwrap();
+
+        assert_eq!(ordered.unwrap_err().reason, ErrorReason::Unavailable);
+    }
+
+    #[tokio::test]
+    async fn a_later_order_for_a_newer_version_replaces_one_that_waits() {
+        for waits in [Waits::Remembered, Waits::Unknown] {
+            let all = All::new();
+            let atlas = first_by_hand("atlas", &all).await;
+            let birch = joined(&atlas, "birch", Role::Worker, &all).await;
+            assert_eq!(begun(&all, 1).await, ["birch"]);
+            let mut cedar = Arbiter::start(&atlas, &[&atlas], waits).await;
+            cedar.is_shown_by(&atlas, &UpdateState::Idle).await;
+            let place = atlas.network.place().unwrap();
+            let to = "1.0.9".to_owned();
+            let earlier = Order::Wait { to };
+            let told = place.order(&cedar.machine, Role::Arbiter, earlier).await;
+            let Reached::Told(told) = told else {
+                panic!("the arbiter did not take the order");
+            };
+            let failed = (waits == Waits::Remembered).then_some("1.0.5");
+            assert_eq!(told.failed.as_deref(), failed);
+
+            let ordered = atlas.network.update_machine(&cedar.machine);
+            timeout(LONG_ENOUGH, ordered).await.unwrap().unwrap();
+            all.may_end.add_permits(1);
+            birch.has_newest().await;
+
+            cedar.is_updated_once(&atlas).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn an_order_for_an_arbiter_outlasts_the_leader_that_took_it() {
+        let all = All::new();
+        let atlas = first_by_hand("atlas", &all).await;
+        let birch = joined(&atlas, "birch", Role::Worker, &all).await;
+        assert_eq!(begun(&all, 1).await, ["birch"]);
+        let orion = joined(&atlas, "orion", Role::ControlPlane, &all).await;
+        let willow = joined(&atlas, "willow", Role::ControlPlane, &all).await;
+        let nodes = [&atlas, &orion, &willow];
+        all_vote(&nodes).await;
+        let mut cedar = Arbiter::start(&atlas, &nodes, Waits::Remembered).await;
+        cedar.is_shown_by(&atlas, &UpdateState::Idle).await;
+        let ordered = atlas.network.update_machine(&cedar.machine);
+        timeout(LONG_ENOUGH, ordered).await.unwrap().unwrap();
+        assert!(cedar.updated_to.borrow().is_empty());
+
+        let before = leader(&nodes).await;
+        before.stop();
+        all.may_end.add_permits(1);
+        birch.has_newest().await;
+
+        let others = nodes.into_iter().filter(|it| !std::ptr::eq(*it, before));
+        let others: Vec<_> = others.collect();
+        cedar.is_updated_once(leader(&others).await).await;
     }
 
     fn seen(role: Role, state: UpdateState) -> Seen {

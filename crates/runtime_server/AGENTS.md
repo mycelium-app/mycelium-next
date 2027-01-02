@@ -99,7 +99,8 @@ Depends on: all libraries.
   chose waits.
 - The leader of the ledger decides which machine updates next, in `network/updates.rs`, from
   what each machine tells when it is asked. It remembers only failures and when it gave an
-  order, so a new leader starts afresh. `updates.rs` holds what one machine knows, and hands
+  order, so a new leader starts afresh. What a person ordered is remembered by the machine
+  itself, also by an arbiter since 0.14.6. `updates.rs` holds what one machine knows, and hands
   the replacement to `runtime_update`. The server says that it works once its socket is open.
   Only control plane nodes may give another machine an order. A machine that no leader has asked
   for a day decides for itself, in `Place::may_update_alone`.
@@ -121,6 +122,14 @@ Depends on: all libraries.
   `include.path`. It has the way to the proxy and a pass that is good for Git only, and is
   written again when the tools change. A clone has a pass of its own, kept in memory,
   because the person who started it has answered what would be asked.
+- The token of an OpenBao tool is the secret `bao_tool/<id>`, and takes the same way
+  (`bao_requests.rs`, `network/bao.rs`). For each request a control plane node says which
+  tool and which action it is, the chat's machine asks the person, and the control plane node
+  checks both again. Of several tools at one address the first by name whose token may use the
+  path is taken. Every control plane node looks at each token, and only the leader of the
+  ledger renews one, once half of its time is over.
+- A chat's `bao` has its address, its way to the proxy with the chat's pass for Git, and the
+  file with the certificate in its environment. An idle agent is started again when they change.
 - `cloning.rs` clones a chat's repository into `clones/<chat>` before the first turn and
   then moves it to the chat's folder. A clone that did not end is made again from the start.
 - `runtime_proxy` outlives the server, which finds it again on `proxy.sock` in the

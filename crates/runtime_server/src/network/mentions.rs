@@ -405,7 +405,7 @@ impl Place {
 
     async fn write_own_records(&self, changes: &[RecordChange]) -> Answer<()> {
         let (ledger, store) = (self.ledger()?, own_tools::id());
-        let written = ledger.write_records(&store, changes, |_| Ok(()));
+        let written = ledger.write_own_records(&store, changes);
         written.await.map(drop).map_err(not_changed)
     }
 }

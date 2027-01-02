@@ -28,7 +28,7 @@ use runtime_proxy::messages::{
 use tokio::{io::BufReader, net::UnixStream, time::timeout};
 
 use super::{
-    authority,
+    authority::{self, Authority},
     files::{self, Transfer, Whose},
     packets::{self, Abilities, Report, Start, Unreadable},
     target::{self, Kind},
@@ -67,10 +67,10 @@ pub enum Source {
     Machine(Serve),
 }
 
-struct Refusal(StatusCode, String);
+pub struct Refusal(pub StatusCode, pub String);
 
 impl Refusal {
-    fn new(status: StatusCode, reason: impl Into<String>) -> Self {
+    pub fn new(status: StatusCode, reason: impl Into<String>) -> Self {
         Self(status, reason.into())
     }
 }
@@ -110,7 +110,7 @@ pub async fn answer(proxy: &Proxy, source: &Source, request: Request<Incoming>) 
     })
 }
 
-fn reply(status: StatusCode, kind: &'static str, body: Bytes) -> Response<Body> {
+pub fn reply(status: StatusCode, kind: &'static str, body: Bytes) -> Response<Body> {
     let body = Full::new(body)
         .map_err(|never| match never {})
         .boxed_unsync();
@@ -136,21 +136,7 @@ async fn forward(
     };
     let server = match source {
         Source::Agent(agent) => agent.server.clone(),
-        Source::Machine(_) => {
-            let host = head.headers.get(HOST).and_then(|host| host.to_str().ok());
-            let server = host.map(|host| authority::https(&format!("https://{host}/")));
-            let Some(Ok(server)) = server else {
-                return Err(Unreadable.into());
-            };
-            if !proxy.authority.knows(&server) {
-                return Err(Refusal::new(
-                    StatusCode::FORBIDDEN,
-                    "This is not a Git server of the network",
-                ));
-            }
-
-            server
-        }
+        Source::Machine(_) => server_of(&head.headers, &proxy.authority)?,
     };
     let repository = format!(
         "{}{}",
@@ -216,7 +202,7 @@ async fn forward(
     let answered = match source {
         Source::Agent(agent) => tokio::select! {
             answered = answered => answered,
-            () = agent.leaves() => {
+            () = agent.connection.leaves() => {
                 return Err(Refusal::new(StatusCode::REQUEST_TIMEOUT, "Git has stopped"));
             }
         },
@@ -276,6 +262,24 @@ async fn forward(
         (_, Source::Machine(_)) => Err(Refusal::new(
             StatusCode::BAD_GATEWAY,
             "This machine does not hold the login of the Git server",
+        )),
+    }
+}
+
+/// The server that another machine's agent asks, if it is one of the network's.
+pub fn server_of(headers: &HeaderMap, authority: &Authority) -> Result<Url, Refusal> {
+    let host = headers.get(HOST).and_then(|host| host.to_str().ok());
+    let server = host.map(|host| authority::https(&format!("https://{host}/")));
+
+    match server {
+        Some(Ok(server)) if authority.knows(&server) => Ok(server),
+        Some(Ok(_)) => Err(Refusal::new(
+            StatusCode::FORBIDDEN,
+            "This is not a server of the network's tools",
+        )),
+        _ => Err(Refusal::new(
+            StatusCode::BAD_REQUEST,
+            "Runtime cannot read the address of the server",
         )),
     }
 }
@@ -378,7 +382,7 @@ async fn read(kind: Kind, headers: &HeaderMap, mut body: Incoming) -> Result<Kno
     Ok(Known { asked, body, push })
 }
 
-async fn whole(body: Incoming, most: usize) -> Result<Bytes, Unreadable> {
+pub async fn whole(body: Incoming, most: usize) -> Result<Bytes, Unreadable> {
     let body = Limited::new(body, most).collect().await;
 
     body.map(|body| body.to_bytes()).map_err(|_| Unreadable)
@@ -410,7 +414,7 @@ fn unpacked(headers: &HeaderMap, sent: &Bytes) -> Result<Bytes, Unreadable> {
     }
 }
 
-fn only(headers: &HeaderMap, names: &[&str]) -> HeaderMap {
+pub fn only(headers: &HeaderMap, names: &[&str]) -> HeaderMap {
     let mut kept = HeaderMap::new();
     for (name, value) in headers {
         if names.contains(&name.as_str()) {
@@ -421,7 +425,7 @@ fn only(headers: &HeaderMap, names: &[&str]) -> HeaderMap {
     kept
 }
 
-async fn pass_on(
+pub async fn pass_on(
     server: BufReader<UnixStream>,
     method: &Method,
     address: &str,
@@ -438,10 +442,10 @@ async fn pass_on(
 }
 
 /// The connection to this machine's server, which waits to hear how a request ended.
-struct Ending(BufReader<UnixStream>);
+pub struct Ending(pub BufReader<UnixStream>);
 
 impl Ending {
-    fn tell(mut self, ended: Ended) {
+    pub fn tell(mut self, ended: Ended) {
         tokio::spawn(async move { messages::write(&mut self.0, &ended).await });
     }
 }
@@ -722,7 +726,7 @@ where
 
 /// What was read of a request already, and then the rest of it.
 #[derive(Default)]
-struct Resumed {
+pub struct Resumed {
     first: Option<Bytes>,
     rest: Option<Incoming>,
 }

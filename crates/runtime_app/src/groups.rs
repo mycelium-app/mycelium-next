@@ -24,10 +24,10 @@ use ui_appearance::{
 };
 
 use crate::{
-    git_rules,
     icons::{self, icon},
-    network::{Network, changing, git_tools_id, set, without_group},
+    network::{Network, bao_tools_id, changing, git_tools_id, set, without_group},
     origin::Origin,
+    tool_access::{self, set_rules},
     tool_rules::tools_of_group,
     widgets::{
         DialogTitle, after_menu, confirm_delete, header, list_entry, list_of, more, row, section,
@@ -216,7 +216,7 @@ impl GroupsPage {
         };
         let has_internal = !self.network.read(cx).internal_servers().is_empty();
         let tools = tools_of_group(&self.network, id, group, can_change, open_server, cx);
-        let git_tools = git_rules::tools_of_group(&self.network, id, group, can_change, cx);
+        let git_tools = tool_access::tools_of_group(&self.network, id, group, can_change, cx);
         let menu = id.filter(|_| can_change).map(|id| self.menu(id, group, cx));
         let line = || div().mt_4().border_b_1().border_color(colours.line);
         div()
@@ -580,11 +580,24 @@ impl GroupForm {
                     let before = tools.clone();
                     for tool in tools.0.values_mut() {
                         let rules = tool.rules_of(copied);
-                        git_rules::set_rules(tool, Some(id), rules);
+                        set_rules(&mut tool.rules, &mut tool.no_group_rules, Some(id), rules);
                     }
 
                     if tools != before {
                         changes.push(set(git_tools_id(), &tools));
+                    }
+                }
+
+                if let Some(copied) = copied {
+                    let mut tools = network.bao_tools();
+                    let before = tools.clone();
+                    for tool in tools.0.values_mut() {
+                        let rules = tool.rules_of(copied);
+                        set_rules(&mut tool.rules, &mut tool.no_group_rules, Some(id), rules);
+                    }
+
+                    if tools != before {
+                        changes.push(set(bao_tools_id(), &tools));
                     }
                 }
 

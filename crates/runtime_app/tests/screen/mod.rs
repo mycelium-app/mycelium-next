@@ -22,7 +22,7 @@ use runtime_app::{
 use runtime_client::{Answer, Connection, Request, Update};
 use runtime_protocol::{
     account::{AccountModels, AccountStatus, OfferedModel, RouteStatus, SignInEvent},
-    backup,
+    backup, bao,
     client::RequestError,
     command::{
         Command, CommandError, ErrorReason, FromServer, HarnessSummary, MachineSummary,
@@ -67,6 +67,8 @@ pub struct Runtime {
     pub git_tools: Vec<ToolStatus>,
     /// What chats did on Git servers.
     pub actions: Vec<RecordedAction>,
+    pub bao_tools: Vec<bao::ToolStatus>,
+    pub bao_actions: Vec<bao::RecordedAction>,
     /// The nodes that a list of all nodes says it has no calls of.
     pub missing: Vec<MissingCalls>,
     /// Leaves questions for calls to the test.
@@ -113,12 +115,17 @@ impl Runtime {
     }
 
     fn list_actions(&self, filter: &ActionFilter) -> git::Reply {
-        let actions = self.actions.iter().filter(|action| {
-            let of_worker = filter.worker.as_ref().is_none_or(|it| *it == action.worker);
-            is_of(filter.group, action.group) && of_worker
-        });
+        let is_wanted = |group, worker: &MachineId| {
+            let of_worker = filter.worker.as_ref().is_none_or(|it| it == worker);
+            is_of(filter.group, group) && of_worker
+        };
+        let actions = self.actions.iter();
+        let actions = actions.filter(|it| is_wanted(it.group, &it.worker));
+        let bao_actions = self.bao_actions.iter().filter(|_| filter.with_bao);
+        let bao_actions = bao_actions.filter(|it| is_wanted(it.group, &it.worker));
         git::Reply::Actions {
             actions: actions.cloned().collect(),
+            bao_actions: bao_actions.cloned().collect(),
             missing: self.missing.clone(),
         }
     }
@@ -160,6 +167,9 @@ impl Runtime {
             }
             Command::Git(git::Request::ListTools) => {
                 Reply::Git(git::Reply::Tools(self.git_tools.clone()))
+            }
+            Command::Bao(bao::Request::ListTools) => {
+                Reply::Bao(bao::Reply::Tools(self.bao_tools.clone()))
             }
             Command::Git(git::Request::ListActions(filter)) => {
                 Reply::Git(self.list_actions(filter))
@@ -241,6 +251,8 @@ impl Screen {
                 calls: Vec::new(),
                 git_tools: Vec::new(),
                 actions: Vec::new(),
+                bao_tools: Vec::new(),
+                bao_actions: Vec::new(),
                 missing: Vec::new(),
                 holds_calls: false,
                 backup: backup::Status::default(),

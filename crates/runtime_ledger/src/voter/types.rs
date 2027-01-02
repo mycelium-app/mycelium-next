@@ -35,6 +35,19 @@ pub struct Change {
     pub writes: Vec<Write>,
 }
 
+impl Change {
+    /// Of what a change puts into the ledger, as it is sent. Voters get up to eight of them in
+    /// one message, which has to stay well below what one machine can send another.
+    const MAX_BYTES: usize = 16 * 1024 * 1024;
+
+    /// What it removes does not count, so that a full ledger can always be emptied.
+    pub fn is_too_large(&self) -> bool {
+        let writes = self.writes.iter();
+        let puts: Vec<_> = writes.filter(|write| write.value.is_some()).collect();
+        serde_json::to_vec(&puts).map_or(true, |sent| sent.len() > Self::MAX_BYTES)
+    }
+}
+
 impl fmt::Display for Change {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "{} writes", self.writes.len())

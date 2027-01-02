@@ -160,11 +160,7 @@ impl Folders {
 
     /// Has a server of these folders really enforce policies.
     pub fn with_sandbox(mut self) -> Self {
-        let path = env::var_os("PATH").unwrap();
-        let mut places = env::split_paths(&path).map(|folder| folder.join("nono"));
-        let nono = places.find(|nono| nono.is_file());
-        let nono = nono.expect("nono 0.84.0 is on the path");
-        self.sandbox = (built_sandbox(), Some(nono));
+        self.sandbox = (built_sandbox(), Some(installed("nono")));
         self
     }
 
@@ -261,11 +257,12 @@ impl Folders {
 
     /// Lets a server of these folders find a program that this machine has.
     pub fn link(&self, name: &str) {
-        let path = env::var_os("PATH").unwrap();
-        let mut places = env::split_paths(&path).map(|folder| folder.join(name));
-        let program = places.find(|program| program.is_file());
-        let program = program.unwrap_or_else(|| panic!("{name} is not installed"));
-        symlink(program, self.home().join("bin").join(name)).unwrap();
+        symlink(installed(name), self.home().join("bin").join(name)).unwrap();
+    }
+
+    /// As [`Self::link`], for a chat that may not read where this machine keeps the program.
+    pub fn copy(&self, name: &str) {
+        fs::copy(installed(name), self.home().join("bin").join(name)).unwrap();
     }
 
     /// Makes a program that a server of these folders finds.
@@ -884,4 +881,11 @@ impl Transcript {
         });
         pieces.concat()
     }
+}
+
+fn installed(name: &str) -> PathBuf {
+    let path = env::var_os("PATH").unwrap();
+    let mut places = env::split_paths(&path).map(|folder| folder.join(name));
+    let program = places.find(|program| program.is_file());
+    program.unwrap_or_else(|| panic!("{name} is not installed"))
 }

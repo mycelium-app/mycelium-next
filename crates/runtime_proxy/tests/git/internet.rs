@@ -203,7 +203,7 @@ impl Internet {
     }
 }
 
-async fn tunnelled(stream: TcpStream, first_bytes: &Seen<u8>) -> io::Result<TcpStream> {
+pub async fn tunnelled(stream: TcpStream, first_bytes: &Seen<u8>) -> io::Result<TcpStream> {
     let mut stream = BufReader::new(stream);
     let mut head = String::new();
     while !head.ends_with("\r\n\r\n") {

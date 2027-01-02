@@ -295,6 +295,28 @@ async fn a_malformed_or_large_write_is_refused() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_change_that_is_too_large_to_send_is_refused_and_leaves_nothing() {
+    let network = Network::three().await;
+    let id = SettingId::Group(Some(GroupId::generate()));
+    let large = RawJson::of(&"x".repeat(13 * 1024 * 1024)).unwrap();
+    for by in [ATLAS, ORION] {
+        let change = async |ledger: &Ledger| {
+            let changes = [(id.clone(), Some(large.clone()))];
+            ledger.change_settings(&changes, &[], |_, _| Ok(())).await
+        };
+
+        let refused = network.with(by, change).await.unwrap();
+
+        let refused = refusal(refused.map(|()| 0));
+        assert_eq!(refused, Refusal::TooLarge(Limit::Change));
+        write(&network, by, &[put("after", by, Expects::Anything)])
+            .await
+            .unwrap();
+        assert!(!network.facts(by).settings.contains_key(&id));
+    }
+}
+
 async fn fill(network: &Network, app: &AppId, count: usize, value: &str) {
     let numbers: Vec<usize> = (0..count).collect();
     for some in numbers.chunks(100) {
@@ -308,6 +330,27 @@ async fn fill(network: &Network, app: &AppId, count: usize, value: &str) {
             })
             .await;
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn deleting_what_is_not_there_changes_nothing() {
+    let network = Network::three().await;
+    let written = write(&network, ATLAS, &[put("a", "x", Expects::Nothing)]).await;
+    let written = written.unwrap();
+    network.stop(ATLAS).await;
+    network.start(ATLAS).await;
+
+    let missing = [delete("b", Expects::Anything)];
+    let replaced = [put("a", "y", Expects::Version(written))];
+    let (one, other) = tokio::join!(
+        write(&network, ATLAS, &missing),
+        write(&network, ATLAS, &replaced),
+    );
+
+    one.unwrap();
+    let newest = other.unwrap();
+    assert!(write(&network, ATLAS, &missing).await.unwrap() >= newest);
+    assert_eq!(read(&network, ATLAS, "a").await.unwrap().version, newest);
 }
 
 #[tokio::test(start_paused = true)]
@@ -487,6 +530,30 @@ async fn only_what_changed_wakes_who_waits_for_it() {
 
     network.stop(ATLAS).await;
     assert!(!facts.next().await && !records.next().await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_knows_that_it_lost_the_others() {
+    for alone in [ATLAS, ORION] {
+        let network = Network::three().await;
+        let is_in_touch = async |by: Name| {
+            let asked = async |ledger: &Ledger| ledger.is_in_touch();
+            network.with(by, asked).await.unwrap()
+        };
+        assert!(is_in_touch(alone).await);
+
+        for other in [ATLAS, ORION, ARBITER] {
+            if other != alone {
+                network.cut(alone, other);
+            }
+        }
+
+        sleep(Duration::from_secs(12)).await;
+        assert!(!is_in_touch(alone).await, "{alone} did not notice");
+        network.heal();
+        sleep(Duration::from_secs(12)).await;
+        assert!(is_in_touch(alone).await, "{alone} is not back");
+    }
 }
 
 #[tokio::test(start_paused = true)]

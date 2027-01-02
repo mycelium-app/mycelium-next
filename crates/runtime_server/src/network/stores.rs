@@ -10,11 +10,12 @@ use runtime_protocol::{
 use tokio::time::Instant;
 
 use super::*;
-use crate::own_tools;
+use crate::{apps::is_usable_id, own_tools};
 
 pub(super) const STORE: &str = "store";
 pub(super) const STORE_NEWS: &str = "store_news";
 const MOST_LISTED: u32 = 500;
+const MOST_QUERIES: usize = 100;
 
 /// Which records of an app somebody follows.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -188,6 +189,13 @@ impl FollowingStore {
             self.enter(&place);
         }
 
+        {
+            let queries = &lock(&self.followed).queries;
+            if !queries.contains(&query) && queries.len() >= MOST_QUERIES {
+                return Err(too_many_queries());
+            }
+        }
+
         let command = app::Command::Follow {
             scope: query.scope,
             prefix: query.prefix.clone(),
@@ -344,10 +352,9 @@ impl Place {
     ) -> Answer<app::Reply> {
         check_store(app)?;
         let ledger = self.ledger()?;
-        let facts = self.facts()?;
         match command {
             app::Command::Read { address } => {
-                readable(&facts, asker, Some(address.scope))?;
+                self.readable_now(asker, Some(address.scope)).await?;
                 let record = ledger.record(app, &address).map_err(not_changed)?;
                 Ok(app::Reply::Record(record))
             }
@@ -364,7 +371,7 @@ impl Place {
                     ));
                 }
 
-                let scopes = readable(&facts, asker, scope)?;
+                let scopes = self.readable_now(asker, scope).await?;
                 let page = ledger.records(app, &scopes, &prefix, after.as_ref(), limit as usize);
                 let page = page.map_err(not_changed)?;
                 Ok(app::Reply::Records {
@@ -373,7 +380,7 @@ impl Place {
                 })
             }
             app::Command::Follow { scope, prefix } => {
-                let scopes = readable(&facts, asker, scope)?;
+                let scopes = self.readable_now(asker, scope).await?;
                 let news = ledger.records_since(app, &scopes, &prefix, None);
                 Ok(app::Reply::Records {
                     records: news.map_err(not_changed)?.records,
@@ -383,7 +390,7 @@ impl Place {
             app::Command::Write { changes } => {
                 let scopes: BTreeSet<_> = changes.iter().map(|it| it.address.scope).collect();
                 for scope in &scopes {
-                    readable(&facts, asker, Some(*scope))?;
+                    self.readable_now(asker, Some(*scope)).await?;
                 }
 
                 let written = ledger.write_records(app, &changes, |facts| {
@@ -404,6 +411,24 @@ impl Place {
         }
     }
 
+    /// As [`readable`]. Refuses only once this node has what the others agreed on, so that a
+    /// machine or a group that is new to it is not taken for a missing one.
+    async fn readable_now(
+        &self,
+        asker: &MachineId,
+        scope: Option<Scope>,
+    ) -> Answer<BTreeSet<Scope>> {
+        let known = readable(&*self.facts()?, asker, scope);
+        if known.is_ok() {
+            return known;
+        }
+
+        let caught_up = timeout(CATCHES_UP_WITHIN, self.ledger()?.catch_up()).await;
+        let caught_up = caught_up.map_err(|_| out_of_contact())?;
+        caught_up.map_err(not_changed)?;
+        readable(&*self.facts()?, asker, scope)
+    }
+
     /// Waits a while for something new. Fails once this node has lost the others, because
     /// it would not hear of it.
     pub(super) async fn store_news(
@@ -411,12 +436,16 @@ impl Place {
         asker: &MachineId,
         question: NewsQuestion,
     ) -> Answer<News> {
+        if question.queries.len() > MOST_QUERIES {
+            return Err(too_many_queries());
+        }
+
         let ledger = self.ledger()?;
         let mut records = ledger.record_changes(question.app.clone());
         let mut facts = ledger.changes();
         let within = Instant::now() + ANSWER_SETTINGS_WITHIN;
         loop {
-            if ledger.leader().is_none() {
+            if !ledger.is_in_touch() {
                 return Err(out_of_contact());
             }
 
@@ -431,7 +460,7 @@ impl Place {
                     is_open = records.next() => break is_open,
                     is_open = facts.next() => break is_open,
                     () = sleep(ASK_AGAIN) => {
-                        if ledger.leader().is_none() || Instant::now() >= within {
+                        if !ledger.is_in_touch() || Instant::now() >= within {
                             break true;
                         }
                     }
@@ -454,15 +483,7 @@ impl Place {
         let nothing = ledger.records_since(app, &BTreeSet::new(), "", None);
         let at = nothing.map_err(not_changed)?.at;
         loop {
-            let mut news = News {
-                known: Known {
-                    at,
-                    scopes: scopes.clone(),
-                },
-                is_everything: since.is_none(),
-                records: Vec::new(),
-                gone: Vec::new(),
-            };
+            let (mut records, mut gone) = (BTreeMap::new(), BTreeMap::new());
             let mut is_complete = true;
             for Query { scope, prefix } in &question.queries {
                 let of_query = scopes.iter().copied();
@@ -471,12 +492,18 @@ impl Place {
                 let found = ledger.records_since(app, &of_query.collect(), prefix, since);
                 let found = found.map_err(not_changed)?;
                 is_complete &= found.is_everything == since.is_none();
-                news.records.extend(found.records);
-                news.gone.extend(found.gone);
+                let found_records = found.records.into_iter();
+                records.extend(found_records.map(|it| (it.address.clone(), it)));
+                gone.extend(found.gone);
             }
 
             if is_complete {
-                return Ok(news);
+                return Ok(News {
+                    known: Known { at, scopes },
+                    is_everything: since.is_none(),
+                    records: records.into_values().collect(),
+                    gone: gone.into_iter().collect(),
+                });
             }
 
             since = None;
@@ -484,8 +511,22 @@ impl Place {
     }
 }
 
-/// Runtime keeps messages of its own there, which no other machine may read or change.
+fn too_many_queries() -> CommandError {
+    refusal(
+        ErrorReason::TooLarge,
+        "A server can follow at most 100 scopes and prefixes. Follow a shorter prefix, or unfollow others first",
+    )
+}
+
+/// Runtime keeps messages of its own in one store, which no other machine may read or change.
 fn check_store(app: &AppId) -> Answer<()> {
+    if !is_usable_id(app) {
+        return Err(refusal(
+            ErrorReason::InvalidRequest,
+            "The ID of an app has 1 to 32 lower-case letters, digits and _, and begins with a letter",
+        ));
+    }
+
     if *app == own_tools::id() {
         return Err(refusal(
             ErrorReason::NotAllowed,
@@ -544,7 +585,10 @@ mod tests {
 
     use runtime_protocol::app::{Change, Expects};
 
-    use super::{super::tools::tests::atlas_and_orion, *};
+    use super::{
+        super::tools::tests::{LONG_ENOUGH, atlas_and_another, atlas_and_orion, open},
+        *,
+    };
 
     fn notes() -> AppId {
         AppId::new("notes")
@@ -641,6 +685,97 @@ mod tests {
         };
         let taken = write(&orion.0, vec![claim]).await.map(drop);
         assert_eq!(refused(taken), ErrorReason::Changed);
+    }
+
+    #[tokio::test]
+    async fn a_server_follows_at_most_100_prefixes_and_hears_of_each_record_once() {
+        let [atlas, orion] = atlas_and_orion(Role::Worker).await;
+        let mut following = FollowingStore::new(orion.0.clone(), notes());
+        for number in 0..100 {
+            following.follow(all(&number.to_string())).await.unwrap();
+        }
+
+        let one_more = following.follow(all("more")).await;
+        assert_eq!(one_more.unwrap_err().reason, ErrorReason::TooLarge);
+        following.follow(all("0")).await.unwrap();
+        following.unfollow(&all("0"));
+        following.follow(all("more")).await.unwrap();
+
+        let place = atlas.0.place().unwrap();
+        let from = orion.0.machine().unwrap();
+        let question = |count| NewsQuestion {
+            app: notes(),
+            queries: vec![all(""); count],
+            known: None,
+        };
+        let changes = ["a", "b"].map(|key| change(&at(Scope::Network, key), Some(1)));
+        write(&atlas.0, changes.to_vec()).await.unwrap();
+        let news = place.store_news(&from, question(100)).await.unwrap();
+        assert_eq!(news.records.len(), 2);
+        let refused = place.store_news(&from, question(101)).await;
+        assert_eq!(refused.unwrap_err().reason, ErrorReason::TooLarge);
+    }
+
+    #[tokio::test]
+    async fn only_an_id_that_an_app_can_have_names_a_store() {
+        let [atlas, orion] = atlas_and_orion(Role::Worker).await;
+        let place = atlas.0.place().unwrap();
+        let from = orion.0.machine().unwrap();
+        let longest = AppId::new("n".repeat(32));
+        let too_long = "n".repeat(33);
+        let list = || app::Command::List {
+            scope: None,
+            prefix: String::new(),
+            after: None,
+            limit: 1,
+        };
+
+        let allowed = place.answer_store(&from, &longest, list());
+        allowed.await.unwrap();
+        for id in ["", "Notes", "1notes", "no-tes", &too_long] {
+            let refused = place.answer_store(&from, &AppId::new(id), list()).await;
+            let reason = refused.unwrap_err().reason;
+            assert_eq!(reason, ErrorReason::InvalidRequest, "{id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_node_catches_up_before_it_refuses_a_group() {
+        let [atlas, orion] = atlas_and_orion(Role::ControlPlane).await;
+        let machine = orion.0.machine().unwrap();
+        for _ in 0..20 {
+            let id = GroupId::generate();
+            let group = RawJson::of(&no_group(BTreeSet::from([machine.clone()]))).unwrap();
+            let place = atlas.0.place().unwrap();
+            let changes = [(SettingId::Group(Some(id)), Some(group))];
+            let ledger = place.ledger().unwrap();
+            let changed = ledger.change_settings(&changes, &[], |_, _| Ok(()));
+            changed.await.unwrap();
+
+            let found = read(&orion.0, &at(Scope::Group(Some(id)), "a")).await;
+
+            assert_eq!(found, Ok(None));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_node_that_lost_the_others_says_that_the_store_is_out_of_reach() {
+        let [atlas, orion] = atlas_and_orion(Role::ControlPlane).await;
+        let willow = open().await;
+        atlas_and_another(&atlas.0, &willow.0, "willow", Role::ControlPlane).await;
+        let mut following = FollowingStore::new(atlas.0.clone(), notes());
+        following.follow(all("")).await.unwrap();
+        let duty = at(Scope::Network, "duty/a");
+        write(&atlas.0, vec![change(&duty, Some(1))]).await.unwrap();
+        let arrived = following.next().await;
+        assert!(matches!(&arrived[..], [Event::Record(_)]));
+
+        for other in [&orion, &willow] {
+            other.0.0.running.send_replace(None);
+        }
+
+        let told = timeout(LONG_ENOUGH, following.next()).await;
+        assert_eq!(told.unwrap(), [Event::StoreInReach(false)]);
     }
 
     #[tokio::test]

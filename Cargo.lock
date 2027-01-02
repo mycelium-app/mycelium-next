@@ -8743,6 +8743,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "jiff 1.1.1",
+ "percent-encoding",
  "rcgen",
  "reqwest 0.13.5",
  "runtime_protocol",

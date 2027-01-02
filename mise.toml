@@ -3,6 +3,7 @@ rust = { version = "1.101.0", components = "rustfmt,clippy" }
 mold = "3.0.0"
 sccache = "0.23.0"
 restic = "0.20.0"
+openbao = "2.7.4"
 "github:nolabs-ai/nono" = "0.84.0"
 
 [env]

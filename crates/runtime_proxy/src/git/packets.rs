@@ -49,7 +49,7 @@ fn text(line: &[u8]) -> Result<&str, Unreadable> {
 }
 
 /// Whether a letter is invisible, looks like a space or changes the order of a text.
-fn is_hidden(letter: char) -> bool {
+pub fn is_hidden(letter: char) -> bool {
     letter.is_control()
         || (letter.is_whitespace() && letter != ' ')
         || matches!(

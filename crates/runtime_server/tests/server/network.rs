@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     net::{SocketAddr, TcpListener},
     path::{Path, PathBuf},
@@ -15,7 +15,7 @@ use runtime_mesh::{JoinCode, Mesh, SecretKey, Settings};
 use runtime_protocol::{
     command::{Command, CommandError, ErrorReason, FromServer, MachineSummary, Reply, StartChat},
     id::{AccountId, ChatId, GroupId, HarnessId, MachineId, Mark, ModelId, PromptId, RouteId, Tag},
-    log::{ChatFolder, Event, MoveReason},
+    log::{AcpSide, ChatFolder, Event, MoveReason},
     mcp::ServerStatus,
     raw::RawJson,
     search::Found,
@@ -240,6 +240,36 @@ pub fn answer(client: &mut Client, chat: ChatId, request: Mark, option: &str) {
         result: RawJson::of(&result).unwrap(),
     };
     client.ask(answer).unwrap();
+}
+
+/// The questions that a person has not answered yet.
+fn open_questions(transcript: &Transcript) -> Vec<(Mark, Value)> {
+    let mut open = BTreeMap::new();
+    for entry in transcript.entries() {
+        let Some(Event::AcpMessage(acp)) = entry.read().unwrap() else {
+            continue;
+        };
+        let message: Value = acp.message.read().unwrap();
+        let id = message["id"].to_string();
+        match acp.from {
+            AcpSide::Runtime if message.get("method").is_some() => {
+                open.insert(id, (entry.mark(), message));
+            }
+            _ => {
+                open.remove(&id);
+            }
+        }
+    }
+
+    open.into_values().collect()
+}
+
+/// Gives this answer to the next question, and returns the question.
+pub fn answer_next(client: &mut Client, chat: ChatId, option: &str) -> String {
+    let asked = client.follow_until(chat, |it| !open_questions(it).is_empty());
+    let (request, question) = open_questions(&asked).remove(0);
+    answer(client, chat, request, option);
+    question.to_string()
 }
 
 pub fn finished_turns(client: &mut Client, chat: ChatId, count: usize) -> Transcript {

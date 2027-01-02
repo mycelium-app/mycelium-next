@@ -1,9 +1,9 @@
-//! The connection that an agent's Git opens for one command.
+//! The connection that an agent's Git, or its `bao`, opens for one command.
 
 use std::{convert::Infallible, future::pending, io, net::SocketAddr, sync::Arc, time::Duration};
 
 use base64::{Engine, prelude::BASE64_STANDARD};
-use hyper::{server::conn::http1, service::service_fn};
+use hyper::{Request, Response, body::Incoming, server::conn::http1, service::service_fn};
 use hyper_util::{
     rt::{TokioIo, TokioTimer},
     server::graceful::Watcher,
@@ -23,7 +23,11 @@ use super::{
     files::new_session,
     request::{self, Allowed, Source},
 };
-use crate::{STALLED_TIME, request::Proxy};
+use crate::{
+    STALLED_TIME,
+    bao::request as bao,
+    request::{Body, Proxy},
+};
 
 const LARGEST_HEAD: usize = 16 * 1024;
 const OPENING_TIME: Duration = Duration::from_secs(30);
@@ -33,18 +37,23 @@ const LOOK_AGAIN: Duration = Duration::from_secs(1);
 /// not keep this program running.
 const NEXT_REQUEST_TIME: Duration = Duration::from_secs(60 * 60);
 
+/// Who opens a tunnel, as the name in the agent's login for this proxy.
+const BAO: &str = "bao";
+
 /// The Git command at the other end of a connection.
 pub struct Agent {
     pub pass: String,
     pub session: Session,
     pub server: Url,
     pub allowed: Allowed,
-    /// Git's end of it.
-    connection: String,
+    pub connection: Connection,
 }
 
-impl Agent {
-    /// Ends once Git has gone. While a person is asked, nothing reads what Git sent, and then
+/// The end of a connection that the agent's program holds.
+pub struct Connection(String);
+
+impl Connection {
+    /// Ends once the program has gone. While a person is asked, nothing reads what it sent, and then
     /// only the system's list of connections shows that it has. Without that list this
     /// never ends.
     pub async fn leaves(&self) {
@@ -54,7 +63,7 @@ impl Agent {
             let Ok(connections) = tokio::fs::read_to_string("/proc/net/tcp").await else {
                 return pending().await;
             };
-            if !connections.contains(&self.connection) {
+            if !connections.contains(&self.0) {
                 return;
             }
         }
@@ -62,7 +71,7 @@ impl Agent {
 }
 
 /// How the system lists an open connection from `from` to `to`.
-fn listed(from: SocketAddr, to: SocketAddr) -> Option<String> {
+fn listed(from: SocketAddr, to: SocketAddr) -> Option<Connection> {
     let (SocketAddr::V4(from), SocketAddr::V4(to)) = (from, to) else {
         return None;
     };
@@ -72,7 +81,7 @@ fn listed(from: SocketAddr, to: SocketAddr) -> Option<String> {
         format!("{host:08X}:{:04X}", address.port())
     });
 
-    Some(format!("{from} {to} 01 "))
+    Some(Connection(format!("{from} {to} 01 ")))
 }
 
 /// Whether an agent wants a tunnel rather than a reply. `None` if it says nothing.
@@ -91,12 +100,19 @@ pub async fn open(proxy: Arc<Proxy>, mut stream: TcpStream, running: Watcher) ->
         return refuse(&mut stream, "400 Bad Request", "").await;
     };
     let server = server.to_ascii_lowercase();
-    let config = match proxy.authority.answer_as(&server) {
+    let login = lines.find_map(login);
+    let is_bao = login.as_ref().is_some_and(|(name, _)| name == BAO);
+    let (authority, unknown) = if is_bao {
+        (&proxy.bao_authority, "403 Not an OpenBao server of Runtime")
+    } else {
+        (&proxy.authority, "403 Not a Git server of Runtime")
+    };
+    let config = match authority.answer_as(&server) {
         Ok(Some(config)) => config,
-        Ok(None) => return refuse(&mut stream, "403 Not a Git server of Runtime", "").await,
+        Ok(None) => return refuse(&mut stream, unknown, "").await,
         Err(_) => return refuse(&mut stream, "500 Internal Server Error", "").await,
     };
-    let Some(pass) = lines.find_map(pass) else {
+    let Some((_, pass)) = login else {
         let wanted = "Proxy-Authenticate: Basic realm=\"Runtime\"\r\n";
 
         return refuse(&mut stream, "407 Proxy Authentication Required", wanted).await;
@@ -105,31 +121,50 @@ pub async fn open(proxy: Arc<Proxy>, mut stream: TcpStream, running: Watcher) ->
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     let connection =
         listed(stream.peer_addr()?, stream.local_addr()?).ok_or(io::ErrorKind::AddrNotAvailable)?;
-    let agent = Agent {
-        pass,
-        session: new_session(),
-        server,
-        allowed: Allowed::default(),
-        connection,
-    };
     stream
         .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
         .await?;
     let stream = timeout(OPENING_TIME, TlsAcceptor::from(config).accept(stream)).await??;
-    serve(&proxy, Source::Agent(agent), stream, running).await;
+    if is_bao {
+        let source = bao::Source::Agent(bao::Agent {
+            pass,
+            server,
+            connection,
+        });
+        serve(
+            |request| bao::answer(&proxy, &source, request),
+            stream,
+            running,
+        )
+        .await;
+    } else {
+        let source = Source::Agent(Agent {
+            pass,
+            session: new_session(),
+            server,
+            allowed: Allowed::default(),
+            connection,
+        });
+        serve(
+            |request| request::answer(&proxy, &source, request),
+            stream,
+            running,
+        )
+        .await;
+    }
 
     Ok(())
 }
 
-pub async fn serve(
-    proxy: &Proxy,
-    source: Source,
+pub async fn serve<A: Future<Output = Response<Body>>>(
+    answer: impl Fn(Request<Incoming>) -> A,
     stream: impl AsyncRead + AsyncWrite + Unpin + 'static,
     running: Watcher,
 ) {
-    let source = &source;
-    let service = service_fn(move |request| async move {
-        Ok::<_, Infallible>(request::answer(proxy, source, request).await)
+    let service = service_fn(|request| {
+        let answer = answer(request);
+
+        async { Ok::<_, Infallible>(answer.await) }
     });
     let mut stream = TimeoutStream::new(stream);
     stream.set_write_timeout(Some(STALLED_TIME));
@@ -156,7 +191,8 @@ async fn read_head(stream: &mut TcpStream) -> io::Result<String> {
     String::from_utf8(head).map_err(|_| io::ErrorKind::InvalidData.into())
 }
 
-fn pass(line: &str) -> Option<String> {
+/// The name and the pass.
+fn login(line: &str) -> Option<(String, String)> {
     let (name, value) = line.split_once(':')?;
     let (kind, login) = value.trim().split_once(' ')?;
     let is_login =
@@ -165,9 +201,9 @@ fn pass(line: &str) -> Option<String> {
         .decode(login.trim())
         .ok()
         .filter(|_| is_login)?;
-    let (_, pass) = str::from_utf8(&login).ok()?.split_once(':')?;
+    let (name, pass) = str::from_utf8(&login).ok()?.split_once(':')?;
 
-    Some(pass.to_owned()).filter(|pass| !pass.is_empty())
+    (!pass.is_empty()).then(|| (name.to_owned(), pass.to_owned()))
 }
 
 async fn refuse(stream: &mut TcpStream, status: &str, header: &str) -> io::Result<()> {

@@ -25,6 +25,9 @@ Depends on: no other runtime crate.
 - `git` holds the Git servers of the network with their rules, as the setting `git_tools`. A
   group that a tool does not list is denied everything. The repository of a chat is a log
   entry of its own, so that an older machine does not start the chat without it.
+- `bao` holds the OpenBao tools in the same way, as the setting `bao_tools`. They are not in
+  `git_tools`, because an older machine could not read that any more. An action there is
+  only in a list that was asked for it with `with_bao`.
 - `variables` is the one list of names that an app may not give an agent. A new
   agent or a new variable that Runtime sets goes there.
 - `providers` is the one table of what is fixed about a provider of models: its hosts,

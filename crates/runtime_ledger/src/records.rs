@@ -28,12 +28,17 @@ const MAX_WRITE_BYTES: usize = 256 * 1024;
 const MAX_RECORDS: usize = 20_000;
 /// Of the keys and values of one app.
 const MAX_APP_BYTES: usize = 16 * 1024 * 1024;
+/// Of all apps together, counting one more for each app. With [`MAX_BYTES`], everything
+/// that apps store still fits in the one message that a new node gets.
+const MAX_ROWS: usize = 100_000;
+/// Of the keys and values of all apps together.
+const MAX_BYTES: usize = 64 * 1024 * 1024;
 
 const PAGE_BYTES: usize = 4 * 1024 * 1024;
 const WRITES_REMEMBERED: usize = 1_000;
 const VERSIONS_SKIPPED_BY_A_RESTORE: u64 = 1 << 32;
 
-/// Which limit of the store a write would pass.
+/// Which limit a change would pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 #[serde(rename_all = "snake_case")]
 pub enum Limit {
@@ -49,6 +54,12 @@ pub enum Limit {
     Records,
     #[error("the app's store is full. It can have at most 16 MiB")]
     App,
+    #[error(
+        "the store for all apps together is full. It can have at most 64 MiB and 100,000 records"
+    )]
+    AllApps,
+    #[error("this change is larger than 16 MiB. Make it in parts")]
+    Change,
 }
 
 /// Part of what an app stores. `has_more` if there are records behind these.
@@ -130,6 +141,13 @@ struct AppRecords {
     /// this node has seen arrive.
     writes: BTreeMap<u64, PastWrite>,
     forgotten: u64,
+}
+
+/// Who writes, and so whether the limit for all apps together counts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Writer {
+    App,
+    Runtime,
 }
 
 #[derive(Clone, Default)]
@@ -365,7 +383,15 @@ impl Records {
         facts
     }
 
-    /// The edits of a write at `version`, which has passed [`check`].
+    fn size_of_all(&self) -> (usize, usize) {
+        let sizes = self.apps.values();
+        sizes.fold((0, 0), |(rows, bytes), app| {
+            (rows + app.records.len() + 1, bytes + app.bytes)
+        })
+    }
+
+    /// The edits of a write at `version`, which has passed [`check`]. None if it changes
+    /// nothing.
     pub fn write(
         &self,
         facts: &Facts,
@@ -373,10 +399,12 @@ impl Records {
         changes: &[Change],
         version: u64,
         id: WriteId,
+        writer: Writer,
     ) -> Result<Vec<Edit>, Refusal> {
         let records = self.apps.get(app);
-        let mut count = records.map_or(0, |records| records.records.len());
-        let mut bytes = records.map_or(0, |records| records.bytes);
+        let count_before = records.map_or(0, |records| records.records.len());
+        let bytes_before = records.map_or(0, |records| records.bytes);
+        let (mut count, mut bytes) = (count_before, bytes_before);
         let mut edits = Vec::new();
         for change in changes {
             if !has_group(facts, change.address.scope) {
@@ -413,12 +441,27 @@ impl Records {
             }
         }
 
+        if edits.is_empty() {
+            return Ok(edits);
+        }
+
         if count > MAX_RECORDS {
             return Err(Refusal::TooLarge(Limit::Records));
         }
 
         if bytes > MAX_APP_BYTES {
             return Err(Refusal::TooLarge(Limit::App));
+        }
+
+        let (all_rows, all_bytes) = self.size_of_all();
+        let rows_before = records.map_or(0, |_| count_before + 1);
+        let has_room = |before: usize, after: usize, all: usize, most: usize| {
+            after <= before || all - before + after <= most
+        };
+        let fits = has_room(rows_before, count + 1, all_rows, MAX_ROWS)
+            && has_room(bytes_before, bytes, all_bytes, MAX_BYTES);
+        if writer == Writer::App && !fits {
+            return Err(Refusal::TooLarge(Limit::AllApps));
         }
 
         let app = app.clone();
@@ -470,4 +513,100 @@ pub(crate) fn check(changes: &[Change]) -> Result<(), Refusal> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use runtime_protocol::raw::RawJson;
+
+    use super::*;
+
+    fn at(key: &str) -> Address {
+        Address {
+            scope: Scope::Network,
+            key: key.to_owned(),
+        }
+    }
+
+    fn change(key: &str, value: Option<usize>) -> Change {
+        Change {
+            address: at(key),
+            value: value.map(|length| RawJson::of(&"x".repeat(length)).unwrap()),
+            expects: Expects::Anything,
+        }
+    }
+
+    /// Of eight apps, which no write of an app could have made.
+    fn filled(records_of_each: usize, length: usize) -> Records {
+        let mut all = Records::default();
+        let value = RawJson::of(&"x".repeat(length)).unwrap();
+        for app in 0..8 {
+            for number in 0..records_of_each {
+                let record = Record {
+                    address: at(&number.to_string()),
+                    value: value.clone(),
+                    version: 1,
+                };
+                all.put(Stored::Record(AppId::new(format!("app_{app}")), record));
+            }
+        }
+
+        all
+    }
+
+    fn write(
+        all: &Records,
+        app: &str,
+        changes: &[Change],
+        writer: Writer,
+    ) -> Result<usize, Refusal> {
+        let (facts, app, id) = (Facts::default(), AppId::new(app), WriteId::generate());
+        let edits = all.write(&facts, &app, changes, 2, id, writer);
+        edits.map(|edits| edits.len())
+    }
+
+    #[test]
+    fn above_the_limit_of_all_apps_a_store_can_only_shrink() {
+        let full = Err(Refusal::TooLarge(Limit::AllApps));
+        for (all, longer) in [(filled(13_000, 1), 1), (filled(150, 63 * 1024), 64_000)] {
+            let write = |app, changes: &[Change]| write(&all, app, changes, Writer::App);
+            assert_eq!(write("app_0", &[change("new", Some(longer))]), full);
+            assert_eq!(write("another", &[change("new", Some(longer))]), full);
+
+            assert_eq!(write("app_0", &[change("1", None)]), Ok(2));
+            assert_eq!(write("app_0", &[change("1", Some(0))]), Ok(2));
+            assert_eq!(write("another", &[change("1", None)]), Ok(0));
+            let instead = [change("1", None), change("new", Some(1))];
+            assert_eq!(write("app_0", &instead), Ok(3));
+        }
+    }
+
+    #[test]
+    fn several_full_apps_fit() {
+        let mut all = Records::default();
+        for app in ["a", "b", "c"] {
+            let value = RawJson::of(&"x".repeat(1_000)).unwrap();
+            for number in 0..16_000 {
+                let (address, value) = (at(&number.to_string()), value.clone());
+                let record = Record {
+                    address,
+                    value,
+                    version: 1,
+                };
+                all.put(Stored::Record(AppId::new(app), record));
+            }
+        }
+
+        let one_more = [change("new", Some(60_000))];
+        assert_eq!(write(&all, "d", &one_more, Writer::App), Ok(2));
+    }
+
+    #[test]
+    fn full_stores_do_not_stop_what_runtime_keeps_for_itself() {
+        let all = filled(13_000, 1);
+        let changes = [change("new", Some(1))];
+        assert_eq!(write(&all, "runtime", &changes, Writer::Runtime), Ok(2));
+    }
 }

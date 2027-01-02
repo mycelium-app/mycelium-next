@@ -61,7 +61,7 @@ use crate::{
     copying::{Copied, keep_copies, send_session, send_sessions},
     copying_folders::{FolderCopying, may_be_filled},
     desktop::{DesktopAccess, RunningDesktop, Viewer},
-    files::write_private,
+    files::{find_on_path, write_private},
     folders::{make_private, make_private_again},
     harness_settings::cannot_start,
     held::change_on_arrival,
@@ -109,6 +109,7 @@ const TRIES_AGAIN_AFTER: [Duration; 3] = [
     Duration::from_secs(60),
 ];
 const ANSWER_COMMANDS_WITHIN: Duration = Duration::from_secs(10 * 60);
+const NO_BAO: &str = "This chat's group has an OpenBao tool, but the program bao is not installed on this machine. Install OpenBao in a folder of Mycelium Runtime's PATH, then start Mycelium Runtime again.";
 const FOLDER_SETTINGS_LEFT_OUT: &str = "OpenCode no longer uses the settings in this chat's folder, such as its agents, commands and MCP servers. To use them, turn on \"Use harness settings in the folder\" in the settings of OpenCode.";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -3222,6 +3223,11 @@ impl Chat {
             return true;
         }
 
+        let (network, group) = (&self.network, self.state.group);
+        if self.setup.misses_bao(network, self.id, group).await {
+            return true;
+        }
+
         let policy = match self.policy() {
             Ok(policy) => policy,
             Err(error) => return error.reason != ErrorReason::Unavailable,
@@ -3604,6 +3610,10 @@ impl Chat {
 
         let left_out = self.network.harness_settings(harness).left_out;
         missing.extend(left_out.into_iter().map(|sentence| format!("{sentence}.")));
+        if self.network.default_bao(self.state.group).is_some() && find_on_path("bao").is_none() {
+            missing.push(NO_BAO.to_owned());
+        }
+
         events.extend(not_enforced(&missing, &entries));
         self.append(events, None).await?;
         drop(place);
@@ -3670,13 +3680,15 @@ impl Chat {
 
         let git = self
             .setup
-            .git_for_agent(&self.network, id, policy.is_none());
+            .git_for_agent(&self.network, id, self.state.group, policy.is_none());
         let git = git.await?;
         spec.git = git.environment;
         let tools = self.listen_for_tools(&spec).await?;
         let sandboxed = policy.is_some();
         if let Some(policy) = policy {
-            let needs_proxy = spec.provider.is_some() || !self.network.git_servers().is_empty();
+            let needs_proxy = spec.provider.is_some()
+                || !self.network.git_servers().is_empty()
+                || spec.git.contains_key("BAO_ADDR");
             let proxy = match needs_proxy {
                 true => Some(self.setup.proxy.port().await?),
                 false => None,

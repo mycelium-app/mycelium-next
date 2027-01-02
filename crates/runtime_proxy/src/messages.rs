@@ -1,6 +1,7 @@
 //! What the server and `runtime_proxy` say to each other: one JSON line each
 //! way at the start of a connection to a Unix socket.
 
+pub mod bao;
 pub mod git;
 
 use std::{collections::BTreeSet, fmt, io};
@@ -22,6 +23,7 @@ const LONGEST_LINE: u64 = 16 * 1024 * 1024;
 pub enum Asked {
     Model(Question),
     Git(git::Question),
+    Bao(bao::Question),
 }
 
 /// Sent to the server's socket for each request an agent makes to a provider.
@@ -113,6 +115,16 @@ pub enum Command {
     /// [`Reply::LoginRefused`] also if the repository does not exist, or with
     /// [`Reply::Failed`] if the server does not say.
     TryLogin(git::TryLogin),
+    /// Has no reply line, as [`Command::ServeGit`], for one request to OpenBao.
+    ServeBao(bao::Serve),
+    /// The same as [`Command::UseGitServers`], with a certificate of its own.
+    UseBaoServers(git::Servers),
+    /// Answered with [`Reply::BaoToken`], [`Reply::LoginRefused`] or [`Reply::Failed`].
+    CheckBaoToken(bao::Login),
+    /// Lets a token live longer, and then answers as [`Command::CheckBaoToken`].
+    RenewBaoToken(bao::Login),
+    /// Answered with [`Reply::Looked`] or [`Reply::Failed`].
+    LookAtBao(bao::Look),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,8 +138,8 @@ pub enum Reply {
     Models(Vec<OfferedModel>),
     KeyChecked(KeyCheck),
     Key(KeyState),
-    /// What Git has to trust, as PEM, for the addresses of Git servers only. It stays the
-    /// same for the same hosts, also after a restart.
+    /// What an agent's program has to trust, as PEM, for the addresses in the command only.
+    /// It stays the same for the same hosts, also after a restart.
     Certificate {
         pem: String,
     },
@@ -137,7 +149,9 @@ pub enum Reply {
         next: Option<String>,
     },
     LoginAccepted,
-    /// The Git server refuses the token.
+    BaoToken(bao::TokenState),
+    Looked(bao::Looked),
+    /// The Git server or OpenBao refuses the token.
     LoginRefused,
     Failed {
         reason: String,

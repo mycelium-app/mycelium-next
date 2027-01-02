@@ -49,6 +49,7 @@ use tokio::{
 
 use crate::{
     backup::{Attempts, Backups},
+    bao_requests::ServedBao,
     blocking::blocking,
     changes::Changes,
     chat::{self, Change, Request, read_entries},
@@ -111,6 +112,7 @@ struct Shared {
     inspecting: Mutex<HashMap<&'static str, Arc<tokio::sync::Mutex<()>>>>,
     served: Served,
     served_git: ServedGit,
+    served_bao: ServedBao,
     backups: Backups,
     imports: Imports,
     used_keys: UsedKeys,
@@ -177,6 +179,7 @@ impl Chats {
             inspecting: Mutex::default(),
             served: Served::default(),
             served_git: ServedGit::default(),
+            served_bao: ServedBao::default(),
             backups: Backups::default(),
             imports,
             used_keys: UsedKeys::default(),
@@ -240,6 +243,10 @@ impl Chats {
 
     pub fn served(&self) -> &Served {
         &self.0.served
+    }
+
+    pub fn served_bao(&self) -> &ServedBao {
+        &self.0.served_bao
     }
 
     pub fn served_git(&self) -> &ServedGit {
@@ -1549,6 +1556,7 @@ async fn keep_looking_after_git(chats: Weak<Shared>) {
             return;
         };
         chats.look_after_git().await;
+        chats.look_after_bao().await;
     }
 }
 
@@ -1723,6 +1731,20 @@ async fn receive_copies(chats: Weak<Shared>, mut arriving: mpsc::Receiver<CopyAr
                     let served = chats.serve_git_request(from, request, stream).await;
                     if let Err(error) = served {
                         eprintln!("A Git request was cut off: {error:#}");
+                    }
+                }
+                Arriving::Bao(request, reply) => {
+                    reply.answer(chats.answer_bao(&from, request).await).await;
+                }
+                Arriving::BaoChoice(choice, reply) => {
+                    reply
+                        .answer(chats.choose_bao_tool(&from, &choice).await)
+                        .await;
+                }
+                Arriving::BaoRequest(request, stream) => {
+                    let served = chats.serve_bao_request(from, request, stream).await;
+                    if let Err(error) = served {
+                        eprintln!("A request to OpenBao was cut off: {error:#}");
                     }
                 }
                 Arriving::ModelRequest(request, stream) => {

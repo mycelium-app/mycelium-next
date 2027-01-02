@@ -27,7 +27,8 @@ pub trait Installer: Send + Sync + 'static {
     /// What the last update did, also after a restart.
     fn state(&self) -> UpdateState;
     fn newest(&self) -> BoxFuture<'_, anyhow::Result<String>>;
-    /// The state is `Updating` once this returns, before the future is polled.
+    /// The state is `Updating` once this returns, before the future is polled. Any other
+    /// state says that the update could not begin.
     /// This program is stopped soon after the future succeeds.
     fn install(&self, version: &str) -> BoxFuture<'static, Result<(), NotInstalled>>;
 }
@@ -220,15 +221,21 @@ impl OwnUpdates {
         let Some(installer) = self.0.installer.get() else {
             return;
         };
-        if matches!(installer.state(), UpdateState::Updating { .. }) {
+        let mut known = self.lock();
+        let is_updating = matches!(installer.state(), UpdateState::Updating { .. });
+        let was_replaced = known.ordered.as_ref().is_some_and(|it| is_newer(it, to));
+        if is_updating || was_replaced {
             return;
         }
 
-        let mut known = self.lock();
-        let is_ordered = known.ordered.take().is_some();
-        known.not_downloaded = None;
-        drop(known);
         let installing = installer.install(to);
+        let has_begun = matches!(installer.state(), UpdateState::Updating { .. });
+        let is_ordered = has_begun && known.ordered.take().is_some();
+        if has_begun {
+            known.not_downloaded = None;
+        }
+
+        drop(known);
         self.tell();
         let (updates, to) = (self.clone(), to.to_owned());
         tokio::spawn(async move {
@@ -236,16 +243,8 @@ impl OwnUpdates {
                 return;
             };
             eprintln!("Mycelium Runtime was not updated: {}", error.reason);
-            if error.is_out_of_reach {
-                let mut known = updates.lock();
-                known.not_downloaded = Some(NotDownloaded {
-                    version: to.clone(),
-                    since: Instant::now(),
-                    again_at: Timestamp(now().0 + TRY_AGAIN_AFTER.as_millis() as u64),
-                });
-                if is_ordered {
-                    known.ordered.get_or_insert(to);
-                }
+            if has_begun {
+                updates.lock().ended(to, is_ordered, error.is_out_of_reach);
             }
 
             updates.tell();
@@ -258,6 +257,27 @@ impl OwnUpdates {
 }
 
 impl Known {
+    /// After an update that did not work. An order for another version came meanwhile.
+    fn ended(&mut self, version: String, is_ordered: bool, is_out_of_reach: bool) {
+        if self.ordered.as_ref().is_some_and(|it| *it != version) {
+            return;
+        }
+
+        if !is_out_of_reach {
+            self.ordered = None;
+            return;
+        }
+
+        self.not_downloaded = Some(NotDownloaded {
+            version: version.clone(),
+            since: Instant::now(),
+            again_at: Timestamp(now().0 + TRY_AGAIN_AFTER.as_millis() as u64),
+        });
+        if is_ordered {
+            self.ordered = Some(version);
+        }
+    }
+
     /// `None` if there is nothing to say but what the installation says itself.
     fn state(&self) -> Option<UpdateState> {
         let not_downloaded = self.not_downloaded.as_ref();
@@ -319,6 +339,8 @@ pub mod tests {
         Works,
         Fails,
         OutOfReach,
+        /// Another update runs on the machine.
+        CannotBegin,
     }
 
     impl All {
@@ -372,6 +394,16 @@ pub mod tests {
         }
 
         fn install(&self, version: &str) -> BoxFuture<'static, Result<(), NotInstalled>> {
+            if matches!(*self.0.all.outcome.borrow(), Outcome::CannotBegin) {
+                let reason = "another update is running on this machine".to_owned();
+                return Box::pin(async {
+                    Err(NotInstalled {
+                        reason,
+                        is_out_of_reach: false,
+                    })
+                });
+            }
+
             let (inner, to) = (self.0.clone(), version.to_owned());
             let updating = UpdateState::Updating { to: to.clone() };
             inner.machine.send_modify(|(_, state)| *state = updating);
@@ -390,7 +422,7 @@ pub mod tests {
                                 reason: reason.clone(),
                             }
                         }
-                        Outcome::OutOfReach => {}
+                        Outcome::OutOfReach | Outcome::CannotBegin => {}
                     }
                 });
                 match outcome {
@@ -421,6 +453,75 @@ pub mod tests {
         assert_eq!(told.status.newer, None);
         assert!(!updates.install_newest());
         assert!(all.begun.borrow().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_update_to_an_older_version_than_the_ordered_one_does_not_begin() {
+        let folder = tempfile::tempdir().unwrap();
+        let routing = Routing::open(folder.path().join("usage.json"), "1.0.0").await;
+        let updates = OwnUpdates::new(routing);
+        let all = All::new();
+        updates.start(StandIn::new("atlas", &all));
+        let to = "1.1.0".to_owned();
+        updates.follow(Order::Wait { to: to.clone() });
+
+        let late = Order::Update {
+            to: "1.0.9".to_owned(),
+        };
+        let told = updates.follow(late).unwrap();
+
+        assert_eq!(told.status.state, UpdateState::Waiting { to });
+        assert!(all.begun.borrow().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_order_for_a_version_that_then_fails_does_not_run_it_again() {
+        let folder = tempfile::tempdir().unwrap();
+        let routing = Routing::open(folder.path().join("usage.json"), "1.0.0").await;
+        let mut news = routing.follow_own();
+        let updates = OwnUpdates::new(routing);
+        let all = All::new();
+        all.outcome.send_replace(Outcome::Fails);
+        updates.start(StandIn::new("atlas", &all));
+        let to = "1.1.0".to_owned();
+        updates.follow(Order::Update { to: to.clone() });
+        updates.follow(Order::Wait { to: to.clone() });
+
+        all.may_end.add_permits(1);
+
+        let ended = async {
+            loop {
+                let state = updates.follow(Order::Report).unwrap().status.state;
+                if matches!(state, UpdateState::Failed { .. }) {
+                    return;
+                }
+
+                news.changed().await.unwrap();
+            }
+        };
+        let within = Duration::from_secs(10);
+        tokio::time::timeout(within, ended).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_order_outlasts_an_update_that_could_not_begin() {
+        let folder = tempfile::tempdir().unwrap();
+        let routing = Routing::open(folder.path().join("usage.json"), "1.0.0").await;
+        let updates = OwnUpdates::new(routing);
+        let all = All::new();
+        all.outcome.send_replace(Outcome::CannotBegin);
+        updates.start(StandIn::new("atlas", &all));
+        updates.look().await.unwrap();
+        let to = "1.1.0".to_owned();
+        updates.follow(Order::Wait { to: to.clone() });
+
+        let refused = updates.follow(Order::Update { to: to.clone() }).unwrap();
+
+        let waiting = UpdateState::Waiting { to: to.clone() };
+        assert_eq!(refused.status.state, waiting);
+        all.outcome.send_replace(Outcome::Works);
+        let begun = updates.follow(Order::Update { to: to.clone() }).unwrap();
+        assert_eq!(begun.status.state, UpdateState::Updating { to });
     }
 
     #[tokio::test(start_paused = true)]

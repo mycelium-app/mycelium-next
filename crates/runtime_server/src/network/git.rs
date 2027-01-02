@@ -1,13 +1,18 @@
 //! Git servers that chats of the network use with one login. Only control plane nodes hold
 //! the tokens, and nothing here tells one.
 
-use std::sync::{MutexGuard as StdMutexGuard, PoisonError};
+use std::{
+    cmp::Reverse,
+    sync::{MutexGuard as StdMutexGuard, PoisonError},
+};
 
 use reqwest::Url;
 use runtime_protocol::{
+    bao::RecordedAction as RecordedBao,
     git::{
         self, Action, ActionFilter, CheckedToken, GIT_TOOL_NAMES, GIT_TOOLS, GitRef, GitRules,
-        GitTool, GitToolNames, GitTools, LONGEST_TOOL_NAME, Repository, ToolState, ToolStatus,
+        GitTool, GitToolNames, GitTools, LONGEST_TOOL_NAME, RecordedAction, Repository, ToolState,
+        ToolStatus,
     },
     id::GitToolId,
     mcp::{CallPages, CallPosition, MOST_CALLS_AT_ONCE, MissingCalls, MissingReason, Outcome},
@@ -220,7 +225,7 @@ impl Network {
     /// Whether that machine runs the chat, as far as this control plane node knows.
     pub fn may_request_git(&self, machine: &MachineId, request: &GitRequest) -> Answer<()> {
         let facts = self.place()?.facts()?;
-        may_speak_for(&facts, machine, request).map(drop)
+        may_speak_for(&facts, machine, request.chat, request.term).map(drop)
     }
 
     /// Decides on a control plane node about a request that `machine` made for a chat, and
@@ -233,7 +238,7 @@ impl Network {
     ) -> Answer<GitCall> {
         let place = self.place()?;
         let facts = place.facts()?;
-        let group = may_speak_for(&facts, machine, request)?;
+        let group = may_speak_for(&facts, machine, request.chat, request.term)?;
         let tools = tools_in(&facts);
         let names = names_in(&facts);
         let target = find_tool(&tools, &names, group, &question.repository, request.tool)?;
@@ -310,13 +315,10 @@ impl Network {
         let activity = place.git_activity().await?;
         for (action, refs) in call.actions {
             let outcome = match ended {
-                Ended::Succeeded => Outcome::Succeeded,
-                Ended::Rejected(rejected) if refs.iter().any(|it| rejected.contains(it)) => {
-                    Outcome::ToolFailed
+                Ended::Rejected(rejected) if !refs.iter().any(|it| rejected.contains(it)) => {
+                    Outcome::Succeeded
                 }
-                Ended::Rejected(_) => Outcome::Succeeded,
-                Ended::LoginRefused | Ended::Refused { .. } => Outcome::ToolFailed,
-                Ended::Unreachable => Outcome::ServerFailed,
+                ended => outcome_of(ended),
             };
             let kept = activity.finish(action, outcome).await;
             kept.map_err(|error| not_kept(&error))?;
@@ -388,7 +390,7 @@ impl Network {
     }
 
     /// Forgets tokens whose tool was not saved within that time. The ledger's leader does.
-    pub async fn forget_unused_git_tokens(&self, within: Duration) -> Answer<()> {
+    pub async fn forget_unused_tokens(&self, within: Duration) -> Answer<()> {
         let Ok(place) = self.place() else {
             return Ok(());
         };
@@ -397,12 +399,17 @@ impl Network {
         }
 
         let facts = place.facts()?;
-        let used: BTreeSet<_> = tools_in(&facts).0.into_keys().map(token_name).collect();
+        let of_git = tools_in(&facts).0.into_keys().map(token_name);
+        let of_bao = bao::tools_in(&facts).0.into_keys().map(bao::token_name);
+        let used: BTreeSet<_> = of_git.chain(of_bao).collect();
         let names = facts.secrets.keys();
-        let unused = names.filter(|name| name.starts_with(TOKENS) && !used.contains(*name));
+        let unused = names.filter(|name| {
+            let is_of_tool = [TOKENS, bao::TOKENS].iter().any(|it| name.starts_with(it));
+            is_of_tool && !used.contains(*name)
+        });
         let unused: Vec<_> = unused.collect();
         let due: Vec<_> = {
-            let known = place.unused_git_tokens.lock();
+            let known = place.unused_tokens.lock();
             let mut known = known.unwrap_or_else(PoisonError::into_inner);
             known.retain(|name, _| unused.contains(&name));
             let due = unused.into_iter().filter(|name| {
@@ -470,7 +477,7 @@ impl Place {
         self.told_setting(&names_id())
     }
 
-    fn told_setting<T: DeserializeOwned + Default>(&self, id: &SettingId) -> T {
+    pub(super) fn told_setting<T: DeserializeOwned + Default>(&self, id: &SettingId) -> T {
         let told = self.told.borrow();
         let setting = told.settings.iter().find(|(setting, _)| setting == id);
         read_or_default(setting.map(|(_, value)| value))
@@ -516,7 +523,7 @@ impl Place {
         refused: &GitRefused,
     ) -> Answer<()> {
         let facts = self.facts()?;
-        let group = may_speak_for(&facts, machine, &refused.request)?;
+        let group = may_speak_for(&facts, machine, refused.request.chat, refused.request.term)?;
         let target = find_tool(
             &tools_in(&facts),
             &names_in(&facts),
@@ -536,7 +543,7 @@ impl Place {
         Ok(())
     }
 
-    async fn git_activity(&self) -> Answer<&Activity> {
+    pub(super) async fn git_activity(&self) -> Answer<&Activity> {
         let name = format!("git-actions-{}.db", self.mesh.machine());
         let path = self.file.with_file_name(name);
         let opened = self
@@ -547,9 +554,13 @@ impl Place {
 
     async fn git_actions_here(&self, filter: ActionFilter) -> Answer<git::Reply> {
         let node = self.mesh.machine().clone();
+        let limit = filter.limit;
         let listed = self.git_activity().await?.list(filter, node).await;
+        let (actions, bao_actions) = listed.map_err(|error| not_kept(&error))?;
+        let (actions, bao_actions) = newest(actions, bao_actions, limit);
         Ok(git::Reply::Actions {
-            actions: listed.map_err(|error| not_kept(&error))?,
+            actions,
+            bao_actions,
             missing: Vec::new(),
         })
     }
@@ -575,11 +586,17 @@ impl Place {
             let answer = timeout(NODE_LISTS_CALLS_WITHIN, answer).await;
             (node, answer.ok().flatten())
         });
-        let mut found = Vec::new();
+        let (mut found, mut found_bao) = (Vec::new(), Vec::new());
         let mut missing = Vec::new();
         for (node, answer) in join_all(asked).await {
-            if let Some(Ok(git::Reply::Actions { actions, .. })) = answer {
+            if let Some(Ok(git::Reply::Actions {
+                actions,
+                bao_actions,
+                ..
+            })) = answer
+            {
                 found.extend(actions);
+                found_bao.extend(bao_actions);
             } else {
                 missing.push(MissingCalls {
                     node,
@@ -588,15 +605,10 @@ impl Place {
             }
         }
 
-        found.sort_by(|one, other| {
-            let by_time = other.at.cmp(&one.at);
-            let by_node = by_time.then_with(|| one.node.cmp(&other.node));
-            by_node.then_with(|| other.id.cmp(&one.id))
-        });
-        let limit = filter.limit.min(MOST_CALLS_AT_ONCE);
-        found.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+        let (actions, bao_actions) = newest(found, found_bao, filter.limit);
         git::Reply::Actions {
-            actions: found,
+            actions,
+            bao_actions,
             missing,
         }
     }
@@ -609,6 +621,39 @@ impl Place {
         let set = self.ledger()?.set_secret(&name, None, token);
         set.await.map_err(not_changed)
     }
+}
+
+/// The newest of both kinds together, each kind with its newest first.
+fn newest(
+    mut actions: Vec<RecordedAction>,
+    mut bao_actions: Vec<RecordedBao>,
+    limit: u32,
+) -> (Vec<RecordedAction>, Vec<RecordedBao>) {
+    type Place<'a> = (Reverse<Timestamp>, &'a MachineId, Reverse<u64>);
+    fn of_git(it: &RecordedAction) -> Place<'_> {
+        (Reverse(it.at), &it.node, Reverse(it.id))
+    }
+
+    fn of_bao(it: &RecordedBao) -> Place<'_> {
+        (Reverse(it.at), &it.node, Reverse(it.id))
+    }
+
+    actions.sort_by(|one, other| of_git(one).cmp(&of_git(other)));
+    bao_actions.sort_by(|one, other| of_bao(one).cmp(&of_bao(other)));
+    let limit = usize::try_from(limit.min(MOST_CALLS_AT_ONCE)).unwrap_or(usize::MAX);
+    let (mut git, mut bao) = (0, 0);
+    while git + bao < limit {
+        match (actions.get(git), bao_actions.get(bao)) {
+            (Some(one), Some(other)) if of_git(one) < of_bao(other) => git += 1,
+            (_, Some(_)) => bao += 1,
+            (Some(_), None) => git += 1,
+            (None, None) => break,
+        }
+    }
+
+    actions.truncate(git);
+    bao_actions.truncate(bao);
+    (actions, bao_actions)
 }
 
 pub(super) fn setting_id() -> SettingId {
@@ -630,31 +675,41 @@ pub(super) fn remove_with_groups(
     changes: &mut SettingChanges,
     based_on: &mut SettingChanges,
 ) -> bool {
-    let of_caller = changes.iter().rposition(|(id, _)| *id == setting_id());
+    let forget = |GitTools(tools): &mut GitTools, is_gone: &dyn Fn(&GroupId) -> bool| {
+        for tool in tools.values_mut() {
+            tool.rules.retain(|group, _| !is_gone(group));
+        }
+    };
+    remove_groups_from(&setting_id(), forget, facts, changes, based_on)
+}
+
+/// The same for the tools in any setting. `forget` takes the rules of those groups out.
+pub(super) fn remove_groups_from<T: Clone + Default + PartialEq + Serialize + DeserializeOwned>(
+    setting: &SettingId,
+    forget: impl Fn(&mut T, &dyn Fn(&GroupId) -> bool),
+    facts: &Facts,
+    changes: &mut SettingChanges,
+    based_on: &mut SettingChanges,
+) -> bool {
+    let of_caller = changes.iter().rposition(|(id, _)| id == setting);
     let now = match of_caller {
         Some(at) => changes[at].1.clone(),
-        None => facts.settings.get(&setting_id()).cloned(),
+        None => facts.settings.get(setting).cloned(),
     };
-    let mut tools: GitTools = read_or_default(now.as_ref());
-    let is_gone = |group: &GroupId| {
+    let before: T = read_or_default(now.as_ref());
+    let mut tools = before.clone();
+    forget(&mut tools, &|group| {
         let removed = (SettingId::Group(Some(*group)), None);
         changes.contains(&removed)
-    };
-    let mut has_rules = false;
-    for tool in tools.0.values_mut() {
-        let before = tool.rules.len();
-        tool.rules.retain(|group, _| !is_gone(group));
-        has_rules |= tool.rules.len() < before;
-    }
-
-    let Some(edited) = RawJson::of(&tools).ok().filter(|_| has_rules) else {
+    });
+    let Some(edited) = RawJson::of(&tools).ok().filter(|_| tools != before) else {
         return false;
     };
     match of_caller {
         Some(at) => changes[at].1 = Some(edited),
         None => {
-            based_on.push((setting_id(), now));
-            changes.push((setting_id(), Some(edited)));
+            based_on.push((setting.clone(), now));
+            changes.push((setting.clone(), Some(edited)));
         }
     }
 
@@ -675,7 +730,7 @@ pub(super) fn tools_in(facts: &Facts) -> GitTools {
     read_or_default(facts.settings.get(&setting_id()))
 }
 
-fn names_in(facts: &Facts) -> GitToolNames {
+pub(super) fn names_in(facts: &Facts) -> GitToolNames {
     read_or_default(facts.settings.get(&names_id()))
 }
 
@@ -686,15 +741,20 @@ fn called(tools: &GitTools, names: &GitToolNames, id: GitToolId) -> String {
 }
 
 /// Empty if the setting is not there or cannot be read.
-fn read_or_default<T: DeserializeOwned + Default>(setting: Option<&RawJson>) -> T {
+pub(super) fn read_or_default<T: DeserializeOwned + Default>(setting: Option<&RawJson>) -> T {
     setting
         .and_then(|setting| setting.read().ok())
         .unwrap_or_default()
 }
 
-fn check_token(token: &Secret) -> Answer<()> {
+/// Whether all of it can be in a header.
+pub(super) fn is_token(token: &Secret) -> bool {
     let token = token.expose();
-    if !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_graphic()) {
+    !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
+fn check_token(token: &Secret) -> Answer<()> {
+    if is_token(token) {
         return Ok(());
     }
 
@@ -714,14 +774,15 @@ fn login_of(facts: &Facts, id: GitToolId, tool: &GitTool) -> Option<Login> {
 }
 
 /// Fails unless this machine runs the chat, as far as this node knows. Returns its group.
-fn may_speak_for(
+pub(super) fn may_speak_for(
     facts: &Facts,
     machine: &MachineId,
-    request: &GitRequest,
+    chat: ChatId,
+    term: Term,
 ) -> Answer<Option<GroupId>> {
-    let chat = owned_chat(facts, request.chat, request.term)?;
+    let chat = owned_chat(facts, chat, term)?;
     let rules = rules(&facts.settings);
-    let access = rules.identify(machine, &chat, request.term);
+    let access = rules.identify(machine, &chat, term);
     access.map(|_| chat.group).map_err(not_allowed)
 }
 
@@ -809,6 +870,14 @@ fn begun(
     actions.collect()
 }
 
+pub(super) fn outcome_of(ended: &Ended) -> Outcome {
+    match ended {
+        Ended::Succeeded => Outcome::Succeeded,
+        Ended::Rejected(_) | Ended::LoginRefused | Ended::Refused { .. } => Outcome::ToolFailed,
+        Ended::Unreachable => Outcome::ServerFailed,
+    }
+}
+
 fn host_of(tool: &GitTool) -> String {
     tool.host().to_owned()
 }
@@ -834,8 +903,8 @@ fn no_token(tool: &str) -> CommandError {
     )
 }
 
-fn not_kept(error: &ActivityError) -> CommandError {
-    let problem = format!("What chats did with Git cannot be read: {error}");
+pub(super) fn not_kept(error: &ActivityError) -> CommandError {
+    let problem = format!("What chats did with Git and OpenBao cannot be read: {error}");
     refusal(ErrorReason::Internal, problem)
 }
 
@@ -862,8 +931,15 @@ pub(super) fn check(value: &RawJson) -> Answer<()> {
 pub(super) fn check_names(value: &RawJson) -> Answer<()> {
     check_readable::<GitToolNames>("The names of the tools", value)?;
     let GitToolNames(names) = value.read().unwrap_or_default();
+    wrong_name(names.values()).map_or(Ok(()), |wrong| {
+        Err(refusal(ErrorReason::InvalidRequest, wrong))
+    })
+}
+
+/// What a person has to change about these names of tools.
+pub(super) fn wrong_name<'a>(names: impl IntoIterator<Item = &'a String>) -> Option<String> {
     let mut known = BTreeSet::new();
-    let wrong = names.values().find_map(|name| {
+    names.into_iter().find_map(|name| {
         if name.trim().is_empty() {
             return Some("Enter a name for the tool".to_owned());
         }
@@ -876,16 +952,18 @@ pub(super) fn check_names(value: &RawJson) -> Answer<()> {
 
         let is_taken = !known.insert(name.trim().to_lowercase());
         is_taken.then(|| format!("There is already a tool called {name}. Enter another name"))
-    });
-    wrong.map_or(Ok(()), |wrong| {
-        Err(refusal(ErrorReason::InvalidRequest, wrong))
     })
 }
 
+/// Whether it is a whole server, without a path, a login or anything that is not written in
+/// the usual way.
+pub(super) fn is_server_address(address: &str) -> bool {
+    let url = Url::parse(address);
+    url.is_ok_and(|url| url.scheme() == "https" && url.origin().ascii_serialization() == *address)
+}
+
 fn check_address(address: &str) -> Answer<()> {
-    let is_whole = Url::parse(address)
-        .is_ok_and(|url| url.scheme() == "https" && url.origin().ascii_serialization() == *address);
-    if is_whole {
+    if is_server_address(address) {
         return Ok(());
     }
 
@@ -974,10 +1052,10 @@ mod tests {
             tokens.cloned().collect::<BTreeSet<_>>()
         };
 
-        let soon = network.forget_unused_git_tokens(TOKEN_WAITS_FOR_TOOL);
+        let soon = network.forget_unused_tokens(TOKEN_WAITS_FOR_TOOL);
         soon.await.unwrap();
         assert_eq!(kept(), [used, unused].map(token_name).into());
-        let later = network.forget_unused_git_tokens(Duration::ZERO);
+        let later = network.forget_unused_tokens(Duration::ZERO);
         later.await.unwrap();
         assert_eq!(kept(), [token_name(used)].into());
     }

@@ -80,7 +80,11 @@ pub enum UpdateState {
 pub enum ArbiterOrder {
     /// Only asks for the report.
     Report,
-    /// Also if this version failed before.
+    /// A person wants this version there. The arbiter updates once its turn comes, and
+    /// reports until then that it waits. An arbiter before 0.14.6 does not answer this.
+    Wait { to: String },
+    /// Also if this version failed before. An older version than the one that the arbiter
+    /// waits for changes nothing.
     Update { to: String },
 }
 
@@ -88,4 +92,11 @@ pub enum ArbiterOrder {
 pub struct ArbiterReport {
     pub version: String,
     pub updates: UpdateStatus,
+    /// The version that does not work there, also while the state says something else. An
+    /// arbiter before 0.14.6 says it only in the state.
+    #[serde(default)]
+    pub failed: Option<String>,
+    /// Whether it knows [`ArbiterOrder::Wait`]. One before 0.14.6 does not.
+    #[serde(default)]
+    pub remembers_orders: bool,
 }

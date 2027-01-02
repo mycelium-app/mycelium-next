@@ -41,7 +41,8 @@ pub enum SettingId {
     /// control plane writes it, and it goes with its account.
     Models(AccountId),
     Instructions(McpServerId),
-    /// A setting there is one of: `git_tools`, a [`GitTools`](crate::git::GitTools),
+    /// A setting there is one of: `bao_tools`, a [`BaoTools`](crate::bao::BaoTools),
+    /// `git_tools`, a [`GitTools`](crate::git::GitTools),
     /// `git_tool_names`, a [`GitToolNames`](crate::git::GitToolNames),
     /// `handover`, a [`Handover`], `notifications`, a
     /// [`Notifications`](crate::notifications::Notifications), `relays`, a [`Relays`],

@@ -25,7 +25,7 @@ use crate::{
     contents::{Contents, Reader},
     facts::{Edit, Fact, FactError, Facts, NewChat, WhenCutOff},
     key::LedgerKey,
-    records::{self, News, Page, WriteId},
+    records::{self, Limit, News, Page, WriteId, Writer},
     renewal::{OwnedChat, Renewal, RenewalRequest, STOP_AFTER},
     voter::{
         self, Change, LeaderId, LogId, Outgoing, Proposed, Question, SAVED_WITHIN, Seat, Voter,
@@ -343,6 +343,19 @@ impl Ledger {
         self.inner.voter.leader()
     }
 
+    /// Whether this node hears of changes: in the last ten seconds, the leader was heard,
+    /// or this node led and most votes answered it. [`Ledger::leader`] can still name one
+    /// that is gone.
+    pub fn is_in_touch(&self) -> bool {
+        let in_touch = self.inner.voter.last_in_touch();
+        in_touch.is_some_and(|at| at.elapsed() < ANSWER_WITHIN)
+    }
+
+    /// Returns once this copy has everything that was agreed before the call.
+    pub async fn catch_up(&self) -> Result<(), LedgerError> {
+        self.change(|_| Ok(Vec::new())).await
+    }
+
     /// Answers another control plane node or the arbiter. `from` is the key
     /// the connection proved. A copy that is still empty answers anyone, so
     /// until then the caller only lets in the machine this one is joining.
@@ -375,6 +388,9 @@ impl Ledger {
         }
 
         let question = match question {
+            Question::Propose { change, .. } if change.is_too_large() => {
+                return Ok(encode(&Proposed::OutOfTouch)?);
+            }
             Question::Propose { seen, change } => {
                 let voter = &self.inner.voter;
                 let proposing = async { Ok(voter.propose(None, seen, change).await?) };
@@ -450,7 +466,8 @@ impl Ledger {
     }
 
     /// Makes all of the changes or none, and returns the version that the
-    /// records now have. It counts once, however often it is delivered.
+    /// records now have. It counts once, however often it is delivered. A write that only
+    /// deletes what is not there saves nothing.
     /// [`LedgerError::Unavailable`] and [`LedgerError::SlowDisk`] leave open whether it
     /// was or will be made.
     /// `allowed` is given the facts just before the write, and is asked again
@@ -461,9 +478,30 @@ impl Ledger {
         changes: &[app::Change],
         allowed: impl Fn(&Facts) -> Result<(), Box<dyn Error + Send + Sync>>,
     ) -> Result<u64, LedgerError> {
+        self.write_as(Writer::App, app, changes, allowed).await
+    }
+
+    /// As [`Ledger::write_records`], for what Mycelium Runtime keeps for itself. Apps that
+    /// have filled the store for all of them together do not stop it.
+    pub async fn write_own_records(
+        &self,
+        app: &AppId,
+        changes: &[app::Change],
+    ) -> Result<u64, LedgerError> {
+        self.write_as(Writer::Runtime, app, changes, |_| Ok(()))
+            .await
+    }
+
+    async fn write_as(
+        &self,
+        writer: Writer,
+        app: &AppId,
+        changes: &[app::Change],
+        allowed: impl Fn(&Facts) -> Result<(), Box<dyn Error + Send + Sync>>,
+    ) -> Result<u64, LedgerError> {
         records::check(changes)?;
         let id = WriteId::generate();
-        let mut tried = None;
+        let (mut tried, mut newest) = (None, None);
         let write = async {
             let _turn = self.inner.writing.lock().await;
             let planned = self.inner.change(|now| {
@@ -476,14 +514,21 @@ impl Ledger {
 
                 allowed(&now.facts).map_err(LedgerError::NotAllowed)?;
                 let version = now.records.version_at(now.facts.at + 1);
-                let edits = now.records.write(&now.facts, app, changes, version, id)?;
-                tried = Some(version);
+                let edits = now
+                    .records
+                    .write(&now.facts, app, changes, version, id, writer)?;
+                if edits.is_empty() {
+                    newest = Some(now.records.version_at(now.facts.at));
+                } else {
+                    (tried, newest) = (Some(version), Some(version));
+                }
+
                 Ok(edits)
             });
             planned.await
         };
         self.inner.in_time(write).await?;
-        tried.ok_or(LedgerError::Unavailable)
+        newest.ok_or(LedgerError::Unavailable)
     }
 
     /// Does nothing if `owner` already owns the chat. `allowed` is given the
@@ -815,7 +860,12 @@ impl Inner {
             .iter()
             .map(|edit| edit.seal(&self.key))
             .collect::<Result<_, _>>()?;
-        Ok(Change { writes })
+        let change = Change { writes };
+        if change.is_too_large() {
+            return Err(Refusal::TooLarge(Limit::Change).into());
+        }
+
+        Ok(change)
     }
 
     async fn propose(&self, seen: LogId, change: Change) -> Result<Proposed, LedgerError> {
@@ -1109,5 +1159,61 @@ async fn keep_up(inner: Arc<Inner>) {
         if let Ok(Err(_)) = timeout(CHECK_VOTERS_EVERY, metrics.changed()).await {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use runtime_protocol::settings::Machine;
+
+    use super::*;
+
+    #[test]
+    fn any_number_of_records_can_be_removed_at_once() {
+        let key = LedgerKey::generate();
+        let remove = Edit::Remove(crate::facts::Name::Secret("a".to_owned()));
+        let writes = vec![remove.seal(&key).unwrap(); 300_000];
+
+        assert!(!Change { writes }.is_too_large());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_change_that_is_too_large_is_not_taken_from_a_node_and_does_not_stop_a_start() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("ledger.db");
+        let (me, key) = (MachineId::new("atlas"), LedgerKey::generate());
+        let machine = RawJson::of(&Machine {
+            name: "atlas".to_owned(),
+            role: Role::ControlPlane,
+            can_change_settings: true,
+            vnc: false,
+        })
+        .unwrap();
+        let settings = BTreeMap::from([(SettingId::Machine(me.clone()), machine)]);
+        let created = Ledger::create(me.clone(), settings, key.clone(), &path);
+        let (ledger, _delivery) = created.await.unwrap();
+        let secret = Fact::Secret("large".to_owned(), "x".repeat(13 * 1024 * 1024));
+        let writes = vec![Edit::Put(secret).seal(&key).unwrap()];
+        let change = Change { writes };
+        let (seen, _) = ledger.inner.read().unwrap().unwrap();
+
+        let question = Question::Propose {
+            seen,
+            change: change.clone(),
+        };
+        let question = serde_json::to_vec(&question).unwrap();
+        let answer = ledger.answer(&me, &question).await.unwrap();
+        let answer: Proposed = serde_json::from_slice(&answer).unwrap();
+        assert_eq!(answer, Proposed::OutOfTouch);
+        assert!(ledger.facts().unwrap().secrets.is_empty());
+
+        let kept = ledger.voter().propose(None, seen, change).await.unwrap();
+        assert!(matches!(kept, Proposed::Done(_)));
+        ledger.close().await.unwrap();
+        let (ledger, _delivery) = Ledger::open(me, key, &path).await.unwrap();
+        ledger.set_secret("after", None, Some("x")).await.unwrap();
+        assert_eq!(ledger.facts().unwrap().secrets.len(), 2);
     }
 }

@@ -1,4 +1,4 @@
-//! Adds a Git server, or gives one another access token.
+//! Adds a tool, or gives one another access token.
 
 use std::collections::BTreeSet;
 
@@ -7,10 +7,11 @@ use gpui_kit::{
     *,
 };
 use runtime_protocol::{
+    bao::{self, BaoRules, BaoTool},
     client::RequestError,
     command::{Command, ErrorReason, Reply, SecretChange},
     git::{self, CheckedToken, Forge, GitRules, GitTool, GitTools, LONGEST_TOOL_NAME},
-    id::GitToolId,
+    id::{BaoToolId, GitToolId},
     mcp::Secret,
 };
 use ui_appearance::{
@@ -20,10 +21,13 @@ use ui_appearance::{
 
 use crate::{
     accounts::check_taken,
-    git_rules::{everything, set_rules},
     icons::{self, icon},
-    network::{Network, changing_git_tool, forge_name, git_tool_names_id, git_tools_id, set},
+    network::{
+        Network, Tool, ToolId, bao_tools_id, changing_git_tool, forge_name, git_tool_names_id,
+        git_tools_id, set,
+    },
     storage_form::typed,
+    tool_access::{ToolRules, set_rules},
     tool_rules::RulesOfNew,
     tools::{Shown, ToolsPage},
     widgets::{DialogTitle, is_closing},
@@ -38,12 +42,84 @@ enum Wrong {
     Whole(SharedString),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Forge(Forge),
+    Bao,
+}
+
+impl Kind {
+    const ALL: [Self; 3] = [
+        Self::Forge(Forge::GitLab),
+        Self::Forge(Forge::GitHub),
+        Self::Bao,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Forge(forge) => forge_name(forge),
+            Self::Bao => "OpenBao",
+        }
+    }
+
+    /// Empty if everybody has a server of their own.
+    fn public_address(self) -> &'static str {
+        match self {
+            Self::Forge(Forge::GitLab) => "https://gitlab.com",
+            Self::Forge(Forge::GitHub) => "https://github.com",
+            Self::Bao => "",
+        }
+    }
+
+    fn example(self) -> &'static str {
+        match self {
+            Self::Forge(_) => "https://git.example.com",
+            Self::Bao => "https://bao.example.com",
+        }
+    }
+
+    fn new_tool(self) -> Server {
+        match self {
+            Self::Forge(forge) => Server::Git(GitToolId::generate(), forge),
+            Self::Bao => Server::Bao(BaoToolId::generate()),
+        }
+    }
+}
+
+/// The tool that the dialog is about.
+#[derive(Clone, Copy)]
+enum Server {
+    Git(GitToolId, Forge),
+    Bao(BaoToolId),
+}
+
+impl Server {
+    fn id(self) -> ToolId {
+        match self {
+            Self::Git(id, _) => ToolId::Git(id),
+            Self::Bao(id) => ToolId::Bao(id),
+        }
+    }
+
+    fn kind(self) -> Kind {
+        match self {
+            Self::Git(_, forge) => Kind::Forge(forge),
+            Self::Bao(_) => Kind::Bao,
+        }
+    }
+}
+
+/// What a server said about a token that it takes.
+enum Checked {
+    Git(GitToolId, Forge, CheckedToken),
+    Bao(BaoToolId, bao::CheckedToken),
+}
+
 pub struct ToolForm {
     page: Entity<ToolsPage>,
     network: Entity<Network>,
-    id: GitToolId,
+    server: Server,
     is_new: bool,
-    forge: Forge,
     name: Entity<InputState>,
     /// What the name is until the person types one.
     offered_name: String,
@@ -62,39 +138,44 @@ impl ToolForm {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let forge = Forge::GitLab;
-        let address = public_address(forge).to_owned();
-        let tool = (GitToolId::generate(), forge, address);
+        let kind = Kind::ALL[0];
+        let address = kind.public_address().to_owned();
+        let tool = (kind.new_tool(), address);
         Self::open(page, network, tool, true, window, cx);
     }
 
     pub fn replace_token(
         page: Entity<ToolsPage>,
         network: Entity<Network>,
-        (id, tool): (GitToolId, &GitTool),
+        tool: &Tool,
         window: &mut Window,
         cx: &mut App,
     ) {
-        let tool = (id, tool.forge, tool.address.clone());
+        let tool = match tool {
+            Tool::Git(id, tool) => (Server::Git(*id, tool.forge), tool.address.clone()),
+            Tool::Bao(id, tool) => (Server::Bao(*id), tool.address.clone()),
+        };
         Self::open(page, network, tool, false, window, cx);
     }
 
     fn open(
         page: Entity<ToolsPage>,
         network: Entity<Network>,
-        (id, forge, address): (GitToolId, Forge, String),
+        (server, address): (Server, String),
         is_new: bool,
         window: &mut Window,
         cx: &mut App,
     ) {
         let rules = RulesOfNew::new(network.clone(), "", cx);
-        let offered_name = free_name(forge, &names_of_others(network.read(cx), id));
+        let offered_name = free_name(
+            server.kind(),
+            &names_of_others(network.read(cx), server.id()),
+        );
         let view = cx.new(|cx| Self {
             page,
             network,
-            id,
+            server,
             is_new,
-            forge,
             name: cx.new(|cx| InputState::new(window, cx).default_value(offered_name.clone())),
             offered_name,
             address: cx.new(|cx| InputState::new(window, cx).default_value(address)),
@@ -117,38 +198,38 @@ impl ToolForm {
         );
     }
 
-    /// Takes the name and the public server of a forge, each unless another was typed.
-    fn choose(&mut self, forge: Forge, window: &mut Window, cx: &mut Context<Self>) {
+    /// Takes the name and the public server of a kind, each unless another was typed.
+    fn choose(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
         let name = typed(&self.name, cx);
         if name.is_empty() || name == self.offered_name {
-            let others = names_of_others(self.network.read(cx), self.id);
-            self.offered_name = free_name(forge, &others);
+            let others = names_of_others(self.network.read(cx), self.server.id());
+            self.offered_name = free_name(kind, &others);
             let offered = self.offered_name.clone();
             self.name
                 .update(cx, |field, cx| field.set_value(offered, window, cx));
         }
 
         let address = typed(&self.address, cx);
-        if address.is_empty() || address == public_address(self.forge) {
+        if address.is_empty() || address == self.server.kind().public_address() {
             self.address.update(cx, |field, cx| {
-                field.set_value(public_address(forge), window, cx);
+                field.set_value(kind.public_address(), window, cx);
             });
         }
 
-        self.forge = forge;
+        self.server = kind.new_tool();
         self.wrong.clear();
         cx.notify();
     }
 
     fn checked_address(&self, cx: &App) -> Result<String, Wrong> {
-        check_address(&typed(&self.address, cx))
+        check_address(self.server.kind(), &typed(&self.address, cx))
     }
 
-    fn open_token_page(&mut self, cx: &mut Context<Self>) {
+    fn open_token_page(&mut self, forge: Forge, cx: &mut Context<Self>) {
         self.wrong
             .retain(|wrong| !matches!(wrong, Wrong::Address(_)));
         match self.checked_address(cx) {
-            Ok(address) => cx.open_url(&token_page(self.forge, &address)),
+            Ok(address) => cx.open_url(&token_page(forge, &address)),
             Err(wrong) => self.wrong.push(wrong),
         }
 
@@ -164,7 +245,7 @@ impl ToolForm {
         cx.notify();
         let name = typed(&self.name, cx);
         if self.is_new {
-            let others = names_of_others(self.network.read(cx), self.id);
+            let others = names_of_others(self.network.read(cx), self.server.id());
             let wrong = check_name(&name, &others);
             self.wrong.extend(wrong.map(Wrong::Name));
         }
@@ -204,28 +285,47 @@ impl ToolForm {
         address: String,
         token: Secret,
         cx: &App,
-    ) -> impl Future<Output = Result<CheckedToken, Wrong>> + use<> {
+    ) -> impl Future<Output = Result<Checked, Wrong>> + use<> {
         let connection = self.network.read(cx).connection().clone();
-        let (tool, forge) = (self.id, self.forge);
+        let server = self.server;
         async move {
-            let check = Command::Git(git::Request::CheckToken {
-                forge,
-                address,
-                token: token.clone(),
-            });
-            let checked = match connection.request(check).await {
-                Ok(Reply::Git(git::Reply::Checked(checked))) => checked,
-                Ok(_) => return Err(Wrong::Whole("The token was not checked. Try again".into())),
-                Err(RequestError::Refused(error)) if error.reason == ErrorReason::SignInNeeded => {
-                    let name = forge_name(forge);
+            let given = token.clone();
+            let check = match server {
+                Server::Git(_, forge) => Command::Git(git::Request::CheckToken {
+                    forge,
+                    address,
+                    token: given,
+                }),
+                Server::Bao(_) => Command::Bao(bao::Request::CheckToken {
+                    address,
+                    token: given,
+                }),
+            };
+            let checked = match (connection.request(check).await, server) {
+                (Ok(Reply::Git(git::Reply::Checked(checked))), Server::Git(id, forge)) => {
+                    Checked::Git(id, forge, checked)
+                }
+                (Ok(Reply::Bao(bao::Reply::Checked(checked))), Server::Bao(id)) => {
+                    Checked::Bao(id, checked)
+                }
+                (Ok(_), _) => {
+                    return Err(Wrong::Whole("The token was not checked. Try again".into()));
+                }
+                (Err(RequestError::Refused(error)), _)
+                    if error.reason == ErrorReason::SignInNeeded =>
+                {
+                    let name = server.kind().name();
                     let error = format!("{name} refuses this token. Check it, or create another");
                     return Err(Wrong::Token(error.into()));
                 }
-                Err(error) => return Err(Wrong::Whole(error.to_string().into())),
+                (Err(error), _) => return Err(Wrong::Whole(error.to_string().into())),
             };
             let token = Some(token);
-            let keep = Command::SetSecret(SecretChange::GitTool { tool, token });
-            match connection.request(keep).await {
+            let keep = match server {
+                Server::Git(tool, _) => SecretChange::GitTool { tool, token },
+                Server::Bao(tool) => SecretChange::BaoTool { tool, token },
+            };
+            match connection.request(Command::SetSecret(keep)).await {
                 Ok(_) => Ok(checked),
                 Err(error) => Err(Wrong::Whole(error.to_string().into())),
             }
@@ -236,7 +336,7 @@ impl ToolForm {
         &mut self,
         name: String,
         address: String,
-        checked: CheckedToken,
+        checked: Checked,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -245,17 +345,33 @@ impl ToolForm {
         }
 
         window.close_dialog(cx);
-        let id = self.id;
-        let ssh_addresses = checked.ssh_addresses.clone();
-        let new = self.is_new.then(|| self.new_tool(address, &checked, cx));
-        self.network.update(cx, |network, cx| {
-            network.took_git_token(id, checked);
-            match new {
-                Some(new) => network.save(
-                    move |network| {
+        let id = match &checked {
+            Checked::Git(id, ..) => ToolId::Git(*id),
+            Checked::Bao(id, _) => ToolId::Bao(*id),
+        };
+        let rules = self.rules.read(cx).chosen().clone();
+        let is_new = self.is_new;
+        self.network.update(cx, |network, cx| match checked {
+            Checked::Git(id, forge, checked) => {
+                let ssh_addresses = checked.ssh_addresses.clone();
+                network.took_git_token(id, checked);
+                if is_new {
+                    let mut tool = GitTool {
+                        forge,
+                        address,
+                        ssh_addresses,
+                        rules: Default::default(),
+                        no_group_rules: GitRules::DENY,
+                    };
+                    for (group, rule) in rules {
+                        let (of_groups, of_no_group) = (&mut tool.rules, &mut tool.no_group_rules);
+                        set_rules(of_groups, of_no_group, group, GitRules::everything(rule));
+                    }
+
+                    let add = move |network: &Network| {
                         let tools = network.setting::<GitTools>(&git_tools_id());
                         let mut tools = tools.unwrap_or_default();
-                        tools.0.insert(id, new.clone());
+                        tools.0.insert(id, tool.clone());
                         let mut names = network.git_tool_names();
                         names.0.retain(|known, _| tools.0.contains_key(known));
                         names.0.insert(id, name.clone());
@@ -263,43 +379,58 @@ impl ToolForm {
                             set(git_tools_id(), &tools),
                             set(git_tool_names_id(), &names),
                         ])
-                    },
-                    cx,
-                ),
-                None if has_other_addresses(network, id, &ssh_addresses) => {
+                    };
+                    network.save(add, cx);
+                } else if has_other_addresses(network, id, &ssh_addresses) {
                     let edit = changing_git_tool(id, move |tool| {
                         tool.ssh_addresses.clone_from(&ssh_addresses);
                     });
                     network.save(move |network| edit(network), cx);
+                } else {
+                    cx.notify();
                 }
-                None => cx.notify(),
+            }
+            Checked::Bao(id, checked) => {
+                network.took_bao_token(id, checked);
+                if !is_new {
+                    cx.notify();
+                    return;
+                }
+
+                let mut tool = BaoTool {
+                    name,
+                    address,
+                    rules: Default::default(),
+                    no_group_rules: BaoRules::DENY,
+                };
+                for (group, rule) in rules {
+                    let (of_groups, of_no_group) = (&mut tool.rules, &mut tool.no_group_rules);
+                    set_rules(of_groups, of_no_group, group, BaoRules::everything(rule));
+                }
+
+                let add = move |network: &Network| {
+                    let mut tools = network.bao_tools();
+                    tools.0.insert(id, tool.clone());
+                    Some(vec![set(bao_tools_id(), &tools)])
+                };
+                network.save(add, cx);
             }
         });
         self.page
             .update(cx, |page, cx| page.show(Shown::Tool(id), cx));
     }
 
-    fn new_tool(&self, address: String, checked: &CheckedToken, cx: &App) -> GitTool {
-        let mut tool = GitTool {
-            forge: self.forge,
-            address,
-            ssh_addresses: checked.ssh_addresses.clone(),
-            rules: Default::default(),
-            no_group_rules: GitRules::DENY,
-        };
-        for (group, rule) in self.rules.read(cx).chosen() {
-            set_rules(&mut tool, *group, everything(*rule));
-        }
-
-        tool
-    }
-
     fn token_field(&self, error: Option<&SharedString>, cx: &mut Context<Self>) -> Div {
         let label = "Access token";
-        let create = format!("Create one on {}", forge_name(self.forge));
-        let create = quiet_button("create-token", create, cx)
-            .icon(icon(icons::OPEN))
-            .on_click(cx.listener(|this, _, _, cx| this.open_token_page(cx)));
+        let create = match self.server {
+            Server::Git(_, forge) => {
+                let create = format!("Create one on {}", forge_name(forge));
+                let create = quiet_button("create-token", create, cx).icon(icon(icons::OPEN));
+                let open = cx.listener(move |this, _, _, cx| this.open_token_page(forge, cx));
+                Some(create.flex_none().on_click(open))
+            }
+            Server::Bao(_) => None,
+        };
         let token = TextBox::new(label, &self.token).wrong(error.is_some());
         let control = div()
             .h_flex()
@@ -311,7 +442,7 @@ impl ToolForm {
                     .min_w(ui_appearance::text(px(160.), cx))
                     .child(token),
             )
-            .child(create.flex_none());
+            .children(create);
         let error = error.map(|error| problem(label, error.clone(), cx));
         field(label, control, cx).children(error)
     }
@@ -331,16 +462,16 @@ impl Render for ToolForm {
         }
 
         let place = self.is_new.then(|| {
-            let forge = select("forge", "Tool", None, forge_name(self.forge), cx);
-            let options = [Forge::GitLab, Forge::GitHub];
-            let options = options.map(|it| (forge_name(it).into(), it, it == self.forge));
+            let chosen = self.server.kind();
+            let kind = select("kind", "Tool", None, chosen.name(), cx);
+            let options = Kind::ALL.map(|it| (it.name().into(), it, it == chosen));
             let form = cx.entity();
-            let forge = pick(forge, options.to_vec(), move |forge, window, cx| {
-                form.update(cx, |form, cx| form.choose(forge, window, cx));
+            let kind = pick(kind, options.to_vec(), move |kind, window, cx| {
+                form.update(cx, |form, cx| form.choose(kind, window, cx));
             });
             let name = text_field("Name", &self.name, name_error, cx);
             let address = text_field("Address", &self.address, address_error, cx);
-            [field("Tool", forge, cx), name, address]
+            [field("Tool", kind, cx), name, address]
         });
         let token = self.token_field(token_error, cx);
         let rules = self
@@ -361,20 +492,20 @@ impl Render for ToolForm {
 }
 
 /// What the other tools are called. One without a name counts with what is shown for it.
-pub fn names_of_others(network: &Network, id: GitToolId) -> Vec<String> {
+pub fn names_of_others(network: &Network, id: ToolId) -> Vec<String> {
     let mut names = network.git_tool_names().0;
-    let others = network
-        .git_tools()
-        .into_iter()
-        .filter(|(other, ..)| *other != id);
-    others
-        .map(|(other, shown, _)| names.remove(&other).unwrap_or(shown))
-        .collect()
+    let tools = network.tools().into_iter();
+    let others = tools.filter(|(_, tool)| tool.id() != id);
+    let others = others.map(|(shown, tool)| match tool {
+        Tool::Git(other, _) => names.remove(&other).unwrap_or(shown),
+        Tool::Bao(..) => shown,
+    });
+    others.collect()
 }
 
 /// "GitHub", or "GitHub 2" if another tool is called that.
-fn free_name(forge: Forge, others: &[String]) -> String {
-    let name = forge_name(forge);
+fn free_name(kind: Kind, others: &[String]) -> String {
+    let name = kind.name();
     let mut number = 1;
     let mut free = name.to_owned();
     while check_taken(&free, "tool", others.iter()).is_some() {
@@ -399,20 +530,14 @@ pub fn check_name(name: &str, others: &[String]) -> Option<SharedString> {
 }
 
 fn has_other_addresses(network: &Network, id: GitToolId, addresses: &BTreeSet<String>) -> bool {
-    let tools = network.git_tools();
-    let mut tools = tools.iter().filter(|(known, ..)| *known == id);
-    tools.any(|(.., tool)| tool.ssh_addresses != *addresses)
-}
-
-fn public_address(forge: Forge) -> &'static str {
-    match forge {
-        Forge::GitLab => "https://gitlab.com",
-        Forge::GitHub => "https://github.com",
-    }
+    let tool = network.tool(ToolId::Git(id));
+    tool.is_some_and(
+        |(_, tool)| matches!(tool, Tool::Git(_, tool) if tool.ssh_addresses != *addresses),
+    )
 }
 
 /// The address of a server, as it is saved.
-fn check_address(typed: &str) -> Result<String, Wrong> {
+fn check_address(kind: Kind, typed: &str) -> Result<String, Wrong> {
     let address = typed.trim_end_matches('/').to_lowercase();
     let Some(host) = address.strip_prefix("https://") else {
         let error = "Enter an address that starts with https://";
@@ -420,7 +545,8 @@ fn check_address(typed: &str) -> Result<String, Wrong> {
     };
     let is_other = |it: char| it.is_whitespace() || "/\\?#@%\"'<>".contains(it);
     if host.is_empty() || host.contains(is_other) {
-        let error = "Enter only the address of the server, such as https://git.example.com";
+        let example = kind.example();
+        let error = format!("Enter only the address of the server, such as {example}");
         return Err(Wrong::Address(error.into()));
     }
 

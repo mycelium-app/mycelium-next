@@ -94,6 +94,7 @@ Where the build differs from the design, and problems that cost time. Kept by th
 | `gpui-component` 1.1.0 | `Window::close_dialog` does not call the `on_close` of the dialog, only Escape and a click outside do | A button that closes a dialog ends what is running itself, as in the import and the sign-in to an MCP server |
 | `gpui-component` 1.1.0 and 1.2.0 | A dialog has a name for screen readers only if its title is plain text, and there is no way to set one | A group with the name of the title is around the content. The dialog itself has no name |
 | `wtype` on a virtual Wayland screen | The first key after it starts is lost, and `swaymsg` clicks reach no app because the screen has no pointer | Tests of the packaged app use the keyboard and wait first |
+| `netwatch` 0.20.3 on an x86_64 emulator of Android | The signed arm64 app can stay disconnected, because the `ip` process that `netwatch` starts hangs under translation | Ending that process frees the app. It was not seen on a real phone |
 | `accesskit_android` 0.7.5 | It panics when Android refuses an event because the last accessibility service has just gone | `GpuiActivity` drops such events |
 | `accesskit_android` 0.7.5 | For a field that was or becomes empty it counts below zero without a sign, which panics in debug builds. In a release the number turns into the right one, because it is read with a sign afterwards | The debug build of the app leaves this check out for the crate |
 | `CosmicTextSystem` of GPUI 0.3.0 | It draws nothing for the gradient emoji font of Android | `gpui_android` loads `NotoColorEmojiLegacy.ttf` in its place |
@@ -292,7 +293,7 @@ Where the build differs from the design, and problems that cost time. Kept by th
 - **On a very slow disk,** a change to the network is refused after 45 seconds, and the message says that a control plane node's disk is slow. The change can still be saved after that. One write of 4 KB took 12 seconds on the build machine. Waiting ends sooner, after 10 seconds, if most control plane nodes cannot be reached.
 - **Starting a network on a disk that stands still** is given up after 45 seconds, but the answer can take 55, because closing the file gets 10 more.
 - **A node that still hears a leader without a majority** can blame a slow disk after 45 seconds, if the answers of that leader are lost but its heartbeats arrive.
-- **If the connection to a control plane node is lost while it makes a change,** the next one is asked, with its own 45 seconds. If none answers, the message does not say that the change may have been made. Trying again is safe: a setting that is already as wanted counts as changed.
+- **If the connection to a control plane node is lost while it makes a change,** the next one is asked, with its own 45 seconds. If none answers, the message does not say that the change may have been made. Trying again is safe for settings: one that is already as wanted counts as changed. It is not safe for what an app on a worker writes. The next node makes the write again, so the app can hear `changed` although its own write was saved, and a write with `Anything` can replace what another machine wrote in between. After `changed`, an app has to read the record and compare.
 - **If the leader's disk stands still,** another control plane node leads after about three seconds, if most votes are there without it. With one or two votes nobody can, and if a change is being saved, chats can pause after 20 seconds.
 - **If the old port of `runtime_proxy` is taken** when it starts again, it uses another one after ten seconds. Agents that are running then cannot reach their provider until they are restarted.
 - **API accounts:** an app cannot list the models of one yet. No real agent has been tried with a real provider.
@@ -378,7 +379,10 @@ Where the build differs from the design, and problems that cost time. Kept by th
 - **A deleted record of an app** can appear again for a moment after a failover to a node that is behind.
 - **A chat whose copy was not finished before a restart** is copied again only once somebody opens it. The same goes for the copies on a control plane node that joins later.
 - **A chat that was imported** keeps a task in the server until the server restarts.
-- **An app may hear late that its store is out of reach,** if the leader loses the other nodes.
+- **An app hears up to about 11 seconds late that its store is out of reach,** if its control plane node loses the others. A change of leader that takes less is not reported. With four or more votes, a node that is cut off together with the leader, but without a majority, does not notice: its apps hear nothing.
+- **A change that puts more than 16 MiB into the ledger is refused,** counted as it is sent. What it removes does not count.
+- **All apps together can store 64 MiB and 100,000 records.** Once it is full, no app can add anything until one of them deletes something. A person cannot empty the store of an app yet, also not of one that is no longer installed. Control plane nodes of 0.14.5 or older do not apply this limit.
+- **An app can read an older state** from a control plane node that is still catching up. Only a refusal waits until the node has what the others agreed on, for up to 10 seconds on each node that is asked. News of records does not wait.
 - **An app gives tools to agents** only if it is installed on the control plane node that serves the chat too.
 - **An app on an older version** looks like one that does not answer a channel.
 - **The number of channels of one connection** has no limit.
@@ -482,7 +486,7 @@ Where the build differs from the design, and problems that cost time. Kept by th
 - **Imported rules can be stricter than Mycelium's.** Limits on fields, answers that a person edits first and blocks by kind of model do not exist in Runtime, so such a rule becomes Ask instead of Allow, and Deny instead of Ask. Mycelium starts a Zulip integration with "ask for all and edit the answers", so its tools are all denied after the import until a person allows them.
 - **An imported rule ignores a limit on a field that the tool does not name,** if it names others. Mycelium still refuses a call that has the field with another value.
 - **While a machine with a version before Mycelium Runtime 0.9.0 leads the ledger,** the button says that not enough control plane nodes can be reached. The other machines update after a day without a leader that asks, but not arbiters. Update the leader by hand.
-- **An order to update an arbiter** is lost if another node starts to lead before its turn comes. The arbiter then updates in the automatic order, or, if it is updated by hand, waits for the button to be pressed again.
+- **An order to update an arbiter** is lost if the arbiter restarts before its turn comes, as on every other machine. While the arbiter or the leading node has a version before Mycelium Runtime 0.14.6, it is also lost if another node starts to lead. The arbiter then updates in the automatic order, or, if it is updated by hand, waits for the button to be pressed again. A leading node before 0.14.6 also takes a version that failed on an arbiter for a good one while a new order for that version waits there, so it can update other machines to it. It also answers yes to a new order for a machine that already waits for an older version, and keeps the older one.
 - **The vote is checked when an update starts,** not again after the download. If another control plane node goes offline in those minutes, the network cannot change settings until the machine is back.
 - **A tool that changes its own files** counts as damaged, and the next update downloads it again. Versions share the files of a tool through hard links, so a file that is overwritten later changes in both. `runtime_server fetch_tools` repairs it.
 - **A machine that loses power within the 60 seconds in which a new version has to answer** does not go back by itself if that version does not work. A person has to point `current` at the version before it and restart the service.
@@ -504,6 +508,22 @@ Where the build differs from the design, and problems that cost time. Kept by th
 - **A clone has no amount in bytes.** Git says only which part of the objects has arrived, so the progress is a percentage.
 - **A machine with a version before the Tools page for Git** never gets a chat with a repository. A move to it, or a start on it, names the machine and the version it needs.
 - **An access token for a Git server that is entered without saving its tool** stays in the ledger for an hour, or longer if another node starts to lead meanwhile.
+- **`bao` in a chat reaches only the OpenBao servers of the network's tools.** Where the group has such a tool, the chat's `bao` goes through `runtime_proxy` for every address, and another one is refused. A chat of a group without a tool uses `bao` as the machine has it.
+- **A token of OpenBao needs the policy `default`, or the same rights:** to look itself up, to renew itself, and, where a group has several tools at one address, to say what it may do (`sys/capabilities-self`). Without the last, such a tool is passed over.
+- **The namespace of a token** cannot be chosen, because the header for it is refused. Paths can start with a namespace that the token reaches, such as `team/secret/data/harvest`.
+- **A path with `auth` or `sys` after its first part,** and a write to one with `delete`, `destroy` or `batch-delete`, could mean two things. Runtime asks OpenBao which engine keeps the path, with the token of the tool, and refuses the request if OpenBao does not say.
+- **A path with a percent sign, a backslash or an invisible letter in a name** is refused, although OpenBao allows some of them.
+- **Everything under `sys/` is refused,** so `bao status`, `bao policy` and `bao secrets` do not work in a chat. `bao token lookup` works, without the token and its accessor.
+- **A `GET` counts as a read,** also where OpenBao makes something new for it, such as a login for a database.
+- **A signed login that OpenBao makes for another service** (`identity/oidc/token/<role>`) reaches the chat as a read, like any secret that the token may read. Tokens of OpenBao itself do not.
+- **`bao` in a chat waits up to 24 hours for an answer,** so that a person has time to allow a request. An agent that sets `BAO_CLIENT_TIMEOUT` itself waits as long as that says.
+- **`bao` that is installed in a folder which a chat may not read** is not found in that chat, and Runtime does not say so.
+- **All chats that use one tool share its `cubbyhole/`,** because that belongs to the token.
+- **An answer of OpenBao is read whole before the chat gets it,** up to 32 MB, and so is what the chat sends. So `bao monitor` and other answers without an end do not work.
+- **When OpenBao answers a chat with status 412, 429 or 5xx,** `bao` shows 424 and the real status in the text. It would otherwise send the request again by itself.
+- **A token of OpenBao that lives shorter than about five minutes** can end before Runtime renews it, because Runtime looks once a minute.
+- **A longest lifetime that only OpenBao's own settings give a token** shows as its end once a renewal was cut short by it, not before.
+- **After a tool for OpenBao is added or the first one by name changes,** Runtime starts an idle agent again. An agent in the middle of a turn has the earlier address until that turn ends.
 - **The certificate of the Git proxy** also counts for the subdomains of a tool's host, because a name constraint cannot leave them out. Its key stays outside the sandbox.
 - **Git through a tool:** a signed push is refused with a reason, and Git LFS locks are not passed on. Branch names and push options with invisible letters are refused, also an emoji with a variation selector.
 - **A push with LFS files** also asks about fetching where that asks, because `git-lfs` lists the branches first.

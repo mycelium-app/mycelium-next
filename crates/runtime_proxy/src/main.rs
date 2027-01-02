@@ -1,5 +1,6 @@
 //! Runs beside the agents of one machine, and outlives the server.
 
+mod bao;
 mod git;
 mod models;
 mod offered;
@@ -27,7 +28,7 @@ use hyper_util::{
     server::graceful::{GracefulShutdown, Watcher},
 };
 use runtime_protocol::release_version;
-use runtime_proxy::messages::{self, Caller, Command, Reply};
+use runtime_proxy::messages::{self, Caller, Command, Reply, git::Servers};
 use tokio::{
     io::{AsyncRead, AsyncWrite, BufReader},
     net::{TcpListener, TcpStream, UnixListener, UnixStream},
@@ -37,6 +38,7 @@ use tokio::{
 use tokio_io_timeout::TimeoutStream;
 
 use crate::{
+    bao::token,
     git::{
         authority::Authority,
         forge::{self, ForgeError},
@@ -94,6 +96,8 @@ async fn main() -> anyhow::Result<()> {
         book: Arc::new(book),
         git: provider::client_of_git()?,
         authority: Authority::open(arguments.listen.with_added_extension("git")),
+        bao: provider::client_of_bao()?,
+        bao_authority: Authority::open(arguments.listen.with_added_extension("bao")),
         transfers: Arc::default(),
     });
     let running = GracefulShutdown::new();
@@ -185,14 +189,29 @@ async fn obey(
             return Ok(());
         }
         Command::ServeGit(serve) => {
-            tunnel::serve(&proxy, Source::Machine(serve), stream, running).await;
+            let source = Source::Machine(serve);
+            tunnel::serve(
+                |request| git::request::answer(&proxy, &source, request),
+                stream,
+                running,
+            )
+            .await;
 
             return Ok(());
         }
-        Command::UseGitServers(servers) => match proxy.authority.use_servers(&servers.0) {
-            Ok(pem) => Reply::Certificate { pem },
-            Err(error) => failed(error),
-        },
+        Command::ServeBao(serve) => {
+            let source = bao::request::Source::Machine(serve);
+            tunnel::serve(
+                |request| bao::request::answer(&proxy, &source, request),
+                stream,
+                running,
+            )
+            .await;
+
+            return Ok(());
+        }
+        Command::UseGitServers(servers) => certificate(&proxy.authority, &servers),
+        Command::UseBaoServers(servers) => certificate(&proxy.bao_authority, &servers),
         Command::CheckToken(login) => {
             forge_reply(forge::check(&proxy.git, &login), Reply::TokenChecked).await
         }
@@ -208,6 +227,15 @@ async fn obey(
                 Reply::LoginAccepted
             })
             .await
+        }
+        Command::CheckBaoToken(login) => {
+            forge_reply(token::check(&proxy.bao, &login), Reply::BaoToken).await
+        }
+        Command::RenewBaoToken(login) => {
+            forge_reply(token::renew(&proxy.bao, &login), Reply::BaoToken).await
+        }
+        Command::LookAtBao(look) => {
+            forge_reply(token::look(&proxy.bao, &look), Reply::Looked).await
         }
         Command::Status => Reply::Status {
             port,
@@ -237,6 +265,13 @@ async fn obey(
     };
 
     messages::write(&mut stream, &reply).await
+}
+
+fn certificate(authority: &Authority, servers: &Servers) -> Reply {
+    match authority.use_servers(&servers.0) {
+        Ok(pem) => Reply::Certificate { pem },
+        Err(error) => failed(error),
+    }
 }
 
 async fn in_time<T>(
@@ -289,6 +324,8 @@ mod tests {
             book: Arc::new(Book::open(folder.path().to_owned()).unwrap()),
             git: provider::client_of_git().unwrap(),
             authority: Authority::open(folder.path().join("git")),
+            bao: provider::client_of_bao().unwrap(),
+            bao_authority: Authority::open(folder.path().join("bao")),
             transfers: Arc::default(),
         });
         let (mut agent, stream) = duplex(64);

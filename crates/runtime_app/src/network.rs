@@ -12,6 +12,7 @@ use runtime_protocol::{
     account::{
         AccountModels, AccountStatus, ChoiceStatus, Login, LoginState, RouteStatus, SignInEvent,
     },
+    bao::{self, BAO_TOOLS, BaoTool, BaoTools},
     client::RequestError,
     command::{
         Command, ErrorReason, FromServer, HarnessSummary, MachineSummary, Picture, RelayStatus,
@@ -23,8 +24,8 @@ use runtime_protocol::{
     },
     harness::{HarnessSettingList, HarnessSettings},
     id::{
-        AccountId, CommandSetId, GitToolId, GroupId, HarnessId, MachineId, McpServerId, ModelId,
-        PolicyId, RouteId,
+        AccountId, BaoToolId, CommandSetId, GitToolId, GroupId, HarnessId, MachineId, McpServerId,
+        ModelId, PolicyId, RouteId,
     },
     mcp::{self, AccountStatus as RouterAccount, McpSecrets, PersonAccess, Secret, ServerStatus},
     notifications::Notifications,
@@ -53,6 +54,28 @@ pub type Known = BTreeMap<SettingId, RawJson>;
 /// Works a change out from the settings as they are. `None` if it no longer
 /// makes sense with them.
 pub type Edit = Rc<dyn Fn(&Network) -> Option<Changes>>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolId {
+    Git(GitToolId),
+    Bao(BaoToolId),
+}
+
+/// One of the Tools.
+#[derive(Clone)]
+pub enum Tool {
+    Git(GitToolId, GitTool),
+    Bao(BaoToolId, BaoTool),
+}
+
+impl Tool {
+    pub fn id(&self) -> ToolId {
+        match self {
+            Self::Git(id, _) => ToolId::Git(*id),
+            Self::Bao(id, _) => ToolId::Bao(*id),
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Link {
@@ -162,6 +185,7 @@ pub struct Network {
     offered: HashMap<HarnessId, Offered>,
     mcp_servers: Vec<ServerStatus>,
     git_tools: Vec<ToolStatus>,
+    bao_tools: Vec<bao::ToolStatus>,
     /// The servers whose new address Runtime took, until a page has used them.
     new_addresses: HashSet<McpServerId>,
     /// Those whose sign-in is ended before they are removed.
@@ -209,6 +233,7 @@ impl Network {
             offered: HashMap::new(),
             mcp_servers: Vec::new(),
             git_tools: Vec::new(),
+            bao_tools: Vec::new(),
             new_addresses: HashSet::new(),
             removing: HashSet::new(),
             is_outdated: false,
@@ -493,19 +518,28 @@ impl Network {
         self.new_addresses.clear();
     }
 
-    /// The names of the machines with this role.
-    /// By name, where no two are called the same.
-    pub fn git_tools(&self) -> Vec<(GitToolId, String, GitTool)> {
+    /// With what each is called, and by that.
+    pub fn tools(&self) -> Vec<(String, Tool)> {
         let tools: GitTools = self.setting(&git_tools_id()).unwrap_or_default();
-        let called = tools.called(&self.git_tool_names(), |tool| {
+        let mut called = tools.called(&self.git_tool_names(), |tool| {
             forge_name(tool.forge).to_owned()
         });
-        let named = called
-            .into_iter()
-            .filter_map(|(id, name)| Some((id, name, tools.0.get(&id)?.clone())));
-        let mut named: Vec<_> = named.collect();
-        named.sort_by_key(|(_, name, _)| name.to_lowercase());
+        let git = tools.0.into_iter();
+        let git = git.filter_map(|(id, tool)| Some((called.remove(&id)?, Tool::Git(id, tool))));
+        let bao = self.bao_tools().0.into_iter();
+        let bao = bao.map(|(id, tool)| (tool.name.clone(), Tool::Bao(id, tool)));
+        let mut named: Vec<_> = git.chain(bao).collect();
+        named.sort_by_key(|(name, _)| name.to_lowercase());
         named
+    }
+
+    pub fn tool(&self, id: ToolId) -> Option<(String, Tool)> {
+        let mut tools = self.tools().into_iter();
+        tools.find(|(_, tool)| tool.id() == id)
+    }
+
+    pub fn bao_tools(&self) -> BaoTools {
+        self.setting(&bao_tools_id()).unwrap_or_default()
     }
 
     /// The names that people gave to tools, also to some that are gone.
@@ -517,8 +551,13 @@ impl Network {
         self.git_tools.iter().find(|status| status.tool == tool)
     }
 
-    pub fn read_git_tools(&mut self, cx: &mut Context<Self>) {
+    pub fn bao_status(&self, tool: BaoToolId) -> Option<&bao::ToolStatus> {
+        self.bao_tools.iter().find(|status| status.tool == tool)
+    }
+
+    pub fn read_tools(&mut self, cx: &mut Context<Self>) {
         self.read_from_runtime(Command::Git(git::Request::ListTools), cx);
+        self.read_from_runtime(Command::Bao(bao::Request::ListTools), cx);
     }
 
     /// Shows what the server said about a token that Runtime has just taken.
@@ -535,6 +574,21 @@ impl Network {
         });
     }
 
+    /// As [`Self::took_git_token`].
+    pub fn took_bao_token(&mut self, tool: BaoToolId, checked: bao::CheckedToken) {
+        let last_used_at = self.bao_status(tool).and_then(|status| status.last_used_at);
+        self.bao_tools.retain(|status| status.tool != tool);
+        self.bao_tools.push(bao::ToolStatus {
+            tool,
+            state: ToolState::SignedIn,
+            policies: checked.policies,
+            renewed_at: None,
+            expires_at: checked.expires_at,
+            last_used_at,
+        });
+    }
+
+    /// The names of the machines with this role.
     pub fn machines_with(&self, role: Role) -> Vec<String> {
         let machines = self.pick(|id| matches!(id, SettingId::Machine(_)).then_some(()));
         let machines = machines.into_iter();
@@ -702,6 +756,7 @@ impl Network {
             Command::ListRelays,
             Command::ListMcpServers,
             Command::Git(git::Request::ListTools),
+            Command::Bao(bao::Request::ListTools),
         ] {
             self.read_from_runtime(command, cx);
         }
@@ -1377,6 +1432,7 @@ impl Network {
                         this.mcp_servers = servers;
                     }
                     Ok(Reply::Git(git::Reply::Tools(tools))) => this.git_tools = tools,
+                    Ok(Reply::Bao(bao::Reply::Tools(tools))) => this.bao_tools = tools,
                     Ok(_) | Err(_) => {}
                 }
 
@@ -1460,6 +1516,7 @@ fn is_readable(id: &SettingId, value: &RawJson) -> bool {
         SettingId::Named(_) if *id == relays_id() => value.read::<Relays>().is_ok(),
         SettingId::Named(_) if *id == git_tools_id() => value.read::<GitTools>().is_ok(),
         SettingId::Named(_) if *id == git_tool_names_id() => value.read::<GitToolNames>().is_ok(),
+        SettingId::Named(_) if *id == bao_tools_id() => value.read::<BaoTools>().is_ok(),
         SettingId::Named(_) if *id == handover_id() => value.read::<Handover>().is_ok(),
         SettingId::Named(_) if *id == Notifications::setting_id() => {
             value.read::<Notifications>().is_ok()
@@ -1507,6 +1564,11 @@ pub fn git_tool_names_id() -> SettingId {
     SettingId::Named(GIT_TOOL_NAMES.to_owned())
 }
 
+/// The setting that holds [`BaoTools`].
+pub fn bao_tools_id() -> SettingId {
+    SettingId::Named(BAO_TOOLS.to_owned())
+}
+
 pub fn forge_name(forge: Forge) -> &'static str {
     match forge {
         Forge::GitLab => "GitLab",
@@ -1523,8 +1585,21 @@ pub fn changing_git_tool(id: GitToolId, change: impl Fn(&mut GitTool) + 'static)
     })
 }
 
+/// As [`changing_git_tool`].
+pub fn changing_bao_tool(id: BaoToolId, change: impl Fn(&mut BaoTool) + 'static) -> Edit {
+    Rc::new(move |network| {
+        let mut tools: BaoTools = network.setting(&bao_tools_id())?;
+        change(tools.0.get_mut(&id)?);
+        Some(vec![set(bao_tools_id(), &tools)])
+    })
+}
+
 /// Gives one tool a name, and nothing if it was removed.
-pub fn naming_git_tool(id: GitToolId, name: String) -> Edit {
+pub fn naming_tool(id: ToolId, name: String) -> Edit {
+    let id = match id {
+        ToolId::Git(id) => id,
+        ToolId::Bao(id) => return changing_bao_tool(id, move |tool| tool.name.clone_from(&name)),
+    };
     Rc::new(move |network| {
         let GitTools(tools) = network.setting(&git_tools_id())?;
         tools.get(&id)?;
@@ -1681,7 +1756,16 @@ pub fn without_mcp_server(network: &Network, server: McpServerId) -> Changes {
 }
 
 /// Removes a tool, with its name and rules. Runtime forgets its token.
-pub fn without_git_tool(network: &Network, tool: GitToolId) -> Changes {
+pub fn without_tool(network: &Network, tool: ToolId) -> Changes {
+    let tool = match tool {
+        ToolId::Git(tool) => tool,
+        ToolId::Bao(tool) => {
+            let mut tools = network.bao_tools();
+            let removed = tools.0.remove(&tool);
+            let changes = removed.map(|_| vec![set(bao_tools_id(), &tools)]);
+            return changes.unwrap_or_default();
+        }
+    };
     let Some(mut tools) = network.setting::<GitTools>(&git_tools_id()) else {
         return Changes::new();
     };
@@ -1713,6 +1797,12 @@ pub fn without_group(network: &Network, group: GroupId) -> Changes {
         if rules.flatten().count() > 0 {
             changes.push(set(git_tools_id(), &tools));
         }
+    }
+
+    let mut tools = network.bao_tools();
+    let rules = tools.0.values_mut().map(|tool| tool.rules.remove(&group));
+    if rules.flatten().count() > 0 {
+        changes.push(set(bao_tools_id(), &tools));
     }
 
     changes

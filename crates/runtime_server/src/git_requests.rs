@@ -1,4 +1,4 @@
-//! Carries the Git requests of chats: from the proxy of a chat's machine to a control plane
+//! Carries the Git requests of chats, and prepares what their Git and their `bao` need for it: from the proxy of a chat's machine to a control plane
 //! node, which has the login. A person is asked on the chat's machine.
 //!
 //! A chat's Git shows a pass that works only here and counts only while this machine owns
@@ -62,6 +62,14 @@ const ANYONE: &str = "chat";
 /// `runtime_proxy` never changes.
 pub const CERTIFICATE: &str = "c91a3518.0";
 const SETTINGS: &str = "settings";
+/// `bao` reads only the file.
+const BAO_CERTIFICATE: &str = "bao.pem";
+/// How the proxy tells the `bao` of a chat from its Git.
+const BAO: &str = "bao";
+/// `bao` knows each of its variables also by the name that Vault gave it.
+const BAO_PREFIXES: [&str; 2] = ["BAO", "VAULT"];
+/// A person may have to answer first.
+const BAO_WAITS: &str = "24h";
 /// The folders with what the agent's Git reads, and the Git of a clone.
 const OF_AGENT: &str = "agent";
 const OF_CLONE: &str = "clone";
@@ -106,20 +114,20 @@ impl Drop for ClonePass {
 
 /// Who shows a pass.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum By {
+pub enum By {
     Agent,
     /// The clone that a person started.
     Clone,
 }
 
 /// The chat of this machine that a pass belongs to.
-struct GitCaller {
-    chat: ChatId,
-    term: Term,
+pub struct GitCaller {
+    pub chat: ChatId,
+    pub term: Term,
     group: Option<GroupId>,
     /// What the chat was started with.
     repository: Option<Repository>,
-    by: By,
+    pub by: By,
 }
 
 impl GitCaller {
@@ -132,10 +140,10 @@ impl GitCaller {
     }
 }
 
-/// How a chat's Git finds the servers of the network.
+/// How a chat's Git and its `bao` find the servers of the network.
 pub struct ForGit {
     pub environment: BTreeMap<String, String>,
-    /// The folder with its settings, which Git has to be able to read.
+    /// The folder with their settings, which they have to be able to read.
     pub folder: PathBuf,
 }
 
@@ -147,6 +155,7 @@ impl Setup {
         &self,
         network: &Network,
         chat: ChatId,
+        group: Option<GroupId>,
         inherits: bool,
     ) -> Result<ForGit> {
         let file = self.git_pass_file(chat);
@@ -179,7 +188,64 @@ impl Setup {
             }
         }
 
+        match self.environment_for_bao(network, chat, group).await {
+            Ok(of_bao) => git.environment.extend(of_bao),
+            Err(error) => eprintln!("Chat {chat} cannot use OpenBao: {error:#}"),
+        }
+
         Ok(git)
+    }
+
+    /// Empty for a group without an OpenBao tool.
+    async fn environment_for_bao(
+        &self,
+        network: &Network,
+        chat: ChatId,
+        group: Option<GroupId>,
+    ) -> Result<BTreeMap<String, String>> {
+        let Some(address) = network.default_bao(group) else {
+            return Ok(BTreeMap::new());
+        };
+        let file = self.git_pass_file(chat);
+        let pass = blocking(move || fs::read_to_string(file)).await?;
+        let port = self.proxy.port().await?;
+        let certificate = self.git_folder(chat).join(OF_AGENT).join(BAO_CERTIFICATE);
+        let values = [
+            ("ADDR", address),
+            (
+                "PROXY_ADDR",
+                format!("http://{BAO}:{pass}@127.0.0.1:{port}"),
+            ),
+            ("CACERT", certificate.to_string_lossy().into_owned()),
+            ("CLIENT_TIMEOUT", BAO_WAITS.to_owned()),
+            ("MAX_RETRIES", "0".to_owned()),
+        ];
+        let named = BAO_PREFIXES.iter().flat_map(|prefix| {
+            let values = values.iter();
+            values.map(move |(name, value)| (format!("{prefix}_{name}"), value.clone()))
+        });
+        Ok(named.collect())
+    }
+
+    /// Whether the chat's running agent was started with another way to OpenBao than it would
+    /// get now.
+    pub async fn misses_bao(
+        &self,
+        network: &Network,
+        chat: ChatId,
+        group: Option<GroupId>,
+    ) -> bool {
+        let Ok(wanted) = self.environment_for_bao(network, chat, group).await else {
+            return false;
+        };
+        let Some(given) = self.sandbox.environment_in_use(chat).await else {
+            return !wanted.is_empty();
+        };
+        let has_bao = given.contains_key("BAO_PROXY_ADDR");
+        has_bao == wanted.is_empty()
+            || wanted
+                .iter()
+                .any(|(name, value)| given.get(name) != Some(value))
     }
 
     /// Whether the chat's running agent reaches a Git server without the proxy, or cannot
@@ -243,19 +309,31 @@ impl Setup {
 
     async fn git_settings(&self, network: &Network) -> Result<GitSettings> {
         let servers = network.git_servers();
-        if servers.is_empty() {
+        let bao_servers = network.bao_servers();
+        if servers.is_empty() && bao_servers.is_empty() {
             return Ok(GitSettings::default());
         }
 
-        let command = Command::UseGitServers(Servers(servers.clone()));
-        let certificate = match self.proxy.ask(&command).await? {
-            Reply::Certificate { pem } => pem,
-            Reply::Failed { reason } => bail!("{reason}"),
-            reply => bail!("the proxy answered {reply:?}"),
+        let certificate = async |command: fn(Servers) -> Command, servers: BTreeSet<String>| {
+            if servers.is_empty() {
+                return Ok(String::new());
+            }
+
+            match self.proxy.ask(&command(Servers(servers))).await? {
+                Reply::Certificate { pem } => Ok(pem),
+                Reply::Failed { reason } => bail!("{reason}"),
+                reply => bail!("the proxy answered {reply:?}"),
+            }
         };
+        let of_bao = certificate(Command::UseBaoServers, bao_servers).await;
+        let bao_certificate = of_bao.unwrap_or_else(|error| {
+            eprintln!("No chat of this machine can use OpenBao: {error:#}");
+            String::new()
+        });
         Ok(GitSettings {
             port: self.proxy.port().await?,
-            certificate,
+            certificate: certificate(Command::UseGitServers, servers.clone()).await?,
+            bao_certificate,
             servers,
             ssh_addresses: network.git_ssh_addresses(),
         })
@@ -294,6 +372,7 @@ impl Setup {
 struct GitSettings {
     port: u16,
     certificate: String,
+    bao_certificate: String,
     servers: BTreeSet<String>,
     /// Each with the address of its server.
     ssh_addresses: BTreeSet<(String, String)>,
@@ -318,7 +397,11 @@ impl GitSettings {
             settings.push_str(&format!("\tinsteadOf = {}\n", quoted(ssh)));
         }
 
-        let files = [(CERTIFICATE, &self.certificate), (SETTINGS, &settings)];
+        let files = [
+            (CERTIFICATE, &self.certificate),
+            (BAO_CERTIFICATE, &self.bao_certificate),
+            (SETTINGS, &settings),
+        ];
         for (name, content) in files {
             let file = folder.join(name);
             if fs::read_to_string(&file).is_ok_and(|before| before == *content) {
@@ -448,10 +531,10 @@ impl Chats {
             network.keep_git_login(tool, token, answer);
         }
 
-        let forgotten = network.forget_unused_git_tokens(TOKEN_WAITS_FOR_TOOL);
+        let forgotten = network.forget_unused_tokens(TOKEN_WAITS_FOR_TOOL);
         if let Err(error) = forgotten.await {
             eprintln!(
-                "Unused Git access tokens are not removed yet: {}",
+                "Unused access tokens are not removed yet: {}",
                 error.message
             );
         }
@@ -543,25 +626,12 @@ impl Chats {
                 return Ok(Some(request));
             }
 
-            let (answer, answered) = oneshot::channel();
-            let id = new_request();
-            let asked = Asked {
-                request: id.clone(),
-                question: approvals::Question::Git(asks),
-                server_name: None,
-                title,
-                description,
-                subject: None,
-                answer,
-            };
-            self.tell_chat(chat, FromAgent::Asked(asked.into())).await;
-            let is_allowed = select! {
-                answer = answered => answer.unwrap_or(false),
-                _ = stream.fill_buf() => {
-                    self.tell_chat(chat, FromAgent::HungUp(id)).await;
-                    self.note_refused_git(request, question, Outcome::NotAnswered).await;
-                    return Ok(None);
-                }
+            let asks = approvals::Question::Git(asks);
+            let asked = self.ask_person(chat, asks, title, description, stream);
+            let Some(is_allowed) = asked.await else {
+                self.note_refused_git(request, question, Outcome::NotAnswered)
+                    .await;
+                return Ok(None);
             };
             request.asked = true;
             request.allowed = is_allowed;
@@ -701,11 +771,42 @@ impl Chats {
         }
     }
 
+    /// Has the chat ask a person. `None` if the program at the other end of `stream` left
+    /// before there was an answer.
+    pub async fn ask_person(
+        &self,
+        chat: ChatId,
+        question: approvals::Question,
+        title: String,
+        description: String,
+        stream: &mut BufReader<UnixStream>,
+    ) -> Option<bool> {
+        let (answer, answered) = oneshot::channel();
+        let id = new_request();
+        let asked = Asked {
+            request: id.clone(),
+            question,
+            server_name: None,
+            title,
+            description,
+            subject: None,
+            answer,
+        };
+        self.tell_chat(chat, FromAgent::Asked(asked.into())).await;
+        select! {
+            answer = answered => Some(answer.unwrap_or(false)),
+            _ = stream.fill_buf() => {
+                self.tell_chat(chat, FromAgent::HungUp(id)).await;
+                None
+            }
+        }
+    }
+
     async fn tell_chat(&self, chat: ChatId, news: FromAgent) {
         let _ = self.task(chat).send(Request::OfGit(news)).await;
     }
 
-    async fn git_caller(&self, shown: &str) -> Result<GitCaller, CommandError> {
+    pub async fn git_caller(&self, shown: &str) -> Result<GitCaller, CommandError> {
         let chat = shown
             .split_once('.')
             .map(|(chat, _)| ChatId::from_str(chat));
@@ -762,17 +863,17 @@ enum Way {
     Through(ModelStream),
 }
 
-fn proxy_is_away() -> CommandError {
+pub fn proxy_is_away() -> CommandError {
     refusal(
         ErrorReason::Unavailable,
-        "The Git server could not be asked, because runtime_proxy does not answer",
+        "The server could not be asked, because runtime_proxy does not answer",
     )
 }
 
-fn no_pass() -> CommandError {
+pub fn no_pass() -> CommandError {
     refusal(
         ErrorReason::NotAllowed,
-        "This chat may not use the Git servers of the network from this machine any more",
+        "This chat may not use the tools of the network from this machine any more",
     )
 }
 

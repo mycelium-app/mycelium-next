@@ -7,7 +7,7 @@ use hyper::{
     HeaderMap, Method, Response, StatusCode,
     header::{AUTHORIZATION, HeaderName, HeaderValue, InvalidHeaderValue},
 };
-use reqwest::{Client, Url, redirect::Policy};
+use reqwest::{Client, Url, redirect::Policy, retry};
 use runtime_protocol::{
     account::{OfferedModel, Spending},
     id::{ModelId, Timestamp},
@@ -74,6 +74,16 @@ pub fn client() -> reqwest::Result<Client> {
 pub fn client_of_git() -> reqwest::Result<Client> {
     Client::builder()
         .redirect(Policy::none())
+        .https_only(true)
+        .connect_timeout(Duration::from_secs(15))
+        .build()
+}
+
+/// The same for OpenBao. Nothing is sent a second time, whatever goes wrong.
+pub fn client_of_bao() -> reqwest::Result<Client> {
+    Client::builder()
+        .redirect(Policy::none())
+        .retry(retry::never())
         .https_only(true)
         .connect_timeout(Duration::from_secs(15))
         .build()

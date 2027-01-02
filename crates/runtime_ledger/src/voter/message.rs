@@ -84,8 +84,8 @@ pub(crate) enum Proposed {
     Outdated,
     /// Another machine leads, or none. The change may still be made later.
     NotLeading,
-    /// The leader cannot reach most of the votes. The change may still be made
-    /// later.
+    /// The leader cannot reach most of the votes, and the change may still be made later.
+    /// Or an older version asked for a change that is too large, and it was not made.
     OutOfTouch,
 }
 
