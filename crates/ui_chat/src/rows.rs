@@ -19,7 +19,7 @@ use gpui_kit::{
 };
 use jiff::ZonedDateTime;
 use runtime_protocol::{
-    id::{ChatId, Mark, Timestamp},
+    id::{ChatId, Mark, PromptId, Timestamp},
     log::ExitCause,
     raw::RawJson,
 };
@@ -42,16 +42,29 @@ use crate::{
     view::ChatView,
 };
 
-/// Where a row is, so that its state never moves to another chat or row.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+/// Where a row is, and what it shows, so that its state never moves to another chat or row.
+#[derive(Clone, Copy)]
 pub struct Place {
     pub chat: ChatId,
     pub index: usize,
+    pub of: RowOf,
+}
+
+/// What a row shows, wherever it is.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RowOf {
+    /// The item that began with this entry.
+    Entry(Mark),
+    Waiting(PromptId),
 }
 
 impl Place {
     fn id(self, part: &str) -> ElementId {
-        ElementId::Name(format!("{part}-{}-{}", self.chat, self.index).into())
+        let of = match self.of {
+            RowOf::Entry(mark) => format!("{}-{}", mark.term.0, mark.position.0),
+            RowOf::Waiting(prompt) => prompt.to_string(),
+        };
+        ElementId::Name(format!("{part}-{}-{of}", self.chat).into())
     }
 }
 

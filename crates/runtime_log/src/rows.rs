@@ -243,11 +243,97 @@ pub fn visit_entries(
     segments: impl Iterator<Item = Segment>,
     mut visit: impl FnMut(Entry) -> bool,
 ) -> Result<()> {
-    let mut statement = connection.prepare_cached(
+    visit_rows(
+        connection,
+        key,
+        segments,
         "SELECT position, term, at, kind, data FROM entries
          WHERE chat_key = ?1 AND term = ?2 AND position BETWEEN ?3 AND ?4
          ORDER BY position",
-    )?;
+        |row| Ok(visit(entry_from_row(row)?)),
+    )
+}
+
+/// Passes the position of each entry of the segments and the size of its data to `visit`,
+/// newest first, until it returns false. Reads no data.
+pub fn visit_sizes_backwards(
+    connection: &Connection,
+    key: ChatKey,
+    segments: impl Iterator<Item = Segment>,
+    mut visit: impl FnMut(Position, u64) -> bool,
+) -> Result<()> {
+    let mut segments: Vec<Segment> = segments.collect();
+    segments.reverse();
+    visit_rows(
+        connection,
+        key,
+        segments.into_iter(),
+        "SELECT position, octet_length(data) FROM entries
+         WHERE chat_key = ?1 AND term = ?2 AND position BETWEEN ?3 AND ?4
+         ORDER BY position DESC",
+        |row| Ok(visit(position_from_row(row)?, from_sql(1, row.get(1)?)?)),
+    )
+}
+
+/// Passes the kind of each entry of the segments that is no ACP message to `visit`, and the
+/// prompt that it is about. Reads no data.
+pub fn visit_kinds(
+    connection: &Connection,
+    key: ChatKey,
+    segments: impl Iterator<Item = Segment>,
+    mut visit: impl FnMut(Position, &str, Option<&str>),
+) -> Result<()> {
+    visit_rows(
+        connection,
+        key,
+        segments,
+        "SELECT position, kind, prompt FROM entries
+         WHERE chat_key = ?1 AND term = ?2 AND position BETWEEN ?3 AND ?4
+           AND kind <> 'acp_message'
+         ORDER BY position",
+        |row| {
+            let kind = row.get_ref(1)?.as_str()?;
+            visit(
+                position_from_row(row)?,
+                kind,
+                row.get_ref(2)?.as_str_or_null()?,
+            );
+            Ok(true)
+        },
+    )
+}
+
+/// Passes the data of each ACP message of the segments to `visit`.
+pub fn visit_messages(
+    connection: &Connection,
+    key: ChatKey,
+    segments: impl Iterator<Item = Segment>,
+    mut visit: impl FnMut(Position, &str),
+) -> Result<()> {
+    visit_rows(
+        connection,
+        key,
+        segments,
+        "SELECT position, data FROM entries
+         WHERE chat_key = ?1 AND term = ?2 AND position BETWEEN ?3 AND ?4
+           AND kind = 'acp_message'
+         ORDER BY position",
+        |row| {
+            visit(position_from_row(row)?, row.get_ref(1)?.as_str()?);
+            Ok(true)
+        },
+    )
+}
+
+/// `query` gets the chat, the term and the first and last position of each segment.
+fn visit_rows(
+    connection: &Connection,
+    key: ChatKey,
+    segments: impl Iterator<Item = Segment>,
+    query: &str,
+    mut visit: impl FnMut(&Row<'_>) -> rusqlite::Result<bool>,
+) -> Result<()> {
+    let mut statement = connection.prepare_cached(query)?;
     for segment in segments {
         let mut rows = statement.query(params![
             key.0,
@@ -256,7 +342,7 @@ pub fn visit_entries(
             to_sql(segment.last.0)?
         ])?;
         while let Some(row) = rows.next()? {
-            if !visit(entry_from_row(row)?) {
+            if !visit(row)? {
                 return Ok(());
             }
         }
@@ -373,6 +459,10 @@ fn entry_from_row(row: &Row<'_>) -> rusqlite::Result<Entry> {
         kind: row.get(3)?,
         data,
     })
+}
+
+fn position_from_row(row: &Row<'_>) -> rusqlite::Result<Position> {
+    Ok(Position(from_sql(0, row.get(0)?)?))
 }
 
 fn to_sql(number: u64) -> Result<i64> {

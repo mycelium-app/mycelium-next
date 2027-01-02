@@ -17,7 +17,7 @@ use agent_client_protocol::{
     },
 };
 use runtime_protocol::{
-    command::RunningTurn,
+    command::{Context, Earlier, RunningTurn},
     git::Repository,
     id::{HarnessId, MachineId, Mark, Position, PromptId, Timestamp},
     log::{
@@ -172,12 +172,20 @@ impl Delivery {
     }
 }
 
-/// Entries of one chat, in order. Until a rewind, an item is only ever added at
-/// the end or changed in place.
+/// Entries of one chat, in order and without a gap, from some entry on. Until a rewind or
+/// an older part, an item is only ever added at the end or changed in place.
 #[derive(Default)]
 pub struct Transcript {
+    /// What still counts of the entries before those it has.
+    context: Option<Context>,
     entries: Vec<Entry>,
     items: Vec<Item>,
+    /// The entry that each item began with.
+    origins: Vec<Mark>,
+    /// The entry that is being read.
+    reading: Option<Mark>,
+    /// What began before the entries it has, and shows nothing until more of it comes.
+    begun: Begun,
     waiting: Vec<WaitingPrompt>,
     changed: BTreeSet<usize>,
     route: Option<RouteChanged>,
@@ -195,8 +203,9 @@ pub struct Transcript {
     unusable: Option<ExitCause>,
     paused: Option<ChatPaused>,
     process: ProcessItems,
-    /// Where the turn of each accepted prompt starts, oldest first.
-    turns: Vec<(PromptId, usize)>,
+    /// Where the turn of each accepted prompt starts, oldest first. `None` if that is before
+    /// the entries it has.
+    turns: Vec<(PromptId, Option<usize>)>,
     began: HashMap<Mark, usize>,
     queued: HashMap<PromptId, Mark>,
 }
@@ -209,6 +218,19 @@ struct ProcessItems {
     tools: HashMap<String, usize>,
     /// Only those the log has no answer to.
     questions: HashMap<String, usize>,
+}
+
+#[derive(Default)]
+struct Begun {
+    messages: HashMap<(MessageKind, String), BegunMessage>,
+    tools: HashMap<String, (Mark, Tool)>,
+}
+
+struct BegunMessage {
+    origin: Mark,
+    item: Item,
+    /// The entry that had its first text.
+    began: Option<Mark>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -259,12 +281,28 @@ impl Transcript {
         &self.items
     }
 
-    /// The items of the turn that has this prompt. `None` until the agent has it.
+    /// The entry that each item began with, in the order of the items. It stays the same
+    /// when the items move.
+    pub fn origins(&self) -> &[Mark] {
+        &self.origins
+    }
+
+    /// The items of the turn that has this prompt, as far as they are here. `None` until the
+    /// agent has it.
     pub fn turn(&self, prompt: PromptId) -> Option<Range<usize>> {
         let mut turns = self.turns.iter();
         let (_, start) = turns.find(|(accepted, _)| *accepted == prompt)?;
-        let next = turns.find(|(_, next)| next > start);
-        Some(*start..next.map_or(self.items.len(), |(_, next)| *next))
+        let next = turns.find_map(|(_, next)| (next > start).then_some(*next).flatten());
+        Some(start.unwrap_or_default()..next.unwrap_or(self.items.len()))
+    }
+
+    /// Whether an older part may have more of the turn that has this prompt.
+    pub fn lacks_turn(&self, prompt: PromptId) -> bool {
+        let mut turns = self.turns.iter();
+        let mut waiting = self.waiting.iter();
+        let is_whole = turns.any(|(known, start)| *known == prompt && start.is_some());
+        let is_waiting = waiting.any(|waiting| waiting.id == prompt);
+        self.earlier_than().is_some() && !is_whole && !is_waiting
     }
 
     /// Prompts the agent does not have yet, oldest first.
@@ -375,8 +413,9 @@ impl Transcript {
     pub fn next_queued(&self) -> Option<(PromptId, RawJson)> {
         let mut waiting = self.waiting.iter();
         let next = waiting.find(|prompt| prompt.delivery == Delivery::Queued)?;
-        self.entries
-            .iter()
+        let context = self.context.iter().flat_map(|context| &context.entries);
+        context
+            .chain(&self.entries)
             .rev()
             .find_map(|entry| match entry.read() {
                 Ok(Some(Event::PromptQueued(queued))) if queued.prompt == next.id => {
@@ -389,6 +428,78 @@ impl Transcript {
     /// Where to follow the chat from after a lost connection.
     pub fn newest(&self) -> Option<Mark> {
         self.entries.last().map(Entry::mark)
+    }
+
+    /// The first entry it has.
+    pub fn first(&self) -> Option<Mark> {
+        self.entries.first().map(Entry::mark)
+    }
+
+    /// The first entry it has, if the chat has older ones.
+    pub fn earlier_than(&self) -> Option<Mark> {
+        let context = self.context.as_ref()?;
+        self.first().filter(|_| context.has_earlier)
+    }
+
+    pub fn entry_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether no entry is missing between these and those it has.
+    pub fn goes_on_with(&self, entries: &[Entry]) -> bool {
+        let next = self
+            .newest()
+            .map_or(Position::FIRST, |it| it.position.next());
+        entries.first().is_some_and(|first| first.position <= next)
+    }
+
+    /// Starts anew with entries that come after this context. Keeps what Runtime has not
+    /// confirmed.
+    pub fn begin(&mut self, context: Context) {
+        self.rebuild(Some(context), Vec::new(), Vec::new());
+    }
+
+    /// Puts an older part before the entries it has. All that is shown stays, and what the
+    /// older part began becomes whole.
+    pub fn prepend(&mut self, earlier: Earlier) {
+        let Earlier {
+            mut entries,
+            context,
+        } = earlier;
+        entries.append(&mut self.entries);
+        let asked = self.process.questions.values();
+        let answered: Vec<_> = asked
+            .filter_map(|index| match &self.items[*index] {
+                Item::Question(question) if question.answer != Answer::Open => {
+                    Some((question.request, question.answer.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        let changed = mem::take(&mut self.changed);
+        let origins = mem::take(&mut self.origins).into_iter();
+        let shown = origins.zip(mem::take(&mut self.items)).enumerate();
+        let shown: HashMap<Mark, Item> = shown
+            .filter(|(index, _)| !changed.contains(index))
+            .map(|(_, row)| row)
+            .collect();
+        self.rebuild(Some(context), entries, Vec::new());
+        for index in self.process.questions.values() {
+            if let Item::Question(question) = &mut self.items[*index] {
+                let mut answered = answered.iter();
+                let given = answered.find(|(request, _)| *request == question.request);
+                if let Some((_, answer)) = given {
+                    question.answer = answer.clone();
+                }
+            }
+        }
+
+        let same = self.origins.iter().zip(&self.items);
+        let same = same.map(|(origin, item)| shown.get(origin) == Some(item));
+        self.changed = same
+            .enumerate()
+            .filter_map(|(index, is_same)| (!is_same).then_some(index))
+            .collect();
     }
 
     /// Items that were added or changed since the last call.
@@ -433,9 +544,34 @@ impl Transcript {
             self.entries.partition_point(|entry| entry.position <= to)
         });
         let mut entries = mem::take(&mut self.entries);
-        let dropped = entries.split_off(kept);
+        let mut dropped = entries.split_off(kept);
+        let mut context = self.context.take();
+        if entries.is_empty()
+            && let Some(context) = context.take()
+        {
+            let lost = context.entries.into_iter();
+            let lost = lost.filter(|entry| to.is_none_or(|to| entry.position > to));
+            dropped.splice(0..0, lost);
+        }
+
+        self.rebuild(context, entries, prompts_of(&dropped));
+    }
+
+    /// `lost` are prompts that Runtime has no more.
+    fn rebuild(
+        &mut self,
+        context: Option<Context>,
+        entries: Vec<Entry>,
+        mut lost: Vec<WaitingPrompt>,
+    ) {
         let waiting = mem::take(&mut self.waiting);
         *self = Self::default();
+        for entry in context.iter().flat_map(|context| &context.entries) {
+            self.show(entry);
+        }
+
+        self.hide_begun();
+        self.context = context;
         for entry in entries {
             self.apply(entry);
         }
@@ -445,7 +581,6 @@ impl Transcript {
             .filter(|prompt| prompt.delivery == Delivery::Withdrawn)
             .map(|prompt| prompt.id)
             .collect();
-        let mut lost = prompts_of(&dropped);
         lost.retain(|prompt| !taken_back.contains(&prompt.id));
         for id in taken_back {
             self.set_withdrawn(id, true);
@@ -460,6 +595,41 @@ impl Transcript {
                 self.waiting.push(prompt);
             }
         }
+    }
+
+    /// Leaves out the items of the context, which are only the beginnings of others.
+    fn hide_begun(&mut self) {
+        let process = mem::take(&mut self.process);
+        let began: HashMap<usize, Mark> = self
+            .began
+            .drain()
+            .map(|(mark, index)| (index, mark))
+            .collect();
+        let messages = process.messages.into_iter();
+        self.begun.messages = messages
+            .map(|(key, index)| {
+                let begun = BegunMessage {
+                    origin: self.origins[index],
+                    item: self.items[index].clone(),
+                    began: began.get(&index).copied(),
+                };
+                (key, begun)
+            })
+            .collect();
+        let tools = process.tools.into_iter();
+        self.begun.tools = tools
+            .filter_map(|(id, index)| match &self.items[index] {
+                Item::Tool(tool) => Some((id, (self.origins[index], tool.clone()))),
+                _ => None,
+            })
+            .collect();
+        for (_, start) in &mut self.turns {
+            *start = None;
+        }
+
+        self.items.clear();
+        self.origins.clear();
+        self.changed.clear();
     }
 
     /// Adds the next entry. One that cannot be read shows nothing, and one the
@@ -479,6 +649,7 @@ impl Transcript {
             return;
         };
 
+        self.reading = Some(entry.mark());
         match event {
             Event::PromptQueued(queued) => {
                 self.settle_turned_away();
@@ -598,7 +769,8 @@ impl Transcript {
         } else {
             current
         };
-        self.turns.push((id, start.unwrap_or(self.items.len())));
+        self.turns
+            .push((id, start.unwrap_or(Some(self.items.len()))));
 
         if let Some(prompt) = self.take_waiting(id) {
             self.add_prompt(id, Item::Prompt(prompt.message));
@@ -655,6 +827,7 @@ impl Transcript {
     fn end_process(&mut self) {
         self.running
             .take_if(|turn| matches!(turn, RunningTurn::Own(_)));
+        self.begun = Begun::default();
         let process = mem::take(&mut self.process);
         for index in process.questions.into_values() {
             if let Item::Question(question) = &mut self.items[index] {
@@ -774,7 +947,14 @@ impl Transcript {
         let index = match self.process.messages.get(&key) {
             Some(index) => *index,
             None => {
-                let index = self.add(kind.item());
+                let index = match self.begun.messages.remove(&key) {
+                    Some(begun) => {
+                        let index = self.add_from(begun.origin, begun.item);
+                        self.began.extend(begun.began.map(|mark| (mark, index)));
+                        index
+                    }
+                    None => self.add(kind.item()),
+                };
                 self.process.messages.insert(key, index);
                 index
             }
@@ -824,12 +1004,15 @@ impl Transcript {
         let index = match self.process.tools.get(&id) {
             Some(index) => *index,
             None => {
-                let index = self.add(Item::Tool(Tool {
-                    kind: ToolKind::default(),
-                    title: String::new(),
-                    state: ToolState::Running,
-                    details: Vec::new(),
-                }));
+                let index = match self.begun.tools.remove(&id) {
+                    Some((origin, tool)) => self.add_from(origin, Item::Tool(tool)),
+                    None => self.add(Item::Tool(Tool {
+                        kind: ToolKind::default(),
+                        title: String::new(),
+                        state: ToolState::Running,
+                        details: Vec::new(),
+                    })),
+                };
                 self.process.tools.insert(id, index);
                 index
             }
@@ -860,8 +1043,14 @@ impl Transcript {
     }
 
     fn add(&mut self, item: Item) -> usize {
+        let origin = self.reading.expect("items are only added for an entry");
+        self.add_from(origin, item)
+    }
+
+    fn add_from(&mut self, origin: Mark, item: Item) -> usize {
         let index = self.items.len();
         self.items.push(item);
+        self.origins.push(origin);
         self.changed.insert(index);
         index
     }

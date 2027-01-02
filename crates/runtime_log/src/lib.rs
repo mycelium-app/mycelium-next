@@ -9,6 +9,7 @@ mod error;
 mod follow;
 mod line;
 mod log;
+mod part;
 mod rows;
 mod schema;
 mod sessions;
@@ -19,6 +20,7 @@ pub use error::{Error, Result};
 pub use follow::{Change, Follower};
 pub use line::TermEntries;
 pub use log::{Created, Log, Page, Queued, Withdrawn};
+pub use part::NewestPart;
 pub use sessions::{
     Chunk, ChunkId, FileOutline, HeldSession, SessionBatch, SessionCopy, SessionFile,
     SessionOutline, SessionSaved,

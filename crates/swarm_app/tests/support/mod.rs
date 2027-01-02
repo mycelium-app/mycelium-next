@@ -242,6 +242,7 @@ impl Screen {
                 newest: None,
                 status: Status::Idle,
                 progress: None,
+                context: None,
             }),
             Command::ChangeSettings { changes, based_on } => {
                 self.changes.push(Change {

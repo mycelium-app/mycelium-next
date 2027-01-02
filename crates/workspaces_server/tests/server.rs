@@ -1111,6 +1111,129 @@ async fn a_goal_stops_at_one_usage_limit_while_the_other_cannot_be_checked() {
     assert!(world.prompts().is_empty());
 }
 
+/// More than Runtime sends of a chat at once.
+const LARGE: usize = 600 * 1024;
+
+#[tokio::test(start_paused = true)]
+async fn a_goal_finds_its_turn_before_the_large_end_of_its_chat() {
+    let world = World::new();
+    let chat = world.add_chat(Folder::empty().path());
+    let mut window = world.window().await;
+    set_goal(&mut window, chat, GoalLimits::default()).await;
+    world.prompts_after(1).await;
+    advance(MINUTE).await;
+    world.stop_server();
+    world.finish_turn(chat, "Two of three pass", Some(1_000));
+    advance(MINUTE).await;
+    world.use_tool(chat, LARGE);
+    world.use_tool(chat, LARGE);
+    world.finish_turn(chat, "Something a person asked for", Some(7));
+
+    world.start_server(&world.atlas);
+
+    world.prompts_after(2).await;
+    let mut window = world.window().await;
+    window.ask(Request::Follow).await.unwrap();
+    let goes_on = |item: &Item| matches!(item, Item::Goal(goal) if goal.turns == 2);
+    let Item::Goal(goal) = window.item(&Key::Goal(chat), goes_on).await else {
+        panic!("not a goal");
+    };
+    assert_eq!(goal.tokens, Some(1_000));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_goal_finds_its_turn_in_what_replaced_the_end_of_its_chat() {
+    let world = World::new();
+    let chat = world.add_chat(Folder::empty().path());
+    let mut window = world.window().await;
+    set_goal(&mut window, chat, GoalLimits::default()).await;
+    world.prompts_after(1).await;
+    advance(MINUTE).await;
+    world.stop_server();
+    world.use_tool(chat, LARGE);
+    world.finish_turn(chat, "Never said", Some(7));
+    world.replace_when_read(chat, 1_000);
+
+    world.start_server(&world.atlas);
+
+    world.prompts_after(2).await;
+    let mut window = world.window().await;
+    window.ask(Request::Follow).await.unwrap();
+    let goes_on = |item: &Item| matches!(item, Item::Goal(goal) if goal.turns == 2);
+    let Item::Goal(goal) = window.item(&Key::Goal(chat), goes_on).await else {
+        panic!("not a goal");
+    };
+    assert_eq!(goal.tokens, Some(1_000));
+}
+
+/// A chat whose agent started long ago with an account that has little usage left.
+fn long_chat(world: &World) -> ChatId {
+    let chat = world.add_chat(Folder::empty().path());
+    let account = AccountId::generate();
+    world.set_usage(account, vec![usage_window(Some(SHORT_MS), 90)]);
+    world.start_agent(chat, account);
+    for _ in 0..2_100 {
+        world.use_tool(chat, 1);
+    }
+
+    world.use_tool(chat, LARGE);
+    chat
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_goal_knows_the_account_of_an_agent_that_started_long_ago() {
+    let world = World::new();
+    let chat = long_chat(&world);
+    let mut window = world.window().await;
+
+    set_goal(&mut window, chat, window_limits()).await;
+
+    let limit = |item: &Item| matches!(item, Item::Goal(goal) if matches!(goal.state, GoalState::LimitReached(_)));
+    window.item(&Key::Goal(chat), limit).await;
+    assert!(world.prompts().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_goal_uses_the_newest_account_and_not_one_from_long_ago() {
+    let world = World::new();
+    let chat = long_chat(&world);
+    let account = AccountId::generate();
+    world.set_usage(account, vec![usage_window(Some(SHORT_MS), 10)]);
+    world.start_agent(chat, account);
+    let mut window = world.window().await;
+
+    set_goal(&mut window, chat, window_limits()).await;
+
+    world.prompts_after(1).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_goal_goes_on_with_a_runtime_that_does_not_say_what_came_before() {
+    let world = World::new();
+    world.use_older_runtime();
+    let chat = world.add_chat(Folder::empty().path());
+    let mut window = world.window().await;
+    set_goal(&mut window, chat, GoalLimits::default()).await;
+    world.prompts_after(1).await;
+    advance(MINUTE).await;
+    world.stop_server();
+    world.finish_turn(chat, "Two of three pass", Some(1_000));
+    advance(MINUTE).await;
+    world.use_tool(chat, LARGE);
+    world.finish_turn(chat, "Something a person asked for", Some(7));
+
+    world.start_server(&world.atlas);
+
+    world.prompts_after(2).await;
+    let mut window = world.window().await;
+    window.ask(Request::Follow).await.unwrap();
+    let goes_on = |item: &Item| matches!(item, Item::Goal(goal) if goal.turns == 2);
+    let Item::Goal(goal) = window.item(&Key::Goal(chat), goes_on).await else {
+        panic!("not a goal");
+    };
+    assert_eq!(goal.tokens, Some(1_000));
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_goal_no_longer_says_that_usage_cannot_be_checked_once_it_can() {
     let world = World::new();
@@ -1227,6 +1350,35 @@ async fn a_workflow_runs_its_steps_in_order_and_asks_in_between() {
     let folders = world.started();
     let wanted = ChatFolder::Chosen(folder.path().display().to_string());
     assert!(folders.iter().all(|start| start.folder == wanted));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_workflow_passes_on_an_answer_from_before_the_large_end_of_a_chat() {
+    let world = World::new();
+    let chat = world.add_chat(Folder::empty().path());
+    let mut window = world.window().await;
+    window.ask(Request::Follow).await.unwrap();
+    let steps = json!({ "title": "Release harbour 2.4", "steps": [
+        { "key": "notes", "title": "Write the notes", "prompt": "Write the notes" },
+        { "key": "tag", "title": "Tag it", "prompt": "Tag with {{notes}}", "after": ["notes"] },
+    ] });
+    let proposed = world.call(chat, "propose_workflow", steps).await.unwrap();
+    let id: WorkflowId = proposed
+        .split_whitespace()
+        .find_map(|word| word.trim_end_matches('.').parse().ok())
+        .unwrap();
+    let start = What::StartWorkflow { workflow: id };
+    window.change(start).await.unwrap();
+    let step = world.prompts_after(1).await[0].0;
+    world.stop_server();
+    world.say(step, "Three webhooks fixed");
+    world.use_tool(step, LARGE);
+    world.end_silently(step, None, TurnOutcome::Finished);
+
+    world.start_server(&world.atlas);
+
+    let prompts = world.prompts_after(2).await;
+    assert!(prompts[1].1.contains("Tag with Three webhooks fixed"));
 }
 
 #[tokio::test(start_paused = true)]

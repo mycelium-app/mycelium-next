@@ -689,6 +689,54 @@ fn following_can_begin_anywhere_and_ends_when_asked() {
 }
 
 #[test]
+fn a_chat_opens_with_its_newest_part_and_is_read_back_to_its_start() {
+    let folders = Folders::new();
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    let chat = client.start_chat();
+    for turn in 1..=3 {
+        send(&mut client, chat, "hello");
+        client.follow_until(chat, |seen| outcomes(seen).len() == turn);
+    }
+
+    let all = client.follow_until(chat, |seen| outcomes(seen).len() == 3);
+    client.ask(Command::Unfollow { chat }).unwrap();
+
+    let reply = client.follow(chat, FollowFrom::Newest(5)).unwrap();
+    let Reply::Following {
+        newest,
+        context: Some(context),
+        ..
+    } = reply
+    else {
+        panic!("expected a context, got {reply:?}");
+    };
+    let mut read = client.next_entries(chat);
+
+    assert_eq!(read.len(), 5);
+    assert_eq!(read.last().map(|entry| entry.mark()), newest);
+    assert!(context.has_earlier);
+    assert_eq!(context.entries[0], all.entries()[0]);
+    loop {
+        let earlier = client.ask(Command::ReadEarlier {
+            chat,
+            before: read[0].mark(),
+            count: 7,
+            back_to: None,
+        });
+        let Ok(Reply::Earlier(earlier)) = earlier else {
+            panic!("expected earlier entries, got {earlier:?}");
+        };
+        read.splice(..0, earlier.entries);
+        if !earlier.context.has_earlier {
+            break;
+        }
+    }
+
+    assert_eq!(read[..all.entries().len()], *all.entries());
+}
+
+#[test]
 fn a_chat_in_a_group_is_refused_because_there_are_none() {
     let folders = Folders::new();
     let server = Server::start(&folders);

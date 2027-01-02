@@ -1,6 +1,7 @@
 //! The open chat, or the page where a new one is written.
 
 use std::{
+    cell::RefCell,
     collections::{HashMap, HashSet},
     os::unix::process::CommandExt,
     path::PathBuf,
@@ -44,8 +45,8 @@ use ui_appearance::{
 use crate::{
     attached::Attached,
     chats::{
-        Action, Chat, ChatSetup, Chats, Link, Membership, NewPlace, Problem, Refused, Replaced,
-        TakenBack,
+        Action, Chat, ChatSetup, Chats, Link, Membership, NewPlace, PART, Problem, Refused,
+        Replaced, TakenBack,
     },
     form::Form,
     images::{Message, Picture, pasted},
@@ -53,10 +54,10 @@ use crate::{
     network::{self, Network},
     place::Setup,
     repository,
-    rows::{self, Place},
+    rows::{self, Place, RowOf},
     steps::{self, Summary},
     touch::{self, Entry, Sheet},
-    transcript::{Answer, Ask, Delivery, Item},
+    transcript::{Answer, Ask, Delivery, Item, Transcript},
 };
 
 /// The controls of gpui-component take their sizes from `text`: their own text is
@@ -68,6 +69,8 @@ pub const SIZES: Sizes = Sizes {
 pub const TEXT: Pixels = px(14.);
 const NEW_CHAT_WIDTH: Pixels = px(664.);
 const PROGRESS_WIDTH: Pixels = px(340.);
+/// Older messages are loaded once the list draws a row this close to its first one.
+const NEAR_THE_TOP: usize = 10;
 
 /// What an app adds to the view of its chats.
 pub trait Host: 'static {
@@ -135,8 +138,26 @@ enum Steps {
     Apart,
     /// The line of the first one speaks for it.
     Hidden,
-    /// Below a line for all that finished since the place.
-    First(Place, Summary),
+    /// Below a line for all that finished since the place, which may show them one by one.
+    First(Place, Summary, bool),
+}
+
+/// Where the list last drew its rows.
+#[derive(Default)]
+struct Drawn {
+    top: Pixels,
+    /// The lower edge of each row.
+    edges: HashMap<usize, Pixels>,
+}
+
+/// The row that was read while older ones came, which stays where it was until the person
+/// scrolls.
+struct Held {
+    row: Mark,
+    /// How far its lower edge is below the top of the list.
+    edge: Pixels,
+    /// Where the list was put for that.
+    put: Option<ListOffset>,
 }
 
 /// Whether the open chat, or a new one, has a route to run on.
@@ -157,6 +178,12 @@ pub struct ChatView {
     input: Entity<TextareaState>,
     attached: Entity<Attached>,
     scroller: Entity<MessageScrollerState>,
+    drawn: Rc<RefCell<Drawn>>,
+    held_row: Option<Held>,
+    /// The first entry that the list has, and what each of its items began with.
+    listed: (Option<Mark>, Vec<Mark>),
+    /// Where the list was when older messages were last asked for.
+    asked_at: Option<ListOffset>,
     shown: Option<ChatId>,
     sought: Option<(ChatId, Mark)>,
     /// Whether the window is in front, as the platform last said.
@@ -183,9 +210,9 @@ pub struct ChatView {
     held: bool,
     settings_program: PathBuf,
     now: Rc<dyn Fn() -> ZonedDateTime>,
-    unfolded: HashSet<Place>,
-    /// Where finished steps begin that are shown one by one.
-    shown_steps: HashSet<Place>,
+    unfolded: HashSet<(ChatId, RowOf)>,
+    /// One of each finished steps in a row that are shown one by one.
+    shown_steps: HashSet<(ChatId, RowOf)>,
     forms: HashMap<(ChatId, Mark), Entity<Form>>,
 }
 
@@ -266,6 +293,10 @@ impl ChatView {
             input,
             attached,
             scroller: cx.new(|cx| MessageScrollerState::new(0, cx)),
+            drawn: Rc::default(),
+            held_row: None,
+            listed: (None, Vec::new()),
+            asked_at: None,
             shown: None,
             sought: None,
             in_front: window.is_window_active(),
@@ -299,8 +330,9 @@ impl ChatView {
     }
 
     pub fn fold(&mut self, place: Place, cx: &mut Context<Self>) {
-        if !self.unfolded.remove(&place) {
-            self.unfolded.insert(place);
+        let row = (place.chat, place.of);
+        if !self.unfolded.remove(&row) {
+            self.unfolded.insert(row);
         }
 
         self.remeasure(place, cx);
@@ -308,14 +340,23 @@ impl ChatView {
 
     /// Shows the finished steps from `start` one by one, or as one line again.
     pub fn fold_steps(&mut self, start: Place, cx: &mut Context<Self>) {
-        if !self.shown_steps.remove(&start) {
-            self.shown_steps.insert(start);
-        }
-
         let chats = self.chats.read(cx);
-        let items = chats.chat(start.chat).map(|chat| chat.transcript.items());
-        let steps = items.and_then(|items| steps::around(items, start.index));
-        if let Some(steps) = steps {
+        let transcript = chats.chat(start.chat).map(|chat| &chat.transcript);
+        let steps = transcript.and_then(|transcript| {
+            let steps = steps::around(transcript.items(), start.index)?;
+            let of = transcript.origins()[steps.clone()].iter();
+            let of: Vec<_> = of
+                .map(|origin| (start.chat, RowOf::Entry(*origin)))
+                .collect();
+            Some((steps, of))
+        });
+        if let Some((steps, of)) = steps {
+            let was_shown = of.iter().any(|step| self.shown_steps.contains(step));
+            self.shown_steps.retain(|step| !of.contains(step));
+            if !was_shown {
+                self.shown_steps.insert((start.chat, start.of));
+            }
+
             self.scroller
                 .update(cx, |scroller, cx| scroller.remeasure_items(steps, cx));
         }
@@ -356,23 +397,25 @@ impl ChatView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let chats = self.chats.read(cx).chat(chat);
-        let items = chats.map(|chat| chat.transcript.items());
+        let transcript = self.chats.read(cx).chat(chat).map(|chat| &chat.transcript);
         let is_open = |item: &Item| match item {
             Item::Question(question) => question.answer == Answer::Open,
             _ => false,
         };
-        let questions = items.into_iter().flatten().enumerate();
-        let questions: Vec<_> = questions
-            .filter(|(_, item)| is_open(item))
-            .map(|(index, item)| (index, item.clone()))
+        let items = transcript.into_iter().flat_map(|transcript| {
+            let origins = transcript.origins().iter().copied();
+            origins.zip(transcript.items()).enumerate()
+        });
+        let questions: Vec<_> = items
+            .filter(|(_, (_, item))| is_open(item))
+            .map(|(index, (origin, item))| (index, RowOf::Entry(origin), item.clone()))
             .collect();
         questions
             .into_iter()
-            .map(|(index, item)| {
+            .map(|(index, of, item)| {
                 let form = self.form(chat, &item, window, cx);
-                let place = Place { chat, index };
-                let open = self.unfolded.contains(&place);
+                let place = Place { chat, index, of };
+                let open = self.unfolded.contains(&(chat, of));
                 rows::item(place, &item, open, form, &self.chats.clone(), cx)
             })
             .collect()
@@ -918,7 +961,11 @@ impl ChatView {
                 input.set_placeholder(placeholder, window, cx);
             });
             self.scroller = cx.new(|cx| MessageScrollerState::new(count, cx));
+            self.drawn = Rc::default();
+            self.held_row = None;
+            self.asked_at = None;
         } else {
+            self.put_older_rows(cx);
             let first_waiting = self.item_count(cx);
             let first_changed = changed.and_then(|changed| changed.first().copied());
             let from = first_changed.map_or(first_waiting, |first| first.min(first_waiting));
@@ -939,6 +986,11 @@ impl ChatView {
             });
         }
 
+        let chat = current.and_then(|chat| self.chats.read(cx).chat(chat));
+        self.listed = chat.map_or_else(Default::default, |chat| {
+            let transcript = &chat.transcript;
+            (transcript.first(), transcript.origins().to_vec())
+        });
         self.seek(cx);
         let network = self.network(cx);
         if network.is_some_and(|network| network.group(self.group).is_none()) {
@@ -951,6 +1003,149 @@ impl ChatView {
         self.follow_place(cx);
         self.tell_in_front(cx);
         cx.notify();
+    }
+
+    /// Gives the list the rows that came before those it has. What the person reads stays
+    /// where it is.
+    fn put_older_rows(&mut self, cx: &mut Context<Self>) {
+        let chats = self.chats.read(cx);
+        let chat = self.shown.and_then(|chat| chats.chat(chat));
+        let (Some(chat), (Some(first), listed)) = (chat, &self.listed) else {
+            return;
+        };
+
+        let origins = chat.transcript.origins();
+        let has_older = chat
+            .transcript
+            .first()
+            .is_some_and(|now| now.position < first.position);
+        if !has_older {
+            return;
+        }
+
+        let now: HashMap<Mark, usize> = (0..).zip(origins).map(|(at, row)| (*row, at)).collect();
+        let mut kept: Vec<(usize, usize)> = Vec::new();
+        for (was, row) in listed.iter().enumerate() {
+            let at = now.get(row).copied();
+            let in_order = at.filter(|at| kept.last().is_none_or(|(_, before)| before < at));
+            kept.extend(in_order.map(|at| (was, at)));
+        }
+
+        let starts = [None].into_iter().chain(kept.iter().map(|row| Some(*row)));
+        let gaps: Vec<_> = starts
+            .zip(&kept)
+            .map(|(before, (was, at))| match before {
+                Some((was_before, at_before)) => (was_before + 1..*was, at - at_before - 1),
+                None => (0..*was, *at),
+            })
+            .collect();
+        let boundary = kept.first().map_or(0, |(_, at)| *at);
+        let steps = steps::around(chat.transcript.items(), boundary);
+        let scroller = self.scroller.read(cx);
+        let top = scroller.logical_scroll_top().item_ix;
+        let drawn = self.drawn.take();
+        let edge = drawn.edges.get(&top).map(|edge| *edge - drawn.top);
+        let read = listed.get(top).copied().zip(edge);
+        if scroller.is_following_tail() {
+            self.held_row = None;
+        } else if let Some((row, edge)) = read {
+            let put = None;
+            self.held_row = Some(Held { row, edge, put });
+        }
+
+        self.scroller.update(cx, |scroller, cx| {
+            for (gone, added) in gaps.into_iter().rev() {
+                if !gone.is_empty() || added > 0 {
+                    scroller.splice(gone, added, cx);
+                }
+            }
+
+            if let Some(steps) = steps {
+                scroller.remeasure_items(steps.start..steps.end.min(scroller.item_count()), cx);
+            }
+        });
+    }
+
+    /// Puts the row that is being read back to where it was, before the list is laid out.
+    /// What is above it may have any height.
+    fn hold_row(
+        &mut self,
+        chat: ChatId,
+        list: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.drawn.borrow_mut().top = list.top();
+        let scroller = self.scroller.read(cx);
+        let top = scroller.logical_scroll_top().item_ix;
+        let is_near_the_top = top < 2 * NEAR_THE_TOP && !scroller.is_following_tail();
+        if is_near_the_top && self.only_turn.is_none() {
+            cx.defer_in(window, move |this, _, cx| this.read_earlier(chat, PART, cx));
+        }
+
+        let Some(held) = self.held_row.take() else {
+            return;
+        };
+
+        let scroller = self.scroller.read(cx);
+        let now = scroller.logical_scroll_top();
+        let has_scrolled = held.put.is_some_and(|put| put != now);
+        let transcript = self.chats.read(cx).chat(chat).map(|chat| &chat.transcript);
+        let row = transcript.and_then(|transcript| {
+            let mut origins = transcript.origins().iter();
+            origins.position(|origin| *origin == held.row)
+        });
+        let Some(row) = row.filter(|_| !has_scrolled && !scroller.is_following_tail()) else {
+            return;
+        };
+
+        let width = size(list.size.width.into(), AvailableSpace::MinContent);
+        let mut item_ix = row + 1;
+        let mut above = px(0.);
+        while above < held.edge && item_ix > 0 {
+            item_ix -= 1;
+            let content = self.framed_row(chat, item_ix, window, cx);
+            let is_first = item_ix == 0;
+            let mut content = div()
+                .w_full()
+                .when(is_first, |this| this.pt_2())
+                .child(div().w_full().min_w_0().px_3().child(content))
+                .into_any_element();
+            above += content.layout_as_root(width, window, cx).height;
+        }
+
+        let put = ListOffset {
+            item_ix,
+            offset_in_item: (above - held.edge).max(px(0.)),
+        };
+        if put != now {
+            self.scroller
+                .update(cx, |scroller, cx| scroller.scroll_to_offset(put, cx));
+        }
+
+        self.held_row = Some(Held {
+            put: Some(put),
+            ..held
+        });
+    }
+
+    /// Loads what is older than the first row, if the person may soon see that.
+    fn read_earlier(&mut self, chat: ChatId, count: u32, cx: &mut Context<Self>) {
+        let chats = self.chats.read(cx);
+        let known = chats.chat(chat).filter(|_| self.shown == Some(chat));
+        let Some(known) = known.filter(|known| known.earlier_than().is_some()) else {
+            return;
+        };
+
+        let at = self.scroller.read(cx).logical_scroll_top();
+        if known.is_unreadable() && self.asked_at == Some(at) {
+            return;
+        }
+
+        self.asked_at = Some(at);
+        self.chats.update(cx, |chats, cx| {
+            chats.read_earlier(chat, count, None, cx);
+        });
     }
 
     fn seek(&mut self, cx: &mut Context<Self>) {
@@ -966,11 +1161,21 @@ impl ChatView {
         };
 
         let row = chat.transcript.row_of(entry);
+        let first = chat.transcript.earlier_than();
+        let is_older = first.is_some_and(|first| entry.position < first.position);
+        if row.is_none() && is_older && !chat.is_unreadable() {
+            self.chats.update(cx, |chats, cx| {
+                chats.read_earlier(sought, PART, Some(entry), cx);
+            });
+            return;
+        }
+
         if chat.has_history() {
             self.sought = None;
         }
 
         if let Some(row) = row {
+            self.held_row = None;
             self.scroller.update(cx, |scroller, cx| {
                 scroller.scroll_to_item(row, cx);
             });
@@ -1023,6 +1228,26 @@ impl ChatView {
         })
     }
 
+    /// A row in the width that the person chose, with the space below it.
+    fn framed_row(
+        &mut self,
+        chat: ChatId,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let row = self.row(chat, index, window, cx);
+        let widest = appearance(cx).chat_width.widest();
+        div().h_flex().justify_center().children(row.map(|row| {
+            div()
+                .w_full()
+                .min_w_0()
+                .when_some(widest, Styled::max_w)
+                .pb_4()
+                .child(row)
+        }))
+    }
+
     fn row(
         &mut self,
         chat: ChatId,
@@ -1030,8 +1255,6 @@ impl ChatView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let place = Place { chat, index };
-        let open = self.unfolded.contains(&place);
         let chats = self.chats.read(cx);
         let transcript = &chats.chat(chat)?.transcript;
         let items = transcript.items();
@@ -1044,12 +1267,21 @@ impl ChatView {
             return None;
         }
 
+        if index < NEAR_THE_TOP && only.is_none() && transcript.earlier_than().is_some() {
+            cx.defer_in(window, move |this, _, cx| this.read_earlier(chat, PART, cx));
+        }
+
+        let chats = self.chats.read(cx);
+        let transcript = &chats.chat(chat)?.transcript;
+        let items = transcript.items();
         if let Some(item) = items.get(index).cloned() {
-            let (line, is_shown) = match self.steps_at(place, items) {
+            let of = RowOf::Entry(transcript.origins()[index]);
+            let place = Place { chat, index, of };
+            let open = self.unfolded.contains(&(chat, of));
+            let (line, is_shown) = match self.steps_at(place, transcript) {
                 Steps::Apart => (None, true),
                 Steps::Hidden => (None, false),
-                Steps::First(start, summary) => {
-                    let shown = self.shown_steps.contains(&start);
+                Steps::First(start, summary, shown) => {
                     (Some(rows::steps(start, summary, shown, cx)), shown)
                 }
             };
@@ -1079,12 +1311,16 @@ impl ChatView {
             .nth(index - items.len())
             .filter(|prompt| only.is_none_or(|only| only == prompt.id))
             .cloned();
-        waiting
-            .map(|waiting| rows::waiting(place, &waiting, has_started, connected, is_under_way, cx))
+        waiting.map(|waiting| {
+            let of = RowOf::Waiting(waiting.id);
+            let place = Place { chat, index, of };
+            rows::waiting(place, &waiting, has_started, connected, is_under_way, cx)
+        })
     }
 
-    fn steps_at(&self, place: Place, items: &[Item]) -> Steps {
+    fn steps_at(&self, place: Place, transcript: &Transcript) -> Steps {
         let index = place.index;
+        let items = transcript.items();
         if !steps::is_finished(items, index) {
             return Steps::Apart;
         }
@@ -1098,12 +1334,19 @@ impl ChatView {
             return Steps::Apart;
         };
 
+        let origins = transcript.origins();
         let start = Place {
             index: around.start,
+            of: RowOf::Entry(origins[around.start]),
             ..place
         };
+        let mut steps = origins[around.clone()].iter();
+        let is_shown = steps.any(|origin| {
+            let step = (place.chat, RowOf::Entry(*origin));
+            self.shown_steps.contains(&step)
+        });
         if follows_another {
-            return if self.shown_steps.contains(&start) {
+            return if is_shown {
                 Steps::Apart
             } else {
                 Steps::Hidden
@@ -1118,7 +1361,7 @@ impl ChatView {
             return Steps::Apart;
         }
 
-        Steps::First(start, steps::summary(finished.into_iter()))
+        Steps::First(start, steps::summary(finished.into_iter()), is_shown)
     }
 
     /// The fields of an open question, as filled in so far.
@@ -1237,22 +1480,49 @@ impl ChatView {
 
     fn messages(&self, chat: ChatId, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let window = cx.entity();
-        MessageScroller::new("messages", self.scroller.clone(), move |index, view, cx| {
-            let row = window.update(cx, |this, cx| this.row(chat, index, view, cx));
-            let widest = appearance(cx).chat_width.widest();
-            div().h_flex().justify_center().children(row.map(|row| {
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .when_some(widest, Styled::max_w)
-                    .pb_4()
-                    .child(row)
-            }))
-        })
-        .with_row_style(StyleRefinement::default().pb_0())
-        .with_bottom_fade(cx.theme().background)
-        .flex_1()
-        .min_h_0()
+        let drawn = self.drawn.clone();
+        let list =
+            MessageScroller::new("messages", self.scroller.clone(), move |index, view, cx| {
+                let row = window.update(cx, |this, cx| this.framed_row(chat, index, view, cx));
+                let drawn = drawn.clone();
+                let edge = canvas(
+                    move |bounds, _, _| {
+                        drawn.borrow_mut().edges.insert(index, bounds.bottom());
+                    },
+                    |_, _, _, _| {},
+                );
+                row.relative().child(edge.absolute().size_full())
+            })
+            .with_row_style(StyleRefinement::default().pb_0())
+            .with_bottom_fade(cx.theme().background);
+        let window = cx.entity();
+        let holds = canvas(
+            move |bounds, view, cx| {
+                window.update(cx, |this, cx| this.hold_row(chat, bounds, view, cx));
+            },
+            |_, _, _, _| {},
+        );
+        let loads_slowly = self
+            .chats
+            .read(cx)
+            .chat(chat)
+            .is_some_and(Chat::loads_slowly);
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .child(holds.absolute().size_full())
+            .child(list)
+            .when(loads_slowly, |this| {
+                let loading = div()
+                    .id("loading-earlier")
+                    .test_support()
+                    .role(Role::Status)
+                    .aria_label("Loading earlier messages")
+                    .child(Spinner::new().small());
+                let top = div().absolute().top_2().left_0().right_0().h_flex();
+                this.child(top.justify_center().child(loading))
+            })
     }
 
     /// What the agent is doing, said aloud by a screen reader when it changes.
@@ -2162,6 +2432,17 @@ impl Render for ChatView {
                 self.scroller.update(cx, |scroller, cx| {
                     scroller.remeasure_items(0..scroller.item_count(), cx);
                     scroller.scroll_to_end(cx);
+                });
+            }
+
+            let transcript = self.chats.read(cx).chat(chat).map(|chat| &chat.transcript);
+            let lacking = transcript
+                .filter(|transcript| only_turn.is_some_and(|turn| transcript.lacks_turn(turn)));
+            if let Some(transcript) = lacking {
+                let held = u32::try_from(transcript.entry_count()).unwrap_or(u32::MAX);
+                let count = held.max(PART);
+                cx.defer_in(window, move |this, _, cx| {
+                    this.read_earlier(chat, count, cx)
                 });
             }
 

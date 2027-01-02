@@ -311,6 +311,7 @@ fn answer(
                 newest,
                 status,
                 progress: None,
+                context: None,
             });
         }
         Command::StartChat(start) => {

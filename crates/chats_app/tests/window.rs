@@ -14,7 +14,7 @@ use std::{
 
 use chats_app::window::{self, ChatsWindow};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext, BackGestureEvent, BackGesturePhase, ClipboardEntry,
+    AnyWindowHandle, App, AppContext, BackGestureEvent, BackGesturePhase, Bounds, ClipboardEntry,
     ClipboardItem, Decorations, Entity, Image, ImageFormat, LongPressEvent, Pixels, PlatformInput,
     Role, ScrollDelta, ScrollEvent, ScrollSource, TestAppContext, Tiling, TouchPhase,
     VisualTestContext, Window,
@@ -29,8 +29,8 @@ use runtime_protocol::{
     account::{Login, OfferedModel},
     client::RequestError,
     command::{
-        ChatProgress, ChatSummary, Command, CommandError, ErrorReason, FollowFrom, FromServer,
-        HarnessState, HarnessSummary, MachineSummary, ProgressAmount, Reply, StartChat,
+        ChatProgress, ChatSummary, Command, CommandError, Earlier, ErrorReason, FollowFrom,
+        FromServer, HarnessState, HarnessSummary, MachineSummary, ProgressAmount, Reply, StartChat,
     },
     git::{Forge, GIT_TOOLS, GitRules, GitTool, GitTools, PushRule},
     id::{
@@ -245,7 +245,22 @@ fn acp(chat: ChatId, from: AcpSide, message: Value) -> FromServer {
     entries(chat, 4, vec![event])
 }
 
+/// These events, after entries that show nothing.
 fn entries(chat: ChatId, first: u64, events: Vec<Event>) -> FromServer {
+    let before = (1..first).map(|position| Entry {
+        position: Position(position),
+        term: Term::FIRST,
+        at: Timestamp(0),
+        kind: "of_a_later_version".to_owned(),
+        data: RawJson::of(&json!({})).unwrap(),
+    });
+    FromServer::Entries {
+        chat,
+        entries: before.chain(log(first, events)).collect(),
+    }
+}
+
+fn log(first: u64, events: Vec<Event>) -> Vec<Entry> {
     let entries = (first..).zip(events).map(|(position, event)| Entry {
         position: Position(position),
         term: Term::FIRST,
@@ -253,10 +268,7 @@ fn entries(chat: ChatId, first: u64, events: Vec<Event>) -> FromServer {
         kind: event.kind().to_owned(),
         data: event.data().unwrap(),
     });
-    FromServer::Entries {
-        chat,
-        entries: entries.collect(),
-    }
+    entries.collect()
 }
 
 fn starting() -> Event {
@@ -1096,6 +1108,7 @@ fn the_bar_of_a_moving_chat_is_as_wide_as_a_phone(cx: &mut TestAppContext) {
             newest: None,
             status: Status::Working,
             progress: None,
+            context: None,
         }))
         .unwrap();
     let mut progress = moving(Some((49_999_000_000, 50_000_000_000)));
@@ -1154,6 +1167,7 @@ fn a_moving_chat_that_is_opened_again_shows_its_progress(cx: &mut TestAppContext
             newest: None,
             status: Status::Working,
             progress: moving(Some((340_000_000, 1_200_000_000))),
+            context: None,
         }))
         .unwrap();
 
@@ -2330,7 +2344,7 @@ fn follow_link(
     });
     screen.offer(vec![claude(None, HarnessState::Ready)], cx);
     let (command, answer) = screen.runtime.asked();
-    let from = FollowFrom::Start;
+    let from = FollowFrom::Newest(200);
     assert_eq!(command, Command::Follow { chat, from });
     answer
 }
@@ -3858,6 +3872,7 @@ fn open_find(source: Source, position: u64, cx: &mut TestAppContext) -> Screen {
         newest: Some(newest),
         status: Status::Idle,
         progress: None,
+        context: None,
     };
     answer.send(Ok(following)).unwrap();
     let rest = history.split_off(20);
@@ -3903,7 +3918,7 @@ fn an_archived_chat_is_found_and_opened(cx: &mut TestAppContext) {
     screen.click("You: herons", cx);
 
     let (command, _) = screen.runtime.asked();
-    let from = FollowFrom::Start;
+    let from = FollowFrom::Newest(200);
     assert_eq!(command, Command::Follow { chat, from });
     assert!(screen.sees("Restore", cx));
 }
@@ -4406,4 +4421,501 @@ fn an_archived_chat_is_restored_on_a_phone(cx: &mut TestAppContext) {
     let archived = false;
     assert_eq!(command, Command::SetArchived { chat, archived });
     assert!(screen.sees("No archived chats", cx));
+}
+
+/// A node that holds a long chat, and sends of it what a client asks for.
+struct LongChat {
+    summary: ChatSummary,
+    log: Vec<Entry>,
+    /// The entries where what goes on for long began.
+    beginnings: Vec<u64>,
+    knows_parts: bool,
+}
+
+impl LongChat {
+    fn new(log: Vec<Entry>) -> Self {
+        Self {
+            summary: summary("Older"),
+            log,
+            beginnings: Vec::new(),
+            knows_parts: true,
+        }
+    }
+
+    fn of_messages(count: usize) -> Self {
+        Self::new(messages(1, count))
+    }
+
+    fn open(&self, screen: &mut Screen, cx: &mut TestAppContext) {
+        screen.runtime.connect(vec![self.summary.clone()], cx);
+        if !is_listed(screen, "Older", cx) {
+            screen.click("Chats", cx);
+        }
+
+        screen.click("Older", cx);
+    }
+
+    fn newest(&self) -> Mark {
+        self.log.last().unwrap().mark()
+    }
+
+    fn before(&self, end: usize, count: usize) -> (Vec<Entry>, runtime_protocol::command::Context) {
+        let start = end.saturating_sub(count);
+        let counts = |entry: &&Entry| {
+            entry.kind == "chat_created" || self.beginnings.contains(&entry.position.0)
+        };
+        let context = runtime_protocol::command::Context {
+            entries: self.log[..start].iter().filter(counts).cloned().collect(),
+            has_earlier: start > 0,
+        };
+        (self.log[start..end].to_vec(), context)
+    }
+
+    /// Answers what the app asks for next about this chat. Calls `between` whenever the
+    /// person could see something new.
+    fn answer(
+        &self,
+        screen: &mut Screen,
+        cx: &mut TestAppContext,
+        mut between: impl FnMut(&Screen, &mut TestAppContext),
+    ) -> Command {
+        cx.run_until_parked();
+        let (command, answer) = screen.runtime.asked();
+        let chat = self.summary.chat;
+        let following = |context| Reply::Following {
+            newest: Some(self.newest()),
+            status: Status::Idle,
+            progress: None,
+            context,
+        };
+        match command {
+            Command::Follow {
+                from: FollowFrom::Newest(count),
+                ..
+            } => {
+                let count = usize::try_from(count).unwrap();
+                let (entries, context) = self.before(self.log.len(), count);
+                let context = self.knows_parts.then_some(context);
+                answer.send(Ok(following(context))).unwrap();
+                between(screen, cx);
+                screen.receive(FromServer::Entries { chat, entries });
+                between(screen, cx);
+            }
+            Command::Follow {
+                from: FollowFrom::Start,
+                ..
+            } => {
+                answer.send(Ok(following(None))).unwrap();
+                for page in self.log.chunks(500) {
+                    let entries = page.to_vec();
+                    screen.receive(FromServer::Entries { chat, entries });
+                    between(screen, cx);
+                }
+            }
+            Command::ReadEarlier {
+                before,
+                count,
+                back_to,
+                ..
+            } => {
+                let end = usize::try_from(before.position.0).unwrap() - 1;
+                let back =
+                    back_to.map_or(0, |to| end + 1 - usize::try_from(to.position.0).unwrap());
+                let count = usize::try_from(count).unwrap().max(back);
+                let (entries, context) = self.before(end, count);
+                let earlier = Earlier { entries, context };
+                answer.send(Ok(Reply::Earlier(earlier))).unwrap();
+                between(screen, cx);
+            }
+            _ => panic!("not about a chat: {command:?}"),
+        }
+
+        command
+    }
+}
+
+fn created() -> Event {
+    let created = ChatCreated {
+        group: None,
+        folder: ChatFolder::Throwaway,
+        tags: BTreeSet::new(),
+        route: None,
+        agent: None,
+        limits: Default::default(),
+    };
+    created.into()
+}
+
+/// How a chat with this many messages began. They take different heights.
+fn messages(first: u64, count: usize) -> Vec<Entry> {
+    let messages = (1..=count).flat_map(|number| {
+        let prompt = PromptId::generate();
+        let text = format!("Heron {number}{}", " and on".repeat(number * 37 % 90));
+        let content = RawJson::of(&json!([{ "type": "text", "text": text }])).unwrap();
+        let message_id = format!("u{number}");
+        let accepted = PromptAccepted { prompt, message_id };
+        [
+            Event::from(PromptQueued { prompt, content }),
+            accepted.into(),
+        ]
+    });
+    log(first, [created()].into_iter().chain(messages).collect())
+}
+
+/// The messages of a `LongChat` that the window shows, and where they are.
+fn herons(screen: &Screen, cx: &mut TestAppContext) -> BTreeMap<usize, Bounds<Pixels>> {
+    screen.act(cx, |window, _| {
+        let rows = window.find_all_by_role(Role::Article).into_iter();
+        let rows = rows.filter_map(|row| {
+            let text = row.label()?.strip_prefix("You: Heron ")?;
+            let number = text.split(' ').next()?.parse().ok()?;
+            Some((number, row.bounds()))
+        });
+        rows.collect()
+    })
+}
+
+fn scroll_messages(screen: &Screen, by: Pixels, cx: &mut TestAppContext) {
+    screen.act(cx, |window, cx| {
+        let messages = ScrollEvent {
+            position: point(window.viewport_size().width / 2., px(300.)),
+            delta: ScrollDelta::Pixels(point(px(0.), by)),
+            ..ScrollEvent::default()
+        };
+        window.dispatch_event(PlatformInput::Scroll(messages), cx);
+    });
+}
+
+/// Scrolls up until the app asks for something.
+fn scroll_until_it_asks(screen: &Screen, cx: &mut TestAppContext) {
+    for _ in 0..200 {
+        cx.run_until_parked();
+        if !screen.runtime.requests.is_empty() {
+            return;
+        }
+
+        scroll_messages(screen, px(300.), cx);
+    }
+
+    panic!("nothing was asked for");
+}
+
+fn nothing(_: &Screen, _: &mut TestAppContext) {}
+
+#[gpui_kit::test]
+fn a_long_chat_opens_at_its_newest_message_in_one_step(cx: &mut TestAppContext) {
+    for width in [360., 1120.] {
+        let mut screen = Screen::new(px(width), cx);
+        let chat = LongChat::of_messages(600);
+        chat.open(&mut screen, cx);
+        let mut drawn = Vec::new();
+
+        chat.answer(&mut screen, cx, |screen, cx| {
+            drawn.push(herons(screen, cx));
+            cx.executor().advance_clock(Duration::from_millis(400));
+        });
+
+        let first = drawn.iter().find(|rows| !rows.is_empty()).unwrap();
+        assert!(first.contains_key(&600), "{:?}", first.keys());
+        let oldest = drawn.iter().filter_map(|rows| rows.keys().next()).min();
+        assert!(oldest.unwrap() > &570, "{oldest:?}");
+        assert!(screen.runtime.requests.is_empty());
+    }
+}
+
+#[gpui_kit::test]
+fn what_is_read_stays_in_place_while_older_messages_come(cx: &mut TestAppContext) {
+    for width in [360., 1120.] {
+        let mut screen = Screen::new(px(width), cx);
+        let chat = LongChat::of_messages(260);
+        chat.open(&mut screen, cx);
+        chat.answer(&mut screen, cx, nothing);
+
+        for first in [161, 61] {
+            scroll_until_it_asks(&screen, cx);
+            let before = herons(&screen, cx);
+            assert!(before.keys().next().unwrap() >= &first);
+
+            let asked = chat.answer(&mut screen, cx, nothing);
+            let position = Position(2 * first as u64);
+            assert!(
+                matches!(asked, Command::ReadEarlier { before, count: 200, back_to: None, .. } if before.position == position),
+                "{asked:?}"
+            );
+            assert_eq!(herons(&screen, cx), before);
+
+            scroll_messages(&screen, px(50.), cx);
+            let after = herons(&screen, cx);
+            let moved = before.iter().filter_map(|(row, was)| {
+                let now = after.get(row)?;
+                Some(now.top() - was.top())
+            });
+            let moved: Vec<_> = moved.collect();
+            assert!(!moved.is_empty());
+            assert!(moved.iter().all(|by| *by == px(50.)), "{moved:?}");
+        }
+
+        for _ in 0..200 {
+            scroll_messages(&screen, px(300.), cx);
+        }
+
+        assert!(herons(&screen, cx).contains_key(&1));
+        assert!(screen.runtime.requests.is_empty());
+    }
+}
+
+#[gpui_kit::test]
+fn a_chat_that_is_opened_again_shows_what_it_has_and_asks_for_what_is_new(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(px(1120.), cx);
+    let mut chat = LongChat::of_messages(300);
+    chat.open(&mut screen, cx);
+    chat.answer(&mut screen, cx, nothing);
+    let before = herons(&screen, cx);
+
+    screen.lose("The server was stopped", None);
+    let still = herons(&screen, cx);
+    assert!(before.keys().eq(still.keys()), "{still:?}");
+    let after = chat.newest();
+    screen.runtime.connect(vec![chat.summary.clone()], cx);
+    let (command, _) = screen.runtime.asked();
+    assert_eq!(
+        command,
+        Command::Follow {
+            chat: chat.summary.chat,
+            from: FollowFrom::After(after),
+        }
+    );
+    chat.log = messages(1, 301);
+    screen.receive(FromServer::Entries {
+        chat: chat.summary.chat,
+        entries: chat.log[601..].to_vec(),
+    });
+
+    assert!(herons(&screen, cx).contains_key(&301));
+}
+
+#[gpui_kit::test]
+fn a_chat_that_lost_all_it_shows_opens_anew_at_its_newest_message(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(px(1120.), cx);
+    let chat = LongChat::of_messages(300);
+    chat.open(&mut screen, cx);
+    chat.answer(&mut screen, cx, nothing);
+
+    let id = chat.summary.chat;
+    let to = Some(Position(101));
+    screen.receive(FromServer::Rewound { chat: id, to });
+    cx.run_until_parked();
+    let (command, answer) = screen.runtime.asked();
+    assert_eq!(command, Command::Unfollow { chat: id });
+    answer.send(Ok(Reply::Done)).unwrap();
+    let replaced = chat.log[101..].iter().cloned().map(|entry| Entry {
+        term: Term(2),
+        ..entry
+    });
+    let log = chat.log[..101].iter().cloned().chain(replaced).collect();
+    let chat = LongChat { log, ..chat };
+    let asked = chat.answer(&mut screen, cx, nothing);
+
+    let from = FollowFrom::Newest(200);
+    assert_eq!(asked, Command::Follow { chat: id, from });
+    let shown = herons(&screen, cx);
+    assert_eq!(shown.keys().next_back(), Some(&300));
+    let refused = screen.act(cx, |window, _| window.find_all_by_role(Role::Alert).len());
+    assert_eq!(refused, 0);
+}
+
+#[gpui_kit::test]
+fn a_node_that_knows_no_parts_is_asked_for_the_whole_chat(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(px(1120.), cx);
+    let chat = LongChat {
+        knows_parts: false,
+        ..LongChat::of_messages(300)
+    };
+    chat.open(&mut screen, cx);
+    chat.answer(&mut screen, cx, nothing);
+
+    let asked = chat.answer(&mut screen, cx, nothing);
+    let from = FollowFrom::Start;
+    let id = chat.summary.chat;
+    assert_eq!(asked, Command::Follow { chat: id, from });
+    assert!(herons(&screen, cx).contains_key(&300));
+
+    for _ in 0..200 {
+        scroll_messages(&screen, px(600.), cx);
+    }
+
+    assert!(herons(&screen, cx).contains_key(&1));
+    assert!(screen.runtime.requests.is_empty());
+}
+
+#[gpui_kit::test]
+fn a_find_that_is_older_than_the_newest_messages_is_gone_to(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(px(1120.), cx);
+    let chat = LongChat::of_messages(400);
+    let id = chat.summary.chat;
+    screen.runtime.connect(vec![chat.summary.clone()], cx);
+    let answer = search_for(&mut screen, "herons", cx);
+    answer_with(answer, vec![found(id, Source::Person, 40, "herons")]);
+    screen.click("You: herons", cx);
+    chat.answer(&mut screen, cx, nothing);
+
+    let asked = chat.answer(&mut screen, cx, nothing);
+
+    let wanted = Mark {
+        position: Position(40),
+        term: Term::FIRST,
+    };
+    assert!(
+        matches!(asked, Command::ReadEarlier { back_to: Some(to), .. } if to == wanted),
+        "{asked:?}"
+    );
+    let shown = herons(&screen, cx);
+    assert!(shown.contains_key(&20), "{:?}", shown.keys());
+}
+
+#[gpui_kit::test]
+fn only_slow_loading_of_older_messages_shows(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(px(1120.), cx);
+    let chat = LongChat::of_messages(300);
+    chat.open(&mut screen, cx);
+    chat.answer(&mut screen, cx, nothing);
+    let loading = "Loading earlier messages";
+    scroll_until_it_asks(&screen, cx);
+
+    cx.executor().advance_clock(Duration::from_millis(499));
+    assert!(!screen.sees(loading, cx));
+    cx.executor().advance_clock(Duration::from_millis(1));
+    assert!(screen.sees(loading, cx));
+
+    chat.answer(&mut screen, cx, nothing);
+    assert!(!screen.sees(loading, cx));
+}
+
+#[gpui_kit::test]
+fn older_messages_that_could_not_be_loaded_are_asked_for_when_scrolling_on(
+    cx: &mut TestAppContext,
+) {
+    let mut screen = Screen::new(px(1120.), cx);
+    let chat = LongChat::of_messages(300);
+    chat.open(&mut screen, cx);
+    chat.answer(&mut screen, cx, nothing);
+    scroll_until_it_asks(&screen, cx);
+    let before = herons(&screen, cx);
+
+    let (_, answer) = screen.runtime.asked();
+    answer.send(refused("The disk is busy")).unwrap();
+    assert_eq!(herons(&screen, cx), before);
+    assert!(screen.runtime.requests.is_empty());
+
+    scroll_messages(&screen, px(20.), cx);
+    assert_ne!(herons(&screen, cx), before);
+    let asked = chat.answer(&mut screen, cx, nothing);
+    assert!(matches!(asked, Command::ReadEarlier { .. }));
+    assert!(screen.runtime.requests.is_empty());
+}
+
+#[gpui_kit::test]
+fn older_messages_are_asked_for_once_when_the_connection_is_gone(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(px(1120.), cx);
+    let chat = LongChat::of_messages(300);
+    chat.open(&mut screen, cx);
+    chat.answer(&mut screen, cx, nothing);
+    scroll_until_it_asks(&screen, cx);
+
+    let (_, answer) = screen.runtime.asked();
+    answer.send(Err(RequestError::Disconnected)).unwrap();
+
+    assert!(!herons(&screen, cx).is_empty());
+    assert!(screen.runtime.requests.is_empty());
+}
+
+#[gpui_kit::test]
+fn a_chat_whose_log_was_replaced_is_followed_again_without_an_error(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(px(1120.), cx);
+    let chat = LongChat::of_messages(300);
+    chat.open(&mut screen, cx);
+    chat.answer(&mut screen, cx, nothing);
+    scroll_until_it_asks(&screen, cx);
+    let before = herons(&screen, cx);
+
+    let (_, answer) = screen.runtime.asked();
+    let changed = CommandError {
+        reason: ErrorReason::Changed,
+        message: "The entry was replaced".to_owned(),
+    };
+    answer.send(Err(RequestError::Refused(changed))).unwrap();
+    cx.run_until_parked();
+
+    let (asked, _) = screen.runtime.asked();
+    let from = FollowFrom::After(chat.newest());
+    let id = chat.summary.chat;
+    assert_eq!(asked, Command::Follow { chat: id, from });
+    assert_eq!(herons(&screen, cx), before);
+    let told = screen.act(cx, |window, cx| window.notifications(cx).len());
+    assert_eq!(told, 0);
+}
+
+fn from_agent(message: &Value) -> Event {
+    let message = AcpMessage {
+        from: AcpSide::Agent,
+        message: RawJson::of(message).unwrap(),
+    };
+    message.into()
+}
+
+fn region_form() -> Event {
+    from_agent(&json!({
+        "jsonrpc": "2.0", "id": 1, "method": "elicitation/create",
+        "params": { "mode": "form", "sessionId": "s", "message": "Where should it run?",
+            "requestedSchema": { "type": "object", "properties": {
+                "contact": { "type": "string", "title": "Contact" }
+            } } }
+    }))
+}
+
+#[gpui_kit::test]
+fn what_is_opened_and_filled_in_stays_so_when_older_messages_come(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(px(1120.), cx);
+    let mut events = vec![
+        tool("1", "Read webhooks.rs", "read", "completed"),
+        tool("2", "Edit webhooks.rs", "edit", "completed"),
+        tool("3", "Edit retries.rs", "edit", "completed"),
+        tool("4", "cargo test", "execute", "failed"),
+        region_form(),
+    ];
+    let words = (events.len()..202).map(|_| {
+        from_agent(&json!({
+            "jsonrpc": "2.0", "method": "session/update",
+            "params": { "sessionId": "s", "update": {
+                "sessionUpdate": "agent_message_chunk", "messageId": "m",
+                "content": { "type": "text", "text": "on " }
+            } }
+        }))
+    });
+    events.extend(words);
+    let mut history = messages(1, 20);
+    history.extend(log(42, events));
+    let chat = LongChat::new(history);
+    chat.open(&mut screen, cx);
+    chat.answer(&mut screen, cx, nothing);
+    assert!(!screen.sees("Edit retries.rs, Done", cx));
+    screen.click("Edited 1 file, 1 failed", cx);
+    assert!(screen.sees("Edit retries.rs, Done", cx));
+    screen.click("Contact", cx);
+    screen.act(cx, |window, cx| window.input("sam", cx));
+
+    let asked = chat.answer(&mut screen, cx, nothing);
+    assert!(matches!(asked, Command::ReadEarlier { .. }));
+
+    assert!(screen.sees("Edit retries.rs, Done", cx));
+    let contact = screen.act(cx, |window, _| {
+        let field = window.find_by_label("Contact");
+        (field.value().map(ToOwned::to_owned), field.focused())
+    });
+    assert_eq!(contact, (Some("sam".to_owned()), Some(true)));
+    scroll_messages(&screen, px(200.), cx);
+    assert!(screen.sees("Read webhooks.rs, Done", cx));
+    screen.click("Read 1 file, edited 2 files, 1 failed", cx);
+    assert!(!screen.sees("Edit retries.rs, Done", cx));
+    assert!(!screen.sees("Read webhooks.rs, Done", cx));
 }

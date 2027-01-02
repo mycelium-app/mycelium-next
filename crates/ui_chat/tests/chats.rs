@@ -198,6 +198,7 @@ fn a_status_that_overtakes_the_answer_to_following_is_kept(cx: &mut TestAppConte
         newest: None,
         status: Status::Idle,
         progress: None,
+        context: None,
     };
     answer.send(Ok(earlier)).unwrap();
     cx.run_until_parked();

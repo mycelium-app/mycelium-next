@@ -1220,7 +1220,7 @@ fn a_machine_that_a_group_does_not_allow_neither_shows_nor_uses_its_chats() {
     });
     assert!(matches!(listed, Ok(Reply::Chats(chats)) if chats.len() == 1));
     let mut reader = server.connect();
-    finished_turns(&mut reader, chat, 1);
+    let newest = finished_turns(&mut reader, chat, 1).mark(3);
 
     change(&mut client, SettingId::Group(None), &group).unwrap();
 
@@ -1229,6 +1229,13 @@ fn a_machine_that_a_group_does_not_allow_neither_shows_nor_uses_its_chats() {
     wait_until(|| client.list(BTreeSet::new()), Vec::is_empty);
     let followed = client.follow(chat, FollowFrom::Start);
     assert_eq!(reason(followed), ErrorReason::NotAllowed);
+    let earlier = client.ask(Command::ReadEarlier {
+        chat,
+        before: newest,
+        count: 10,
+        back_to: None,
+    });
+    assert_eq!(reason(earlier), ErrorReason::NotAllowed);
     let deleted = client.ask(Command::DeleteChat { chat });
     assert_eq!(reason(deleted), ErrorReason::NotAllowed);
 

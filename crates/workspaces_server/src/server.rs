@@ -8,7 +8,7 @@ use futures_util::future::BoxFuture;
 use runtime_client::app::{Runtime, refuse_unread};
 use runtime_protocol::{
     app::{self, ChannelId, Event, Expects, OpenedBy, Terminal},
-    command::{ChatSummary, Command, FollowFrom, FromServer, Reply},
+    command::{ChatSummary, Command, FromServer, Reply},
     id::{AppId, ChatId, GroupId, MachineId, PromptId, Tag, Timestamp},
     raw::RawJson,
 };
@@ -32,9 +32,6 @@ use crate::{
     tools::AgentTools,
     window::{Window, folder_of},
 };
-
-/// How much of a chat is read to find what its agent answered last.
-const NEWEST_ENTRIES: u32 = 2_000;
 
 /// Shorter than an agent waits for its tool.
 const LONGEST_ANSWER: Duration = Duration::from_secs(40);
@@ -143,17 +140,19 @@ impl Server {
                     let has_ended_turn = {
                         let mut state = self.state();
                         let talk = state.talks.get_mut(&chat);
-                        talk.is_some_and(|talk| talk.hear(&entries))
+                        talk.is_some_and(|talk| talk.hear(entries))
                     };
                     self.wake.talks.notify_waiters();
                     if has_ended_turn {
                         self.wake_all();
                     }
                 }
-                FromServer::Rewound { chat, .. } => {
+                FromServer::Rewound { chat, to } => {
                     if let Some(talk) = self.state().talks.get_mut(&chat) {
-                        *talk = Talk::rewound();
+                        talk.rewind(to);
                     }
+
+                    self.wake.talks.notify_waiters();
                 }
                 FromServer::NetworkChanged => {
                     self.state().network_changes += 1;
@@ -165,7 +164,7 @@ impl Server {
         }
     }
 
-    fn wake_all(&self) {
+    pub fn wake_all(&self) {
         self.wake.talks.notify_waiters();
         self.wake.goals.notify_one();
         self.wake.schedules.notify_one();
@@ -509,38 +508,6 @@ impl Server {
         })
         .await?;
         Ok(())
-    }
-
-    /// Starts to listen to a chat, unless this server does so already.
-    pub async fn follow(&self, chat: ChatId) -> Result<(), Problem> {
-        {
-            let mut state = self.state();
-            if state.talks.contains_key(&chat) {
-                return Ok(());
-            }
-
-            state.talks.insert(chat, Talk::default());
-        }
-
-        let command = Command::Follow {
-            chat,
-            from: FollowFrom::Newest(NEWEST_ENTRIES),
-        };
-        match self.command(command).await {
-            Ok(Reply::Following { newest, .. }) => {
-                if let Some(talk) = self.state().talks.get_mut(&chat) {
-                    talk.expect(newest);
-                }
-
-                self.wake.talks.notify_waiters();
-                Ok(())
-            }
-            Ok(_) => Ok(()),
-            Err(problem) => {
-                self.state().talks.remove(&chat);
-                Err(problem)
-            }
-        }
     }
 
     pub async fn prepare(

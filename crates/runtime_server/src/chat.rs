@@ -58,7 +58,7 @@ use crate::{
     chats::login_spec,
     clock::now,
     cloning::{Cloning, STOPPED, Stage, Wanted as WantedClone},
-    copying::{Copied, keep_copies, send_session},
+    copying::{Copied, keep_copies, send_session, send_sessions},
     copying_folders::{FolderCopying, may_be_filled},
     desktop::{DesktopAccess, RunningDesktop, Viewer},
     files::write_private,
@@ -234,6 +234,11 @@ struct Moving {
 }
 
 impl Moving {
+    fn progress(&self, network: &Network) -> ChatProgress {
+        let text = format!("Moving to {}", network.name_of(&self.to));
+        progress(text, self.meter.amount())
+    }
+
     /// Returns whether anybody had asked for the move.
     fn answer(self, result: &Result<(), CommandError>) -> bool {
         let told = self.asked_by.into_iter().map(|it| it.send(result.clone()));
@@ -1622,9 +1627,27 @@ impl Chat {
 
     /// Stops the agent, has a control plane node save everything, and only then
     /// lets the ledger name the new owner.
-    async fn leave(&mut self, to: MachineId, reason: MoveReason) -> Result<(), CommandError> {
+    async fn leave(&mut self, moving: &Moving) -> Result<(), CommandError> {
+        let to = moving.to.clone();
+        let reason = moving.reason;
         self.may_leave_for(&to)?;
-        self.tell(None, Some(progress("Saving the chat".to_owned(), None)));
+        let meter = Meter::default();
+        let already_sent = moving.meter.done();
+        let saving = |finished: bool| {
+            let done = meter.done();
+            let amount = if done == 0 && already_sent > 0 {
+                Some(ProgressAmount {
+                    done: already_sent,
+                    total: already_sent,
+                })
+            } else if finished && done > 0 {
+                Some(ProgressAmount { done, total: done })
+            } else {
+                meter.amount()
+            };
+            progress("Saving the chat".to_owned(), amount)
+        };
+        self.tell(None, Some(saving(true)));
         self.stop_clone().await?;
         let term = self.state.newest.term;
         self.desktop = None;
@@ -1636,8 +1659,19 @@ impl Chat {
         let made = blocking(move || fs::create_dir_all(was_here)).await;
         made.map_err(|error| refusal(ErrorReason::Internal, error.to_string()))?;
         self.save_session().await;
-        let meter = Meter::default();
-        self.folder_copying(term).hand_over(&meter).await?;
+        let folder = self.folder_copying(term);
+        let copying = folder.hand_over(&meter);
+        tokio::pin!(copying);
+        let mut report = interval(LOOKED_AT_EVERY);
+
+        loop {
+            tokio::select! {
+                result = &mut copying => break result?,
+                _ = report.tick() => self.tell(None, Some(saving(false))),
+            }
+        }
+
+        self.tell(None, Some(saving(true)));
         let leaving = ChatLeaving {
             to: to.clone(),
             reason,
@@ -1647,7 +1681,7 @@ impl Chat {
             .await
             .map_err(refused)?;
         self.wait_until_saved_elsewhere().await?;
-        self.send_session().await;
+        self.send_session().await?;
         self.network.give_up(self.id, term).await?;
         let going_to = to.clone();
         let change = ChatChange::Move { term, to };
@@ -1659,8 +1693,7 @@ impl Chat {
         }
 
         moved?;
-        let text = format!("Moving to {}", self.network.name_of(&going_to));
-        self.tell(None, Some(progress(text, None)));
+        self.tell(None, Some(moving.progress(&self.network)));
         self.network.news().hand_on(self.id, &going_to);
         Ok(())
     }
@@ -1737,7 +1770,7 @@ impl Chat {
         };
         let to = moving.to.clone();
         let moved = match copied {
-            Ok(()) => self.leave(to.clone(), moving.reason).await,
+            Ok(()) => self.leave(&moving).await,
             Err(error) => Err(error),
         };
         let was_asked = moving.answer(&moved);
@@ -1869,17 +1902,19 @@ impl Chat {
         }
     }
 
-    async fn send_session(&self) {
+    async fn send_session(&self) -> Result<(), CommandError> {
         let term = self.state.newest.term;
-        for machine in self.network.copy_targets(self.state.group) {
-            let sent = send_session(&self.network, &self.log, self.id, term, &machine).await;
-            if let Err(error) = sent {
-                eprintln!(
-                    "The session of chat {} did not reach a machine: {}",
-                    self.id, error.message
-                );
-            }
-        }
+        let targets = self.network.copy_targets(self.state.group);
+        let online = targets
+            .iter()
+            .filter(|machine| self.network.is_online(machine));
+        let copies = online.map(|machine| {
+            (
+                self.network.name_of(machine),
+                send_session(&self.network, &self.log, self.id, term, machine),
+            )
+        });
+        send_sessions(copies.collect::<Vec<_>>()).await
     }
 
     /// Session files that came with the chat and hold all the agent knew. No
@@ -3024,8 +3059,7 @@ impl Chat {
 
     fn progress(&self) -> Option<ChatProgress> {
         if let Some(moving) = &self.moving {
-            let text = format!("Moving to {}", self.network.name_of(&moving.to));
-            return Some(progress(text, moving.meter.amount()));
+            return Some(moving.progress(&self.network));
         }
 
         if let Some(cloning) = &self.cloning {
@@ -3042,10 +3076,15 @@ impl Chat {
         let summing_up_for = self.agent.as_ref().and_then(Agent::summing_up_for);
         if let Some(reason) = summing_up_for {
             let text = match reason {
-                MoveReason::Compaction => "Shortening the chat",
-                _ => "Saving the chat",
+                MoveReason::Compaction => "Shortening the chat".to_owned(),
+                _ => {
+                    let agent = self.state.agent.as_ref();
+                    let harness = agent.and_then(|agent| Harness::from_id(&agent.harness));
+                    let name = harness.map_or("The agent", Harness::name);
+                    format!("{name} is summing up the chat")
+                }
             };
-            return Some(progress(text.to_owned(), None));
+            return Some(progress(text, None));
         }
 
         let is_starting = self.has_just_arrived && self.may_start && !self.is_held;
@@ -3147,8 +3186,8 @@ impl Chat {
 
     /// Whether an agent that has no turn runs with another policy than the chat has or
     /// without what this machine can enforce now, for a route that the chat may no longer
-    /// use, with tools that changed and that it does not read again, or past the proxy for a
-    /// Git server. While the control plane has not said which policy applies, the agent stays.
+    /// use, with tools that changed and that it does not read again, or without the proxy for
+    /// Git servers. While the control plane has not said which policy applies, the agent stays.
     async fn has_outdated_agent(&mut self) -> bool {
         let is_starting = self.state.is_starting();
         let is_busy = is_starting || self.state.turn.is_some() || self.pending_prompt().is_some();
@@ -3170,7 +3209,7 @@ impl Chat {
             return true;
         }
 
-        if self.setup.goes_past_git_proxy(&self.network, self.id).await {
+        if self.setup.misses_git_proxy(&self.network, self.id).await {
             return true;
         }
 

@@ -668,6 +668,19 @@ impl<R: AsyncBufRead + Unpin> Connection<R> {
                 });
             }
             Command::Follow { chat, from } => return self.follow(id, chat, from).await,
+            Command::ReadEarlier {
+                chat,
+                before,
+                count,
+                back_to,
+            } => {
+                self.wait_until_started(chat).await;
+                let (chats, reader) = (self.chats.clone(), self.reader.clone());
+                return self.answer_later(id, async move {
+                    let reading = chats.read_earlier(reader, chat, before, count, back_to);
+                    reading.await.map(Reply::Earlier)
+                });
+            }
             Command::Unfollow { chat } => {
                 stop(self.following.remove(&chat)).await;
                 Ok(Reply::Done)
@@ -1071,6 +1084,7 @@ fn may_app_ask(command: &Command) -> bool {
         | Command::StopOwnTurn { .. }
         | Command::SetOption { .. }
         | Command::Follow { .. }
+        | Command::ReadEarlier { .. }
         | Command::Unfollow { .. } => true,
         Command::CreateNetwork { .. }
         | Command::LeaveNetwork
@@ -1136,6 +1150,7 @@ fn may_phone_ask(command: &Command) -> PhoneMay<'_> {
             notifications::Request::InFront { chat: None } | notifications::Request::NotInFront,
         ) => PhoneMay::Ask,
         Command::Follow { chat, .. }
+        | Command::ReadEarlier { chat, .. }
         | Command::SendPrompt { chat, .. }
         | Command::WithdrawPrompt { chat, .. }
         | Command::StopTurn { chat, .. }

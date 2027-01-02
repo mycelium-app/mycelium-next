@@ -1,7 +1,7 @@
 //! Runs a chat's agent under its policy, with `runtime_sandbox`.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     env,
     ffi::OsString,
     fs::{self, File, Permissions},
@@ -232,6 +232,12 @@ pub struct Sandbox {
     pub data_folder: PathBuf,
     /// Hidden too. It holds what each sandbox needs while its agent runs.
     pub runtime_folder: PathBuf,
+}
+
+pub struct OpenedToGit {
+    pub ports: BTreeSet<u16>,
+    /// Whether programs that trust only the authorities of the sandbox trust `runtime_proxy`.
+    pub has_certificate: bool,
 }
 
 /// A policy in the words of `runtime_sandbox`, and whether it comes with namespaces.
@@ -825,13 +831,30 @@ impl Sandbox {
 
     /// The policy that the chat's running agent was started with.
     pub async fn policy_in_use(&self, chat: ChatId) -> Option<PolicyInUse> {
-        let settings = self.settings(chat);
-        let told = blocking(move || fs::read(settings).ok()).await?;
-        let told: Value = serde_json::from_slice(&told).unwrap_or_default();
+        let told = self.told(chat).await?;
         Some(PolicyInUse {
             policy: told["policy"].clone(),
             has_namespaces: told["bubblewrap"].is_string(),
         })
+    }
+
+    /// What the sandbox of the chat's running agent opens to Git, if it has one. One that an
+    /// earlier version made can lack either.
+    pub async fn opened_to_git(&self, chat: ChatId) -> Option<OpenedToGit> {
+        let told = self.told(chat).await?;
+        let opened = &told["harness"];
+        let certificates = opened["git_certificates"].as_array();
+        Some(OpenedToGit {
+            ports: serde_json::from_value(opened["ports"].clone()).unwrap_or_default(),
+            has_certificate: certificates.is_some_and(|it| !it.is_empty()),
+        })
+    }
+
+    /// What the sandbox of the chat's running agent was told, if it has one.
+    async fn told(&self, chat: ChatId) -> Option<Value> {
+        let settings = self.settings(chat);
+        let told = blocking(move || fs::read(settings).ok()).await?;
+        Some(serde_json::from_slice(&told).unwrap_or_default())
     }
 
     /// Whether the chat's running agent was started with another policy than this one, or

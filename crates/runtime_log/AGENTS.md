@@ -7,7 +7,8 @@ Works out what to send so that copies on other machines catch up.
 
 Refuses: opening a connection (`runtime_server`), deciding who owns a chat or
 which chats are deleted (`runtime_ledger`), who may read one
-(`runtime_access`), and reading ACP for anything the status does not need.
+(`runtime_access`), and reading ACP for anything but the status and what goes on across the
+start of a part.
 
 Depends on: `runtime_protocol`.
 
@@ -61,11 +62,17 @@ Depends on: `runtime_protocol`.
 - **A bookmark is not part of the log.** `append` saves it with the entries so
   that `runtime_server` can continue reading a keeper's journal after a crash.
   Opaque, one for each chat, and never copied to another machine.
+- **A client reads a chat from its newest part,** `newest_part`, and then `earlier_part`.
+  Each comes with the older entries that still count for a reader that has everything after
+  them: choices, waiting prompts, and every entry of a message, tool call or question that
+  goes on. `part.rs` finds the choices by kind, without data, and reads the messages of one
+  agent process only. `tests/parts.rs` compares each boundary with reading everything. When
+  `Transcript` in `ui_chat` starts to remember something else, add it in both.
 - **One `Log` for each database at a time,** held by a lock file. Followers
   only hear of what is written through their own `Log`.
 - **The title comes from here too,** because the chat list needs it without
-  reading each history. Together with status, requests and tool calls, that is
-  all this crate reads from ACP.
+  reading each history. Together with status, requests, tool calls and
+  which message a text belongs to, that is all this crate reads from ACP.
 - **Every write is one transaction with a sync to the disk.** Callers that
   stream should append in batches.
 

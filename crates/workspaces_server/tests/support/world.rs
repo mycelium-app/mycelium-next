@@ -13,7 +13,8 @@ use runtime_protocol::{
     account::AccountStatus,
     app::{self, ChannelId, Event as AppEvent},
     command::{
-        ChatSummary, Command, CommandError, ErrorReason, FromServer, Reply as Answer, StartChat,
+        ChatSummary, Command, CommandError, Context, Earlier, ErrorReason, FollowFrom, FromServer,
+        Reply as Answer, StartChat,
     },
     id::{
         AccountId, AppId, ChatId, GroupId, HarnessId, MachineId, Mark, Position, PromptId, Tag,
@@ -41,6 +42,8 @@ use workspaces_protocol::{
 /// Monday 5 January 2026, 08:00 UTC.
 pub const START: u64 = 1_767_600_000_000;
 const LONG: Duration = Duration::from_secs(120);
+/// Of a part of a chat that Runtime sends, unless it is a single entry.
+const LARGEST_PART_BYTES: usize = 512 * 1024;
 
 #[derive(Default)]
 struct Chats {
@@ -52,6 +55,12 @@ struct Chats {
     prompts: Vec<(ChatId, PromptId, String)>,
     deleted: BTreeSet<ChatId>,
     accounts: Vec<AccountStatus>,
+    /// The server of Workspaces hears nothing until it starts again.
+    is_stopped: bool,
+    /// Runtime sends every entry, and never says what came before.
+    is_runtime_older: bool,
+    /// What replaces the entries after a position once somebody reads back.
+    replacing: Option<(Position, Event)>,
 }
 
 /// A network with one group, the server on `atlas`, and a window there.
@@ -80,6 +89,33 @@ impl Chats {
         };
         log.push(entry.clone());
         entry
+    }
+
+    /// The newest entries before `end`, and what still counts of those before them.
+    fn part(&self, chat: ChatId, end: usize, count: u32) -> Earlier {
+        let log = self.logs.get(&chat).map_or(&[][..], |log| &log[..end]);
+        let mut bytes = 0;
+        let fitting = log.iter().rev().take(count as usize).take_while(|entry| {
+            bytes += entry.data.as_str().len();
+            bytes <= LARGEST_PART_BYTES
+        });
+        let most = fitting.count().max(1).min(log.len());
+        let (before, entries) = log.split_at(log.len() - most);
+        let newest = |kind: &str| before.iter().rposition(|entry| entry.kind == kind);
+        let ended = newest("turn_ended");
+        let counts = |(index, entry): &(usize, &Entry)| match entry.kind.as_str() {
+            "limits_changed" | "agent_starting" => newest(&entry.kind) == Some(*index),
+            "prompt_accepted" => ended < Some(*index),
+            _ => false,
+        };
+        let context = before.iter().enumerate().filter(counts);
+        Earlier {
+            entries: entries.to_vec(),
+            context: Context {
+                entries: context.map(|(_, entry)| entry.clone()).collect(),
+                has_earlier: !before.is_empty(),
+            },
+        }
     }
 }
 
@@ -111,6 +147,32 @@ impl World {
         let begun = self.begun;
         let clock = Arc::new(move || now_since(begun));
         tokio::spawn(workspaces_server::run(runtime, messages, clock));
+        self.chats.lock().unwrap().is_stopped = false;
+    }
+
+    /// Until `start_server`. Agents go on.
+    pub fn stop_server(&self) {
+        self.runtime.stop_server(&AppId::new(APP), &self.atlas);
+        self.chats.lock().unwrap().is_stopped = true;
+    }
+
+    /// From now on Runtime is one that does not know of parts of a chat.
+    pub fn use_older_runtime(&self) {
+        self.chats.lock().unwrap().is_runtime_older = true;
+    }
+
+    /// Once the server reads back in a chat, everything after the message that its agent
+    /// took last turns out to be replaced by the end of that turn.
+    pub fn replace_when_read(&self, chat: ChatId, tokens: u64) {
+        let mut chats = self.chats.lock().unwrap();
+        let mut entries = chats.logs[&chat].iter().rev();
+        let accepted = entries.find(|entry| entry.kind == "prompt_accepted");
+        let to = accepted.unwrap().position;
+        let ended = TurnEnded {
+            outcome: TurnOutcome::Finished,
+            tokens: Some(tokens),
+        };
+        chats.replacing = Some((to, ended.into()));
     }
 
     /// A chat of the group, in a folder of `atlas`.
@@ -158,7 +220,9 @@ impl World {
     }
 
     fn tell(&self, message: FromServer) {
-        self.runtime.send(&AppId::new(APP), &self.atlas, message);
+        if !self.chats.lock().unwrap().is_stopped {
+            self.runtime.send(&AppId::new(APP), &self.atlas, message);
+        }
     }
 
     /// A person deletes the chat, and the server has not heard of it yet.
@@ -214,6 +278,11 @@ impl World {
     }
 
     pub fn end_turn(&self, chat: ChatId, says: &str, tokens: Option<u64>, outcome: TurnOutcome) {
+        self.say(chat, says);
+        self.end_silently(chat, tokens, outcome);
+    }
+
+    pub fn say(&self, chat: ChatId, says: &str) {
         let update = json!({ "jsonrpc": "2.0", "method": "session/update", "params": {
             "sessionId": "s",
             "update": {
@@ -229,8 +298,32 @@ impl World {
                 message: RawJson::of(&update).unwrap(),
             },
         );
+    }
+
+    pub fn end_silently(&self, chat: ChatId, tokens: Option<u64>, outcome: TurnOutcome) {
         self.log(chat, TurnEnded { outcome, tokens });
         self.set_status(chat, Status::Idle);
+    }
+
+    /// A tool of the agent gives this much text.
+    pub fn use_tool(&self, chat: ChatId, output_bytes: usize) {
+        let text = "x".repeat(output_bytes);
+        let update = json!({ "jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "s",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "build",
+                "content": [{ "type": "content", "content": { "type": "text", "text": text } }],
+            },
+        } });
+        let message = RawJson::of(&update).unwrap();
+        self.log(
+            chat,
+            AcpMessage {
+                from: AcpSide::Agent,
+                message,
+            },
+        );
     }
 
     /// A person changes what the chat may do.
@@ -465,8 +558,17 @@ fn answer(
             runtime.send(&AppId::new(APP), machine, entries);
             Ok(Answer::Done)
         }
-        Command::Follow { chat, .. } => {
-            let entries = chats.logs.get(chat).cloned().unwrap_or_default();
+        Command::Follow {
+            chat,
+            from: FollowFrom::Newest(count),
+        } => {
+            let end = chats.logs.get(chat).map_or(0, Vec::len);
+            let (entries, context) = if chats.is_runtime_older {
+                (chats.logs.get(chat).cloned().unwrap_or_default(), None)
+            } else {
+                let part = chats.part(*chat, end, *count);
+                (part.entries, Some(part.context))
+            };
             let status = chats.summaries[chat].status;
             drop(chats);
             let newest: Option<Mark> = entries.last().map(Entry::mark);
@@ -479,7 +581,36 @@ fn answer(
                 newest,
                 status,
                 progress: None,
+                context,
             })
+        }
+        Command::ReadEarlier {
+            chat,
+            before,
+            count,
+            back_to: None,
+        } if !chats.is_runtime_older => {
+            if let Some((to, event)) = chats.replacing.take() {
+                let log = chats.logs.get_mut(chat).unwrap();
+                log.retain(|entry| entry.position <= to);
+                let mut entry = chats.log(*chat, event, now);
+                entry.term = Term(2);
+                *chats.logs.get_mut(chat).unwrap().last_mut().unwrap() = entry.clone();
+                drop(chats);
+                let (chat, app) = (*chat, AppId::new(APP));
+                let to = Some(to);
+                runtime.send(&app, machine, FromServer::Rewound { chat, to });
+                let entries = vec![entry];
+                runtime.send(&app, machine, FromServer::Entries { chat, entries });
+                return Err(CommandError {
+                    reason: ErrorReason::Changed,
+                    message: "This part of the chat was replaced".to_owned(),
+                });
+            }
+
+            let mut log = chats.logs[chat].iter();
+            let end = log.position(|entry| entry.mark() == *before);
+            Ok(Answer::Earlier(chats.part(*chat, end.unwrap(), *count)))
         }
         Command::DeleteChat { chat } => {
             chats.delete(*chat);

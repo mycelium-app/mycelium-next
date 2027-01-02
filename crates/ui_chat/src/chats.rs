@@ -2,11 +2,11 @@
 //! or it is taken back.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     future::ready,
     mem,
     path::PathBuf,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use gpui_kit::{Context, EventEmitter};
@@ -16,15 +16,15 @@ use runtime_protocol::{
     app,
     client::RequestError,
     command::{
-        ChatProgress, ChatSummary, Command, ErrorReason, FollowFrom, FromServer, HarnessSummary,
-        MachineSummary, Reply, RunningTurn, StartChat,
+        self, ChatProgress, ChatSummary, Command, ErrorReason, FollowFrom, FromServer,
+        HarnessSummary, MachineSummary, Reply, RunningTurn, StartChat,
     },
     git::Repository,
     id::{
         AccountId, ChatId, GroupId, HarnessId, MachineId, Mark, ModelId, PromptId, RouteId, Tag,
         Timestamp,
     },
-    log::{AgentChoice, ChatFolder, RouteChanged, Status},
+    log::{AgentChoice, ChatFolder, Entry, RouteChanged, Status},
     raw::RawJson,
     settings::{GroupPolicy, LimitChoices, PlaceChoice},
 };
@@ -37,6 +37,13 @@ use crate::{
     touch,
     transcript::{Delivery, Transcript},
 };
+
+/// How many entries a chat opens with, and gets at once when it reads older ones.
+pub const PART: u32 = 200;
+/// How long the person waits before the app says that it is loading.
+const SLOW: Duration = Duration::from_millis(500);
+/// After this, a message that Runtime has is not among the newest ones.
+const COMES_WITHIN: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Link {
@@ -102,6 +109,30 @@ pub struct Chat {
     /// Why its next message has not started, if its log does not say so.
     pub waits_for: Option<String>,
     history_end: Option<Option<Mark>>,
+    /// How often it was followed, so that only the newest answer counts.
+    follows: u64,
+    opening: Option<Opening>,
+    reading: Option<Reading>,
+    /// The entry before which nothing could be read.
+    unread_before: Option<Mark>,
+}
+
+/// What a chat waits for that is being opened.
+enum Opening {
+    /// The answer, and perhaps what overtook it.
+    Newest(Vec<Entry>),
+    /// The newest entries, which come after this.
+    Context(command::Context),
+    /// All entries, from a node that cannot give a context.
+    Whole,
+    /// The end of what it was followed for before.
+    Stopped,
+}
+
+/// Older entries are on their way.
+struct Reading {
+    number: u64,
+    is_slow: bool,
 }
 
 impl Chat {
@@ -121,7 +152,83 @@ impl Chat {
             status_due: false,
             waits_for: None,
             history_end: None,
+            follows: 0,
+            opening: None,
+            reading: None,
+            unread_before: None,
         }
+    }
+
+    /// Takes the answer to following it. Returns whether the node has to be asked for the
+    /// whole chat.
+    fn begin(&mut self, newest: Option<Mark>, context: Option<command::Context>) -> bool {
+        self.history_end = Some(newest);
+        let opening = self.opening.take();
+        if self.has_history() {
+            return false;
+        }
+
+        match (opening, context) {
+            (Some(Opening::Newest(early)), Some(context)) if early.is_empty() => {
+                self.opening = Some(Opening::Context(context));
+                false
+            }
+            (Some(Opening::Newest(early)), Some(context)) => {
+                self.transcript.begin(context);
+                self.apply(early);
+                false
+            }
+            (Some(Opening::Newest(_)), None) => {
+                newest.is_some_and(|newest| newest.position.0 > PART.into())
+            }
+            _ => false,
+        }
+    }
+
+    fn receive(&mut self, entries: Vec<Entry>) {
+        let goes_on = self.transcript.goes_on_with(&entries);
+        match self.opening.take() {
+            None => self.apply(entries),
+            Some(Opening::Context(context)) => {
+                self.transcript.begin(context);
+                self.apply(entries);
+            }
+            Some(Opening::Newest(mut early)) if !goes_on => {
+                early.extend(entries);
+                self.opening = Some(Opening::Newest(early));
+            }
+            Some(Opening::Stopped) => self.opening = Some(Opening::Stopped),
+            opening => {
+                self.opening = opening;
+                if goes_on {
+                    self.apply(entries);
+                }
+            }
+        }
+    }
+
+    fn apply(&mut self, entries: Vec<Entry>) {
+        for entry in entries {
+            self.transcript.apply(entry);
+            self.settle_choices();
+        }
+    }
+
+    /// The entry to read older ones before. `None` if there are none, or some are on
+    /// their way.
+    pub fn earlier_than(&self) -> Option<Mark> {
+        let before = self.transcript.earlier_than();
+        before.filter(|_| self.opening.is_none() && self.reading.is_none())
+    }
+
+    /// Nothing older could be read when that was last asked for.
+    pub fn is_unreadable(&self) -> bool {
+        self.unread_before.is_some() && self.unread_before == self.transcript.first()
+    }
+
+    /// Older entries take so long that the person has to know.
+    pub fn loads_slowly(&self) -> bool {
+        self.reading.as_ref().is_some_and(|reading| reading.is_slow)
     }
 
     /// All entries that Runtime had when it began to follow the chat are here.
@@ -291,6 +398,8 @@ pub struct Chats {
     model_names: ModelNames,
     /// How often the network was read, so that only the newest answer counts.
     network_reads: u64,
+    /// How often older entries were asked for.
+    earlier_reads: u64,
     opened: HashMap<ChatId, Chat>,
     current: Option<ChatId>,
     is_covered: bool,
@@ -299,6 +408,8 @@ pub struct Chats {
     archiving: HashMap<ChatId, bool>,
     /// When a message was sent in these chats here, until Runtime confirms it.
     sending: HashMap<ChatId, Timestamp>,
+    /// Messages that were sent again, because Runtime may not have them.
+    repeated: HashSet<PromptId>,
     /// Takes the messages to keep on disk, until the app closes.
     unsent: Option<watch::Sender<Vec<Unsent>>>,
 }
@@ -367,12 +478,14 @@ impl Chats {
             network: Membership::Unknown,
             model_names: ModelNames::default(),
             network_reads: 0,
+            earlier_reads: 0,
             opened: HashMap::new(),
             current: None,
             is_covered: false,
             deleting: BTreeSet::new(),
             archiving: HashMap::new(),
             sending: HashMap::new(),
+            repeated: HashSet::new(),
             unsent: Some(newest),
         };
         for unsent in unsent {
@@ -633,6 +746,81 @@ impl Chats {
 
             cx.notify();
         }
+    }
+
+    /// Reads what is older than the first entry of a chat: this many entries, and on until
+    /// one of them, if that is given. Does nothing while some are on their way.
+    pub fn read_earlier(
+        &mut self,
+        id: ChatId,
+        count: u32,
+        back_to: Option<Mark>,
+        cx: &mut Context<Self>,
+    ) {
+        let is_connected = self.link == Link::Connected;
+        let chat = self.opened.get_mut(&id).filter(|_| is_connected);
+        let Some((chat, before)) = chat.and_then(|chat| {
+            let before = chat.earlier_than()?;
+            Some((chat, before))
+        }) else {
+            return;
+        };
+
+        self.earlier_reads += 1;
+        let number = self.earlier_reads;
+        chat.unread_before = None;
+        chat.reading = Some(Reading {
+            number,
+            is_slow: false,
+        });
+        let answer = self.connection.request(Command::ReadEarlier {
+            chat: id,
+            before,
+            count,
+            back_to,
+        });
+        cx.spawn(async move |this, cx| {
+            let answer = answer.await;
+            let _ = this.update(cx, |this, cx| {
+                let is_due = |chat: &&mut Chat| {
+                    let reading = chat.reading.as_ref();
+                    reading.is_some_and(|reading| reading.number == number)
+                };
+                let Some(chat) = this.opened.get_mut(&id).filter(is_due) else {
+                    return;
+                };
+
+                chat.reading = None;
+                match answer {
+                    Ok(Reply::Earlier(earlier)) if !earlier.entries.is_empty() => {
+                        if chat.transcript.first() == Some(before) {
+                            chat.transcript.prepend(earlier);
+                        }
+                    }
+                    Err(RequestError::Refused(error)) if error.reason == ErrorReason::Changed => {
+                        this.follow(id, cx);
+                    }
+                    _ => chat.unread_before = Some(before),
+                }
+
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SLOW).await;
+            let _ = this.update(cx, |this, cx| {
+                let reading = this
+                    .opened
+                    .get_mut(&id)
+                    .and_then(|chat| chat.reading.as_mut());
+                if let Some(reading) = reading.filter(|reading| reading.number == number) {
+                    reading.is_slow = true;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Starts a chat with this prompt.
@@ -1031,9 +1219,38 @@ impl Chats {
 
             let sent = sent.await;
             let _ = this.update(cx, |this, cx| match sent {
-                Ok(_) => this.settle_sent(id),
+                Ok(_) => {
+                    this.settle_sent(id);
+                    if this.repeated.remove(&prompt) {
+                        this.drop_once_older(id, prompt, cx);
+                    }
+                }
                 Err(RequestError::Refused(error)) => this.refuse(id, prompt, error.message, cx),
                 Err(RequestError::Disconnected) => {}
+            });
+        })
+        .detach();
+    }
+
+    /// Runtime has a message that was sent again. If it does not come, it is older than what
+    /// the chat has here.
+    fn drop_once_older(&mut self, id: ChatId, prompt: PromptId, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(COMES_WITHIN).await;
+            let _ = this.update(cx, |this, cx| {
+                let chat = this.opened.get_mut(&id).filter(|chat| chat.has_history());
+                let chat = chat.filter(|chat| chat.transcript.earlier_than().is_some());
+                let Some(chat) = chat else {
+                    return;
+                };
+
+                let mut waiting = chat.transcript.waiting().iter();
+                let is_sending =
+                    waiting.any(|known| known.id == prompt && known.delivery == Delivery::Sending);
+                if is_sending {
+                    chat.transcript.discard(prompt);
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -1103,14 +1320,54 @@ impl Chats {
     }
 
     fn follow(&mut self, id: ChatId, cx: &mut Context<Self>) {
+        let Some(chat) = self.opened.get(&id) else {
+            return;
+        };
+
+        let newest = chat.transcript.newest();
+        let from = newest.map_or(FollowFrom::Newest(PART), FollowFrom::After);
+        self.follow_from(id, from, cx);
+    }
+
+    /// Opens a chat anew, at its newest entries. What still comes of the old ones is ignored.
+    fn open_anew(&mut self, id: ChatId, cx: &mut Context<Self>) {
+        let Some(chat) = self.opened.get_mut(&id) else {
+            return;
+        };
+
+        chat.follows += 1;
+        chat.history_end = None;
+        chat.opening = Some(Opening::Stopped);
+        let follows = chat.follows;
+        let stopped = self.connection.request(Command::Unfollow { chat: id });
+        cx.spawn(async move |this, cx| {
+            let stopped = stopped.await;
+            let _ = this.update(cx, |this, cx| {
+                let chat = this.opened.get(&id);
+                let is_due = chat.is_some_and(|chat| chat.follows == follows);
+                if is_due && !matches!(stopped, Err(RequestError::Disconnected)) {
+                    this.follow(id, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn follow_from(&mut self, id: ChatId, from: FollowFrom, cx: &mut Context<Self>) {
         let Some(chat) = self.opened.get_mut(&id) else {
             return;
         };
 
         chat.status_due = true;
         chat.history_end = None;
-        let newest = chat.transcript.newest();
-        let from = newest.map_or(FollowFrom::Start, FollowFrom::After);
+        chat.unread_before = None;
+        chat.follows += 1;
+        chat.opening = match from {
+            FollowFrom::Newest(_) => Some(Opening::Newest(Vec::new())),
+            FollowFrom::Start => Some(Opening::Whole),
+            FollowFrom::After(_) => None,
+        };
+        let follows = chat.follows;
         let answer = self.connection.request(Command::Follow { chat: id, from });
         cx.spawn(async move |this, cx| {
             let answer = answer.await;
@@ -1119,15 +1376,22 @@ impl Chats {
                     newest,
                     status,
                     progress,
+                    context,
                 }) => {
-                    if let Some(chat) = this.opened.get_mut(&id) {
-                        chat.history_end = Some(newest);
-                        cx.notify();
-                    }
+                    let chat = this.opened.get_mut(&id);
+                    let Some(chat) = chat.filter(|chat| chat.follows == follows) else {
+                        return;
+                    };
 
-                    let due = this.opened.get(&id).is_some_and(|chat| chat.status_due);
+                    let needs_whole = chat.begin(newest, context);
+                    let due = chat.status_due;
+                    cx.notify();
                     if due {
                         this.set_status(id, status, None, progress, cx);
+                    }
+
+                    if needs_whole {
+                        this.follow_from(id, FollowFrom::Start, cx);
                     }
                 }
                 Err(error) if is_gone(&error) => {
@@ -1217,6 +1481,7 @@ impl Chats {
             .collect();
         for prompt in unconfirmed {
             self.send_prompt(id, prompt.id, prompt.message, cx);
+            self.repeated.insert(prompt.id);
         }
     }
 
@@ -1342,10 +1607,7 @@ impl Chats {
             FromServer::Entries { chat, entries } => {
                 if let Some(chat) = self.opened.get_mut(&chat) {
                     let was_unusable = chat.transcript.agent_unusable();
-                    for entry in entries {
-                        chat.transcript.apply(entry);
-                        chat.settle_choices();
-                    }
+                    chat.receive(entries);
 
                     let now_unusable = chat.transcript.agent_unusable() && !was_unusable;
                     if now_unusable {
@@ -1355,9 +1617,24 @@ impl Chats {
             }
             FromServer::Rewound { chat, to } => {
                 if let Some(opened) = self.opened.get_mut(&chat) {
+                    if matches!(opened.opening, Some(Opening::Stopped)) {
+                        return;
+                    }
+
+                    let first = opened.transcript.earlier_than();
+                    let is_before =
+                        first.is_some_and(|first| to.is_none_or(|to| to < first.position));
+                    let is_opening = matches!(
+                        opened.opening,
+                        Some(Opening::Newest(_) | Opening::Context(_))
+                    );
                     opened.transcript.rewind(to);
                     if opened.history_end.is_some() {
                         opened.history_end = Some(opened.transcript.newest());
+                    }
+
+                    if is_before || is_opening {
+                        self.open_anew(chat, cx);
                     }
 
                     self.send_unconfirmed(chat, cx);

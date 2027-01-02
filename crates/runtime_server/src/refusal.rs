@@ -38,6 +38,10 @@ pub fn refused(error: Error) -> CommandError {
             ErrorReason::InvalidRequest,
             "This message was never sent to the chat",
         ),
+        Error::EntryNotFound(_) => refusal(
+            ErrorReason::Changed,
+            "This part of the chat was replaced. Open the chat again",
+        ),
         error => {
             eprintln!("The log failed: {error}");
             refusal(

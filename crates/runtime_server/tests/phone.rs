@@ -171,7 +171,7 @@ fn a_phone_reaches_no_chat_that_is_out_of_reach_on_its_node() {
     let (_server, mut at_atlas) = atlas(&folders);
     let chat = at_atlas.start_chat();
     prompt(&mut at_atlas, chat, "Plan the harbour");
-    finished_turns(&mut at_atlas, chat, 1);
+    let newest = finished_turns(&mut at_atlas, chat, 1).mark(3);
     let (phone, node) = Phone::join(&mut at_atlas, Role::Viewer);
     let mut app = phone.connect(&node).unwrap();
     assert_eq!(app.list(BTreeSet::new()), [chat]);
@@ -184,6 +184,13 @@ fn a_phone_reaches_no_chat_that_is_out_of_reach_on_its_node() {
     assert!(found(&mut app, "harbour").is_empty());
     let followed = app.follow(chat, FollowFrom::Start);
     assert_eq!(reason(followed), ErrorReason::NotAllowed);
+    let earlier = app.ask(Command::ReadEarlier {
+        chat,
+        before: newest,
+        count: 10,
+        back_to: None,
+    });
+    assert_eq!(reason(earlier), ErrorReason::NotAllowed);
     let sent = app.ask(Server::prompt(chat, PromptId::generate(), "again"));
     assert_eq!(reason(sent), ErrorReason::NotAllowed);
     let deleted = app.ask(Command::DeleteChat { chat });

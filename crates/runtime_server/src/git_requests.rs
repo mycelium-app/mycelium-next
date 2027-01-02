@@ -159,9 +159,10 @@ impl Setup {
         Ok(git)
     }
 
-    /// Whether the chat's running agent has a Git server among what it reaches without a
-    /// proxy, because the server was added after the agent had started.
-    pub async fn goes_past_git_proxy(&self, network: &Network, chat: ChatId) -> bool {
+    /// Whether the chat's running agent reaches a Git server without the proxy, or cannot
+    /// reach the proxy, because the server was added after the agent had started. An agent
+    /// that a new start would not help stays.
+    pub async fn misses_git_proxy(&self, network: &Network, chat: ChatId) -> bool {
         let servers = network.git_servers();
         if servers.is_empty() {
             return false;
@@ -170,7 +171,25 @@ impl Setup {
         let environment = self.sandbox.environment_in_use(chat).await;
         let environment = environment.unwrap_or_default();
         let mut direct = PAST_PROXIES.iter().filter_map(|it| environment.get(*it));
-        direct.any(|direct| without_servers(direct, &servers) != *direct)
+        if direct.any(|direct| without_servers(direct, &servers) != *direct) {
+            return true;
+        }
+
+        let Some(opened) = self.sandbox.opened_to_git(chat).await else {
+            return false;
+        };
+        let last_port = self.proxy.last_port().await;
+        if opened.has_certificate && last_port.is_some_and(|port| opened.ports.contains(&port)) {
+            return false;
+        }
+
+        let Ok(settings) = self.git_settings(network).await else {
+            return false;
+        };
+        let lacks_port = !opened.ports.contains(&settings.port);
+        let lacks_certificate = !opened.has_certificate;
+        let is_written = self.write_git_settings(chat, settings).await.is_ok();
+        lacks_port || (lacks_certificate && is_written)
     }
 
     /// For the clone that a person started. It takes nothing from this program.

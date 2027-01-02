@@ -17,7 +17,7 @@ use runtime_protocol::{
     command::{Command, Reply, StartChat},
     git::{self, Action, ActionFilter, GitRules, PushRule, RecordedAction},
     id::{AccountId, ChatId, GitToolId, HarnessId, Mark, ModelId, RouteId},
-    log::{AcpSide, Event},
+    log::{AcpSide, ChatFolder, Event},
     mcp::{CallPages, GroupFilter, Outcome},
     settings::{
         Account, AccountKind, Environment, Internet as Sites, Policy, Role, Route, RouteChoice,
@@ -35,7 +35,7 @@ use crate::{
         git::{clone_failures, save, set_token, start_with, tool},
         network::{
             WITHIN, answer, change, create_network, finished_turns, git as run_git, join, no_group,
-            prompt, wait_until,
+            prompt, start_in, wait_until,
         },
         policy::{free_throwaway_chats, isolated, limit_throwaway_chats},
     },
@@ -54,6 +54,7 @@ fn works_with_git() -> String {
       }
       git() { /usr/bin/git -c user.name=Sam -c user.email=sam@example.com "$@"; }
       case ${line##*'"text":"'} in
+        clone*) /usr/bin/rm -rf harbour; try git clone -q ADDRESS/studio/harbour.git harbour ;;
         fetch*) try git pull -q --ff-only ;;
         ssh*) try git ls-remote SSHstudio/harbour.git ;;
         other*) try git ls-remote https://github.com/studio/harbour.git ;;
@@ -432,6 +433,90 @@ fn a_git_server_that_the_machine_reaches_without_a_proxy_goes_through_runtime_in
     a_later_git_server_is_reached_through_runtime(|client| {
         limit_throwaway_chats(client, &open());
     });
+}
+
+fn the_first_git_server_counts_for_an_agent_that_runs(limit: impl Fn(&mut Client), starts: usize) {
+    let runtime = Runtime::new().unwrap();
+    let internet = start_internet(&runtime);
+    let folders = with_internet(&internet).with_sandbox();
+    folders.install("acp_mock", &works_with_git());
+    let server = Server::start(&folders);
+    let mut client = server.connect();
+    client.wait_at_most(WITHIN);
+    create_network(&mut client, "atlas");
+    limit(&mut client);
+    let start = StartChat {
+        folder: ChatFolder::Throwaway,
+        ..start_in(Path::new("/"))
+    };
+    let chat = start.chat;
+    client.ask(Command::StartChat(start)).unwrap();
+    says(&mut client, chat, "hello", 1, "");
+    let settings = folders.data().join("git").join(chat.to_string());
+    let settings = settings.join("agent/settings");
+    let is_told = |address: &str, expected: bool| {
+        let read = || fs::read_to_string(&settings).unwrap();
+        wait_until(read, |it| it.contains(address) == expected);
+    };
+    let count_starts = |transcript: &Transcript| {
+        let starts = |event| matches!(event, Event::AgentStarting(_)).then_some(());
+        transcript.pick(starts).len()
+    };
+    let agents =
+        |client: &mut Client, turns: usize| count_starts(&finished_turns(client, chat, turns));
+
+    let rules = GitRules {
+        fetch: Rule::Allow,
+        ..GitRules::DENY
+    };
+    let first = GitToolId::generate();
+    set_token(&mut client, first, TOKEN).unwrap();
+    let first = (
+        first,
+        git::GitTool {
+            no_group_rules: rules,
+            ..tool(ADDRESS)
+        },
+    );
+    save(&mut client, [first.clone()]).unwrap();
+    is_told(ADDRESS, true);
+
+    says(&mut client, chat, "clone", 2, "ok;");
+    assert_eq!(agents(&mut client, 2), starts);
+
+    let second = (GitToolId::generate(), tool("https://git.example.org"));
+    save(&mut client, [first.clone(), second]).unwrap();
+    is_told("git.example.org", true);
+    says(&mut client, chat, "clone", 3, "ok;ok;");
+
+    save(&mut client, []).unwrap();
+    is_told(ADDRESS, false);
+    says(&mut client, chat, "hello", 4, "ok;ok;");
+
+    set_token(&mut client, first.0, TOKEN).unwrap();
+    save(&mut client, [first]).unwrap();
+    is_told(ADDRESS, true);
+    says(&mut client, chat, "clone", 5, "ok;ok;ok;");
+
+    fs::remove_file(folders.runtime().join("proxy.port")).unwrap();
+    prompt(&mut client, chat, "clone");
+    let transcript = client.follow_until(chat, |it| {
+        let ended = it.pick(|event| matches!(event, Event::TurnEnded(_)).then_some(()));
+        ended.len() == 6 || count_starts(it) > starts
+    });
+    assert_eq!(count_starts(&transcript), starts);
+    assert!(transcript.spoken().ends_with("ok;ok;ok;ok;"));
+}
+
+#[test]
+fn the_first_git_server_counts_for_an_agent_that_runs_without_a_sandbox() {
+    the_first_git_server_counts_for_an_agent_that_runs(free_throwaway_chats, 1);
+}
+
+#[test]
+fn the_first_git_server_counts_for_an_agent_that_runs_in_a_sandbox() {
+    let limit = |client: &mut Client| limit_throwaway_chats(client, &isolated());
+    the_first_git_server_counts_for_an_agent_that_runs(limit, 2);
 }
 
 /// A file of Git LFS that is on the server: what it holds, and its ID.

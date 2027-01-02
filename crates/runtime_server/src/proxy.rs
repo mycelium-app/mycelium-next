@@ -148,9 +148,7 @@ impl Proxy {
 
     /// On this port, or else the one that was written down.
     async fn start_again(&self, before: Option<u16>) -> Result<u16> {
-        let file = self.port_file();
-        let saved = blocking(move || fs::read_to_string(file).ok()).await;
-        let saved: Option<u16> = saved.and_then(|port| port.parse().ok());
+        let saved = self.last_port().await;
         if let Some(port) = before.or(saved) {
             let mut tries = interval(LOOK_AGAIN);
             let started = timeout(STARTS_WITHIN, async {
@@ -192,6 +190,13 @@ impl Proxy {
         line.trim()
             .parse()
             .context("runtime_proxy stopped before it was ready")
+    }
+
+    /// Where the proxy listens, or did before it stopped. Starts nothing.
+    pub async fn last_port(&self) -> Option<u16> {
+        let file = self.port_file();
+        let saved = blocking(move || fs::read_to_string(file).ok()).await;
+        saved.and_then(|port| port.parse().ok())
     }
 
     fn questions(&self) -> PathBuf {

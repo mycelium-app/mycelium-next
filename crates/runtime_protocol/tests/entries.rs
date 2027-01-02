@@ -2,7 +2,8 @@
 
 use runtime_protocol::{
     command::{
-        ChatProgress, Command, FromClient, FromServer, MachineSummary, ProgressAmount, Reply,
+        ChatProgress, Command, Context, FromClient, FromServer, MachineSummary, ProgressAmount,
+        Reply,
     },
     id::{ChatId, Position, PromptId, Term, Timestamp},
     log::{AcpMessage, AcpSide, Entry, Event, Status, WithdrawnBy},
@@ -165,6 +166,7 @@ fn an_older_server_sends_a_status_without_progress() {
         newest: None,
         status,
         progress,
+        context: None,
     };
     assert_eq!(answer, expected);
     assert_eq!(serde_json::to_value(answer).unwrap(), following);
@@ -190,4 +192,23 @@ fn the_progress_of_a_chat_reaches_a_client() {
     let line = serde_json::to_string(&sent).unwrap();
 
     assert_eq!(serde_json::from_str::<FromServer>(&line).unwrap(), sent);
+}
+
+#[test]
+fn a_client_learns_what_came_before_the_newest_entries() {
+    let sent = Reply::Following {
+        newest: None,
+        status: Status::Idle,
+        progress: None,
+        context: Some(Context {
+            entries: Vec::new(),
+            has_earlier: true,
+        }),
+    };
+
+    let message = serde_json::to_value(&sent).unwrap();
+
+    let context = json!({ "entries": [], "has_earlier": true });
+    assert_eq!(message["following"]["context"], context);
+    assert_eq!(serde_json::from_value::<Reply>(message).unwrap(), sent);
 }

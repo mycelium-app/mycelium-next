@@ -1,6 +1,6 @@
 use std::{sync::Arc, time::Duration};
 
-use runtime_log::{Change, ChatState, Follower, Log, Page, Result};
+use runtime_log::{Change, ChatState, Follower, Log, NewestPart, Page, Result};
 use runtime_protocol::{
     command::{ChatProgress, CommandError, FollowFrom, FromServer, Reply},
     id::{ChatId, GroupId, Mark},
@@ -85,6 +85,8 @@ pub struct Following {
     settings: watch::Receiver<()>,
     changes: Follower,
     from: FollowFrom,
+    /// What the client gets first, if its answer says what came before.
+    first: Option<(Page, ChatState)>,
     status: Status,
     news: watch::Receiver<Known>,
     /// What the client was told that the chat waits for, and does.
@@ -104,11 +106,20 @@ impl Following {
         to_client: mpsc::Sender<FromServer>,
     ) -> Result<(Reply, Self)> {
         let reading = log.clone();
-        let (changes, state) = blocking(move || {
+        let (changes, state, newest) = blocking(move || {
             let changes = reading.follow(chat)?;
-            Result::Ok((changes, reading.state(chat)?))
+            let FollowFrom::Newest(count) = from else {
+                return Result::Ok((changes, reading.state(chat)?, None));
+            };
+            let NewestPart {
+                page,
+                context,
+                state,
+            } = reading.newest_part(chat, count)?;
+            Ok((changes, state, Some((page, context))))
         })
         .await?;
+        let (page, context) = newest.unzip();
         let status = shown_status(&state);
         let news = reader.network().news().follow();
         let progress = news_of(&news.borrow(), chat, &state).1;
@@ -116,6 +127,7 @@ impl Following {
             newest: Some(state.newest),
             status,
             progress: progress.clone(),
+            context,
         };
         let following = Self {
             chat,
@@ -125,6 +137,7 @@ impl Following {
             reader,
             changes,
             from,
+            first: page.map(|page| (page, state.clone())),
             status,
             news,
             told: (None, progress),
@@ -238,6 +251,10 @@ impl Following {
             return Ok(None);
         }
 
+        if let Some(first) = self.first.take() {
+            return Ok(Some(first));
+        }
+
         let (log, chat, from) = (self.log.clone(), self.chat, self.from);
         let read = blocking(move || {
             let page = log.read(chat, from, LARGEST_PAGE)?;
@@ -279,7 +296,7 @@ mod tests {
     };
 
     use runtime_protocol::{
-        command::ErrorReason,
+        command::{Context, ErrorReason},
         id::{Position, Tag, Term, Timestamp},
         log::{ChatCreated, ChatFolder, Event, TagsChanged},
         settings::PlaceChoice,
@@ -395,5 +412,90 @@ mod tests {
         let to = Some(Position(2));
         assert_eq!(rewound, FromServer::Rewound { chat, to });
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn an_entry_that_is_added_while_following_begins_comes_after_the_first_part() {
+        let folder = tempfile::tempdir().unwrap();
+        let log = Arc::new(Log::open(folder.path().join("log")).unwrap());
+        let chat = ChatId::generate();
+        log.create_chat(chat, Term::FIRST, AT, &new_chat()).unwrap();
+        let tags = [tagged("one"), tagged("two"), tagged("three")];
+        let entries = log.append(chat, Term::FIRST, AT, &tags, None).unwrap();
+        let (_network, context, following, mut messages) =
+            follow_newest(folder.path(), &log, chat, 2).await;
+
+        let added = [tagged("four")];
+        let added = log.append(chat, Term::FIRST, AT, &added, None).unwrap();
+        let task = tokio::spawn(following.run());
+
+        let first = messages.recv().await.unwrap();
+        let second = messages.recv().await.unwrap();
+        assert!(context.has_earlier);
+        let entries = entries[1..].to_vec();
+        assert_eq!(first, FromServer::Entries { chat, entries });
+        let entries = added;
+        assert_eq!(second, FromServer::Entries { chat, entries });
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_rewind_to_before_the_first_part_sends_everything_after_it() {
+        let folder = tempfile::tempdir().unwrap();
+        let atlas = Arc::new(Log::open(folder.path().join("atlas")).unwrap());
+        let orion = Log::open(folder.path().join("orion")).unwrap();
+        let chat = ChatId::generate();
+        atlas
+            .create_chat(chat, Term::FIRST, AT, &new_chat())
+            .unwrap();
+        let held = orion.held(chat).unwrap();
+        let batch = atlas.missing(chat, Term::FIRST, &held).unwrap();
+        orion.receive(chat, Term::FIRST, &batch.unwrap()).unwrap();
+        let shared = orion.state(chat).unwrap().newest;
+        let lost = [tagged("one"), tagged("two"), tagged("three")];
+        let lost = atlas.append(chat, Term::FIRST, AT, &lost, None).unwrap();
+        let (_network, _, following, mut messages) =
+            follow_newest(folder.path(), &atlas, chat, 1).await;
+        let task = tokio::spawn(following.run());
+        let first = messages.recv().await.unwrap();
+
+        let second = Term(2);
+        let event = tagged("four");
+        let replacing = orion.take_over(chat, second, AT, shared, &event).unwrap();
+        let held = atlas.held(chat).unwrap();
+        let batch = orion.missing(chat, second, &held).unwrap();
+        atlas.receive(chat, second, &batch.unwrap()).unwrap();
+        let rewound = messages.recv().await.unwrap();
+        let after = messages.recv().await.unwrap();
+
+        let entries = lost[2..].to_vec();
+        assert_eq!(first, FromServer::Entries { chat, entries });
+        let to = Some(shared.position);
+        assert_eq!(rewound, FromServer::Rewound { chat, to });
+        let entries = vec![replacing];
+        assert_eq!(after, FromServer::Entries { chat, entries });
+        task.abort();
+    }
+
+    async fn follow_newest(
+        folder: &Path,
+        log: &Arc<Log>,
+        chat: ChatId,
+        count: u32,
+    ) -> (Network, Context, Following, mpsc::Receiver<FromServer>) {
+        let opened = Network::open(folder, PathBuf::new(), false, "1.0.0");
+        let (network, _arriving) = opened.await.unwrap();
+        let (to_client, messages) = mpsc::channel(16);
+        let (from, reader) = (FollowFrom::Newest(count), Reader::here(network.clone()));
+        let following = Following::begin(log.clone(), reader, chat, from, to_client);
+        let (reply, following) = following.await.unwrap();
+        let Reply::Following {
+            context: Some(context),
+            ..
+        } = reply
+        else {
+            panic!("expected a context, got {reply:?}");
+        };
+        (network, context, following, messages)
     }
 }

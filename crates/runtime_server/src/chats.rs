@@ -28,12 +28,12 @@ use runtime_protocol::{
     account::Login,
     app::{self, AgentInputs, Terminal},
     command::{
-        CommandError, ErrorReason, FollowFrom, FromServer, HarnessState, HarnessSummary, Reply,
-        StartChat,
+        CommandError, Earlier, ErrorReason, FollowFrom, FromServer, HarnessState, HarnessSummary,
+        Reply, StartChat,
     },
     git::Repository,
     harness::{HarnessSettings, MainSettings},
-    id::{AccountId, AppId, ChatId, GroupId, HarnessId, MachineId, Position, Tag, Term},
+    id::{AccountId, AppId, ChatId, GroupId, HarnessId, MachineId, Mark, Position, Tag, Term},
     log::{ChatCreated, ChatFolder, Entry, Event, InputsGiven, PlaceChanged, RepositoryChosen},
     settings::{self, PlaceChoice},
     usage::UsageReading,
@@ -461,6 +461,20 @@ impl Chats {
         Following::begin(log, reader, chat, from, to_client)
             .await
             .map_err(refused)
+    }
+
+    pub async fn read_earlier(
+        &self,
+        reader: Reader,
+        chat: ChatId,
+        before: Mark,
+        count: u32,
+        back_to: Option<Mark>,
+    ) -> Result<Earlier, CommandError> {
+        let log = self.0.log.clone();
+        wait_for_log(&log, &reader, chat, &self.0.changes).await?;
+        let reading = blocking(move || log.earlier_part(chat, before, count, back_to));
+        reading.await.map_err(refused)
     }
 
     pub async fn follow_list(

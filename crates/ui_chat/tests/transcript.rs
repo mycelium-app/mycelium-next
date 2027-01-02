@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
 use runtime_protocol::{
-    command::RunningTurn,
+    command::{Context, Earlier, RunningTurn},
     id::{AppId, HarnessId, MachineId, Mark, Position, PromptId, Term, Timestamp},
     log::{
         AcpMessage, AcpSide, AgentExited, AgentStarting, AppNoted, ChatMoved, ChatNotShortened,
@@ -20,6 +20,7 @@ use ui_chat::transcript::{
 struct Log {
     transcript: Transcript,
     last: Option<Entry>,
+    entries: Vec<Entry>,
 }
 
 impl Log {
@@ -34,6 +35,7 @@ impl Log {
             data: event.data().unwrap(),
         };
         self.last = Some(entry.clone());
+        self.entries.push(entry.clone());
         self.transcript.apply(entry);
     }
 
@@ -51,6 +53,10 @@ impl Log {
 
     fn say(&mut self, id: &str, text: &str) {
         self.update(json!({ "sessionUpdate": "agent_message_chunk", "messageId": id, "content": { "type": "text", "text": text } }));
+    }
+
+    fn tool(&mut self, id: &str, title: &str, status: &str) {
+        self.update(json!({ "sessionUpdate": "tool_call_update", "toolCallId": id, "title": title, "status": status }));
     }
 
     fn ask(&mut self) {
@@ -706,4 +712,170 @@ fn messages_are_still_found_after_a_rewind() {
 
     assert_eq!(log.transcript.row_of(kept), Some(0));
     assert_eq!(log.transcript.row_of(dropped), None);
+}
+
+/// The entries of this chat from `first` on, and what a node sends before them.
+fn cut(entries: &[Entry], first: usize) -> (Context, Vec<Entry>) {
+    let (before, part) = entries.split_at(first);
+    let context = Context {
+        entries: before.to_vec(),
+        has_earlier: first > 0,
+    };
+    (context, part.to_vec())
+}
+
+/// A chat with messages, steps, a question, a turn that goes on and a prompt that waits.
+fn eventful() -> (Log, Vec<Entry>, [PromptId; 3]) {
+    let mut log = Log::default();
+    let prompts = [(); 3].map(|()| PromptId::generate());
+    log.start("claude");
+    log.queue(prompts[0], "Count the herons");
+    log.accept(prompts[0]);
+    log.say("m1", "I count");
+    log.say("m1", " them");
+    log.tool("t1", "Read herons.txt", "in_progress");
+    log.say("m1", " now");
+    log.tool("t1", "Read herons.txt", "completed");
+    log.ask();
+    log.answer_yes();
+    log.add(TurnEnded {
+        outcome: TurnOutcome::Finished,
+        tokens: None,
+    });
+    log.queue(prompts[1], "And the geese");
+    log.accept(prompts[1]);
+    log.tool("t2", "Read geese.txt", "in_progress");
+    log.say("m2", "Two");
+    log.queue(prompts[2], "And the swans");
+    log.say("m2", " geese");
+    let entries = log.entries.clone();
+    (log, entries, prompts)
+}
+
+#[test]
+fn a_chat_is_the_same_wherever_it_was_cut_once_the_older_part_is_there() {
+    let (whole, entries, prompts) = eventful();
+    for first in 1..entries.len() {
+        let (context, part) = cut(&entries, first);
+        let mut transcript = Transcript::default();
+        transcript.begin(context);
+        for entry in part {
+            transcript.apply(entry);
+        }
+
+        transcript.take_changed();
+        let origins = transcript.origins().iter().copied();
+        let shown: Vec<_> = origins.zip(transcript.items().to_vec()).collect();
+        let (context, entries) = cut(&entries[..first], 0);
+        transcript.prepend(Earlier { entries, context });
+
+        assert_eq!(transcript.items(), whole.transcript.items(), "from {first}");
+        assert_eq!(transcript.waiting(), whole.transcript.waiting());
+        for prompt in prompts {
+            assert_eq!(transcript.turn(prompt), whole.transcript.turn(prompt));
+            assert!(!transcript.lacks_turn(prompt));
+        }
+
+        let changed = transcript.take_changed();
+        for (index, origin) in transcript.origins().iter().enumerate() {
+            let same = (*origin, transcript.items()[index].clone());
+            assert_eq!(
+                changed.contains(&index),
+                !shown.contains(&same),
+                "from {first}"
+            );
+        }
+    }
+}
+
+#[test]
+fn what_began_before_the_newest_part_and_goes_on_in_it_is_whole() {
+    let (_, entries, _) = eventful();
+    let (context, part) = cut(&entries, 6);
+    let mut transcript = Transcript::default();
+    transcript.begin(context);
+    for entry in part {
+        transcript.apply(entry);
+    }
+
+    assert_eq!(
+        transcript.items()[0],
+        Item::Answer("I count them now".into())
+    );
+    assert_eq!(transcript.row_of(entries[3].mark()), Some(0));
+    let Item::Tool(tool) = &transcript.items()[1] else {
+        panic!("not a tool: {:?}", transcript.items()[1]);
+    };
+    assert_eq!(tool.title, "Read herons.txt");
+    assert_eq!(tool.state, ToolState::Done);
+}
+
+#[test]
+fn a_context_shows_nothing_but_the_prompts_that_wait() {
+    let (whole, entries, prompts) = eventful();
+    let (context, _) = cut(&entries, entries.len());
+    let mut transcript = Transcript::default();
+    transcript.begin(context);
+
+    assert!(transcript.items().is_empty());
+    assert_eq!(transcript.waiting(), whole.transcript.waiting());
+    let next = transcript.next_queued().unwrap();
+    assert_eq!(next.0, prompts[2]);
+}
+
+#[test]
+fn a_turn_that_began_before_the_newest_part_is_lacking_until_it_is_whole() {
+    let (_, entries, prompts) = eventful();
+    let (context, part) = cut(&entries, 6);
+    let mut transcript = Transcript::default();
+    transcript.begin(context);
+    for entry in part {
+        transcript.apply(entry);
+    }
+
+    assert!(transcript.lacks_turn(prompts[0]));
+    assert!(!transcript.lacks_turn(prompts[1]));
+    assert!(!transcript.lacks_turn(prompts[2]));
+    assert!(transcript.lacks_turn(PromptId::generate()));
+}
+
+#[test]
+fn an_answer_given_here_stays_when_an_older_part_comes() {
+    let mut log = Log::default();
+    log.say("m1", "May I?");
+    log.ask();
+    let (context, part) = cut(&log.entries, 1);
+    let mut transcript = Transcript::default();
+    transcript.begin(context);
+    for entry in part {
+        transcript.apply(entry);
+    }
+
+    let (request, _) = log.question();
+    let result = RawJson::of(&yes()).unwrap();
+    transcript.set_answer(request, Some(&result));
+    let given = transcript.items()[0].clone();
+    let (context, entries) = cut(&log.entries[..1], 0);
+    transcript.prepend(Earlier { entries, context });
+
+    assert_eq!(transcript.items()[1], given);
+}
+
+#[test]
+fn a_rewind_to_before_the_newest_part_keeps_the_prompts_that_wait() {
+    let (_, entries, _) = eventful();
+    let (context, part) = cut(&entries, 15);
+    let mut transcript = Transcript::default();
+    transcript.begin(context);
+    for entry in part {
+        transcript.apply(entry);
+    }
+
+    transcript.rewind(Some(Position(3)));
+
+    assert!(transcript.items().is_empty());
+    assert_eq!(transcript.newest(), None);
+    let waiting = transcript.waiting().iter();
+    let texts: Vec<_> = waiting.map(|prompt| prompt.message.text.as_str()).collect();
+    assert!(texts.contains(&"And the swans"), "{texts:?}");
 }

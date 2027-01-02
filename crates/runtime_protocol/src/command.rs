@@ -376,6 +376,17 @@ pub enum Command {
         chat: ChatId,
         from: FollowFrom,
     },
+    /// Reads the entries before one that the client has, without following them. A server
+    /// that gives no context with `following` does not know this command.
+    ReadEarlier {
+        chat: ChatId,
+        /// The first entry of those the client has without a gap.
+        before: Mark,
+        /// At most this many, and fewer when they are large.
+        count: u32,
+        /// Reads on until this entry is there too, however many that takes.
+        back_to: Option<Mark>,
+    },
     Unfollow {
         chat: ChatId,
     },
@@ -445,8 +456,29 @@ pub enum FollowFrom {
     Start,
     /// The entry after this one.
     After(Mark),
-    /// Only this many of the newest entries.
+    /// Only this many of the newest entries: fewer when they are large, and more if a
+    /// question that is still open is older.
     Newest(u32),
+}
+
+/// What a client has to know of the entries that it did not get, which are those before the
+/// first one it got.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Context {
+    /// Those that still count where the client begins, oldest first and with gaps: how the
+    /// chat was created, the newest of each choice, the prompts that wait, and where the
+    /// turn, the message and the tool calls that go on began. They are not the history.
+    pub entries: Vec<Entry>,
+    /// Whether there is anything to read with `read_earlier`.
+    pub has_earlier: bool,
+}
+
+/// A part of a chat's history without a gap, which ends right before what the client had.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Earlier {
+    pub entries: Vec<Entry>,
+    /// Takes the place of the context that the client had.
+    pub context: Context,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -463,7 +495,12 @@ pub enum Reply {
         /// What the chat is doing, if that can take long. `None` from older servers.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         progress: Option<ChatProgress>,
+        /// Only for `newest`. `None` from older servers, which send nothing but the entries.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context: Option<Context>,
     },
+    /// Answers `read_earlier`. Refused with `changed` if `before` was replaced.
+    Earlier(Earlier),
     Harnesses(Vec<HarnessSummary>),
     Machines(Vec<MachineSummary>),
     Relays(Vec<RelayStatus>),
