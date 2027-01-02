@@ -83,8 +83,10 @@ mod raw_window;
 mod screen_reader;
 #[cfg(target_os = "android")]
 mod services;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", test))]
 mod touch;
+#[cfg(test)]
+mod touch_tests;
 #[cfg(target_os = "android")]
 mod window;
 

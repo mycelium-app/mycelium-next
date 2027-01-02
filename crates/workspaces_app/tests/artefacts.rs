@@ -131,6 +131,10 @@ fn with_page(width: Pixels, cx: &mut TestAppContext) -> (World, Page) {
     world.artefacts.pages = vec![releasing.clone()];
     world.artefacts.connections = vec![connection(Some(Uuid::new_v4()))];
     world.open(width, cx);
+    if width == NARROW {
+        world.click("Show sidebar", cx);
+    }
+
     press(&mut world, "artefacts", cx);
     world.click("harbour", cx);
     world.click("Releasing", cx);
@@ -209,6 +213,7 @@ fn a_small_window_shows_the_list_or_one_page(cx: &mut TestAppContext) {
     world.artefacts.collections = vec![harbour];
     world.artefacts.pages = vec![releasing];
     world.open(NARROW, cx);
+    world.click("Show sidebar", cx);
     press(&mut world, "artefacts", cx);
     world.click("harbour", cx);
     world.click("Releasing", cx);

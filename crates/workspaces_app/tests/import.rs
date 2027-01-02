@@ -74,7 +74,10 @@ fn world(answers: impl IntoIterator<Item = Answer>) -> World {
 
 fn open(world: &mut World, width: Pixels, cx: &mut TestAppContext) {
     world.open(width, cx);
-    world.click("Settings", cx);
+    if width == NARROW {
+        world.click("Show sidebar", cx);
+    }
+
     world.click("Import from Mycelium", cx);
 }
 

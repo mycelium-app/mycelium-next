@@ -24,6 +24,9 @@ const LONGEST_NOTE: usize = 1000;
 const LONGEST_DUTY: usize = 8000;
 const LONGEST_INSTRUCTIONS: usize = 16_000;
 const MOST_WAKE_UPS: usize = 20;
+const WITHOUT_A_DUTY: &str = "Without a duty in Swarm, you can start agents, and act only on \
+     those that you started yourself: say something to them, read the talk, change their duty, \
+     stop and resume them.";
 
 /// Who does something.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -436,9 +439,16 @@ impl Acting<'_> {
                 | Action::ChangeDuty { .. }
                 | Action::Stop { .. }
                 | Action::Resume { .. }
+                | Action::Say(_)
         );
-        if !is_for_starters || self.book.is_of_an_agent(starter.chat) {
+        if self.book.is_of_an_agent(starter.chat) {
             return refuse("Only an agent with a duty in Swarm can do this.");
+        }
+
+        if !is_for_starters {
+            return refuse(format!(
+                "Only an agent with a duty in Swarm can do this. {WITHOUT_A_DUTY}"
+            ));
         }
 
         Ok(())
@@ -737,11 +747,16 @@ impl Acting<'_> {
             self.may_all_talk(by, &talk.members)?;
         }
 
+        if let Actor::Chat(starter) = self.by {
+            self.is_talk_of(starter, &talk)?;
+        }
+
         talk.ended = None;
         talk.messages += 1;
         talk.last_at = self.now;
         let message = Message {
             from: self.by.agent(),
+            from_chat: self.by.chat(),
             at: self.now,
             text: words,
             link: say.link,
@@ -763,6 +778,22 @@ impl Acting<'_> {
         }
 
         Ok(())
+    }
+
+    /// A chat without a duty says something only where it started the talk, and only
+    /// while nobody hears it but agents that it started.
+    fn is_talk_of(&self, starter: &WithoutDuty, talk: &Talk) -> Result<(), Refusal> {
+        if talk.started_by_chat != Some(starter.chat) {
+            return refuse(format!("You did not start this talk. {WITHOUT_A_DUTY}"));
+        }
+
+        if talk.ended.is_some() {
+            return refuse("This talk has ended. Start a new one.");
+        }
+
+        talk.members
+            .iter()
+            .try_for_each(|member| self.reach(*member))
     }
 
     fn new_talk(&self, new: &NewTalk) -> Result<(Scope, Talk), Refusal> {
@@ -792,6 +823,7 @@ impl Acting<'_> {
             title,
             members,
             started_by: self.by.agent(),
+            started_by_chat: self.by.chat(),
             started_at: self.now,
             last_at: self.now,
             messages: 0,
@@ -963,7 +995,7 @@ impl Acting<'_> {
 
         let started_by = self.book.agent(agent).and_then(|it| it.started_by_chat);
         if matches!(self.by, Actor::Chat(starter) if started_by != Some(starter.chat)) {
-            return refuse("You did not start that agent.");
+            return refuse(format!("You did not start that agent. {WITHOUT_A_DUTY}"));
         }
 
         Ok(())

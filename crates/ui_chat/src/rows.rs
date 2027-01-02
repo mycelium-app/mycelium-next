@@ -80,6 +80,7 @@ pub const RESTORE: &[u8] = include_bytes!("../icons/restore.svg");
 pub const ROUTE: &[u8] = include_bytes!("../icons/route.svg");
 pub const SANDBOX: &[u8] = include_bytes!("../icons/sandbox.svg");
 pub const SEARCH: &[u8] = include_bytes!("../icons/search.svg");
+pub const SETTINGS: &[u8] = include_bytes!("../icons/settings.svg");
 const THOUGHT: &[u8] = include_bytes!("../icons/thought.svg");
 pub const WEB: &[u8] = include_bytes!("../icons/web.svg");
 

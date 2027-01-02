@@ -339,10 +339,16 @@ fn same_talk<'a>(
 mod tests {
     #![allow(clippy::unwrap_used)]
 
+    use std::time::Duration;
+
+    use runtime_client::app::testing::pretend;
     use runtime_protocol::{
-        id::Term,
-        log::{LimitsChanged, TurnOutcome},
+        id::{AppId, Term},
+        log::{LimitsChanged, Status, TurnOutcome},
+        settings::Role,
     };
+    use tokio::time::timeout;
+    use workspaces_protocol::APP;
 
     use super::*;
 
@@ -411,6 +417,41 @@ mod tests {
 
         assert!(matches!(first, Some(Err(Problem::Gone))));
         assert!(new.first_held_of(&new.identity, None).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reading_that_waits_for_entries_ends_once_the_next_one_took_its_place() {
+        let runtime = pretend();
+        let atlas = runtime.add_machine("atlas", Role::ControlPlane);
+        runtime.answer_with(|_, command| match command {
+            Command::Follow { .. } => Ok(Reply::Following {
+                newest: None,
+                status: Status::Idle,
+                progress: None,
+                context: Some(Context {
+                    entries: Vec::new(),
+                    has_earlier: true,
+                }),
+            }),
+            other => panic!("the reading asked for {other:?}"),
+        });
+        let (connection, _messages) = runtime.start_server(&AppId::new(APP), &atlas);
+        let server = Server::new(connection, Arc::new(|| Timestamp(0)));
+        let (chat, old) = (ChatId::generate(), Talk::default());
+        let identity = old.identity.clone();
+        server.state().talks.insert(chat, old);
+        let reading = server.begin_talk(chat, &identity);
+        tokio::pin!(reading);
+        let long = Duration::from_secs(60);
+        assert!(timeout(long, &mut reading).await.is_err());
+
+        let mut next = Talk::default();
+        next.begin(entries(1..=3));
+        server.state().talks.insert(chat, next);
+        server.wake.talks.notify_waiters();
+
+        let ended = timeout(long, reading).await;
+        assert!(matches!(ended.expect("an end"), Err(Problem::Gone)));
     }
 
     #[test]

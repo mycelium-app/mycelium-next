@@ -45,6 +45,10 @@ const EXPIRE_EVERY: Duration = Duration::from_hours(1);
 const ATTEMPTS: usize = 5;
 /// A window from before Mycelium Runtime `d265edd` waits for the server to speak first.
 const SILENT_WINDOW: Duration = Duration::from_secs(2);
+const UNSURE: &str = "The network did not confirm this. You can try again: nothing is saved twice";
+/// An agent chooses no ID, so what it repeats in other words is saved twice.
+const UNSURE_FOR_AGENTS: &str =
+    "This may or may not have been saved. Look with recall in a moment, before you try again";
 /// How many apps can wait for an answer at once.
 const MOST_WAITING: usize = 5;
 const LONGEST_APP_NAME: usize = 40;
@@ -299,8 +303,11 @@ impl Server {
 
     async fn expire(self: Arc<Self>) {
         let expired = self.save(|store, _| Ok(((), expire(store.everything(), now()))));
-        if let Err(Failed::Problem(Problem(message)) | Failed::Unavailable(Problem(message))) =
-            expired.await
+        if let Err(
+            Failed::Problem(Problem(message))
+            | Failed::Unavailable(Problem(message))
+            | Failed::Unsure(Problem(message)),
+        ) = expired.await
         {
             eprintln!("Old memories were not deleted yet: {message}");
         }
@@ -362,7 +369,10 @@ impl Server {
                     self.read_again(changes).await?;
                     return Ok(false);
                 }
-                Err(error) => return Err(error.into()),
+                Err(RequestError::Refused(error)) if error.reason != ErrorReason::Unsure => {
+                    return Err(Failed::Unavailable(Problem(error.message)));
+                }
+                Err(_) => return Err(Failed::Unsure(Problem::from(UNSURE))),
             }
         }
 
@@ -497,9 +507,11 @@ impl Server {
         let saved = saved.await;
         match saved {
             Ok(()) => Ok(key),
-            Err(Failed::Problem(Problem(message)) | Failed::Unavailable(Problem(message))) => {
-                Err(ToApp::Refused { message }.into())
-            }
+            Err(
+                Failed::Problem(Problem(message))
+                | Failed::Unavailable(Problem(message))
+                | Failed::Unsure(Problem(message)),
+            ) => Err(ToApp::Refused { message }.into()),
             Err(Failed::AskFirst) => unreachable!("only agents are asked about"),
         }
     }
@@ -755,7 +767,7 @@ impl Server {
                         Err(_) => {
                             eprintln!("A window sent something that this version does not know");
                             if let Some((id, message)) = refuse_unread(&message, "id", "Memories") {
-                                let reply = Reply::Refused(Refused { message });
+                                let reply = refused(message);
                                 answers.push_back(ToWindow::Answer { id, reply });
                             }
                         }
@@ -809,7 +821,7 @@ impl Server {
         let is_allowed = request.places().iter().all(|place| places.contains(place));
         if !is_allowed {
             let message = "This computer may not use that group".to_owned();
-            return Reply::Refused(Refused { message });
+            return refused(message);
         }
 
         let saved = self.save(|store, _| {
@@ -827,8 +839,12 @@ impl Server {
         });
         match saved.await {
             Ok(()) => Reply::Done,
+            Err(Failed::Unsure(Problem(message))) => Reply::Refused(Refused {
+                message,
+                is_unsure: true,
+            }),
             Err(Failed::Problem(Problem(message)) | Failed::Unavailable(Problem(message))) => {
-                Reply::Refused(Refused { message })
+                refused(message)
             }
             Err(Failed::AskFirst) => unreachable!("only agents are asked about"),
         }
@@ -896,9 +912,18 @@ impl Server {
             Ok(answer) => answer,
             Err(Failed::AskFirst) => AppAnswer::AskFirst,
             Err(Failed::Problem(Problem(message))) => AppAnswer::Refused { message },
-            Err(Failed::Unavailable(Problem(message))) => AppAnswer::Unavailable { message },
+            Err(Failed::Unavailable(Problem(message)) | Failed::Unsure(Problem(message))) => {
+                AppAnswer::Unavailable { message }
+            }
         }
     }
+}
+
+fn refused(message: String) -> Reply {
+    Reply::Refused(Refused {
+        message,
+        is_unsure: false,
+    })
 }
 
 fn may_use(everything: &Everything, key: &AppKey) -> bool {
@@ -949,6 +974,8 @@ enum Failed {
     Problem(Problem),
     /// It cannot be saved for now.
     Unavailable(Problem),
+    /// It may have been saved all the same.
+    Unsure(Problem),
 }
 
 impl From<Problem> for Failed {
@@ -985,6 +1012,7 @@ impl From<Failed> for ToolError {
             Failed::Problem(Problem(message)) | Failed::Unavailable(Problem(message)) => {
                 Self::Failed(message)
             }
+            Failed::Unsure(_) => Self::Failed(UNSURE_FOR_AGENTS.to_owned()),
         }
     }
 }

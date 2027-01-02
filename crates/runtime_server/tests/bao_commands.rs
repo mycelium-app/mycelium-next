@@ -10,8 +10,9 @@ mod server;
 
 use std::{
     collections::BTreeMap,
-    fs,
+    fs::{self, Permissions},
     net::TcpListener,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Child, Command as Program, Stdio},
 };
@@ -44,6 +45,7 @@ use crate::{
 
 const OTHER: &str = "https://other.example.com";
 const SIGNING: &str = "made-up-signing-0123456789";
+const PLACEHOLDER: &str = "not-a-token-runtime-adds-it";
 
 /// Runs what the prompt says with the shell, and says what it printed.
 fn works_with_bao() -> String {
@@ -178,6 +180,9 @@ fn a_sandboxed_chat_uses_bao_with_the_tokens_that_another_machine_has() {
     let at_orion = Folders::with_proxy().with_sandbox();
     at_orion.install("acp_mock", &works_with_bao());
     at_orion.copy("bao");
+    let own_login = at_orion.home().join(".vault-token");
+    fs::write(&own_login, "made-up-login-of-a-person").unwrap();
+    fs::set_permissions(&own_login, Permissions::from_mode(0o000)).unwrap();
     let [atlas, orion] = [&at_atlas, &at_orion].map(Server::start);
     let (mut on_atlas, mut on_orion) = (atlas.connect(), orion.connect());
     create_network(&mut on_atlas, "atlas");
@@ -240,6 +245,11 @@ fn a_sandboxed_chat_uses_bao_with_the_tokens_that_another_machine_has() {
         assert!(environment.contains(set), "{set}: {environment}");
     }
 
+    for prefix in ["BAO", "VAULT"] {
+        let set = format!("{prefix}_TOKEN={PLACEHOLDER}");
+        assert!(environment.contains(&set), "{set}: {environment}");
+    }
+
     let spoken = finished_turns(client, chat, 8).spoken();
     for token in [BAO_TOKEN, SIGNING] {
         assert!(!spoken.contains(token), "{spoken}");
@@ -257,6 +267,12 @@ fn a_sandboxed_chat_uses_bao_with_the_tokens_that_another_machine_has() {
     ];
     assert_eq!(written, expected);
     assert!(calls.iter().all(|call| !call.address.contains("login")));
+    for call in &calls {
+        let token = call.token().unwrap();
+        assert!([BAO_TOKEN, SIGNING].contains(&token), "{call:?}");
+        assert!(!format!("{call:?}").contains(PLACEHOLDER), "{call:?}");
+    }
+
     let done = actions(&mut on_atlas, 100);
     let done: Vec<_> = done
         .iter()

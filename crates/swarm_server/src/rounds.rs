@@ -58,7 +58,8 @@ pub fn due(book: &Book, id: AgentId, is_still: bool, now: Timestamp) -> Vec<Wake
     wakes
 }
 
-/// Takes the round on for this machine. Only one machine can write this.
+/// Takes the round on for this machine. Only one machine can write this, and none
+/// that the duty leaves out.
 pub fn claim(
     book: &Book,
     id: AgentId,
@@ -68,7 +69,8 @@ pub fn claim(
     now: Timestamp,
 ) -> Vec<Change> {
     let mut draft = Draft::new(book);
-    if let Some(agent) = draft.agent(id) {
+    let agent = draft.agent(id);
+    if let Some(agent) = agent.filter(|agent| agent.duty.may_run_on(machine)) {
         agent.waiting.clear();
         agent.wake_ups.retain(|wake_up| wake_up.at > now);
         agent.report = None;
@@ -97,8 +99,9 @@ pub fn may_start(claim: &Claim, machine: &MachineId, now: Timestamp) -> bool {
 /// Takes a round on that another machine claimed and did not start in time.
 pub fn take_over(book: &Book, id: AgentId, machine: &MachineId, now: Timestamp) -> Vec<Change> {
     let mut draft = Draft::new(book);
-    let claim = draft.agent(id).and_then(|agent| agent.claim.as_mut());
-    if let Some(claim) = claim
+    let agent = draft.agent(id);
+    let agent = agent.filter(|agent| agent.duty.may_run_on(machine));
+    if let Some(claim) = agent.and_then(|agent| agent.claim.as_mut())
         && claim.until <= now
     {
         claim.machine = machine.clone();
@@ -223,8 +226,39 @@ pub fn has_chat(book: &Book, id: AgentId, chat: ChatId, machine: &MachineId) -> 
     draft.finish()
 }
 
-/// Gives the agent another chat, because the old one was deleted. A round that
-/// was claimed starts there.
+/// Gives the agent another chat, because its chat is on a machine that the duty
+/// leaves out.
+pub fn leave_machine(book: &Book, id: AgentId, old: ChatId, new: ChatId) -> Vec<Change> {
+    let has_to_leave = book.agent(id).is_some_and(Agent::has_to_leave);
+    if has_to_leave {
+        new_chat(book, id, old, new)
+    } else {
+        Vec::new()
+    }
+}
+
+/// Ends the round of an agent that has to leave a machine, because that one has been
+/// offline for long. It may have begun, so no other machine starts it again.
+pub fn give_up_on_machine(
+    book: &Book,
+    id: AgentId,
+    claimed: PromptId,
+    now: Timestamp,
+) -> Vec<Change> {
+    let is_left = book.agent(id).is_some_and(|agent| {
+        let claim = agent.claim.as_ref();
+        agent.has_to_leave() && claim.is_some_and(|claim| claim.prompt == claimed)
+    });
+    if is_left {
+        let reason = "Its machine went offline, and its duty does not name it any more.";
+        give_up(book, id, Outcome::Failed, reason, now)
+    } else {
+        Vec::new()
+    }
+}
+
+/// Gives the agent another chat in place of this one. A round that was claimed starts
+/// there.
 pub fn new_chat(book: &Book, id: AgentId, old: ChatId, new: ChatId) -> Vec<Change> {
     let mut draft = Draft::new(book);
     if let Some(agent) = draft.agent(id).filter(|agent| agent.chat == old) {

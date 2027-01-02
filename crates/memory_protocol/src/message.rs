@@ -178,6 +178,9 @@ pub enum Reply {
 pub struct Refused {
     /// What went wrong and how to fix it, for a person to read.
     pub message: String,
+    /// It may have been saved all the same. The same request can be sent again.
+    #[serde(default)]
+    pub is_unsure: bool,
 }
 
 /// All memories, or those that somebody may see.

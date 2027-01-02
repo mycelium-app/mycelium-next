@@ -95,6 +95,7 @@ case "$*" in
         ;;
     *logout) [ -e broken ] && { rm -f login; exit 1; }; [ -e stuck ] || rm -f login ;;
     *)
+        [ -e check ] && { . ./check; exit 0; }
         state=unauthenticated
         [ -e login ] && state=authenticated
         capabilities='{"auth":{"status":{}},"session":{}}'
@@ -222,6 +223,73 @@ async fn a_screen_of_vibe_that_nobody_knows_is_not_answered() {
         assert!(sign_in.next().await.is_none());
         let pressed = fs::read_to_string(folder.path().join("pressed"));
         assert_eq!(pressed.unwrap_or_default(), answered, "{screen}");
+    }
+}
+
+/// It reads a question and says nothing more.
+const HANGS: &str = "read -r question; : >hangs; while read -r question; do :; done";
+
+/// Signs in, then checks the login with an agent that does this when it is asked for a
+/// session. If it hangs, the time runs out once it does.
+async fn is_checked_by(session: &str) -> SignInEvent {
+    let folder = TempDir::new().unwrap();
+    let greeting = r#"{"protocolVersion":2,"info":{"name":"agent","version":"1"},"capabilities":{"session":{"delete":{}}}}"#;
+    let check = format!("answer initialize '{greeting}'\n{session}\n");
+    fs::write(folder.path().join("check"), check).unwrap();
+    if !session.contains(HANGS) {
+        return signs_in_with(folder.path(), "good").await.1;
+    }
+
+    let pipe = folder.path().join("hangs");
+    let made = Command::new("mkfifo").arg(&pipe).status().unwrap();
+    assert!(made.success());
+    let mut sign_in = SignIn::start(&agent(folder.path())).await.unwrap();
+    sign_in.send(&Secret::new("good\r"));
+    let mut written = String::new();
+    while !written.contains("last words") {
+        if let SignInEvent::Output(output) = next(&mut sign_in).await.unwrap() {
+            written.push_str(output.expose());
+        }
+    }
+
+    let clock_waits = spawn_blocking(move || File::open(pipe).unwrap());
+    tokio::time::pause();
+    let end = loop {
+        match sign_in.next().await.unwrap() {
+            SignInEvent::Output(_) => {}
+            end => break end,
+        }
+    };
+    clock_waits.await.unwrap();
+    end
+}
+
+#[tokio::test]
+async fn a_login_that_could_not_be_checked_is_not_called_missing() {
+    let refuses = r#"read -r question
+printf '{"jsonrpc":"2.0","id":"session/new","error":{"code":-31002,"message":"Invalid settings, see https://example.com/help."}}\n'"#;
+    for (session, instead) in [
+        (refuses, "it said: Invalid settings, see …"),
+        ("read -r question", "it ended without an answer"),
+        (HANGS, "it gave no answer in 90 seconds"),
+    ] {
+        let reason = format!(
+            "Claude Code ended the sign-in without an error, but Runtime could not check the \
+             login: {instead}. The login may still work. Look again in 10 minutes whether this \
+             account is signed in, before you sign in again."
+        );
+        let end = is_checked_by(session).await;
+        assert_eq!(end, SignInEvent::Failed(reason));
+    }
+}
+
+#[tokio::test]
+async fn an_agent_that_opened_a_session_is_signed_in_whatever_it_does_then() {
+    let ends = r#"answer session/new '{"sessionId":"s1"}'"#;
+    let hangs = format!("{ends}\n{HANGS}");
+    for session in [ends, &hangs] {
+        let end = is_checked_by(session).await;
+        assert_eq!(end, SignInEvent::Finished, "{session}");
     }
 }
 

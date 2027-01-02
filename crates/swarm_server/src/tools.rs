@@ -236,7 +236,7 @@ impl SwarmTools {
     ) -> Result<(Action, String), Refusal> {
         let done = |action, text: &str| Ok((action, text.to_owned()));
         match tool {
-            "say" => self.say(arguments),
+            "say" => self.say(me, arguments),
             "end_talk" => {
                 let EndTalkArguments {
                     talk,
@@ -305,7 +305,7 @@ impl SwarmTools {
         }
     }
 
-    fn say(&self, arguments: &RawJson) -> Result<(Action, String), Refusal> {
+    fn say(&self, me: &Who, arguments: &RawJson) -> Result<(Action, String), Refusal> {
         let said: SayArguments = read(arguments)?;
         let (talk, start) = match (said.talk, said.title) {
             (Some(talk), _) => (talk, None),
@@ -324,10 +324,15 @@ impl SwarmTools {
             talk,
             start,
         };
-        let done = format!(
-            "Said in the talk {talk}. The others read it in their next round, and you get one \
-             when somebody answers."
-        );
+        let next = match me {
+            Who::Agent(_) => "you get one when somebody answers.",
+            Who::Chat(_) => {
+                "answer in the talk. Read it with swarm_read_talk. Nothing tells you when there \
+                 is an answer."
+            }
+        };
+        let done =
+            format!("Said in the talk {talk}. The others read it in their next round, and {next}");
         Ok((Action::Say(Box::new(say)), done))
     }
 
@@ -335,10 +340,13 @@ impl SwarmTools {
         let start: StartArguments = read(arguments)?;
         let agent = AgentId::generate();
         let next = match me {
-            Who::Agent(_) => "You get a round each time one of its rounds ends.",
-            Who::Chat(_) => {
-                "list_agents shows what its rounds did. Nothing tells you when one ends."
-            }
+            Who::Agent(_) => "You get a round each time one of its rounds ends.".to_owned(),
+            Who::Chat(_) => format!(
+                "swarm_list_agents shows its latest rounds, each in one line. To message it or \
+                 to get a report in full, ask it with swarm_say, with a title and with \
+                 [\"{agent}\"]. It answers in that talk, which you read with swarm_read_talk. \
+                 Nothing tells you when one of its rounds ends or when it answers."
+            ),
         };
         let done = format!("Started {} ({agent}). {next}", start.name);
         let duty = self.duty(me, start.duty, None)?;
@@ -420,16 +428,15 @@ impl SwarmTools {
 
     fn own(&self, me: &Who, arguments: &RawJson) -> Result<AgentId, Refusal> {
         let OneAgent { agent } = read(arguments)?;
-        let book = self.keeper.book();
-        let is_own = match me {
-            Who::Agent(me) => book.all_started_by(*me).contains(&agent),
-            Who::Chat(chat) => is_started_by(&book, agent, chat.chat),
+        let is_foreign = match me {
+            Who::Agent(me) => !self.keeper.book().all_started_by(*me).contains(&agent),
+            Who::Chat(_) => false,
         };
-        if is_own {
-            Ok(agent)
-        } else {
-            refuse("You did not start that agent.")
+        if is_foreign {
+            return refuse("You did not start that agent.");
         }
+
+        Ok(agent)
     }
 }
 
@@ -659,9 +666,11 @@ fn messages(book: &Book, group: Option<GroupId>, talk: TalkId) -> Result<String,
         .skip(left_out)
         .map(|(_, kept)| {
             let message = &kept.value;
-            let from = message
-                .from
-                .map_or(Some("A person"), |from| book.name(from));
+            let nobody = match message.from_chat {
+                Some(_) => "A chat without a duty",
+                None => "A person",
+            };
+            let from = message.from.map_or(Some(nobody), |from| book.name(from));
             json!({
                 "from": from,
                 "at": time(message.at),
@@ -717,7 +726,7 @@ fn list() -> Vec<Tool> {
         tool(
             "read_talk",
             "Read a talk",
-            "Reads the latest 100 messages of a talk.",
+            "Reads the latest 100 messages of a talk. Without a duty in Swarm, this is how you read what an agent answered to swarm_say, such as a report in full.",
             Kind::Read,
             json!({ "talk": talk }),
             &["talk"],
@@ -725,7 +734,7 @@ fn list() -> Vec<Tool> {
         tool(
             "say",
             "Say something in a talk",
-            "Says something to other agents. Give talk to answer in one you take part in, or title and with to start one. Each of the others gets a round to read it.",
+            "Says something to other agents. Give talk to answer in one you take part in, or title and with to start one. Each of the others gets a round to read it. Without a duty in Swarm you can say something only to agents that you started yourself, such as to ask for a report in full. They answer in the talk, which you read with swarm_read_talk.",
             Kind::Own,
             json!({
                 "text": { "type": "string", "maxLength": 4000 },
@@ -797,7 +806,7 @@ fn list() -> Vec<Tool> {
         tool(
             "start_agent",
             "Start an agent",
-            "Starts an agent with a duty of its own in your group. It works in rounds until it is stopped. A chat without a duty in Swarm can do this too: it has to name machines in works_on, and can give no folder and no when_branch_pushed.",
+            "Starts an agent with a duty of its own in your group. It works in rounds until it is stopped. A chat without a duty in Swarm can do this too: it has to name machines in works_on, and can give no folder and no when_branch_pushed. It messages the agent with swarm_say, and reads its answers with swarm_read_talk.",
             Kind::Start,
             json!({
                 "name": { "type": "string", "maxLength": 80 },

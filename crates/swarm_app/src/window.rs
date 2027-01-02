@@ -17,7 +17,7 @@ use jiff::ZonedDateTime;
 use runtime_client::Remedy;
 use runtime_protocol::id::ChatId;
 use swarm_protocol::{action::Action, id::AgentId, window::Reach};
-use ui_appearance::{failure_notice, icon_button, main_button, palette, problem, text};
+use ui_appearance::{failure_notice, icon_button, main_button, palette, problem, sidebar, text};
 use ui_chat::{
     chats::{Chats, Link},
     transcript::Delivery,
@@ -34,7 +34,7 @@ use crate::{
     panel::{self, Panel},
     parts::{HEADER, picture_of, title},
     shown::{Page, Shown},
-    sidebar::{self, all_talks, sidebar},
+    sidebar::{all_talks, sidebar},
     swarm::{Deed, Refused, Swarm},
     talk::{self, TalkPage, members, talk_menu},
     usage::usage,

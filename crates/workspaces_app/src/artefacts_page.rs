@@ -35,12 +35,15 @@ use crate::{
     reader::{Below, Reader, artefact_line, edited},
     sharing::open_sharing,
     shelf::{AnotherPerson, Forgotten, Made, Notice, Shelf, Status},
-    widgets::{PAGE_WIDTH, entry as item, heading, note, one_line, page, title},
+    sidebar::{page_width, show_button},
+    widgets::{PAGE_WIDTH, entry as item, heading, note, one_line, page, title, title_bar},
     window::WorkspacesWindow,
 };
 
 const LIST_WIDTH: Pixels = px(270.);
 const TEXT_WIDTH: Pixels = px(640.);
+/// The list and a page fit beside each other.
+const FITS_LIST: Pixels = px(720.);
 /// What a person can start here, besides a page.
 const NEW: [(&str, Kind); 10] = [
     ("Design", Kind::Design),
@@ -192,6 +195,15 @@ impl ArtefactsPage {
         WorkspacesWindow::title_bar(div(), cx).into_any_element()
     }
 
+    /// Above a page. `is_alone` if the list is not beside it.
+    fn page_bar(content: impl IntoElement, is_alone: bool, cx: &App) -> TitleBar {
+        if is_alone {
+            WorkspacesWindow::title_bar(content, cx)
+        } else {
+            title_bar(content, px(24.), palette(cx).background, cx)
+        }
+    }
+
     fn list_header(cx: &mut Context<Self>) -> Div {
         let leave = cx.listener(|_, _, _, cx| cx.emit(LeaveArtefacts));
         let back = touch::round_button("leave-artefacts", icons::LEFT, "Back");
@@ -254,12 +266,14 @@ impl ArtefactsPage {
                     .child(self.new_button(cx))
                     .into_any_element()
             } else {
+                let show = show_button(cx);
                 TitleBar::new()
                     .window_controls(is_alone)
                     .h(px(54.))
-                    .pl(px(16.))
+                    .pl(px(if show.is_some() { 12. } else { 16. }))
                     .border_b_0()
                     .bg(colours.side)
+                    .children(show.map(|show| show.mr_2()))
                     .child(
                         div()
                             .flex_1()
@@ -442,7 +456,7 @@ impl ArtefactsPage {
         div()
             .v_flex()
             .size_full()
-            .child(WorkspacesWindow::title_bar(header, cx))
+            .child(Self::page_bar(header, has_back, cx))
             .child(
                 page("artefacts-page").py(px(10.)).child(
                     div()
@@ -748,7 +762,7 @@ impl ArtefactsPage {
         div()
             .v_flex()
             .size_full()
-            .child(WorkspacesWindow::title_bar(header, cx))
+            .child(Self::page_bar(header, has_back, cx))
             .child(
                 div()
                     .v_flex()
@@ -798,7 +812,7 @@ impl Render for ArtefactsPage {
                 .into_any_element();
         }
 
-        let fits = WorkspacesWindow::fits_sidebar(window);
+        let fits = page_width(window, cx) >= FITS_LIST;
         let is_at_list = self.is_at_list && !self.shelf.read(cx).is_making();
         let shows_page = fits || !is_at_list;
         let shows_list = fits || is_at_list;
@@ -807,7 +821,7 @@ impl Render for ArtefactsPage {
             _ if is_making => div()
                 .v_flex()
                 .size_full()
-                .child(WorkspacesWindow::title_bar(div(), cx))
+                .child(Self::page_bar(div(), !fits, cx))
                 .child(waiting())
                 .into_any_element(),
             Showing::List(filter) => self.entries(*filter, !fits, cx),

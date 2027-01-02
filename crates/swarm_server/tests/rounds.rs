@@ -9,7 +9,7 @@ use runtime_protocol::{
 };
 use swarm_protocol::{
     action::{Action, Actor, NewTalk, Say},
-    agent::{Duty, Heads, Report, Used, Wake, WakeUp},
+    agent::{Duty, Heads, Place, Report, Used, Wake, WakeUp},
     book::Book,
     history::Outcome,
     id::{AgentId, MessageId, TalkId, WakeUpId},
@@ -19,7 +19,10 @@ use swarm_protocol::{
     timer::Timer,
 };
 use swarm_server::{
-    rounds::{claim, due, give_up, has_chat, may_start, new_chat, see_heads, take_over, tidy},
+    rounds::{
+        claim, due, give_up, give_up_on_machine, has_chat, leave_machine, may_start, new_chat,
+        see_heads, take_over, tidy,
+    },
     turns::Ending,
 };
 use world::{NOW, World, after, duty, turn};
@@ -93,6 +96,93 @@ fn another_machine_starts_a_round_that_was_claimed_and_not_begun() {
     world.write(&taken);
     let claim = world.agent(agent).claim.as_ref().unwrap();
     assert_eq!((claim.prompt, &claim.machine), (prompt, &orion));
+}
+
+#[test]
+fn only_a_machine_of_the_duty_claims_a_round_or_takes_it_over() {
+    let mut world = World::default();
+    let place = |machine: &str, folder: Option<&str>| Place {
+        machine: MachineId::new(machine),
+        folder: folder.map(Into::into),
+    };
+    let claimed = |world: &World, agent, machine: &str| {
+        let wakes = due(&world.book, agent, true, NOW);
+        let machine = MachineId::new(machine);
+        claim(
+            &world.book,
+            agent,
+            wakes,
+            PromptId::generate(),
+            &machine,
+            NOW,
+        )
+    };
+    for (works_on, not_on, on) in [
+        (vec![place("orion", None)], vec!["atlas"], vec!["orion"]),
+        (
+            vec![place("atlas", None), place("orion", None)],
+            vec!["willow"],
+            vec!["atlas", "orion"],
+        ),
+        (
+            vec![place("atlas", None), place("orion", Some("/srv/harbour"))],
+            vec!["atlas", "willow"],
+            vec!["orion"],
+        ),
+        (vec![], vec![], vec!["atlas", "orion", "willow"]),
+    ] {
+        let agent = world.start("Disk keeper", Duty { works_on, ..duty() });
+        for machine in not_on {
+            assert!(claimed(&world, agent, machine).is_empty(), "{machine}");
+        }
+
+        for machine in &on {
+            assert!(!claimed(&world, agent, machine).is_empty(), "{machine}");
+        }
+    }
+
+    let only_orion = Duty {
+        works_on: vec![place("orion", None)],
+        ..duty()
+    };
+    let agent = world.start("Disk keeper", only_orion);
+    let first = claimed(&world, agent, "orion");
+    world.write(&first);
+    let late = after(2 * MINUTE);
+    let atlas = MachineId::new("atlas");
+    assert!(take_over(&world.book, agent, &atlas, late).is_empty());
+}
+
+#[test]
+fn an_agent_whose_duty_names_its_machine_again_keeps_its_chat_and_its_round() {
+    let mut world = World::default();
+    let on = |machine: &str| Duty {
+        works_on: vec![Place {
+            machine: MachineId::new(machine),
+            folder: None,
+        }],
+        ..duty()
+    };
+    let agent = world.start("Disk keeper", on("atlas"));
+    let chat = world.agent(agent).chat;
+    let atlas = MachineId::new("atlas");
+    let here = has_chat(&world.book, agent, chat, &atlas);
+    world.write(&here);
+    let prompt = world.claim(agent, NOW);
+    let change = |duty| Action::ChangeDuty {
+        agent,
+        duty: Box::new(duty),
+        group: None,
+        chat: ChatId::generate(),
+    };
+    world.person(&change(on("orion")));
+    let new = ChatId::generate();
+    assert!(!leave_machine(&world.book, agent, chat, new).is_empty());
+    assert!(!give_up_on_machine(&world.book, agent, prompt, NOW).is_empty());
+
+    world.person(&change(on("atlas")));
+    assert!(leave_machine(&world.book, agent, chat, new).is_empty());
+    assert!(give_up_on_machine(&world.book, agent, prompt, NOW).is_empty());
 }
 
 #[test]

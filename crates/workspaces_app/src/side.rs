@@ -33,7 +33,7 @@ use crate::{
     reader::{Below, Reader, artefact_line},
     servers::{On, Said, TRY_AGAIN},
     shelf::{Notice, Shelf, Status},
-    sidebar::RAIL_WIDTH,
+    sidebar::page_width,
     terminals::Terminals,
     widgets::{SEGMENT, heading, note, title_bar},
     window::WorkspacesWindow,
@@ -836,7 +836,7 @@ impl Render for Side {
         }
 
         let bench = self.shown_bench();
-        let room = window.viewport_size().width - RAIL_WIDTH;
+        let room = page_width(window, cx);
         let fits_parts =
             WorkspacesWindow::fits_panel(window) || room >= self.parts_width(window, cx);
         let tabs = self.parts();

@@ -22,8 +22,8 @@ use crate::server::{
     agent::{FINISHES, agent},
     mock_agent,
     network::{
-        WITHIN, are_online, change, create_network, finished_turns, found, join, moved, no_group,
-        prompt, reason, route, start_in, start_in_group, wait_until,
+        WITHIN, are_online, change, create_network, finished_turns, found, join, meet_at_a_relay,
+        moved, no_group, prompt, reason, route, start_in, start_in_group, wait_until,
     },
 };
 
@@ -189,6 +189,7 @@ fn an_unticked_worker_finishes_its_turn_and_then_hands_the_chat_over() {
 fn a_chat_of_an_unticked_machine_that_is_offline_can_be_read_and_moves_once_it_is_back() {
     let (at_atlas, at_orion) = (Folders::new(), Folders::new());
     let mut it = pair(&at_atlas, &at_orion, Role::Worker);
+    let _relay = meet_at_a_relay([&mut it.on_atlas, &mut it.on_orion]);
     let chat = chat_with_a_turn(&mut it.on_orion);
     finished_turns(&mut it.on_atlas, chat, 1);
     tick(&mut it.on_atlas, &[&it.atlas_id]);
@@ -507,6 +508,7 @@ fn a_chat_that_is_open_stays_open_when_it_leaves_an_unticked_machine() {
 fn a_reader_hears_when_no_machine_that_has_the_chat_is_online_and_goes_on_later() {
     let (at_atlas, at_orion) = (Folders::new(), Folders::new());
     let mut it = pair(&at_atlas, &at_orion, Role::Worker);
+    let _relay = meet_at_a_relay([&mut it.on_atlas, &mut it.on_orion]);
     tick(&mut it.on_atlas, &[&it.orion_id]);
     let chat = chat_with_a_turn(&mut it.on_orion);
     finished_turns(&mut it.on_atlas, chat, 1);

@@ -3,6 +3,7 @@
 
 use jiff::{Timestamp as Moment, ZonedDateTime, tz::TimeZone};
 use runtime_protocol::{
+    command::MachineSummary,
     id::{MachineId, Timestamp},
     log,
 };
@@ -33,15 +34,18 @@ pub struct State {
 }
 
 /// `chat` is how the agent's chat is, if it has one yet, and `doing` what it does
-/// in the turn it is in.
+/// in the turn it is in. `machines` are all there are, or none if they are not known
+/// yet.
 pub fn state(
     book: &Book,
     id: AgentId,
     agent: &Agent,
     chat: Option<log::Status>,
     doing: Option<&str>,
+    machines: &[MachineSummary],
     now: Timestamp,
 ) -> State {
+    let offline = waits_for_machine(agent, machines);
     let is_on = book.group_of(id).is_none_or(|group| book.choices(group).on);
     let rests_until = book.rests_until(id, now);
     let (mark, text) = match (chat, rests_until) {
@@ -50,7 +54,10 @@ pub fn state(
         (Some(log::Status::Working | log::Status::Starting), _) => {
             (Mark::Working, doing.unwrap_or("Working").to_owned())
         }
-        _ if agent.claim.is_some() => (Mark::Working, "Starting a round".to_owned()),
+        _ if agent.claim.is_some() => offline.map_or_else(
+            || (Mark::Working, "Starting a round".to_owned()),
+            |offline| (Mark::Still, offline),
+        ),
         _ if agent.paused => (Mark::Paused, "Paused".to_owned()),
         _ if !is_on => (Mark::Paused, "Off for its group".to_owned()),
         _ if !agent.may_use_more(now) || !book.may_use_more(now) => {
@@ -59,10 +66,31 @@ pub fn state(
         (_, Some(until)) if !agent.waiting.iter().any(Wake::is_asked_for) => {
             (Mark::Still, format!("Rests until {} UTC", clock(until)))
         }
+        _ if offline.is_some() => (Mark::Still, offline.unwrap_or_default()),
         _ if !agent.waiting.is_empty() => (Mark::Working, "Starting a round".to_owned()),
         _ => (Mark::Still, waits_for(agent, now)),
     };
     State { mark, text }
+}
+
+/// `None` if its next round can start on a machine that is online.
+fn waits_for_machine(agent: &Agent, machines: &[MachineSummary]) -> Option<String> {
+    let needed = agent.next_on();
+    let known = |id: &MachineId| machines.iter().find(|machine| machine.machine == *id);
+    let is_online = |id: &&MachineId| known(id).is_some_and(|machine| machine.is_online);
+    if machines.is_empty() || needed.is_empty() || needed.iter().any(is_online) {
+        return None;
+    }
+
+    let names: Vec<&str> = needed
+        .into_iter()
+        .filter_map(|id| Some(known(id)?.name.as_str()))
+        .collect();
+    Some(match names.as_slice() {
+        [] => "Waits for a machine that was removed".to_owned(),
+        [name] => format!("Waits for {name}, which is offline"),
+        names => format!("Waits for {}, which are offline", names.join(" or ")),
+    })
 }
 
 fn waits_for(agent: &Agent, now: Timestamp) -> String {

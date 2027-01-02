@@ -455,6 +455,17 @@ impl Screen {
     }
 
     pub fn talk(&mut self, from: AgentId, with: AgentId, text: &str) -> TalkId {
+        let talk = self.talk_by(Actor::Agent(from), [from, with], text);
+        self.rest(with);
+        talk
+    }
+
+    pub fn talk_by<const N: usize>(
+        &mut self,
+        by: Actor,
+        members: [AgentId; N],
+        text: &str,
+    ) -> TalkId {
         let talk = TalkId::generate();
         let say = Say {
             message: MessageId::generate(),
@@ -463,11 +474,10 @@ impl Screen {
             talk,
             start: Some(NewTalk {
                 title: "Release harbour before billing?".into(),
-                members: BTreeSet::from([from, with]),
+                members: BTreeSet::from(members),
             }),
         };
-        self.happen(Actor::Agent(from), &Action::Say(Box::new(say)));
-        self.rest(with);
+        self.happen(by, &Action::Say(Box::new(say)));
         talk
     }
 

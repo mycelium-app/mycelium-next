@@ -11,7 +11,8 @@ use runtime_protocol::{
     app::{self, Address, AgentInputs, ChannelId, OpenedBy, Scope, Started},
     client::RequestError,
     command::{
-        ChatSummary, Command, ErrorReason, FollowFrom, FromServer, Reply, RunningTurn, StartChat,
+        ChatSummary, Command, ErrorReason, FollowFrom, FromServer, MachineSummary, Reply,
+        RunningTurn, StartChat,
     },
     id::{ChatId, GroupId, MachineId, Position, PromptId, Tag},
     log::{ChatFolder, Entry, Status},
@@ -29,8 +30,8 @@ use crate::{
     prompt::of_round,
     pushes,
     rounds::{
-        account, claim, due, give_up, has_chat, has_route, has_stopped, may_start, new_chat,
-        see_heads, take_over, tidy,
+        account, claim, due, give_up, give_up_on_machine, has_chat, has_route, has_stopped,
+        leave_machine, may_start, new_chat, see_heads, take_over, tidy,
     },
     tools::SwarmTools,
     turns::Reader,
@@ -42,6 +43,8 @@ const LOOK_FOR_PUSHES_EVERY: Duration = Duration::from_secs(60);
 const TIDY_EVERY: Duration = Duration::from_secs(60 * 60);
 /// How long a round is tried again while Runtime says that it cannot start.
 const LONGEST_START: u64 = 10 * MINUTE;
+/// How long a round waits for a machine that is offline and that the duty leaves out.
+const LONGEST_ABSENCE: u64 = 10 * MINUTE;
 /// How many turns go into one write.
 const MOST_TURNS: usize = 40;
 
@@ -54,6 +57,7 @@ pub async fn run(runtime: Runtime, mut events: mpsc::UnboundedReceiver<FromServe
         tools,
         me: None,
         reach: Reach::NoNetwork,
+        machines: None,
         followed: BTreeMap::new(),
         sent: BTreeSet::new(),
         windows: BTreeMap::new(),
@@ -80,6 +84,8 @@ struct Server {
     /// `None` while there is no network, and then nothing runs.
     me: Option<MachineId>,
     reach: Reach,
+    /// `None` until Runtime has said it.
+    machines: Option<Vec<MachineSummary>>,
     /// The chats of agents that run on this machine, by what their logs say.
     followed: BTreeMap<ChatId, Reader>,
     /// Prompts that Runtime has taken and that may not be in the log yet.
@@ -208,11 +214,13 @@ impl Server {
         }
     }
 
-    async fn read_machines(&self) {
+    async fn read_machines(&mut self) {
         let machines = self.keeper.runtime.request(Command::ListMachines).await;
         if let Ok(Reply::Machines(machines)) = machines {
-            let names = machines.into_iter().map(|one| (one.machine, one.name));
+            let names = machines.iter();
+            let names = names.map(|one| (one.machine.clone(), one.name.clone()));
             *self.keeper.machines() = names.collect();
+            self.machines = Some(machines);
         }
     }
 
@@ -327,11 +335,51 @@ impl Server {
             }
             (Some(_), _) => {
                 self.followed.remove(&agent.chat);
+                self.leave_offline_machine(id, &agent, &me).await;
             }
             (None, None) => self.start_round(id, &agent, None, &me).await,
             (None, Some(on)) if *on == me => self.replace_chat(id, &agent).await,
-            (None, Some(_)) => {}
+            (None, Some(_)) => self.leave_offline_machine(id, &agent, &me).await,
         }
+    }
+
+    /// A chat on a machine that the duty leaves out is given up by that machine,
+    /// once its turns are in the history. This is for one that is offline.
+    async fn leave_offline_machine(&self, id: AgentId, agent: &Agent, me: &MachineId) {
+        let Some(on) = agent.chat_on.as_ref().filter(|_| agent.has_to_leave()) else {
+            return;
+        };
+
+        let Some(machines) = &self.machines else {
+            return;
+        };
+
+        let known = machines.iter().find(|known| known.machine == *on);
+        let is_online = known.is_some_and(|known| known.is_online);
+        if is_online || !agent.duty.may_run_on(me) {
+            return;
+        }
+
+        let Some(claim) = &agent.claim else {
+            self.leave_machine(id, agent.chat).await;
+            return;
+        };
+
+        let since = known.and_then(|known| known.offline_since);
+        if since.unwrap_or(claim.at).0 + LONGEST_ABSENCE <= now().0 {
+            let _ = self
+                .keeper
+                .write(|book| Ok(give_up_on_machine(book, id, claim.prompt, now())))
+                .await;
+        }
+    }
+
+    async fn leave_machine(&self, id: AgentId, old: ChatId) {
+        let new = ChatId::generate();
+        let _ = self
+            .keeper
+            .write(|book| Ok(leave_machine(book, id, old, new)))
+            .await;
     }
 
     /// Goes on in a new chat after the agent's was deleted.
@@ -443,13 +491,22 @@ impl Server {
         summary: Option<&ChatSummary>,
         me: &MachineId,
     ) {
-        let folder = agent.duty.folder();
-        let is_elsewhere = summary.is_none() && folder.is_some_and(|(machine, _)| machine != me);
-        if is_elsewhere {
+        let claim = agent.claim.as_ref();
+        let reader = self.followed.get(&agent.chat);
+        let has_begun = claim.is_some_and(|claim| {
+            let is_in_chat = reader.is_some_and(|reader| reader.has(claim.prompt));
+            self.sent.contains(&claim.prompt) || is_in_chat
+        });
+        let has_to_stop = agent.stopping && summary.is_some();
+        if !agent.duty.may_run_on(me) && !has_to_stop {
+            if summary.is_some() && !has_begun {
+                self.leave_machine(id, agent.chat).await;
+            }
+
             return;
         }
 
-        let Some(claimed) = &agent.claim else {
+        let Some(claimed) = claim else {
             if agent.stopping {
                 let _ = self.keeper.write(|book| Ok(has_stopped(book, id))).await;
             } else {
@@ -459,9 +516,6 @@ impl Server {
             return;
         };
 
-        let reader = self.followed.get(&agent.chat);
-        let has_begun = self.sent.contains(&claimed.prompt)
-            || reader.is_some_and(|reader| reader.has(claimed.prompt));
         if has_begun || !may_start(claimed, me, now()) {
             return;
         }

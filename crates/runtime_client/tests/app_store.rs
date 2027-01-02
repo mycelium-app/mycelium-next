@@ -413,6 +413,29 @@ async fn while_cut_off_a_worker_reads_what_it_followed_and_nobody_writes() {
 }
 
 #[tokio::test]
+async fn an_unsure_write_is_made_and_the_next_one_is_answered() {
+    let network = network();
+    let (atlas, _messages) = network.start(&network.atlas);
+    let (willow, _messages) = network.start(&network.willow);
+    let duty = at(Scope::Network, "duty/a");
+    network.runtime.leave_next_write_unsure(&network.willow);
+
+    atlas.write(vec![put(duty.clone(), "1")]).await.unwrap();
+    let too_late = Change {
+        expects: Expects::Nothing,
+        ..put(duty.clone(), "2")
+    };
+    let refused = willow.write(vec![too_late]).await;
+    assert_eq!(reason(refused), ErrorReason::Changed);
+    let unsure = willow.write(vec![put(duty.clone(), "3")]).await;
+    assert_eq!(reason(unsure), ErrorReason::Unsure);
+
+    let saved = atlas.read(duty.clone()).await.unwrap().unwrap();
+    assert_eq!(saved.value, json("3"));
+    willow.write(vec![put(duty, "4")]).await.unwrap();
+}
+
+#[tokio::test]
 async fn a_server_that_starts_again_while_cut_off_reads_what_the_one_before_followed() {
     let network = network();
     let (willow, _messages) = network.start(&network.willow);

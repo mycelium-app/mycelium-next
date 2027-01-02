@@ -170,6 +170,12 @@ impl State {
 
                 let version = self.store.write(&app, changes)?;
                 self.report_records();
+                let unsure = &mut self.machine_mut(&machine).next_write_is_unsure;
+                if std::mem::take(unsure) {
+                    let message = "It may have been saved: read it again before you write again";
+                    return Err(refusal(ErrorReason::Unsure, message));
+                }
+
                 Ok(Reply::App(app::Reply::Written { version }))
             }
             app::Command::Follow { scope, prefix } => {

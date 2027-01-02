@@ -602,6 +602,7 @@ fn a_narrow_window_cuts_off_nothing_that_needs_the_person(cx: &mut TestAppContex
     let goal = ["Pause", "More for this goal"];
     assert_eq!(world.cut_off(&goal, NARROW, cx), [""; 0]);
 
+    world.click("Show sidebar", cx);
     world.click("Needs you, 1", cx);
     let open = format!("Open {title}");
     let card = [open.as_str(), "Remove the flag", "Send reply"];

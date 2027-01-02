@@ -304,6 +304,7 @@ impl MemoriesWindow {
 
     fn show_refusal(&self, refused: Refused, window: &mut Window, cx: &mut Context<Self>) {
         let title = match &refused.again {
+            _ if refused.is_unsure => "This may not have been done",
             Request::Add { .. } | Request::Edit { .. } => "The memory was not saved",
             Request::Import { .. } => "The memories were not imported",
             Request::Forget { ids } if ids.len() > 1 => "Not all memories were forgotten",

@@ -26,3 +26,4 @@
 - `connect` in the folder of the app is a script that names this program and the folder of this Runtime. It is written again at each start.
 - What an app saves follows the rules of the tools, and whether it may still save is part of what is decided. A disconnect on another machine counts here once its record has arrived.
 - Two machines that import the same memory at the same time make two of it, so an app imports over one connection at a time.
+- A change that may have been saved is answered as such. A window or a connected app repeats it with the same ID, which saves nothing twice. An agent chooses no ID, so it is told to look first.

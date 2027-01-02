@@ -1,25 +1,19 @@
 //! The list of agents and talks at the side of the window.
 
-use gpui_kit::{
-    base::ObservedElement,
-    component::{StyledExt, TitleBar},
-    prelude::FluentBuilder,
-    *,
-};
+use gpui_kit::{base::ObservedElement, prelude::FluentBuilder, *};
 use swarm_protocol::{id::TalkId, talk::Talk};
-use ui_appearance::{icon_button, list_entry, palette, pick, row, select, text};
+use ui_appearance::{icon_button, list_entry, palette, pick, row, select, sidebar};
 
 use crate::{
     duty_form::DutyForm,
     icons::{self, icon},
     moment::shows,
-    parts::{HEADER, agent_entry, heading, picture_of, two_lines},
+    parts::{agent_entry, heading, picture_of, two_lines},
     shown::{Page, Shown},
     swarm::Swarm,
     words::ago,
 };
 
-pub const WIDTH: Pixels = px(300.);
 /// The rest is behind "All talks".
 const MOST_TALKS: usize = 5;
 
@@ -32,34 +26,15 @@ pub fn sidebar(
 ) -> impl IntoElement + use<> {
     let colours = *palette(cx);
     let (form, list) = (swarm.clone(), shown.clone());
-    let brand = TitleBar::new()
-        .window_controls(alone)
-        .h(HEADER)
-        .pl(px(16.))
-        .pr_2()
-        .border_b_0()
-        .bg(colours.side)
-        .child(
-            div()
-                .h_flex()
-                .w_full()
-                .gap(px(9.))
-                .child(icon(icons::SWARM).size(px(22.)).text_color(colours.accent))
-                .child(
-                    div()
-                        .flex_1()
-                        .text_size(text(px(15.), cx))
-                        .font_semibold()
-                        .child("Swarm"),
-                )
-                .child(
-                    icon_button("new-agent", icons::ADD, "New agent", cx).on_click(
-                        move |_, window, cx| {
-                            DutyForm::open_new(form.clone(), list.clone(), window, cx)
-                        },
-                    ),
-                ),
-        );
+    let new = icon_button("new-agent", icons::ADD, "New agent", cx)
+        .on_click(move |_, window, cx| DutyForm::open_new(form.clone(), list.clone(), window, cx));
+    let brand = sidebar::name_row(
+        icon(icons::SWARM),
+        "Swarm",
+        [new.into_any_element()],
+        alone,
+        cx,
+    );
     let read = shown.read(cx);
     let page = read.page;
     let filter = read.filter;
@@ -78,14 +53,7 @@ pub fn sidebar(
     let recent = talks.into_iter().take(MOST_TALKS);
     let recent = recent.map(|(id, talk)| talk_entry(id, talk, page, shown, state, cx));
 
-    let list = div()
-        .id("list")
-        .v_flex()
-        .flex_1()
-        .min_h_0()
-        .overflow_y_scroll()
-        .px_2()
-        .pb_2()
+    let list = sidebar::list()
         .children(group_filter(swarm, shown, cx))
         .child(link("map", icons::SWARM, "Map", Page::Map, shown, cx))
         .child(link(
@@ -114,28 +82,11 @@ pub fn sidebar(
                     .child("All talks"),
                 )
         });
-    div()
-        .id("sidebar")
-        .test_support()
-        .role(Role::Navigation)
-        .aria_label("Swarm")
-        .v_flex()
-        .h_full()
-        .bg(colours.side)
-        .map(|this| {
-            if alone {
-                this.w_full()
-            } else {
-                this.w(WIDTH).flex_none()
-            }
-        })
+    sidebar::frame("Swarm", alone, cx)
         .child(brand)
         .child(list)
         .child(
-            div()
-                .v_flex()
-                .px_2()
-                .py_2()
+            sidebar::foot()
                 .child(link(
                     "usage",
                     icons::USAGE,
@@ -173,18 +124,11 @@ fn link(
     cx: &App,
 ) -> impl IntoElement + use<> {
     let is_open = shown.read(cx).page == page;
-    to(list_entry(id, name, is_open, cx), page, shown)
-        .h(row(px(32.), cx))
-        .gap(px(9.))
-        .child(
-            div()
-                .flex()
-                .flex_none()
-                .w(px(22.))
-                .justify_center()
-                .child(icon(picture).size(px(17.))),
-        )
-        .child(div().min_w_0().truncate().child(name))
+    to(
+        sidebar::link(id, icon(picture), name, is_open, cx),
+        page,
+        shown,
+    )
 }
 
 fn group_filter(

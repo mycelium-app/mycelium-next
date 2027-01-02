@@ -1109,6 +1109,7 @@ pub fn refusal(error: CommandError) -> Failure {
         ErrorReason::NotAllowed
         | ErrorReason::Changed
         | ErrorReason::Unavailable
+        | ErrorReason::Unsure
         | ErrorReason::SignInNeeded
         | ErrorReason::Internal
         | ErrorReason::Unknown => INTERNAL_ERROR,

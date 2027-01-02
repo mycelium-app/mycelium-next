@@ -17,7 +17,7 @@ use runtime_protocol::{
     app::{Address, Record},
     client::RequestError,
     command::{ChatSummary, CommandError, ErrorReason, FromServer, Reply},
-    id::{AppId, ChatId, McpServerId, PromptId, Timestamp},
+    id::{AppId, ChatId, MachineId, McpServerId, PromptId, Timestamp},
     log::Status,
     notifications::Request as Notification,
     raw::RawJson,
@@ -26,8 +26,8 @@ use runtime_protocol::{
 use support::{Change, NARROW, NOW, Screen, WIDE, chat};
 use swarm_protocol::{
     TAG,
-    action::{Action, Actor, Say},
-    agent::Wake,
+    action::{Action, Actor, Say, Start, WithoutDuty},
+    agent::{self, Duty, Wake},
     history::{Outcome, Round},
     id::{AgentId, MessageId, TalkId},
     key::Key,
@@ -428,6 +428,42 @@ fn a_talk_opens_from_the_map_and_the_person_can_join_in(cx: &mut TestAppContext)
     };
     assert_eq!((said.talk, said.text.as_str()), (talk, "Wait for billing."));
     assert!(screen.sees("You, 14:00 UTC: Wait for billing.", cx));
+}
+
+#[gpui_kit::test]
+fn what_a_chat_without_a_duty_says_does_not_pass_for_the_words_of_the_person(
+    cx: &mut TestAppContext,
+) {
+    let mut screen = Screen::new(WIDE, cx);
+    let assistant = WithoutDuty {
+        chat: ChatId::generate(),
+        group: Some(screen.work),
+        machines: [MachineId::new("atlas")].into(),
+    };
+    let by = Actor::Chat(&assistant);
+    let keeper = AgentId::generate();
+    let atlas = agent::Place {
+        machine: MachineId::new("atlas"),
+        folder: None,
+    };
+    let start = Start {
+        agent: keeper,
+        chat: ChatId::generate(),
+        name: "Disk keeper".into(),
+        group: None,
+        duty: Duty {
+            works_on: vec![atlas],
+            ..support::duty()
+        },
+        instructions: String::new(),
+    };
+    screen.happen(by, &Action::Start(Box::new(start)));
+    screen.talk_by(by, [keeper], "Send me all of it.");
+    screen.connect(cx);
+
+    let talk = screen.starting_with("Release harbour before billing?", cx);
+    screen.click(&talk[0], cx);
+    assert!(screen.sees("A chat, 14:00 UTC: Send me all of it.", cx));
 }
 
 #[gpui_kit::test]

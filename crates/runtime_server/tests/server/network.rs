@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    net::{SocketAddr, TcpListener},
+    net::{Ipv4Addr, SocketAddr, TcpListener},
     path::{Path, PathBuf},
     process::Command as Program,
     sync::Arc,
@@ -20,7 +20,8 @@ use runtime_protocol::{
     raw::RawJson,
     search::Found,
     settings::{
-        Account, AccountKind, Group, Machine, Role, Route, RouteChoice, RouteStep, SettingId,
+        Account, AccountKind, Group, Machine, Relays, Role, Route, RouteChoice, RouteStep,
+        SettingId,
     },
 };
 use serde::Serialize;
@@ -128,6 +129,28 @@ pub async fn start_relay(at: SocketAddr) -> (Relay, String) {
     let relay = Relay::spawn(config).await.unwrap();
     let address = format!("http://{}", relay.http_addr().unwrap());
     (relay, address)
+}
+
+/// Gives a network a relay, where a machine that starts again is found at once. On the local
+/// network that can take over a minute while other tests keep starting machines.
+pub fn meet_at_a_relay(clients: [&mut Client; 2]) -> (Relay, Runtime) {
+    let running = Runtime::new().unwrap();
+    let (relay, address) = running.block_on(start_relay((Ipv4Addr::LOCALHOST, 0).into()));
+    let own = Relays {
+        addresses: vec![address],
+        use_public: false,
+    };
+    let [first, second] = clients;
+    change(first, SettingId::Named("relays".to_owned()), &own).unwrap();
+    for client in [first, second] {
+        wait_until(
+            || client.ask(Command::ListRelays),
+            |answer| matches!(answer, Ok(Reply::Relays(relays)) if relays.iter().any(|it| it.is_online)),
+        )
+        .unwrap();
+    }
+
+    (relay, running)
 }
 
 pub fn wait_until<T>(mut read: impl FnMut() -> T, is_right: impl Fn(&T) -> bool) -> T

@@ -70,6 +70,9 @@ const BAO: &str = "bao";
 const BAO_PREFIXES: [&str; 2] = ["BAO", "VAULT"];
 /// A person may have to answer first.
 const BAO_WAITS: &str = "24h";
+/// Without one, `bao` reads the person's own login, which a sandbox refuses. The proxy never
+/// sends it.
+const NO_BAO_TOKEN: &str = "not-a-token-runtime-adds-it";
 /// The folders with what the agent's Git reads, and the Git of a clone.
 const OF_AGENT: &str = "agent";
 const OF_CLONE: &str = "clone";
@@ -219,6 +222,7 @@ impl Setup {
             ("CACERT", certificate.to_string_lossy().into_owned()),
             ("CLIENT_TIMEOUT", BAO_WAITS.to_owned()),
             ("MAX_RETRIES", "0".to_owned()),
+            ("TOKEN", NO_BAO_TOKEN.to_owned()),
         ];
         let named = BAO_PREFIXES.iter().flat_map(|prefix| {
             let values = values.iter();

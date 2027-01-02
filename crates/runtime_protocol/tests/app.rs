@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use runtime_protocol::{
     app::{Address, Change, Command, Expects, Kind, Manifest, OpenedBy, Scope},
-    command::{self, FromClient},
+    command::{self, ErrorReason, FromClient},
     id::{AppId, MachineId, McpServerId},
     raw::RawJson,
     settings::{Group, Rule},
@@ -143,4 +143,23 @@ fn the_server_of_an_app_hears_which_phone_opened_a_channel() {
         serde_json::to_value(by).unwrap(),
         json!({"phone": {"phone": "willow", "through": "atlas"}})
     );
+}
+
+#[test]
+fn an_older_app_reads_an_unsure_write_as_an_unknown_reason() {
+    #[derive(Debug, PartialEq, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum OlderReason {
+        Unavailable,
+        #[serde(other)]
+        Unknown,
+    }
+
+    let read = |reason: ErrorReason| {
+        let sent = serde_json::to_string(&reason).unwrap();
+        serde_json::from_str::<OlderReason>(&sent).unwrap()
+    };
+
+    assert_eq!(read(ErrorReason::Unavailable), OlderReason::Unavailable);
+    assert_eq!(read(ErrorReason::Unsure), OlderReason::Unknown);
 }

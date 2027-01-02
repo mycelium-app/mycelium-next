@@ -626,7 +626,10 @@ fn a_new_memory_shows_before_it_is_saved_and_goes_away_if_it_is_refused(cx: &mut
     assert_eq!(filed.place, Place::Group(screen.world.work));
 
     let message = "The network cannot be reached. Try again later".to_owned();
-    let reply = Reply::Refused(Refused { message });
+    let reply = Reply::Refused(Refused {
+        message,
+        is_unsure: false,
+    });
     screen.send(ToWindow::Answer { id, reply }, cx);
     assert!(!screen.sees(NEW, cx));
     assert!(screen.sees("harbour, 2", cx));
@@ -634,6 +637,31 @@ fn a_new_memory_shows_before_it_is_saved_and_goes_away_if_it_is_refused(cx: &mut
     cx.executor().advance_clock(Duration::from_secs(1));
     screen.click("Try again", cx);
     assert!(screen.sees(NEW, cx));
+    let (_, again) = screen.asked(cx);
+    assert_eq!(again, request);
+}
+
+#[gpui_kit::test]
+fn what_may_have_been_saved_is_not_called_unsaved_and_can_be_repeated(cx: &mut TestAppContext) {
+    let mut screen = Screen::full(1280., cx);
+    screen.click("harbour, 2", cx);
+    screen.press("ctrl-n", cx);
+    screen.write("Run the slow tests only before a release.", cx);
+    screen.click("Heading", cx);
+    screen.write("testing", cx);
+    screen.click("Save", cx);
+    let (id, request) = screen.asked(cx);
+
+    let reply = Reply::Refused(Refused {
+        message: "The network did not confirm this".to_owned(),
+        is_unsure: true,
+    });
+    screen.send(ToWindow::Answer { id, reply }, cx);
+
+    assert!(screen.sees("This may not have been done", cx));
+    assert!(!screen.sees("The memory was not saved", cx));
+    cx.executor().advance_clock(Duration::from_secs(1));
+    screen.click("Try again", cx);
     let (_, again) = screen.asked(cx);
     assert_eq!(again, request);
 }
@@ -686,7 +714,10 @@ fn an_edit_that_somebody_else_forestalled_opens_again_with_what_was_typed(cx: &m
     };
     screen.send(ToWindow::Update(update), cx);
     let message = "This memory was changed in the meantime".to_owned();
-    let reply = Reply::Refused(Refused { message });
+    let reply = Reply::Refused(Refused {
+        message,
+        is_unsure: false,
+    });
     screen.send(ToWindow::Answer { id, reply }, cx);
     assert!(screen.sees(THEIRS, cx));
     cx.executor().advance_clock(Duration::from_secs(1));
@@ -900,7 +931,10 @@ fn a_question_is_answered_with_one_button(cx: &mut TestAppContext) {
     };
     screen.send(ToWindow::Update(update), cx);
     let message = "This question was settled in the meantime".to_owned();
-    let reply = Reply::Refused(Refused { message });
+    let reply = Reply::Refused(Refused {
+        message,
+        is_unsure: false,
+    });
     screen.send(ToWindow::Answer { id, reply }, cx);
     assert!(screen.sees("Nothing to check", cx));
     let told = screen.act(cx, |window, cx| window.notifications(cx).len());

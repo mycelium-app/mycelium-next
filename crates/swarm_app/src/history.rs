@@ -390,7 +390,9 @@ impl HistoryPage {
                     |agent| picture_of(agent, px(22.), swarm, cx),
                 );
                 let name = happening.agent.and_then(|agent| swarm.book().name(agent));
-                let label = format!("{}, {time} UTC: {words}", name.unwrap_or("You"));
+                let is_by_chat = matches!(happening.what, Happened::Said { by: By::Chat, .. });
+                let nobody = if is_by_chat { "A chat" } else { "You" };
+                let label = format!("{}, {time} UTC: {words}", name.unwrap_or(nobody));
                 let at = happening.at;
                 list_entry(
                     format!("happening-{index}"),
@@ -495,12 +497,12 @@ fn says(happening: &Happening, swarm: &Swarm, cx: &App) -> String {
                 format!("Moved from {} to {}", route(from), route(to))
             }
         },
-        Happened::Said { to, text, .. } => {
+        Happened::Said { by, to, text, .. } => {
             let to: Vec<String> = to.iter().map(name).collect();
-            let verb = if happening.agent.is_some() {
-                "Told"
-            } else {
-                "You told"
+            let verb = match by {
+                By::Agent(_) => "Told",
+                By::Chat => "A chat told",
+                By::Person => "You told",
             };
             format!("{verb} {}: “{text}”", all_of(&to))
         }

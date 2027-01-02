@@ -374,15 +374,12 @@ impl ChatsWindow {
                     .on_click(|_, window, cx| show_appearance(window, cx)),
             )
             .child(
-                foot(
-                    "settings",
-                    Icon::new(IconName::Settings),
-                    "Runtime settings",
-                )
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.view
-                        .update(cx, |view, cx| view.open_settings("accounts", window, cx));
-                })),
+                foot("settings", rows::icon(rows::SETTINGS), "Runtime settings").on_click(
+                    cx.listener(|this, _, window, cx| {
+                        this.view
+                            .update(cx, |view, cx| view.open_settings("accounts", window, cx));
+                    }),
+                ),
             );
         let (id, name) = if self.lists_archived {
             ("archived-list", "Archived chats")

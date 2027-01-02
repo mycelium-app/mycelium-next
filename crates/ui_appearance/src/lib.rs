@@ -14,6 +14,7 @@ mod makers;
 mod names;
 mod notice;
 mod palette;
+pub mod sidebar;
 mod sign_in;
 mod spoken;
 mod system;

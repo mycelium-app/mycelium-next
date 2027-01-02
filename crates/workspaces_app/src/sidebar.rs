@@ -1,230 +1,187 @@
-//! The rail, and the list of workspaces beside it.
+//! The sidebar: the pages, the assistants and the workspaces.
 
 use std::rc::Rc;
 
 use gpui_kit::{
-    component::{
-        StyledExt, TitleBar,
-        button::{Button, ButtonVariants},
-    },
+    base::ObservedElement,
+    component::{StyledExt, TitleBar, button::Button},
     prelude::FluentBuilder,
     *,
 };
 use runtime_protocol::id::GroupId;
-use ui_appearance::{agent_picture, group_colour, palette};
+use ui_appearance::{
+    agent_picture, group_colour, palette,
+    sidebar::{self, WIDTH},
+};
 use ui_chat::{network::Network, touch};
 use workspaces_protocol::record::Key;
 
 use crate::{
-    controls::{list_entry, row, text},
+    controls::{icon_button, list_entry, row, select, text},
     icons::{self, icon},
     import::open_import,
     listing::{Entry, Stage, short_age},
     menu::{Choice, MenuButton},
-    widgets::{entry as item, heading, heading_text, one_line, sign, symbol},
+    widgets::{heading_text, one_line, sign, symbol, title_bar},
     window::{Page, WorkspacesWindow},
 };
 
-pub const RAIL_WIDTH: Pixels = px(52.);
-const WIDTH: Pixels = px(330.);
+/// The window whose sidebar is out of sight, for the title rows of the pages.
+struct Hidden(WeakEntity<WorkspacesWindow>);
+
+impl Global for Hidden {}
+
+/// Shows the sidebar again, if it is hidden.
+pub fn show_button(cx: &App) -> Option<Button> {
+    let window = cx.try_global::<Hidden>()?.0.clone();
+    let button = icon_button("show-sidebar", icons::SIDEBAR, "Show sidebar", cx);
+    Some(button.flex_none().on_click(move |_, shown_in, cx| {
+        let _ = window.update(cx, |this, cx| this.toggle_sidebar(shown_in, cx));
+    }))
+}
+
+/// The title row of a page, which starts with the button for a hidden sidebar.
+pub fn page_title_bar(content: impl IntoElement, cx: &App) -> TitleBar {
+    let colour = palette(cx).background;
+    let Some(button) = show_button(cx) else {
+        return title_bar(content, px(24.), colour, cx);
+    };
+    let content = div()
+        .h_flex()
+        .w_full()
+        .min_w_0()
+        .gap_2()
+        .child(button)
+        .child(div().flex_1().min_w_0().child(content));
+    title_bar(content, px(12.), colour, cx)
+}
+
+/// The room for a page, beside the sidebar if that shows.
+pub fn page_width(window: &Window, cx: &App) -> Pixels {
+    let all = window.viewport_size().width;
+    if cx.has_global::<Hidden>() {
+        all
+    } else {
+        all - WIDTH
+    }
+}
 
 impl WorkspacesWindow {
     pub(crate) fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let fits = Self::fits_sidebar(window);
-        if self.page.has_list() {
-            let is_shown = self.sidebar.is_shown(fits);
-            self.sidebar.show(fits, !is_shown);
-        } else {
-            self.show_page(Page::Workspaces, cx);
-            self.sidebar.show(fits, true);
-        }
-
+        let is_shown = self.sidebar.is_shown(fits);
+        self.sidebar.show(fits, !is_shown);
         cx.notify();
     }
 
-    pub(crate) fn rail(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let colours = *palette(cx);
-        let is_listed = self.page.has_list() && self.sidebar.is_shown(Self::fits_sidebar(window));
-        let needed = self.needed(cx).len();
-        let button = |id: &'static str, picture: &[u8], label: String, is_shown: bool| {
-            Button::new(id)
-                .ghost()
-                .size(px(42.))
-                .rounded(px(12.))
-                .text_color(colours.soft)
-                .icon(icon(picture).size(px(19.)))
-                .accessibility_label(label.clone())
-                .tooltip(label)
-                .when(is_shown, |this| this.bg(colours.selected))
-        };
-        let sidebar = if is_listed {
-            "Hide sidebar"
-        } else {
-            "Show sidebar"
-        };
-        let needs_you = if needed == 0 {
-            "Needs you".to_owned()
-        } else {
-            format!("Needs you, {needed}")
-        };
-        let view = self.view.clone();
-        let importing = (self.chats.clone(), self.servers.clone());
-        div()
-            .id("rail")
-            .role(Role::Navigation)
-            .aria_label("Pages")
-            .v_flex()
-            .flex_none()
-            .items_center()
-            .gap(px(6.))
-            .w(RAIL_WIDTH)
-            .h_full()
-            .py(px(6.))
-            .bg(rail_colour(cx))
-            .child(
-                button("toggle-sidebar", icons::SIDEBAR, sidebar.to_owned(), false)
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle_sidebar(window, cx))),
-            )
-            .child(
-                button(
-                    "new-workspace",
-                    icons::ADD,
-                    "New workspace".to_owned(),
-                    false,
-                )
-                .on_click(cx.listener(|this, _, window, cx| this.write_new(window, cx))),
-            )
-            .child(
-                button(
-                    "workspaces",
-                    icons::FOLDER,
-                    "Workspaces".to_owned(),
-                    self.page.has_list(),
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.show_page(Page::Workspaces, cx))),
-            )
-            .child(div().h(px(1.)).w(px(28.)).my(px(5.)).bg(colours.line))
-            .child(
-                button(
-                    "artefacts",
-                    icons::ARTEFACTS,
-                    "Artefacts".to_owned(),
-                    self.page == Page::Artefacts,
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.show_page(Page::Artefacts, cx))),
-            )
-            .child(
-                div()
-                    .relative()
-                    .child(
-                        button(
-                            "needs-you",
-                            icons::BELL,
-                            needs_you,
-                            self.page == Page::NeedsYou,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.show_page(Page::NeedsYou, cx))),
-                    )
-                    .when(needed > 0, |this| {
-                        this.child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .right(px(-1.))
-                                .px(px(5.))
-                                .rounded(px(6.))
-                                .bg(colours.warning)
-                                .text_color(colours.background)
-                                .text_size(px(11.))
-                                .line_height(px(16.))
-                                .font_bold()
-                                .child(needed.to_string()),
-                        )
-                    }),
-            )
-            .child(
-                button(
-                    "history",
-                    icons::HISTORY,
-                    "History".to_owned(),
-                    self.page == Page::History,
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.show_page(Page::History, cx))),
-            )
-            .child(div().flex_1())
-            .child(MenuButton::new(
-                button("settings", icons::SETTINGS, "Settings".to_owned(), false),
-                "Settings",
-                Anchor::BottomLeft,
-                move |menu, _| {
-                    let (view, importing) = (view.clone(), importing.clone());
-                    menu.choice(item("Appearance", icons::APPEARANCE, |window, cx| {
-                        Self::show_appearance(window, cx);
-                    }))
-                    .choice(item(
-                        "Runtime settings",
-                        icons::RUNTIME,
-                        move |window, cx| {
-                            view.update(cx, |view, cx| {
-                                view.open_settings("accounts", window, cx);
-                            });
-                        },
-                    ))
-                    .choice(item(
-                        "Import from Mycelium",
-                        icons::IMPORT,
-                        move |window, cx| {
-                            let (chats, servers) = importing.clone();
-                            open_import(chats, servers, window, cx);
-                        },
-                    ))
-                },
-            ))
+    /// Has the title rows know whether the sidebar shows, before they are drawn.
+    pub(crate) fn tell_title_rows(is_shown: bool, cx: &mut Context<Self>) {
+        if !is_shown {
+            cx.set_global(Hidden(cx.weak_entity()));
+        } else if cx.has_global::<Hidden>() {
+            cx.remove_global::<Hidden>();
+        }
     }
 
     /// `is_alone` if there is no room for a page beside it.
-    pub(crate) fn workspace_list(
+    pub(crate) fn sidebar(
         &self,
         is_alone: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let colours = *palette(cx);
-        div()
-            .id("workspace-list")
-            .role(Role::Navigation)
-            .aria_label("Workspaces")
-            .v_flex()
-            .h_full()
-            .bg(colours.side)
-            .map(|this| {
-                if is_alone {
-                    this.flex_1().min_w_0()
-                } else {
-                    this.w(WIDTH).flex_none()
-                }
-            })
+        let hide = icon_button("hide-sidebar", icons::SIDEBAR, "Hide sidebar", cx)
+            .on_click(cx.listener(|this, _, window, cx| this.toggle_sidebar(window, cx)));
+        let new = icon_button("new-workspace", icons::ADD, "New workspace", cx)
+            .on_click(cx.listener(|this, _, window, cx| this.write_new(window, cx)));
+        let name_row = sidebar::name_row(
+            icon(icons::FOLDER),
+            "Workspaces",
+            [hide.into_any_element(), new.into_any_element()],
+            is_alone,
+            cx,
+        );
+
+        let needed = self.needed(cx).len();
+        let needs_you = self
+            .page_link("needs-you", icons::BELL, "Needs you", Page::NeedsYou, cx)
+            .when(needed > 0, |this| {
+                this.aria_label(format!("Needs you, {needed}")).child(
+                    div()
+                        .flex_none()
+                        .text_size(text(px(13.), cx))
+                        .font_semibold()
+                        .text_color(colours.warning)
+                        .child(needed.to_string()),
+                )
+            });
+        let list = sidebar::list()
+            .child(self.group_filter(cx))
+            .child(needs_you)
+            .child(self.page_link(
+                "artefacts",
+                icons::ARTEFACTS,
+                "Artefacts",
+                Page::Artefacts,
+                cx,
+            ))
+            .child(self.page_link("history", icons::HISTORY, "History", Page::History, cx))
+            .child(self.assistant_section(cx).pt(px(6.)))
+            .children(self.sections("", cx));
+
+        let (chats, servers) = (self.chats.clone(), self.servers.clone());
+        let foot = sidebar::foot()
             .child(
-                TitleBar::new()
-                    .window_controls(is_alone)
-                    .h(px(54.))
-                    .px_0()
-                    .border_b_0()
-                    .bg(colours.side)
-                    .child(self.group_filter(cx)),
+                sidebar::link(
+                    "appearance",
+                    icon(icons::APPEARANCE),
+                    "Appearance",
+                    false,
+                    cx,
+                )
+                .on_click(|_, window, cx| Self::show_appearance(window, cx)),
             )
             .child(
-                div()
-                    .id("workspace-rows")
-                    .v_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .px_2()
-                    .pb_3()
-                    .child(self.assistant_section(cx))
-                    .child(heading("Workspaces", cx).px_2().pt(px(8.)).pb(px(4.)))
-                    .children(self.sections("", cx)),
+                sidebar::link(
+                    "settings",
+                    icon(icons::SETTINGS),
+                    "Runtime settings",
+                    false,
+                    cx,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.view
+                        .update(cx, |view, cx| view.open_settings("accounts", window, cx));
+                })),
             )
+            .child(
+                sidebar::link(
+                    "import",
+                    icon(icons::IMPORT),
+                    "Import from Mycelium",
+                    false,
+                    cx,
+                )
+                .on_click(move |_, window, cx| {
+                    open_import(chats.clone(), servers.clone(), window, cx);
+                }),
+            );
+        sidebar::frame("Workspaces", is_alone, cx)
+            .child(name_row)
+            .child(list)
+            .child(foot)
+    }
+
+    fn page_link(
+        &self,
+        id: &'static str,
+        picture: &[u8],
+        name: &'static str,
+        page: Page,
+        cx: &mut Context<Self>,
+    ) -> ObservedElement<Stateful<Div>> {
+        sidebar::link(id, icon(picture), name, self.page == page, cx)
+            .on_click(cx.listener(move |this, _, _, cx| this.show_page(page, cx)))
     }
 
     /// The workspaces with the wanted words, under where they stand.
@@ -276,28 +233,15 @@ impl WorkspacesWindow {
     }
 
     fn group_filter(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let colours = *palette(cx);
         let (name, choices) = self.groups(&cx.entity(), cx);
-        let button = Button::new("group-filter")
-            .ghost()
-            .w_full()
-            .h(px(54.))
-            .px(px(16.))
-            .rounded_none()
-            .text_color(colours.soft)
-            .accessibility_label(format!("Groups: {name}"))
-            .child(
-                div()
-                    .h_flex()
-                    .w_full()
-                    .gap(px(10.))
-                    .child(icon(icons::ALL_GROUPS).size(px(17.)))
-                    .child(one_line(name).flex_1())
-                    .child(icon(icons::DOWN).size_4()),
-            );
-        MenuButton::new(button, "Groups", Anchor::TopLeft, move |menu, _| {
-            menu.least_width(px(314.)).scrolls().choices(choices())
-        })
+        let picture = icon(icons::ALL_GROUPS).size(px(17.));
+        let button = select("group-filter", "Groups", Some(picture), name, cx);
+        let menu = MenuButton::new(button, "Groups", Anchor::TopLeft, move |menu, _| {
+            menu.least_width(WIDTH - px(16.))
+                .scrolls()
+                .choices(choices())
+        });
+        div().flex_none().pb(px(6.)).child(menu)
     }
 
     fn section(
@@ -344,7 +288,7 @@ impl WorkspacesWindow {
                 .id(stage.name())
                 .test_support()
                 .role(Role::Heading)
-                .aria_level(3)
+                .aria_level(2)
                 .aria_label(stage.name())
                 .pt(px(13.))
                 .pb(px(5.))
@@ -479,13 +423,4 @@ pub fn machine_colour(name: &str) -> Hsla {
     const COLOURS: [&str; 6] = ["purple", "green", "teal", "yellow", "pink", "blue"];
     let sum = name.bytes().map(usize::from).sum::<usize>();
     group_colour(COLOURS[sum % COLOURS.len()])
-}
-
-fn rail_colour(cx: &App) -> Hsla {
-    let colours = palette(cx);
-    let shade = if colours.dark { 0.7 } else { 0.96 };
-    Hsla {
-        l: colours.side.l * shade,
-        ..colours.side
-    }
 }

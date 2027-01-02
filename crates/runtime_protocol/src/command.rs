@@ -701,6 +701,9 @@ pub enum ErrorReason {
     TooLarge,
     /// Nothing can do this at the moment. The same command may work later.
     Unavailable,
+    /// A write may or may not have been made. Read again before you write again. Older
+    /// apps read this as [`ErrorReason::Unknown`].
+    Unsure,
     /// A login is missing or has expired. A person has to sign in first.
     SignInNeeded,
     Internal,

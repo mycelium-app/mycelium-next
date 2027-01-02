@@ -130,6 +130,7 @@ Depends on: all libraries.
   ledger renews one, once half of its time is over.
 - A chat's `bao` has its address, its way to the proxy with the chat's pass for Git, and the
   file with the certificate in its environment. An idle agent is started again when they change.
+  A placeholder stands for the token, so that `bao` does not look for the person's own login.
 - `cloning.rs` clones a chat's repository into `clones/<chat>` before the first turn and
   then moves it to the chat's folder. A clone that did not end is made again from the start.
 - `runtime_proxy` outlives the server, which finds it again on `proxy.sock` in the

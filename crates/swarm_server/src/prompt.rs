@@ -79,7 +79,7 @@ fn reason(text: &mut String, book: &Book, id: AgentId, agent: &Agent, wake: &Wak
             outcome,
         } => ended(book, *agent, *round, *outcome),
         Wake::Talk { talk, since } => {
-            said(text, book, id, *talk, *since);
+            said(text, book, id, agent, *talk, *since);
             return;
         }
     };
@@ -101,7 +101,14 @@ fn ended(book: &Book, agent: AgentId, round: PromptId, outcome: Outcome) -> Stri
     }
 }
 
-fn said(text: &mut String, book: &Book, id: AgentId, talk_id: TalkId, since: Option<MessageId>) {
+fn said(
+    text: &mut String,
+    book: &Book,
+    id: AgentId,
+    agent: &Agent,
+    talk_id: TalkId,
+    since: Option<MessageId>,
+) {
     let Some(talk) = book.talk(talk_id) else {
         let _ = writeln!(
             text,
@@ -131,13 +138,25 @@ fn said(text: &mut String, book: &Book, id: AgentId, talk_id: TalkId, since: Opt
 
     for (_, kept) in new.into_iter().skip(left_out) {
         let message = &kept.value;
-        let from = message
-            .from
-            .map_or_else(|| "A person".to_owned(), |from| name(book, from));
+        let from = match (message.from, message.from_chat) {
+            (Some(from), _) => name(book, from),
+            (None, Some(chat)) if agent.started_by_chat == Some(chat) => {
+                "The chat that started you".to_owned()
+            }
+            (None, Some(_)) => "A chat without a duty in Swarm".to_owned(),
+            (None, None) => "A person".to_owned(),
+        };
         let _ = writeln!(text, "  {from}, {}:", time(message.at));
         for line in message.text.lines() {
             let _ = writeln!(text, "  > {line}");
         }
+    }
+
+    if talk.started_by_chat.is_some() {
+        text.push_str(
+            "  That chat reads only what you answer in this talk with swarm_say, and not your \
+             rounds in full.\n",
+        );
     }
 }
 

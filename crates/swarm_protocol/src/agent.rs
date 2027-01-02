@@ -21,7 +21,7 @@ pub struct Agent {
     /// The machine that has the chat. `None` until the chat has started.
     #[serde(default)]
     pub chat_on: Option<MachineId>,
-    /// Its chats before it changed folder or group.
+    /// Its chats before it changed machine, folder or group.
     #[serde(default)]
     pub old_chats: Vec<ChatId>,
     /// The route its chat was told to use. Another one in the duty is still to
@@ -99,6 +99,22 @@ impl Agent {
         self.claim.is_some() || self.chat_on.is_some()
     }
 
+    /// Whether its chat is on a machine that its duty leaves out.
+    pub fn has_to_leave(&self) -> bool {
+        let on = self.chat_on.as_ref();
+        on.is_some_and(|on| !self.duty.may_run_on(on))
+    }
+
+    /// Where its round is or the next one can start: where its chat is, or any
+    /// machine of its duty if the chat has to leave. Empty if the duty names none.
+    pub fn next_on(&self) -> BTreeSet<&MachineId> {
+        let machines = self.duty.machines();
+        match &self.chat_on {
+            Some(on) if self.claim.is_some() || machines.contains(on) => BTreeSet::from([on]),
+            _ => machines,
+        }
+    }
+
     pub fn used_on(&self, now: Timestamp) -> u64 {
         self.used.on(now)
     }
@@ -134,6 +150,20 @@ impl Duty {
         self.works_on
             .iter()
             .find_map(|place| Some((&place.machine, place.folder.as_deref()?)))
+    }
+
+    /// The machines its rounds may run on: the one with its folder, or else each
+    /// that it names. Empty if it names none, and then every machine may.
+    pub fn machines(&self) -> BTreeSet<&MachineId> {
+        match self.folder() {
+            Some((machine, _)) => BTreeSet::from([machine]),
+            None => self.works_on.iter().map(|place| &place.machine).collect(),
+        }
+    }
+
+    pub fn may_run_on(&self, machine: &MachineId) -> bool {
+        let machines = self.machines();
+        machines.is_empty() || machines.contains(machine)
     }
 }
 

@@ -34,10 +34,12 @@ pub enum Link {
     Lost(Lost),
 }
 
-/// Something the person did was not saved.
+/// Something the person did was not saved, or may not have been.
 #[derive(Clone, Debug)]
 pub struct Refused {
     pub message: String,
+    /// It may have been saved all the same.
+    pub is_unsure: bool,
     pub again: Request,
 }
 
@@ -239,6 +241,7 @@ impl Memories {
         if let Some(message) = self.problem(&request) {
             cx.emit(Refused {
                 message,
+                is_unsure: false,
                 again: request,
             });
             return;
@@ -399,6 +402,7 @@ impl Memories {
                 if let (Some(answered), Reply::Refused(refused)) = (answered, reply) {
                     cx.emit(Refused {
                         message: refused.message,
+                        is_unsure: refused.is_unsure,
                         again: answered.request,
                     });
                 }

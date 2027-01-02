@@ -298,12 +298,90 @@ fn a_chat_that_an_agent_has_or_had_is_not_one_without_a_duty() {
 }
 
 #[test]
-fn a_chat_without_a_duty_takes_part_in_no_talk() {
+fn a_chat_without_a_duty_talks_only_with_agents_that_it_started() {
+    let mut world = world();
+    let assistant = assistant(None);
+    let by = Actor::Chat(&assistant);
+    let may_start_one = Duty {
+        may_start: 1,
+        ..on("orion")
+    };
+    let keeper = world.start_by(by, "Disk keeper", None, may_start_one);
+    let keeper = keeper.unwrap();
+    let of_keeper = world.start_by(Actor::Agent(keeper), "Helper", None, on("orion"));
+    let of_keeper = of_keeper.unwrap();
+    let of_person = world.start("Reviewer", None, on("orion"));
+    world.rest(keeper);
+
+    for foreign in [of_keeper, of_person] {
+        for members in [&[foreign][..], &[keeper, foreign]] {
+            let refused = world.talk(by, members).unwrap_err().to_string();
+            assert!(refused.contains("You did not start that agent"));
+            assert!(refused.contains("those that you started yourself"));
+        }
+    }
+
+    let talk = world.talk(by, &[keeper]).unwrap();
+    let begun = world.book.talk(talk).unwrap();
+    assert_eq!(
+        (begun.started_by, begun.started_by_chat),
+        (None, Some(assistant.chat))
+    );
+    let said = world.book.messages[&talk].values().next().unwrap();
+    assert_eq!(
+        (said.value.from, said.value.from_chat),
+        (None, Some(assistant.chat))
+    );
+    assert!(matches!(
+        world.agent(keeper).waiting[..],
+        [Wake::Talk { .. }]
+    ));
+    world
+        .say(Actor::Agent(keeper), talk, "Here it is.")
+        .unwrap();
+    world.say(by, talk, "And willow?").unwrap();
+
+    let other = WithoutDuty {
+        chat: ChatId::generate(),
+        ..assistant.clone()
+    };
+    let refused = world.say(Actor::Chat(&other), talk, "Me too.");
+    assert!(refused.unwrap_err().to_string().contains("did not start"));
+
+    world.person(Action::BringIn {
+        talk,
+        agent: of_person,
+    });
+    let refused = world.say(by, talk, "Hello.").unwrap_err();
+    assert!(refused.to_string().contains("did not start that agent"));
+}
+
+#[test]
+fn a_chat_without_a_duty_does_nothing_else_in_a_talk() {
     let mut world = world();
     let assistant = assistant(None);
     let by = Actor::Chat(&assistant);
     let keeper = world.start_by(by, "Disk keeper", None, on("orion"));
-    assert!(world.talk(by, &[keeper.unwrap()]).is_err());
+    let keeper = keeper.unwrap();
+    let of_person = world.talk(Actor::Person, &[keeper]).unwrap();
+    assert!(world.say(by, of_person, "Hello.").is_err());
+
+    let talk = world.talk(by, &[keeper]).unwrap();
+    let end = || Action::EndTalk {
+        talk,
+        agreement: None,
+        memory: None,
+    };
+    let bring_in = Action::BringIn {
+        talk,
+        agent: keeper,
+    };
+    for refused in [end(), bring_in, Action::DeleteTalk { talk }] {
+        assert!(world.refusal(by, refused).contains("you can start agents"));
+    }
+
+    world.act(Actor::Agent(keeper), end()).unwrap();
+    assert!(world.say(by, talk, "One more thing.").is_err());
 }
 
 #[test]

@@ -1,11 +1,14 @@
+use std::collections::BTreeMap;
+
 use runtime_protocol::{
-    id::{ChatId, MachineId, Timestamp},
+    command::MachineSummary,
+    id::{ChatId, MachineId, PromptId, Timestamp},
     log::Status,
 };
 use swarm_app::words::{self, Mark};
 use swarm_protocol::{
     action::{Action, Actor, Start, act},
-    agent::{Duty, Place},
+    agent::{Agent, Claim, Duty, Place},
     book::Book,
     id::AgentId,
     time::{DAY, HOUR, MINUTE},
@@ -128,8 +131,7 @@ fn folders_with_the_same_name_are_told_apart_by_machine() {
     );
 }
 
-#[test]
-fn an_agent_that_needs_an_answer_says_so_before_anything_else() {
+fn disk_keeper(duty: Duty) -> (Book, AgentId, Agent) {
     let mut book = Book::default();
     let agent = AgentId::generate();
     let start = Start {
@@ -137,16 +139,22 @@ fn an_agent_that_needs_an_answer_says_so_before_anything_else() {
         chat: ChatId::generate(),
         name: "Disk keeper".into(),
         group: None,
-        duty: duty(),
+        duty,
         instructions: String::new(),
     };
     let start = Action::Start(Box::new(start));
     let changes = act(&book, Actor::Person, &start, NOW);
     assert!(changes.is_ok());
     book.apply(&changes.unwrap_or_default(), 1);
-    let mut known = book.agents[&agent].value.clone();
+    let known = book.agents[&agent].value.clone();
+    (book, agent, known)
+}
+
+#[test]
+fn an_agent_that_needs_an_answer_says_so_before_anything_else() {
+    let (book, agent, mut known) = disk_keeper(duty());
     known.waiting.clear();
-    let state = |known: &_, status| words::state(&book, agent, known, status, None, NOW);
+    let state = |known: &_, status| words::state(&book, agent, known, status, None, &[], NOW);
 
     assert_eq!(state(&known, None).text, "Waits for a message");
     known.next_at = Some(Timestamp(NOW.0 + 2 * HOUR));
@@ -160,4 +168,82 @@ fn an_agent_that_needs_an_answer_says_so_before_anything_else() {
         (waiting.mark, waiting.text.as_str()),
         (Mark::NeedsYou, "Needs you")
     );
+}
+
+#[test]
+fn an_agent_whose_machines_are_offline_says_which_it_waits_for() {
+    let machine = |name: &str, is_online| MachineSummary {
+        machine: MachineId::new(name),
+        name: name.into(),
+        is_this_machine: false,
+        is_online,
+        is_resting: false,
+        version: None,
+        joined_at: None,
+        offline_since: None,
+        links: Vec::new(),
+        chats: None,
+        sandbox_gaps: Vec::new(),
+        harness_versions: BTreeMap::new(),
+        updates: None,
+    };
+    let on = |names: &[&str]| Duty {
+        works_on: names
+            .iter()
+            .map(|name| Place {
+                machine: MachineId::new(*name),
+                folder: None,
+            })
+            .collect(),
+        ..duty()
+    };
+    let machines = [
+        machine("atlas", true),
+        machine("orion", false),
+        machine("willow", false),
+    ];
+    for (named, chat_on, expected) in [
+        (&["orion"][..], None, "Waits for orion, which is offline"),
+        (
+            &["orion", "willow"],
+            None,
+            "Waits for orion or willow, which are offline",
+        ),
+        (&["atlas", "orion"], None, "Starting a round"),
+        (
+            &["atlas", "orion"],
+            Some("orion"),
+            "Waits for orion, which is offline",
+        ),
+        (&["atlas"], Some("orion"), "Starting a round"),
+        (
+            &["orion"],
+            Some("atlas"),
+            "Waits for orion, which is offline",
+        ),
+        (&["juniper"], None, "Waits for a machine that was removed"),
+        (&[], None, "Starting a round"),
+    ] {
+        let (book, agent, mut known) = disk_keeper(on(named));
+        known.chat_on = chat_on.map(MachineId::new);
+        let state = words::state(&book, agent, &known, None, None, &machines, NOW);
+        assert_eq!(state.text, expected, "{named:?}, {chat_on:?}");
+    }
+
+    let (book, agent, mut known) = disk_keeper(on(&["atlas"]));
+    known.chat_on = Some(MachineId::new("orion"));
+    known.claim = Some(Claim {
+        prompt: PromptId::generate(),
+        machine: MachineId::new("orion"),
+        at: NOW,
+        until: NOW,
+        wakes: Vec::new(),
+    });
+    let state = words::state(&book, agent, &known, None, None, &machines, NOW);
+    assert_eq!(state.text, "Waits for orion, which is offline");
+
+    let (book, agent, mut known) = disk_keeper(on(&["orion"]));
+    known.paused = true;
+    let state = words::state(&book, agent, &known, None, None, &machines, NOW);
+    assert_eq!(state.text, "Paused");
 }

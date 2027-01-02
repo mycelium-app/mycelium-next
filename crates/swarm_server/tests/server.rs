@@ -36,6 +36,7 @@ use swarm_protocol::{
     book::Book,
     history::Outcome,
     id::{AgentId, WakeUpId},
+    time::MINUTE,
     window::{self, FromWindow, Reach},
 };
 use swarm_server::{
@@ -59,6 +60,7 @@ struct Chats {
     summaries: BTreeMap<ChatId, ChatSummary>,
     logs: BTreeMap<ChatId, Vec<Entry>>,
     deleted: BTreeSet<ChatId>,
+    offline: BTreeMap<&'static str, Timestamp>,
 }
 
 impl Chats {
@@ -119,9 +121,13 @@ impl Network {
 
     fn start_servers(&self) {
         for machine in [&self.atlas, &self.orion] {
-            let (runtime, events) = self.runtime.start_server(&swarm(), machine);
-            tokio::spawn(server::run(runtime, events));
+            self.start_server(machine);
         }
+    }
+
+    fn start_server(&self, machine: &MachineId) {
+        let (runtime, events) = self.runtime.start_server(&swarm(), machine);
+        tokio::spawn(server::run(runtime, events));
     }
 
     async fn window(&self, machine: &MachineId) -> Window {
@@ -218,6 +224,14 @@ impl Network {
         let entries = FromServer::Entries { chat, entries };
         self.runtime.send(&swarm(), &round.machine, entries);
         report(&self.runtime, &self.atlas, &summary);
+    }
+
+    /// Atlas hears that orion is offline.
+    fn lose_orion(&self, since: Timestamp) {
+        self.runtime.cut_off(&self.orion);
+        self.chats.lock().unwrap().offline.insert("orion", since);
+        let changed = FromServer::NetworkChanged;
+        self.runtime.send(&swarm(), &self.atlas, changed);
     }
 
     /// A person deletes a chat.
@@ -317,7 +331,12 @@ fn answer(
     let changed = match command {
         Command::ListMachines => {
             let names = ["atlas", "orion", "willow"];
-            return Ok(Reply::Machines(names.map(machine_called).into()));
+            let machines = names.map(|name| MachineSummary {
+                is_online: !chats.offline.contains_key(name),
+                offline_since: chats.offline.get(name).copied(),
+                ..machine_called(name)
+            });
+            return Ok(Reply::Machines(machines.into()));
         }
         Command::FollowChats { .. } => {
             let known = chats.summaries.values();
@@ -613,8 +632,7 @@ async fn more_agents_than_fit_in_one_write_are_paused() {
 #[tokio::test]
 async fn a_round_starts_where_the_chat_is_and_not_on_a_machine_that_cannot_see_it() {
     let mut network = Network::new();
-    let (runtime, events) = network.runtime.start_server(&swarm(), &network.atlas);
-    tokio::spawn(server::run(runtime, events));
+    network.start_server(&network.atlas);
     let mut window = network.window(&network.atlas).await;
     let agent = window
         .start("Disk keeper", Some(network.work), duty())
@@ -625,8 +643,7 @@ async fn a_round_starts_where_the_chat_is_and_not_on_a_machine_that_cannot_see_i
         .until(|window| window.book.rounds.contains_key(&agent))
         .await;
 
-    let (runtime, events) = network.runtime.start_server(&swarm(), &network.orion);
-    tokio::spawn(server::run(runtime, events));
+    network.start_server(&network.orion);
     let mut far = network.window(&network.orion).await;
     for _ in 0..3 {
         far.act(run_now(agent)).await.unwrap();
@@ -639,6 +656,130 @@ async fn a_round_starts_where_the_chat_is_and_not_on_a_machine_that_cannot_see_i
         })
         .await;
     }
+}
+
+fn on(machines: &[&MachineId]) -> Duty {
+    let places = machines.iter().map(|machine| Place {
+        machine: (*machine).clone(),
+        folder: None,
+    });
+    Duty {
+        works_on: places.collect(),
+        ..duty()
+    }
+}
+
+fn give(agent: AgentId, group: GroupId, duty: Duty) -> Action {
+    Action::ChangeDuty {
+        agent,
+        duty: Box::new(duty),
+        group: Some(group),
+        chat: ChatId::generate(),
+    }
+}
+
+#[tokio::test]
+async fn a_round_waits_for_the_machine_of_the_duty_although_another_is_there_first() {
+    let mut network = Network::new();
+    network.start_server(&network.atlas);
+    let mut window = network.window(&network.atlas).await;
+    let only_orion = on(&[&network.orion]);
+    let agent = window
+        .start("Disk keeper", Some(network.work), only_orion)
+        .await;
+    settle().await;
+    assert!(network.prompts.try_recv().is_err(), "it ran on atlas");
+    assert!(window.book.agent(agent).unwrap().claim.is_none());
+
+    network.start_server(&network.orion);
+    let round = network.prompt().await;
+    assert_eq!(round.machine, network.orion);
+}
+
+#[tokio::test]
+async fn an_agent_on_a_machine_that_its_duty_does_not_name_goes_on_where_it_does() {
+    let mut network = Network::new();
+    network.start_servers();
+    let mut window = network.window(&network.atlas).await;
+    let work = network.work;
+    let only_atlas = on(&[&network.atlas]);
+    let agent = window.start("Disk keeper", Some(work), only_atlas).await;
+    let first = network.prompt().await;
+    assert_eq!(first.machine, network.atlas);
+
+    let only_orion = on(&[&network.orion]);
+    window.act(give(agent, work, only_orion)).await.unwrap();
+    network.finish(&first, "atlas is at 61%.", None);
+    window
+        .until(|window| window.book.agent(agent).unwrap().chat != first.chat)
+        .await;
+    let ended = &window.book.rounds[&agent][&first.prompt].value;
+    assert_eq!(ended.summary, "atlas is at 61%.");
+
+    window.act(run_now(agent)).await.unwrap();
+    let second = network.prompt().await;
+    assert_eq!(second.machine, network.orion);
+    assert!(second.text.contains("It is about: orion."));
+}
+
+#[tokio::test]
+async fn an_agent_leaves_a_machine_that_is_offline_and_not_in_its_duty() {
+    let mut network = Network::new();
+    network.start_servers();
+    let mut window = network.window(&network.atlas).await;
+    let work = network.work;
+    let only_orion = on(&[&network.orion]);
+    let agent = window.start("Disk keeper", Some(work), only_orion).await;
+    let first = network.prompt().await;
+    network.finish(&first, "orion is at 74%.", None);
+    window
+        .until(|window| window.book.rounds.contains_key(&agent))
+        .await;
+
+    network.lose_orion(now());
+    settle().await;
+    window.act(run_now(agent)).await.unwrap();
+    settle().await;
+    assert!(network.prompts.try_recv().is_err(), "orion is offline");
+
+    let only_atlas = on(&[&network.atlas]);
+    window.act(give(agent, work, only_atlas)).await.unwrap();
+    let second = network.prompt().await;
+    assert_eq!(second.machine, network.atlas);
+    assert_ne!(second.chat, first.chat);
+}
+
+#[tokio::test]
+async fn a_round_on_a_lost_machine_of_no_duty_ends_after_ten_minutes_and_is_not_repeated() {
+    let mut network = Network::new();
+    network.start_servers();
+    let mut window = network.window(&network.atlas).await;
+    let work = network.work;
+    let only_orion = on(&[&network.orion]);
+    let agent = window.start("Disk keeper", Some(work), only_orion).await;
+    let first = network.prompt().await;
+    let only_atlas = on(&[&network.atlas]);
+    window.act(give(agent, work, only_atlas)).await.unwrap();
+
+    network.lose_orion(now());
+    settle().await;
+    window.act(run_now(agent)).await.unwrap();
+    settle().await;
+    assert!(
+        network.prompts.try_recv().is_err(),
+        "orion may be back soon"
+    );
+
+    network.lose_orion(Timestamp(now().0 - 10 * MINUTE));
+    window.act(run_now(agent)).await.unwrap();
+    let second = network.prompt().await;
+    assert_eq!(second.machine, network.atlas);
+    assert_ne!((second.prompt, second.chat), (first.prompt, first.chat));
+    window
+        .until(|window| window.book.rounds.contains_key(&agent))
+        .await;
+    let lost = &window.book.rounds[&agent][&first.prompt].value;
+    assert_eq!(lost.outcome, Outcome::Failed);
 }
 
 #[tokio::test]
@@ -861,7 +1002,7 @@ async fn an_assistant_without_a_duty_starts_an_agent_on_a_machine_of_its_group()
     let keeper = disk_keeper(json!(["orion"]));
     let started = network.call_from(assistant, work, "start_agent", keeper);
     let started = started.await.unwrap();
-    assert!(started.contains("Nothing tells you when one ends"));
+    assert!(started.contains("Nothing tells you when one of its rounds ends"));
 
     let round = network.prompt().await;
     assert!(
@@ -980,6 +1121,63 @@ async fn a_chat_without_a_duty_acts_only_on_agents_that_it_started_in_its_group(
     window
         .until(|window| !window.book.agent(own).unwrap().paused)
         .await;
+}
+
+#[tokio::test]
+async fn a_chat_without_a_duty_messages_its_agent_and_reads_the_report_in_full() {
+    let mut network = Network::new();
+    network.start_servers();
+    let mut window = network.window(&network.atlas).await;
+    let work = Some(network.work);
+    let foreign = window.start("Gardener", work, duty()).await;
+    network.prompt().await;
+    let assistant = ChatId::generate();
+    let keeper = disk_keeper(json!(["atlas"]));
+    let started = network.call_from(assistant, work, "start_agent", keeper);
+    let started = started.await.unwrap();
+    assert!(started.contains("swarm_say") && started.contains("swarm_read_talk"));
+    let first = network.prompt().await;
+    network.finish(&first, "atlas is at 61%.", None);
+    window.until(|window| !window.book.rounds.is_empty()).await;
+    let mut agents = window.book.agents.keys().copied();
+    let own = agents.find(|agent| *agent != foreign).unwrap();
+
+    let ask = |agent: AgentId| json!({ "title": "Your report", "with": [agent], "text": "Send me all of it." });
+    let refused = network.call_from(assistant, work, "say", ask(foreign));
+    assert!(why(refused.await).contains("those that you started yourself"));
+    let refused = network.call_from(ChatId::generate(), work, "say", ask(own));
+    assert!(why(refused.await).contains("You did not start that agent"));
+
+    let said = network.call_from(assistant, work, "say", ask(own)).await;
+    assert!(said.unwrap().contains("swarm_read_talk"));
+    let second = network.prompt().await;
+    assert_eq!(second.chat, first.chat);
+    assert!(second.text.contains("The chat that started you"));
+    assert!(second.text.contains("> Send me all of it."));
+    window.until(|window| !window.book.talks.is_empty()).await;
+    let talk = *window.book.talks.keys().next().unwrap();
+    let report = format!("atlas is at 61%.\n{}The end.", "A folder. ".repeat(300));
+    let answer = json!({ "talk": talk, "text": report });
+    network.call(&second, "say", answer).await.unwrap();
+
+    let talk = json!({ "talk": talk });
+    let read = network.call_from(assistant, work, "read_talk", talk.clone());
+    let read: Value = serde_json::from_str(&read.await.unwrap()).unwrap();
+    assert_eq!(read["messages"][0]["from"], "A chat without a duty");
+    assert_eq!(read["messages"][1]["from"], "Disk keeper");
+    assert_eq!(read["messages"][1]["text"], report);
+
+    for (tool, arguments) in [
+        ("end_talk", talk),
+        ("watch_agent", json!({ "agent": own })),
+        ("finish_round", json!({ "summary": "Done." })),
+    ] {
+        let refused = network.call_from(assistant, work, tool, arguments);
+        assert!(
+            why(refused.await).contains("you can start agents"),
+            "{tool}"
+        );
+    }
 }
 
 #[tokio::test]

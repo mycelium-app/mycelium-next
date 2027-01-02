@@ -333,7 +333,15 @@ impl Swarm {
                 _ => None,
             })
         });
-        words::state(self.book(), id, agent, status, doing, self.now())
+        words::state(
+            self.book(),
+            id,
+            agent,
+            status,
+            doing,
+            chats.machines(),
+            self.now(),
+        )
     }
 
     /// Follows the chats of agents at work, to say what they do.

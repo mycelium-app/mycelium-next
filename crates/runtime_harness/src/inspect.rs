@@ -109,14 +109,24 @@ pub async fn offered_models(spec: &Spec) -> Option<Vec<OfferedModel>> {
     Some(models.collect()).filter(|models: &Vec<_>| !models.is_empty())
 }
 
-/// Whether the agent says that it is signed in. `None` if it does not say.
-pub(crate) async fn login_state(spec: &Spec) -> Option<bool> {
-    let program = spec.harness.find_program(spec.program.as_deref()).ok()?;
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LoginState {
+    SignedIn,
+    SignedOut,
+    /// The agent does not say. Holds what it did instead, in its own words if it gave any.
+    Unclear(String),
+}
+
+pub(crate) async fn login_state(spec: &Spec) -> LoginState {
+    let program = match spec.harness.find_program(spec.program.as_deref()) {
+        Ok(program) => program,
+        Err(missing) => return LoginState::Unclear(missing.to_string()),
+    };
     let findings = ask(spec, &program, false).await;
     match (findings.is_signed_out, findings.is_signed_in) {
-        (true, _) => Some(false),
-        (false, true) => Some(true),
-        (false, false) => None,
+        (true, _) => LoginState::SignedOut,
+        (false, true) => LoginState::SignedIn,
+        (false, false) => LoginState::Unclear(findings.did_instead),
     }
 }
 
@@ -129,6 +139,16 @@ struct Findings {
     models: Vec<ModelSummary>,
     efforts: BTreeMap<ModelId, Vec<String>>,
     usage: Option<Vec<UsageWindow>>,
+    /// What it did last other than answer.
+    did_instead: String,
+}
+
+impl Findings {
+    /// The agent gives its options only if it has a login.
+    fn note_options(&mut self, spec: &Spec, options: &[schema::SessionConfigOption]) {
+        self.is_signed_in = true;
+        self.models = models(spec, options);
+    }
 }
 
 /// What signs in when it is run in a terminal on this machine.
@@ -167,7 +187,10 @@ fn quoted(word: &OsStr) -> String {
 
 async fn ask(spec: &Spec, program: &Path, wants_efforts: bool) -> Findings {
     let mut findings = Findings::default();
-    let _ = ask_into(spec, program, wants_efforts, &mut findings).await;
+    if let Err(error) = ask_into(spec, program, wants_efforts, &mut findings).await {
+        findings.did_instead = format!("it stopped: {error}");
+    }
+
     findings
 }
 
@@ -192,8 +215,12 @@ async fn ask_into(
     let group = ProcessGroup::of(&process);
     if let Some(mut questions) = Questions::new(spec.harness, &mut process) {
         let answered = timeout(PATIENCE, questions.ask_all(spec, wants_efforts, findings)).await;
-        if let Ok(answered) = answered {
-            answered?;
+        match answered {
+            Ok(answered) => answered?,
+            Err(_) => {
+                let seconds = PATIENCE.as_secs();
+                findings.did_instead = format!("it gave no answer in {seconds} seconds");
+            }
         }
     }
 
@@ -260,21 +287,27 @@ impl Questions {
             .session
             .as_ref()
             .is_some_and(|it| it.options.is_some());
-        let options = if has_options && !wants_efforts {
+        if has_options && !wants_efforts {
             let request = schema::SessionOptionsRequest::new(&spec.folder);
             let method = AGENT_METHOD_NAMES.session_options;
             let answer: Option<schema::SessionOptionsResponse> =
                 self.answer(method, &request, findings).await?;
-            answer.map(|answer| answer.config_options)
+            if let Some(answer) = answer {
+                findings.note_options(spec, &answer.config_options);
+            }
         } else {
             let request = schema::NewSessionRequest::new(&spec.folder);
             let method = AGENT_METHOD_NAMES.session_new;
             let answer: Option<schema::NewSessionResponse> =
                 self.answer(method, &request, findings).await?;
+            if let Some(answer) = &answer {
+                findings.note_options(spec, &answer.config_options);
+            }
+
             if let Some(answer) = &answer
                 && wants_efforts
             {
-                self.ask_efforts(spec, &answer.session_id, &answer.config_options, findings)
+                self.ask_efforts(&answer.session_id, &answer.config_options, findings)
                     .await?;
             }
 
@@ -298,22 +331,17 @@ impl Questions {
                 self.answer::<IgnoredAny>(method, &request, findings)
                     .await?;
             }
+        }
 
-            answer.map(|answer| answer.config_options)
-        };
-        findings.is_signed_in |= options.is_some();
-        findings.models = models(spec, &options.unwrap_or_default());
         Ok(())
     }
 
     async fn ask_efforts(
         &mut self,
-        spec: &Spec,
         session: &schema::SessionId,
         options: &[schema::SessionConfigOption],
         findings: &mut Findings,
     ) -> io::Result<()> {
-        findings.models = models(spec, options);
         let Some(option) = options.iter().find(|option| is_model(option)) else {
             return Ok(());
         };
@@ -363,12 +391,18 @@ impl Questions {
                     continue;
                 }
 
-                let refusal = envelope.error.as_ref().map(|error| &error.code);
-                findings.is_signed_out |= refusal == Some(&schema::ErrorCode::AuthRequired);
+                if let Some(error) = &envelope.error {
+                    findings.is_signed_out |= error.code == schema::ErrorCode::AuthRequired;
+                    findings.did_instead = format!("it said: {}", error.message);
+                } else {
+                    findings.did_instead = "Runtime could not read its answer".to_owned();
+                }
+
                 return Ok(envelope.result());
             }
         }
 
+        findings.did_instead = "it ended without an answer".to_owned();
         Ok(None)
     }
 

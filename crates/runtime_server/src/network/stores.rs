@@ -85,11 +85,17 @@ impl Attempts {
         match asked {
             Asked::NotConnected => return None,
             Asked::Lost => self.without_success = Err(maybe_saved()),
-            Asked::Answered(Err(error)) if is_worth_asking_another(&error) => {
+            Asked::Answered(Err(error))
+                if is_worth_asking_another(&error) || error.reason == ErrorReason::Unsure =>
+            {
                 let is_unclear = self.first_asked.is_some()
                     || error.reason == ErrorReason::Internal
-                    || error == out_of_contact();
-                let error = if is_unclear { maybe_saved() } else { error };
+                    || [out_of_contact().message, maybe_saved().message].contains(&error.message);
+                let error = if is_unclear && error.reason != ErrorReason::Unsure {
+                    maybe_saved()
+                } else {
+                    error
+                };
                 if self.began.elapsed() >= ASK_NO_OTHER_AFTER {
                     return Some(Err(error));
                 }
@@ -537,10 +543,7 @@ impl Place {
 
                     Ok(())
                 });
-                let version = written.await.map_err(|error| match error {
-                    LedgerError::Unavailable => maybe_saved(),
-                    error => not_changed(error),
-                })?;
+                let version = written.await.map_err(not_written)?;
                 Ok(app::Reply::Written { version })
             }
             _ => Err(refusal(
@@ -672,9 +675,20 @@ fn too_many_waiting() -> CommandError {
 
 fn maybe_saved() -> CommandError {
     refusal(
-        ErrorReason::Unavailable,
+        ErrorReason::Unsure,
         "Not enough control plane nodes answered. It may have been saved: read it again before you write again",
     )
+}
+
+fn not_written(error: LedgerError) -> CommandError {
+    match error {
+        LedgerError::Unavailable => maybe_saved(),
+        LedgerError::SlowDisk => CommandError {
+            reason: ErrorReason::Unsure,
+            ..not_changed(error)
+        },
+        error => not_changed(error),
+    }
 }
 
 /// Runtime keeps messages of its own in one store, which no other machine may read or change.
@@ -951,6 +965,26 @@ mod tests {
         assert_eq!(hear(vec![Asked::NotConnected]), Err(out_of_contact()));
     }
 
+    #[test]
+    fn only_a_write_that_may_have_been_saved_is_unsure() {
+        let hear = |error: CommandError| {
+            let mut attempts = Attempts::new();
+            attempts.next();
+            let heard = attempts.heard(Asked::Answered(Err(error)));
+            assert_eq!(heard, None);
+            attempts.without_success.unwrap_err()
+        };
+        let slow = not_written(LedgerError::SlowDisk);
+        let from_an_older_node = refusal(ErrorReason::Unavailable, maybe_saved().message);
+
+        assert_eq!(maybe_saved().reason, ErrorReason::Unsure);
+        assert_eq!(slow.reason, ErrorReason::Unsure);
+        assert_eq!(hear(slow.clone()), slow);
+        assert_eq!(hear(from_an_older_node), maybe_saved());
+        assert_eq!(hear(too_many_waiting()), too_many_waiting());
+        assert_eq!(too_many_waiting().reason, ErrorReason::Unavailable);
+    }
+
     #[tokio::test]
     async fn only_some_questions_of_a_machine_wait_for_a_refusal_at_once() {
         let [atlas, orion] = atlas_and_orion(Role::Worker).await;
@@ -999,7 +1033,8 @@ mod tests {
             other.0.0.running.send_replace(None);
         }
 
-        assert_eq!(write(&orion.0, changes.clone()).await, Err(maybe_saved()));
+        let unsure = write(&orion.0, changes.clone()).await.unwrap_err();
+        assert_eq!(unsure.reason, ErrorReason::Unsure);
 
         atlas.0.0.running.send_replace(None);
         let nobody_is_there = async {

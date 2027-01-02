@@ -33,7 +33,7 @@ pub fn shows(filter: Filter, scope: Scope) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Happening {
     pub at: Timestamp,
-    /// `None` is a person.
+    /// `None` is a person, or a chat without a duty.
     pub agent: Option<AgentId>,
     pub what: Happened,
 }
@@ -70,6 +70,7 @@ pub enum Happened {
         what: What,
     },
     Said {
+        by: By,
         talk: TalkId,
         to: BTreeSet<AgentId>,
         text: String,
@@ -140,6 +141,7 @@ pub fn happenings(book: &Book, start: Timestamp, filter: Filter) -> Vec<Happenin
                     at: kept.value.at,
                     agent: from,
                     what: Happened::Said {
+                        by: By::of(from, kept.value.from_chat),
                         talk: *talk,
                         to: to.copied().collect(),
                         text: kept.value.text.clone(),

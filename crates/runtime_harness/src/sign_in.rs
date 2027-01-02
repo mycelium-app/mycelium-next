@@ -32,7 +32,7 @@ use tokio::{
 
 use crate::{
     harness::{Harness, ProgramMissing},
-    inspect::login_state,
+    inspect::{LoginState, login_state},
     needs::own_folder,
     process_group::ProcessGroup,
     setup::{launch, use_places},
@@ -96,7 +96,7 @@ pub struct SignIn {
     has_output: bool,
     /// Set once the program has ended.
     ended: Option<Ended>,
-    check: Option<Pin<Box<dyn Future<Output = Option<bool>> + Send>>>,
+    check: Option<Pin<Box<dyn Future<Output = LoginState> + Send>>>,
     is_over: bool,
     /// When the sign-in fails if it still has no page.
     page_by: Option<Instant>,
@@ -180,12 +180,12 @@ impl SignIn {
             }
 
             if let Some(check) = &mut self.check {
-                let is_signed_in = check.await;
+                let state = check.await;
                 self.check = None;
-                self.end(match is_signed_in {
-                    Some(true) => SignInEvent::Finished,
-                    Some(false) => self.failure("but it is not signed in"),
-                    None => self.failure("but does not say whether it is signed in"),
+                self.end(match state {
+                    LoginState::SignedIn => SignInEvent::Finished,
+                    LoginState::SignedOut => self.failure("but it is not signed in"),
+                    LoginState::Unclear(instead) => self.unchecked(&instead),
                 });
                 continue;
             }
@@ -193,7 +193,7 @@ impl SignIn {
             match &self.ended {
                 Some(ended) if !self.has_output && ended.has_succeeded => {
                     let spec = self.spec.clone();
-                    self.check = Some(Box::pin(async move { is_signed_in(&spec).await }));
+                    self.check = Some(Box::pin(async move { state_of_login(&spec).await }));
                 }
                 Some(_) if !self.has_output => {
                     self.end(self.failure("without a login"));
@@ -269,6 +269,18 @@ impl SignIn {
         SignInEvent::Failed(format!("{name} ended the sign-in, {how}.{said} Try again."))
     }
 
+    /// The agent ended its sign-in well, so there may be a login.
+    fn unchecked(&self, instead: &str) -> SignInEvent {
+        let name = self.spec.harness.name();
+        let instead = self.screen.without_codes(instead);
+        SignInEvent::Failed(format!(
+            "{name} ended the sign-in without an error, but Runtime could not check the login: \
+             {}. The login may still work. Look again in 10 minutes whether this account is \
+             signed in, before you sign in again.",
+            instead.trim_end_matches('.')
+        ))
+    }
+
     fn end(&mut self, event: SignInEvent) {
         self.events.push_back(event);
         self.is_over = true;
@@ -317,8 +329,8 @@ pub async fn sign_out(spec: &Spec) -> Result<(), SignInError> {
         }
     };
     let is_left = !has_succeeded && has_file(spec, file);
-    match is_signed_in(spec).await {
-        Some(false) if !is_left => Ok(()),
+    match state_of_login(spec).await {
+        LoginState::SignedOut if !is_left => Ok(()),
         _ => Err(SignInError::StillSignedIn(harness.name())),
     }
 }
@@ -333,10 +345,14 @@ fn has_file(spec: &Spec, name: &str) -> bool {
 }
 
 /// OpenCode works without a login too, so there its list of logins counts.
-async fn is_signed_in(spec: &Spec) -> Option<bool> {
-    let program = spec.harness.find_program(spec.program.as_deref()).ok()?;
-    match opencode_logins(spec, &program).await {
-        Some(logins) => Some(!logins.is_empty()),
+async fn state_of_login(spec: &Spec) -> LoginState {
+    let logins = match spec.harness.find_program(spec.program.as_deref()) {
+        Ok(program) => opencode_logins(spec, &program).await,
+        Err(_) => None,
+    };
+    match logins {
+        Some(logins) if logins.is_empty() => LoginState::SignedOut,
+        Some(_) => LoginState::SignedIn,
         None => login_state(spec).await,
     }
 }
@@ -492,15 +508,20 @@ impl Screen {
     fn last_line(&self) -> Option<String> {
         let drawn = self.terminal.screen().contents();
         let line = drawn.lines().rfind(|line| !line.trim().is_empty())?;
+        Some(self.without_codes(line))
+    }
+
+    /// The text in one line, without what could be a code, an address or a secret.
+    fn without_codes(&self, text: &str) -> String {
         let code = self.page.as_ref().and_then(|page| page.code.as_ref());
         let is_secret = |word: &str| {
             let has_code = code.is_some_and(|code| word.contains(code.expose()));
             has_code || can_be_secret(word)
         };
-        let words = line.split_whitespace();
+        let words = text.split_whitespace();
         let words = words.map(|word| if is_secret(word) { "…" } else { word });
         let line = words.collect::<Vec<_>>().join(" ");
-        Some(line.chars().take(LONGEST_LAST_LINE).collect())
+        line.chars().take(LONGEST_LAST_LINE).collect()
     }
 
     fn show(&mut self, bytes: &[u8]) -> Vec<SignInEvent> {

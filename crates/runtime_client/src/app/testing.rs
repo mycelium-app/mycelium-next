@@ -108,6 +108,7 @@ struct Machine {
     last_copy: Option<LastCopy>,
     /// What its servers followed, also those that have stopped.
     followed: BTreeMap<AppId, Vec<Query>>,
+    next_write_is_unsure: bool,
 }
 
 struct LastCopy {
@@ -155,6 +156,7 @@ impl PretendRuntime {
             in_network: true,
             last_copy: None,
             followed: BTreeMap::new(),
+            next_write_is_unsure: false,
         };
         state.machines.insert(machine.clone(), added);
         if let Some(no_group) = state.groups.get_mut(&None) {
@@ -259,6 +261,12 @@ impl PretendRuntime {
         if copy.groups != state.groups {
             state.report_network_to(machine);
         }
+    }
+
+    /// The next write from this machine is made, but answered with
+    /// [`ErrorReason::Unsure`]. One that is refused does not count.
+    pub fn leave_next_write_unsure(&self, machine: &MachineId) {
+        lock(&self.0).machine_mut(machine).next_write_is_unsure = true;
     }
 
     /// Takes the machine out of the network, or back in. Its servers get

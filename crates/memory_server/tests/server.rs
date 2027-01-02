@@ -462,3 +462,51 @@ async fn without_a_network_a_window_is_told_so() {
 
     assert_eq!(window.next().await, ToWindow::Store(Store::NoNetwork));
 }
+
+#[tokio::test]
+async fn a_window_is_told_that_a_change_may_have_been_saved_and_can_repeat_it() {
+    let network = Network::new();
+    let mut window = Window::open(&network, &network.atlas).await;
+    assert_eq!(window.next().await, ToWindow::Store(Store::InReach));
+    let request = Request::Add {
+        id: MemoryId::generate(),
+        text: "orion has the large disk.".to_owned(),
+        filed: Filed {
+            place: Place::EveryGroup,
+            subject: "Machines".to_owned(),
+            heading: "orion".to_owned(),
+        },
+    };
+    network.runtime.leave_next_write_unsure(&network.atlas);
+
+    for id in [1, 2] {
+        let request = request.clone();
+        window.send(FromWindow::Ask { id, request }).await;
+    }
+
+    let first = window.next().await;
+    let ToWindow::Answer {
+        id: 1,
+        reply: Reply::Refused(refused),
+    } = first
+    else {
+        panic!("{first:?}");
+    };
+    assert!(refused.is_unsure, "{refused:?}");
+    let reply = Reply::Done;
+    assert_eq!(window.next().await, ToWindow::Answer { id: 2, reply });
+    assert_eq!(window.everything.memories.len(), 1);
+}
+
+#[tokio::test]
+async fn an_agent_is_told_to_look_before_it_repeats_what_may_have_been_saved() {
+    let network = Network::new();
+    network.runtime.leave_next_write_unsure(&network.atlas);
+
+    let saved = network.call(&network.atlas, "remember", new("The port is 4100."));
+
+    let Err(ToolError::Failed(message)) = saved.await else {
+        panic!("it is not known whether it was saved");
+    };
+    assert!(message.contains("recall"), "{message}");
+}

@@ -178,7 +178,11 @@ impl TalkPage {
     fn message(&self, id: MessageId, message: &Message, cx: &App) -> impl IntoElement + use<> {
         let swarm = self.swarm.read(cx);
         let colours = *palette(cx);
-        let name = message.from.map_or("You", |from| {
+        let nobody = match message.from_chat {
+            Some(_) => "A chat",
+            None => "You",
+        };
+        let name = message.from.map_or(nobody, |from| {
             swarm.book().name(from).unwrap_or("A deleted agent")
         });
         let name = SharedString::from(name.to_owned());

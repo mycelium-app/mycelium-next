@@ -1,4 +1,4 @@
-//! The window: the rail, the list of workspaces, and the page beside them.
+//! The window: the sidebar, and the page beside it.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -55,9 +55,10 @@ use crate::{
     servers::{NotChanged, Servers},
     shelf::{AnotherPerson, NotDone, OpenSettings, Shelf},
     side::{Ask, Side},
+    sidebar::page_title_bar,
     terminal,
     walkthrough::WalkthroughPage,
-    widgets::{PAGE_WIDTH, title, title_bar},
+    widgets::{PAGE_WIDTH, title},
 };
 
 actions!(workspaces_app, [NewWorkspace, ToggleSidebar]);
@@ -77,7 +78,7 @@ pub fn init(cx: &mut App) {
     screen::init(cx);
 }
 
-/// What the window shows beside the rail.
+/// What the window shows beside the sidebar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
     /// The open workspace, or a new one.
@@ -89,16 +90,6 @@ pub enum Page {
     History,
     /// Only on a phone.
     Appearance,
-}
-
-impl Page {
-    /// Whether the list of workspaces is beside it.
-    pub fn has_list(self) -> bool {
-        matches!(
-            self,
-            Self::Workspaces | Self::Assistants | Self::NewAssistant
-        )
-    }
 }
 
 /// What shows in place of the open chat.
@@ -179,6 +170,8 @@ pub struct WorkspacesWindow {
     /// The answers to flagged chats that are being written.
     pub(crate) replies: HashMap<ChatId, Entity<InputState>>,
     pub(crate) search: Entity<InputState>,
+    /// Has the focus while nothing else has it, so that the shortcuts work.
+    idle: FocusHandle,
 }
 
 impl WorkspacesWindow {
@@ -286,6 +279,9 @@ impl WorkspacesWindow {
         )
         .detach();
         cx.observe_window_activation(window, Self::follow).detach();
+        let idle = cx.focus_handle();
+        cx.on_focus_lost(window, |this, window, cx| this.idle.focus(window, cx))
+            .detach();
 
         let reach = Reach {
             chats: chats.clone(),
@@ -367,6 +363,7 @@ impl WorkspacesWindow {
             deleting: HashMap::new(),
             replies: HashMap::new(),
             search,
+            idle,
         }
     }
 
@@ -847,7 +844,7 @@ impl WorkspacesWindow {
 
     /// The strip at the top of a page, to move the window by.
     pub(crate) fn title_bar(content: impl IntoElement, cx: &App) -> TitleBar {
-        title_bar(content, px(24.), palette(cx).background, cx)
+        page_title_bar(content, cx)
     }
 
     /// The top of a page with its name, and on a phone with the way back.
@@ -912,7 +909,8 @@ impl Render for WorkspacesWindow {
         }
 
         let fits = Self::fits_sidebar(window);
-        let shows_sidebar = self.page.has_list() && self.sidebar.is_shown(fits);
+        let shows_sidebar = self.sidebar.is_shown(fits);
+        Self::tell_title_rows(shows_sidebar, cx);
         let page = (fits || !shows_sidebar).then(|| {
             let page = match self.page {
                 Page::Workspaces => self.workspace(window, cx),
@@ -945,11 +943,9 @@ impl Render for WorkspacesWindow {
             .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| {
                 this.toggle_sidebar(window, cx);
             }))
-            .child(self.rail(window, cx))
-            .when(shows_sidebar, |this| {
-                this.child(self.workspace_list(!fits, cx))
-            })
+            .when(shows_sidebar, |this| this.child(self.sidebar(!fits, cx)))
             .children(page)
+            .child(div().track_focus(&self.idle))
             .into_any_element()
     }
 }
